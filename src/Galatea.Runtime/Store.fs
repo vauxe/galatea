@@ -69,7 +69,13 @@ module Store =
 
     let writeSnapshot (dir: string) (watermark: int) (state: State) =
         let tmp = snapshotPath dir + ".tmp"
-        File.WriteAllText(tmp, Json.serialize { watermark = watermark; state = state })
+        // fsync the temp file BEFORE the atomic rename, so a persisted snapshot is never a half-written or
+        // page-cached one — the rename publishes only durable bytes. (Dir-entry durability is the remaining
+        // crash-atomicity refinement, IMPLEMENTATION § Persistence.)
+        (use fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)
+         let bytes = Text.Encoding.UTF8.GetBytes(Json.serialize { watermark = watermark; state = state })
+         fs.Write(bytes, 0, bytes.Length)
+         fs.Flush true)
         File.Move(tmp, snapshotPath dir, true) // atomic replace
 
     let readSnapshot (dir: string) : Snapshot option =
