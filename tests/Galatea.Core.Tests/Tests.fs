@@ -45,7 +45,7 @@ let thinkWithCall st text tool =
     | [] -> failwithf "expected one Invoke, got %A" effs
 
 // fixtures for the totality sweep
-let sampleTurn: Turn = { id = 1; recollections = []; outstanding = 1; steps = 4 }
+let sampleTurn: Turn = { id = 1; recollections = []; outstanding = 1; steps = 4; isOpen = false }
 
 let parkedState p =
     { s0 with
@@ -97,11 +97,84 @@ let ``Req minting is monotonic and deterministic across the trajectory`` () =
     let _, r2 = completeRecall st r1
     Assert.True((r1 = Req 1 && r2 = Req 2))
 
+// ================= idle (D15) — a minimal inner life =================
+// onset is 10 min (600_000 ms) of quiet since last activity; s0.lastActivity = now0 = 0, budget full, present.
+let private pastOnset = Instant 700_000L
+let private beforeOnset = Instant 1_000L
+
 [<Fact>]
-let ``Tick advances the clock and emits nothing (idle grading is a later slice)`` () =
-    let st', effs = decide s0 (Arrived(Tick(Instant 42L)))
+let ``a Tick before the onset only advances the clock — most Ticks are a cheap pure step (D15)`` () =
+    let st', effs = decide s0 (Arrived(Tick beforeOnset))
     Assert.Empty effs
-    Assert.Equal(Instant 42L, st'.now)
+    Assert.Equal(beforeOnset, st'.now)
+    Assert.True(st'.idleBudget <= 1.0, "budget never overflows its cap")
+
+[<Fact>]
+let ``an idle Tick past the onset opens an open turn — a Recall for her own context, no topic imposed (D15)`` () =
+    let st', effs = decide s0 (Arrived(Tick pastOnset))
+    match effs with
+    | [ Recall(_, r) ] -> Assert.Equal("", r.cue) // empty cue = no topic; her own importance-ranked context
+    | _ -> failwithf "expected one Recall (the open occasion), got %A" effs
+    Assert.True(st'.idleBudget < 1.0, "an open turn must spend idle budget")
+    Assert.Equal(pastOnset, st'.now)
+
+[<Fact>]
+let ``an in-flight turn suppresses the idle occasion — she does not think over herself (D15)`` () =
+    let st, _ = perceive s0 "hi" // opens an engaged turn → not at rest
+    let _, effs = decide st (Arrived(Tick pastOnset))
+    Assert.Empty effs
+
+[<Fact>]
+let ``withdrawn gates the idle occasion — she does not reach out on her own while withdrawn (D15)`` () =
+    let _, effs = decide { s0 with stance = Withdrawn } (Arrived(Tick pastOnset))
+    Assert.Empty effs
+
+[<Fact>]
+let ``ending gates the idle occasion too — a being who chose to end gets no open turn (D15)`` () =
+    let _, effs = decide { s0 with stance = Ending } (Arrived(Tick pastOnset))
+    Assert.Empty effs
+
+[<Fact>]
+let ``the idle open turn thinks in open mode — the prompt carries the open framing (D15)`` () =
+    let st1, e1 = decide s0 (Arrived(Tick pastOnset))
+    let req = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
+    match decide st1 (Replied(req, Recalled emptyRec)) with
+    | _, [ Think(_, prompt) ] ->
+        Assert.Contains(prompt.sections, fun s -> s.label = "Occasion" && s.content <> "")
+    | _, effs -> failwithf "expected an open-mode Think, got %A" effs
+
+[<Fact>]
+let ``the idle budget paces her — a second occasion does not fire until the budget refills (D15)`` () =
+    // fire one open turn and drive it to completion so she is at rest again, budget spent
+    let st1, e1 = decide s0 (Arrived(Tick pastOnset))
+    let recallReq = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
+    let st2, e2 = decide st1 (Replied(recallReq, Recalled emptyRec))
+    let thinkReq = match e2 with [ Think(r, _) ] -> r | _ -> failwithf "expected Think, got %A" e2
+    let st3, _ = decide st2 (Replied(thinkReq, Thought intent0)) // empty intent closes the turn → at rest
+    Assert.True(Map.isEmpty st3.turns, "the open turn should have closed")
+    // immediately after: a Tick still past the onset must NOT fire — one tick of regen can't refill the cost
+    let _, e4 = decide st3 (Arrived(Tick(Instant 700_060L)))
+    Assert.Empty e4
+
+[<Fact>]
+let ``the idle occasion fires again once the budget refills — pacing is ~idleCost/idleRegen ticks (D15)`` () =
+    // spend one occasion and drive its open turn to rest (budget ~0), then beat forward: she must stir again
+    // once the budget refills, and only then — this pins the float accrual the whole cadence depends on.
+    let st1, e1 = decide s0 (Arrived(Tick pastOnset))
+    let recallReq = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
+    let st2, e2 = decide st1 (Replied(recallReq, Recalled emptyRec))
+    let thinkReq = match e2 with [ Think(r, _) ] -> r | _ -> failwithf "expected Think, got %A" e2
+    let st3, _ = decide st2 (Replied(thinkReq, Thought intent0)) // closes the turn; budget spent
+    let mutable st = st3
+    let mutable firedAt = 0
+    let mutable i = 1
+    while firedAt = 0 && i <= 40 do
+        let st', effs = decide st (Arrived(Tick(Instant(700_000L + int64 i * 60_000L))))
+        st <- st'
+        if not (List.isEmpty effs) then firedAt <- i
+        i <- i + 1
+    // regen 0.05/tick from ~0 to the cost 1.0 → fires on ~tick 20, never on the very next few
+    Assert.True(firedAt >= 18 && firedAt <= 22, sprintf "refired at tick %d — pacing drifted from ~20" firedAt)
 
 [<Fact>]
 let ``decide is total — every (State, Event) in the sweep yields a result, never throws`` () =
