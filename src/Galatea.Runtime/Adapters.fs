@@ -24,6 +24,12 @@ module FileMemory =
     let private memDir (dir: string) = Path.Combine(dir, "memory")
     let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; injective %-encoding, no collisions
 
+    // Forgetting bound (D9, tunable): keep the store bounded — the #1 long-run risk. The cap is the trigger;
+    // a write over it forgets the lowest-importance, stalest non-spine items down to `keep` (batched, so we
+    // don't read+rank on every write at the cap — only when actually over it). Generous: she lives for years.
+    let defaultCap = 4096
+    let defaultKeep = 3840
+
     let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
     let private scopeOf = function "constitution" -> Constitution | "relationship" -> Relationship | _ -> Self
     let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
@@ -83,7 +89,22 @@ module FileMemory =
             |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in c)
             |> List.ofArray
 
-    let create (dir: string) (clock: Clock) : Memory =
+    let private fileOf (dir: string) (id: MemoryId) =
+        let (MemoryId s) = id
+        Path.Combine(memDir dir, safe s + ".md")
+
+    /// Importance-weighted forgetting (D9): the cheap path is a directory listing — only when the store is over
+    /// the cap do we read + rank (via the pure `Memory.evictions`) and delete the chosen files. Single-writer
+    /// (the loop), so the count gate and the `readAll` agree; the spine (Constitution / Commitments) is never
+    /// selected, and a delete race (file already gone) is harmless.
+    let private evict (cap: int) (keep: int) (dir: string) =
+        if Directory.GetFiles(memDir dir, "*.md").Length > cap then
+            for it in Memory.evictions cap keep (readAll dir) do
+                try File.Delete(fileOf dir it.id) with _ -> ()
+
+    /// As `create`, but with explicit forgetting bounds (D9) — for tuning and for tests that exercise eviction
+    /// without writing thousands of files.
+    let createWith (cap: int) (keep: int) (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
         { recall = fun _query -> Task.FromResult { items = readAll dir } // cue/k relevance ranking = memory slice
           remember =
@@ -106,7 +127,11 @@ module FileMemory =
                       createdAt = Instant createdAt
                       lastAccessed = Instant now }
                 File.WriteAllText(path, toMarkdown item)
+                evict cap keep dir // keep the store bounded (D9) — never the spine
                 Task.FromResult() }
+
+    /// File-backed Memory with the default forgetting bounds (production wiring).
+    let create (dir: string) (clock: Clock) : Memory = createWith defaultCap defaultKeep dir clock
 
 /// A Tools registry: capabilities are data (a name → schema + handler map), added without touching the core
 /// (AGENTS.md). An unknown tool returns an honest outcome, never a crash — the model is never lied to, and a
