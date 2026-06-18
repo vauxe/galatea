@@ -38,7 +38,6 @@ module FileMemory =
         let (MemoryId id) = it.id
         let (Instant c) = it.createdAt
         let (Instant a) = it.lastAccessed
-        let derived = it.derivedFrom |> List.map (fun (MemoryId d) -> d) |> String.concat ","
         String.concat "\n"
             [ "---"
               "id: " + id
@@ -46,7 +45,6 @@ module FileMemory =
               "kind: " + kindStr it.kind
               "createdAt: " + string c
               "lastAccessed: " + string a
-              "derivedFrom: " + derived
               "---"
               it.content ]
 
@@ -63,15 +61,13 @@ module FileMemory =
                 | _ -> None)
             |> Map.ofArray
         let get k = Map.tryFind k front |> Option.defaultValue ""
-        let derived = (get "derivedFrom").Split(',') |> Array.filter (fun s -> s <> "") |> Array.map MemoryId |> List.ofArray
         { id = MemoryId(get "id")
           scope = scopeOf (get "scope")
           kind = kindOf (get "kind")
           content = lines.[close + 1 ..] |> String.concat "\n"
           embedding = None // embeddings are the memory slice
           createdAt = Instant(parseLong (get "createdAt"))
-          lastAccessed = Instant(parseLong (get "lastAccessed"))
-          derivedFrom = derived }
+          lastAccessed = Instant(parseLong (get "lastAccessed")) }
 
     /// All stored items, oldest first (so the Constitution/Self/Relationship frame reads chronologically). A
     /// single unreadable file is skipped — one corrupt memory must not blind her to the rest (esp. her spine).
@@ -111,8 +107,7 @@ module FileMemory =
                       content = memo.content
                       embedding = None
                       createdAt = Instant createdAt
-                      lastAccessed = Instant now
-                      derivedFrom = [] }
+                      lastAccessed = Instant now }
                 File.WriteAllText(path, toMarkdown item)
                 Task.FromResult() }
 

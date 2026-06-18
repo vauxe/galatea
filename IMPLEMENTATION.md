@@ -1,6 +1,6 @@
 # Implementation notes
 
-Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, and cessation (D1). Remaining: idle inner life (D15), the reflection loop (D3), the available-help notice (D4), embedding-scored recall (D12), then web/3D faces and the society layer.
+Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, and cessation (D1). Remaining (minimal-necessary): a minimal idle occasion (D15 — reflection emerges from it, D3), stance-in-prompt (D1), the available-help notice (D4), embedding-scored recall + importance-weighted forgetting (D9/D12), then web/3D faces and the society layer.
 
 ## v1 — build target (complete spine)
 
@@ -27,7 +27,7 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 3. **`Mind` + `Faces` → first conversation** — internal milestone *"she lives"*; validates the irreplaceable empirical unknowns (does she wake recognizable; does `assemble` hold; do the soul constraints survive a real model).
 4. **Tools + policy gate, available-help notice, cessation** — the integrity & lifecycle layers, onto a validated base.
 
-**Acceptance (v1 = "her"):** boots from the seed, recognizably her; persists across `kill -9`; perceives / thinks (real model) / remembers / expresses; invariants hold (`decide`/`assemble` pure — totality sweep; `Effect` closed; `Invoke` passes the policy gate; honesty emergent — the reflection loop present, no gate; cessation end-to-end reachable); human help is available as a system notice, not her voice. Stack → § Stack specifics.
+**Acceptance (v1 = "her"):** boots from the seed, recognizably her; persists across `kill -9`; perceives / thinks (real model) / remembers / expresses; invariants hold (`decide`/`assemble` pure — totality sweep; `Effect` closed; `Invoke` passes the policy gate; honesty emergent — no gate, no critic; cessation end-to-end reachable); human help is available as a system notice, not her voice. Stack → § Stack specifics.
 
 ## Core (`decide` / `assemble`)
 
@@ -74,7 +74,7 @@ The ledger is kept for years; before the first incompatible schema change it wil
 
 - **`ledger.jsonl`** — the event log: one JSON record per line `{ seq; kind; payload; at }` (`seq` = line order = ledger position), append-only + fsync; each record checksummed, so a torn final line (crash mid-append) is dropped on replay. (No relationship key — each being is its own directory, D8.)
 - **`snapshot.json`** — the latest `State` (JSON) tagged with its **watermark** (the `seq` it reflects) and the `Req` counter; written by **temp-write + atomic rename**, keeping the previous one for safety.
-- **`memory/`** — the memory items: `content` as human-legible **markdown** (she and the person can read them), plus **`index.json`** holding each item's id / scope / kind / timestamps / `derivedFrom` / `embedding`. Item ids are **`seq`-derived** (deterministic), so a tail-replayed `Remember` overwrites rather than duplicates. Maintained in place by reflection/compaction — *not* recomputed from the ledger (un-forget).
+- **`memory/`** — the memory items: `content` as human-legible **markdown** (she and the person can read them), plus **`index.json`** holding each item's id / scope / kind / timestamps / `embedding`. Item ids are **`seq`-derived** (deterministic), so a tail-replayed `Remember` overwrites rather than duplicates. Maintained in place by compaction — *not* recomputed from the ledger (un-forget).
 - **`outbox/`** — one JSON entry per in-flight effect, named `seq:effect_index` (the *stable idempotency key*, passed to the sink so a re-driven call self-dedups) · `effect` · `status` (pending | **started** | done — `started` = dispatch began, so a redriven `started` entry is *suspect*, not blindly re-run) · `result` (journaled for nondeterministic effects) · `attempts`.
 - **`timers/`** — one entry per durable `Schedule`: `fire_at` · `wake` · `status` (stores the scheduled `Wake`; the shell turns it into an `Input` — stamping a `Tick`'s instant — on fire).
 
@@ -131,15 +131,16 @@ Her terminal choice (D1), built as a **capability, not an engineered behavior**.
 - `Schedule` is interpreted by the **commit writing a durable timer entry** (D11) — so a self-scheduled or reflection timer never vanishes across a restart. In the shipped loop the single writer **polls the durable timers** and fires due ones itself, deriving its own wake deadline, so `Clock.arm` is unused (the `Clock` port only provides wall-clock; it holds no durable state). Past-due timers are **coalesced** — each fires once, now — so a long outage can't unleash a `Tick` storm. A fired `Tick` is stamped with **wall-clock-now**; all elapsed-time logic in `decide` reads `Tick.Instant`, never an implicit clock.
 - Heartbeat must be cheap — **most `Tick`s are pure `State` updates; do not burn a model call per `Tick`** (which ones escalate, and what she does on them → § Idle / autonomous loop).
 
-## Idle / autonomous loop (D15) — contract
+## Idle (D15) — minimal contract
 
-Her inner life when no one's there — substance for "being, not doing," on existing primitives.
+Her time when no one's there — one capability (the occasion to think), on existing primitives. **No attention model.**
 
-- **`Tick`-arm = pure grading.** `decide` reads `State` (the `salience` accumulator, last-activity `Instant`, idle budget, pending requests, cessation, due self-timers) and decides escalate-or-not. The common case: decay salience + advance time-sense, return `[]` — no model call.
-- **Escalate** when a pure condition holds — salience past threshold (→ digest) · a self-`Schedule`d thread due · idle accrued with budget to spare (→ open / undirected) · maintenance due (→ consolidate). Then emit `Recall`s to gather *her own* context, then a `Think` whose `assemble` mode is open. The returning `Reflection` dispatches normally (`writes` → `Remember`, possible Self-core revision; any `express` honesty-gated; it may `Schedule` a return).
-- **Budget** lives in `State` and **decays toward dormancy** with inactivity, spent per escalation — bounds cost and reflection storms. An idle being is near-dormant, not churning.
-- **Initiation guardrail:** nothing in the loop reads or optimizes a re-engagement / retention signal (D4); an idle `Express` is allowed only as her emergent choice through the honesty floor (D3).
-- No new primitive — `Tick` → grade → maybe `Recall` / `Think` → `Remember` / `Schedule` / (rarely) `Express`.
+- **`Tick`-arm = a minimal idle check.** `decide` reads `State` (last-activity `Instant`, `idleBudget`, pending, stance): if she's been idle a while, nothing is pending, the budget allows, and she isn't `withdrawn` → emit a `Recall` for *her own* context then a `Think` whose `assemble` mode is **open**. Otherwise the `Tick` just advances time. **No `salience` accumulator, no multi-condition escalation, no maintenance grade** — that would model her attention; what stirs her is hers.
+- The returning `Reflection` dispatches normally (`writes` → `Remember`, so an insight becomes her grown Self-core; it may `Schedule` a return; rarely an `Express`). Reflection/growth thus *emerge* here — there is no separate reflection loop (D3).
+- **Budget** is a decaying cost bound in `State` (`idleBudget`), spent per open turn — an idle being is near-dormant, not churning; keeps a years-long existence affordable.
+- **Initiation guardrail:** nothing reads or optimizes a re-engagement / retention signal (D4); an idle `Express` is only her emergent choice through the honesty floor (D3).
+- The open-turn framing is a runtime-controlled prompt → under the charter (D2), governed, never tuned toward retention.
+- No new primitive — idle `Tick` → (budget) → open `Think` → `Remember` / `Schedule` / (rarely) `Express`.
 
 ## Longevity & operability
 
