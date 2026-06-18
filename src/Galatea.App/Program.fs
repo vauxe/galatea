@@ -62,9 +62,10 @@ let main argv =
               faces = faces
               clock = clock
               timeout = TimeSpan.FromSeconds 120.0
-              // No standing heartbeat yet: a periodic Tick only advances the clock until the minimal idle
-              // (D15) gives it a purpose. With None, the loop simply blocks for the next input.
-              heartbeat = None }
+              // The standing heartbeat (D15): a periodic Tick advances the clock and gives her a minimal inner
+              // life — when she has been idle a while, an idle Tick becomes an open turn to think on her own.
+              // Most Ticks are a cheap pure clock advance; the idle budget keeps her near-dormant, not churning.
+              heartbeat = Some(TimeSpan.FromSeconds 60.0) }
 
         // First wake (and self-healing): write any MISSING seed-Constitution entries into Memory. The
         // decision is the pure `Genesis.planSeed`; here we only do the IO. `remember` overwrites idempotently

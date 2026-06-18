@@ -195,7 +195,8 @@ type Turn =
     { id: int
       recollections: Recollection list
       outstanding: int
-      steps: int }
+      steps: int
+      isOpen: bool } // an idle occasion (D15) — `assemble` frames it openly; a stimulus turn is engaged (false)
 
 /// Hot projection of durable Memory + operational state. (Full field set settled here in code.)
 /// Some fields are written this slice but only *read* by later slices — marked below, so an

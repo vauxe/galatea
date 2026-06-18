@@ -20,8 +20,8 @@ type Env =
       /// into the adapters — is an adapter-boundary refinement; this deadline keeps the loop live regardless.)
       timeout: System.TimeSpan
       /// The standing heartbeat (inv 4): when `Some`, the loop fires a `Tick` at this cadence so time passes
-      /// and (later) the minimal idle has its occasion (D15). `None` = no periodic Tick (the app's current
-      /// setting until the idle slice). Time's only primitive — there is no precise scheduling.
+      /// and the minimal idle (D15) has its occasion — a `Tick` after a lull becomes an open turn. `None`
+      /// disables the periodic Tick (tests drive time explicitly). Time's only primitive — no precise scheduling.
       heartbeat: System.TimeSpan option }
 
 /// What a folded event's outbox entry needs after its commit. Carried alongside the event through the work

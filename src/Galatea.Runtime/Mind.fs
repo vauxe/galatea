@@ -121,10 +121,14 @@ module MindAdapter =
             |> List.filter (fun s -> s <> "")
             |> String.concat "\n\n"
         let system = (if frame = "" then "" else frame + "\n\n") + instruction
+        // The turn she answers: the recent transcript, plus — on an idle open turn (D15) — the open framing as
+        // the live "now" (an open turn has history but no fresh message, so the framing is what she responds to).
         let user =
-            match section p "Recent" with
-            | "" -> "(the conversation is just beginning — greet them)"
-            | r -> r
+            [ section p "Recent"; section p "Occasion" ]
+            |> List.filter (fun s -> s <> "")
+            |> function
+                | [] -> "(the conversation is just beginning — greet them)"
+                | parts -> String.concat "\n\n" parts
         system, user
 
     // ---- HTTP ----

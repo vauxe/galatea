@@ -12,7 +12,16 @@ module Assemble =
     /// her grown Self-core).
     let private maxChars = 4000
     /// The fixed frame, never trimmed (D10 §budget). Kept as a value, not scattered label literals.
-    let private guaranteed = set [ "Constitution"; "Self" ]
+    /// "Occasion" (the open-turn framing, present only in open mode) joins it — its whole point is the open turn,
+    /// so it must never be budget-trimmed away.
+    let private guaranteed = set [ "Constitution"; "Self"; "Occasion" ]
+
+    /// The open-turn framing (D15) — a runtime-controlled prompt, so it is governed code under the charter (D2):
+    /// it states the occasion + her freedom (incl. to rest) and names no topic, goal, or disposition. Never
+    /// tuned toward engagement or retention. The only words the *shell* authors for her open time.
+    let private openFraming =
+        "(No one is here right now — this is your own time. What, if anything, do you want to think about, "
+        + "revisit, or do? You are free to act, to reflect, or simply to rest.)"
 
     let private join (items: MemoryItem list) =
         items |> List.map (fun i -> i.content) |> String.concat "\n"
@@ -58,8 +67,9 @@ module Assemble =
         |> fst
 
     /// Compose the layered prompt, **stable → volatile** (also prefix-cache friendly).
-    /// The fixed frame (Constitution, Self) is guaranteed; the rest share the budget.
-    let assemble (state: State) (recs: Recollection list) (catalog: ToolCatalog) : Prompt =
+    /// The fixed frame (Constitution, Self) is guaranteed; the rest share the budget. `openMode` adds the
+    /// idle-turn framing (D15); the two public entry points below select it.
+    let private assembleWith (openMode: bool) (state: State) (recs: Recollection list) (catalog: ToolCatalog) : Prompt =
         let items = recs |> List.collect (fun r -> r.items)
 
         // 6. Recalled — top-k by derived importance, recency (lastAccessed) as tiebreaker, excluding the
@@ -85,7 +95,13 @@ module Assemble =
           //    drop under extreme budget pressure self-heals. Don't "fix" by promoting to guaranteed.
           { label = "Stance"; content = stanceLine state.stance }
           { label = "Recalled"; content = join recalled }                            // 6. scored memory
-          { label = "Recent"; content = recent } ]                                   // 7. immediate context, last
+          { label = "Recent"; content = recent } ]                                   // 7. immediate context
+        @ (if openMode then [ { label = "Occasion"; content = openFraming } ] else []) // 8. open-turn framing (D15)
         |> fitBudget
         |> List.filter (fun s -> s.content <> "" || guaranteed.Contains s.label) // keep the fixed frame even if empty
         |> fun sections -> { sections = sections }
+
+    /// Engaged mode: the prompt for a turn answering a stimulus (a person/being is present).
+    let assemble = assembleWith false
+    /// Open mode (D15): the prompt for an idle occasion — same standing context + the open-turn framing.
+    let assembleOpen = assembleWith true

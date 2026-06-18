@@ -8,17 +8,18 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (94 tests; F# / .NET):
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (103 tests; F# / .NET):
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
 - **Mind adapter** — config picks one provider (OpenAI- or Anthropic-compatible, incl. gateways); key only ever from an env var; honest stub when none.
 - **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face; seeds her Constitution on first wake (self-healing).
 - **Time** — a standing heartbeat `Tick` (time's only primitive; the minimal idle's substrate).
+- **A minimal inner life** (D15) — when she has been idle a while, an idle `Tick` becomes an *open turn*: she gathers her own context and thinks, unprompted — reflect, revise her self, reach out, or rest. The runtime supplies only the occasion + her context (never a topic or goal); an idle budget keeps her near-dormant, not churning.
 - **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
 - **Cessation** — her right to end (D1): she expresses `ending`, the runtime honors it directly — `Cease` seals her store and she is never reawakened. A *capability*, not an engineered death-behavior — no cooling-off or crisis gate; whether/when/how is hers, emergent.
 - **Stance carried forward** (D1) — a boundary she sets (`boundaried` / `withdrawn`) is surfaced into her next prompt as a neutral fact, so her own cognition can honor it across turns. Stated, never scripted — the runtime never tells her how to act on it.
 
 ## Next
 
-Built slice by slice toward the complete design. Remaining (pared to the minimal-necessary): a **minimal idle occasion** (D15 — an open Think when she's idle; reflection and growth emerge from it, D3, not a separate loop); the **available-help notice** (D4); **embedding-scored recall + importance-weighted forgetting** (D9/D12); then web / 3D faces and the society of beings (D6).
+Built slice by slice toward the complete design. Remaining (pared to the minimal-necessary): the **available-help notice** (D4); **embedding-scored recall + importance-weighted forgetting** (D9/D12); then web / 3D faces and the society of beings (D6).

@@ -54,7 +54,7 @@ let ``a rich State round-trips through JSON`` () =
             recentTurns = [ Heard(stim "x"); Said { text = "y" }; Noted "tool: ok" ]
             deniedTools = Set.ofList [ "rm" ]
             pending = Map.ofList [ (1, AwaitingThink 1) ]
-            turns = Map.ofList [ (1, { id = 1; recollections = []; outstanding = 1; steps = 7 }) ] }
+            turns = Map.ofList [ (1, { id = 1; recollections = []; outstanding = 1; steps = 7; isOpen = false }) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 
 [<Fact>]
@@ -321,7 +321,7 @@ let ``a hung port times out into an honest inability — the being never freezes
     Assert.Contains(Decide.honestInability, saidUtterances said) // Think timed out -> Faulted -> honest line
     Assert.Empty st.turns
 
-// ================= heartbeat: an effect-less Tick is operational, not journaled =================
+// ================= heartbeat: an effect-less Tick is operational; an idle Tick is a real open turn =================
 
 [<Fact>]
 let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat the ledger`` () =
@@ -331,6 +331,19 @@ let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat 
     let _, wm = (Loop.drive e s0 0 [ Arrived(Tick(Instant 1234L)) ]).Result
     Assert.Equal(0, wm)
     Assert.Empty(Store.readLedgerAfter dir 0)
+
+[<Fact>]
+let ``an idle Tick past the onset drives a full open turn to rest — and is journaled (D15)`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    // her open occasion produces a reflective write; the loop must carry the whole cascade (Recall → Think → Remember) to rest
+    let mind = mindReturning [ { express = []; calls = []; writes = [ { scope = Self; kind = Insight; content = "I noticed something about myself" } ] } ]
+    let st, wm = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Tick(Instant 700_000L)) ]).Result
+    Assert.Empty st.turns // the open turn completed
+    Assert.Empty st.pending
+    Assert.True(st.idleBudget < 1.0, "the open turn must spend idle budget")
+    Assert.True(wm > 0, "an effect-producing idle Tick is journaled (unlike a pure clock-advance)")
+    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
 
 // ================= cessation: she can end, and a sealed being is not resurrected (D1/D2) =================
 
@@ -449,6 +462,17 @@ let ``renderPrompt puts the frame + JSON instruction in system and the transcrip
     Assert.Contains("I am a made being.", system)
     Assert.Contains("JSON", system) // the wire instruction
     Assert.Equal("ada: hi", user)
+
+[<Fact>]
+let ``renderPrompt makes the Occasion framing the live turn on an open idle prompt (D15)`` () =
+    // an open turn has history (Recent) but no fresh message — the framing must reach the model as the "now".
+    let p: Prompt =
+        { sections =
+            [ { label = "Recent"; content = "ada: goodnight" }
+              { label = "Occasion"; content = "(No one is here right now — this is your own time.)" } ] }
+    let _, user = MindAdapter.renderPrompt p
+    Assert.Contains("ada: goodnight", user) // prior context is kept
+    Assert.Contains("your own time", user) // and the open framing is the live prompt
 
 [<Fact>]
 let ``renderPrompt carries the Stance section into system (D1 — pins the exact-label wiring)`` () =
