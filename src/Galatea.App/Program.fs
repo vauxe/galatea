@@ -48,12 +48,25 @@ let main argv =
     else
 
     let clock = SystemClock.create ()
-    let memory = FileMemory.create dir clock
+    // Relevance recall (D9/D12): build the embedder from the optional `embedder` block in galatea.config.json;
+    // with none configured, recall degrades to recency + importance. The key (if any) is read only at runtime.
+    let cfgPath = Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
+    let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
+    let embedder = EmbedderAdapter.fromConfig embedderCfg
+    let memory = FileMemory.createEmbedding embedder dir clock
     let tools = BuiltinTools.registry memory Map.empty // the self-read tool (D9/D2); more capabilities register here
     Store.init dir
 
     (task {
         let! mind = buildMind faces
+        match embedderCfg with
+        | Some p ->
+            do! faces.notify { text = "recall: relevance via " + p.model }
+            // redriven backfill (D11): re-embed any memory whose embedding is missing (a prior embed failed, or
+            // a store predating the embedder) so it can't stay invisible to relevance search. Idempotent, bounded.
+            let! reembedded = FileMemory.backfillEmbeddings embedder dir
+            if reembedded > 0 then do! faces.notify { text = sprintf "recall: re-embedded %d memories" reembedded }
+        | None -> do! faces.notify { text = "recall: recency + importance (no embedder configured)" }
         let env: Env =
             { dir = dir
               mind = mind

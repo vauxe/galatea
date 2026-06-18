@@ -72,15 +72,12 @@ module Assemble =
     let private assembleWith (openMode: bool) (state: State) (recs: Recollection list) (catalog: ToolCatalog) : Prompt =
         let items = recs |> List.collect (fun r -> r.items)
 
-        // 6. Recalled — top-k by derived importance, recency (lastAccessed) as tiebreaker, excluding the
-        //    Constitution frame. (Relevance via embeddings is the memory slice; this is importance+recency.)
+        // 6. Recalled — the scored subset, already ranked by the Memory adapter (D9: relevance + recency +
+        //    importance, via `Memory.recallScore`). `assemble` trusts that order; it only drops the Constitution
+        //    frame (shown above) and caps the count. Ranking is recall's job, not the prompt-builder's.
         let recalled =
             items
             |> List.filter (fun i -> i.scope <> Constitution)
-            |> List.sortByDescending (fun i ->
-                let w = Memory.importance i.scope i.kind |> Importance.value
-                let (Instant t) = i.lastAccessed
-                w, t)
             |> List.truncate recalledBudget
 
         // 7. Recent — the typed transcript (recorded newest-first), shown chronologically.

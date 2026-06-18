@@ -412,6 +412,67 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
 
 [<Fact>]
+let ``Config.parseEmbedder reads the optional embedder block; None when absent (D9/D12)`` () =
+    let withEmb =
+        """{"mind":{"active":"x","providers":{}},"embedder":{"model":"text-embedding-3-small","baseUrl":"http://localhost:11434/v1","keyEnv":"EMB_KEY"}}"""
+    match Config.parseEmbedder withEmb with
+    | Some p ->
+        Assert.Equal("text-embedding-3-small", p.model)
+        Assert.Equal(Some "http://localhost:11434/v1", p.baseUrl)
+        Assert.Equal("EMB_KEY", p.keyEnv)
+    | None -> failwith "should parse the embedder block"
+    Assert.Equal(None, Config.parseEmbedder """{"mind":{"active":"x","providers":{}}}""") // no embedder block → None
+
+[<Fact>]
+let ``EmbedderAdapter.parseEmbedding reads an OpenAI-compatible body and degrades to None off-spec`` () =
+    match EmbedderAdapter.parseEmbedding """{"data":[{"embedding":[0.1,0.2,0.3]}]}""" with
+    | Some(Vector a) -> Assert.Equal<float[]>([| 0.1; 0.2; 0.3 |], a)
+    | None -> failwith "should parse the embedding"
+    Assert.Equal(None, EmbedderAdapter.parseEmbedding """{"data":[]}""") // empty data → None
+    Assert.Equal(None, EmbedderAdapter.parseEmbedding """{"oops":true}""") // off-spec → None
+    Assert.Equal(None, EmbedderAdapter.parseEmbedding "not json at all") // malformed → None, never a crash
+
+[<Fact>]
+let ``FileMemory relevance recall ranks the semantically-matching memory first (D9/D12)`` () =
+    let dir = tmpDir ()
+    let fake: Embedder =
+        fun text ->
+            let v = if text.Contains "cat" then [| 1.0; 0.0 |] elif text.Contains "dog" then [| 0.0; 1.0 |] else [| 0.0; 0.0 |]
+            Task.FromResult(Some(Vector v))
+    let mem = FileMemory.createEmbedding fake dir clock
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = "I have a cat" }).Wait()
+    (mem.remember "2:0" { scope = Self; kind = Observation; content = "I have a dog" }).Wait()
+    let items = (mem.recall (Retrieve { cue = "tell me about the cat"; k = 8 })).Result.items
+    Assert.Equal("I have a cat", items.[0].content) // the cat memory outranks the dog memory for a cat cue
+    Assert.Equal(None, items.[0].embedding) // embeddings stay in the sidecar — never in the recollection (or the ledger)
+
+[<Fact>]
+let ``FileMemory backfill re-embeds a memory whose embedding is missing — never permanently invisible (D11)`` () =
+    let dir = tmpDir ()
+    let calls = ResizeArray<string>()
+    let fake: Embedder = fun text -> calls.Add text; Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
+    // write with NO embedder (simulating a write-time embed failure / a store predating the embedder)
+    let plain = FileMemory.create dir clock
+    (plain.remember "1:0" { scope = Self; kind = Observation; content = "on topic" }).Wait()
+    Assert.Equal(0, calls.Count) // nothing embedded yet
+    // a later wake with an embedder backfills the missing sidecar (idempotent: a second pass re-embeds nothing)
+    Assert.Equal(1, (FileMemory.backfillEmbeddings fake dir).Result)
+    Assert.Equal(0, (FileMemory.backfillEmbeddings fake dir).Result)
+    // and now it's relevance-rankable: a matching cue surfaces it (proof the embedding took effect)
+    let mem = FileMemory.createEmbedding fake dir clock
+    let items = (mem.recall (Retrieve { cue = "on topic"; k = 8 })).Result.items
+    Assert.Equal("on topic", items.[0].content)
+
+[<Fact>]
+let ``FileMemory recall without an embedder degrades to recency + importance (D9)`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock // no embedder configured
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = "a passing detail" }).Wait()
+    (mem.remember "2:0" { scope = Relationship; kind = Commitment; content = "I promised to call back" }).Wait()
+    let items = (mem.recall (Retrieve { cue = "anything"; k = 8 })).Result.items
+    Assert.Equal("I promised to call back", items.[0].content) // Commitment (importance 1.0) outranks the Observation
+
+[<Fact>]
 let ``resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
     Assert.Equal(Some "sk-test", Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1" })

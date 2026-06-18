@@ -12,6 +12,11 @@ type Notice = { text: string }
 
 type Mind = Prompt -> Task<Intent>
 
+/// Turns text into a vector for relevance recall (D9/D12) — a local/remote embedding model behind a port,
+/// like `Mind`. `None` on any failure (unconfigured, unreachable, off-spec): recall then degrades to
+/// recency + importance, never crashes and never fabricates relevance. (The memory substance stays local.)
+type Embedder = string -> Task<Vector option>
+
 type Memory =
     { recall: Query -> Task<Recollection>
       remember: string -> Memo -> Task<unit> } // the shell passes a deterministic seq-derived write-id; the adapter stores under it (minting embedding/timestamps), so a tail-replayed Remember overwrites rather than duplicates (D11)
