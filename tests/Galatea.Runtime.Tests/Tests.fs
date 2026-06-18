@@ -235,11 +235,11 @@ let recordingFaces () =
     let f: Faces = { express = (fun e -> said.Add e; Task.FromResult(())); notify = (fun _ -> Task.FromResult(())) }
     said, f
 
-let mindReturning (refls: Reflection list) : Mind =
-    let q = Queue<Reflection>(refls)
+let mindReturning (intents: Intent list) : Mind =
+    let q = Queue<Intent>(intents)
     fun _ -> Task.FromResult(q.Dequeue())
 
-let mindFaulting: Mind = fun _ -> Task.FromException<Reflection>(Exception "mind down")
+let mindFaulting: Mind = fun _ -> Task.FromException<Intent>(Exception "mind down")
 let loopMemory: Memory = { recall = (fun _ -> Task.FromResult { items = [] }); remember = (fun _ _ -> Task.FromResult(())) }
 let loopTools (outcome: string) : Tools = { invoke = (fun _ _ -> Task.FromResult(Outcome outcome)); catalog = (fun () -> cat0) }
 
@@ -406,9 +406,9 @@ let ``resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 [<Fact>]
-let ``parseReflection maps the wire JSON to a Reflection across all channels`` () =
+let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     let r =
-        MindAdapter.parseReflection
+        MindAdapter.parseIntent
             """{"say":"hello there","stance":"present",
                 "tools":[{"tool":"search","args":"cats"}],
                 "remember":[{"scope":"relationship","kind":"observation","content":"ada likes cats"}]}"""
@@ -418,26 +418,26 @@ let ``parseReflection maps the wire JSON to a Reflection across all channels`` (
     Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = "ada likes cats" } ], r.writes)
 
 [<Fact>]
-let ``parseReflection falls back to a single Says when the reply is plain text`` () =
-    let r = MindAdapter.parseReflection "just talking, no json here"
+let ``parseIntent falls back to a single Says when the reply is plain text`` () =
+    let r = MindAdapter.parseIntent "just talking, no json here"
     Assert.Equal<Expression list>([ Says { text = "just talking, no json here" } ], r.express)
 
 [<Fact>]
-let ``parseReflection extracts the JSON object even when wrapped in prose`` () =
-    let r = MindAdapter.parseReflection "Sure! {\"say\":\"ok\",\"tools\":[],\"remember\":[]} done"
+let ``parseIntent extracts the JSON object even when wrapped in prose`` () =
+    let r = MindAdapter.parseIntent "Sure! {\"say\":\"ok\",\"tools\":[],\"remember\":[]} done"
     Assert.Contains(Says { text = "ok" }, r.express)
 
 [<Fact>]
-let ``parseReflection skips malformed (non-object) tool/remember elements without losing the rest`` () =
-    let r = MindAdapter.parseReflection """{"say":"hi","tools":["oops"],"remember":[123]}"""
+let ``parseIntent skips malformed (non-object) tool/remember elements without losing the rest`` () =
+    let r = MindAdapter.parseIntent """{"say":"hi","tools":["oops"],"remember":[123]}"""
     Assert.Contains(Says { text = "hi" }, r.express) // kept
     Assert.Empty r.calls // a bare-string tool is skipped, not fatal
     Assert.Empty r.writes // a number in remember is skipped
 
 [<Fact>]
-let ``parseReflection on empty or null yields nothing to express, never a crash`` () =
-    Assert.Empty((MindAdapter.parseReflection "").express)
-    Assert.Empty((MindAdapter.parseReflection null).express)
+let ``parseIntent on empty or null yields nothing to express, never a crash`` () =
+    Assert.Empty((MindAdapter.parseIntent "").express)
+    Assert.Empty((MindAdapter.parseIntent null).express)
 
 [<Fact>]
 let ``renderPrompt puts the frame + JSON instruction in system and the transcript in user`` () =

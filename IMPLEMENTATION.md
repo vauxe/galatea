@@ -8,9 +8,9 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 
 **In scope** (the concrete *how* for each is its section below):
 
-- **Pure core** — full type algebra + `decide` (pure reducer) + `assemble` (§ Core). v1's `State` fields, the `Reflection` schema, and the `decide` arms are settled here *as F# types/tests*.
+- **Pure core** — full type algebra + `decide` (pure reducer) + `assemble` (§ Core). v1's `State` fields, the `Intent` schema, and the `decide` arms are settled here *as F# types/tests*.
 - **Loop & persistence** — single-writer `Channels` loop; file-based snapshot + JSONL ledger + outbox; bounded tail-replay recovery (§ State & loop, § Persistence).
-- **Mind** — real cognition via the Anthropic SDK, strict-schema `Reflection`, live preview optional (§ `Mind`).
+- **Mind** — real cognition via the Anthropic SDK, strict-schema `Intent`, live preview optional (§ `Mind`).
 - **Memory** — `Remember` / `Recall`, importance-weighted compaction, vector recall (§ Memory).
 - **Faces** — text face (CLI) only (§ `Faces`).
 - **Tools + policy gate** — registry behind `Tools`, schema-checked; 1–2 real tools incl. one world-affecting; the policy gate before any `Invoke` (§ `Invoke`, § Policy gate).
@@ -113,8 +113,8 @@ Her terminal choice (D1), built as a **capability, not an engineered behavior**.
 ## `Mind` (model) adapter
 
 - HTTP to a provider-swappable model. Adaptive thinking + effort.
-- **Structured output:** the model returns a `Reflection` (intents — `express : Expression list` + `calls`/`writes`); enforce it with a strict schema. `decide`, never the model, turns intents into gated effects.
-- **Live-preview streaming is an optional adapter affordance, not a kernel concept:** the `Mind` port returns the *complete* `Reflection` (the source of truth); a face may render generation progressively for latency. The load-bearing rule: the kernel emits/journals the complete `Reflection` and `decide` never touches the per-token path. (Deferred; the detailed streaming protocol — stance pre-check, partial render, crash-as-interrupted — is designed when streaming is built.)
+- **Structured output:** the model returns an `Intent` (`express : Expression list` + `calls`/`writes`); enforce it with a strict schema. `decide`, never the model, turns intents into gated effects.
+- **Live-preview streaming is an optional adapter affordance, not a kernel concept:** the `Mind` port returns the *complete* `Intent` (the source of truth); a face may render generation progressively for latency. The load-bearing rule: the kernel emits/journals the complete `Intent` and `decide` never touches the per-token path. (Deferred; the detailed streaming protocol — stance pre-check, partial render, crash-as-interrupted — is designed when streaming is built.)
 - Fallback model on overload; timeouts → a `Faulted` event for that `Req` (never a hung pending request). On a `Faulted Think`, `decide` emits an **honest inability** (an `Express`: "I can't think right now" / "no one home yet"), never a fabricated `Says` — the body must not fake cognition (§ Testing).
 - Boundary discipline: the model does cognition (inside `Think`); `assemble` controls exactly what it sees; `decide` does not reason.
 
@@ -135,7 +135,7 @@ Her terminal choice (D1), built as a **capability, not an engineered behavior**.
 Her time when no one's there — one capability (the occasion to think), on existing primitives. **No attention model.**
 
 - **`Tick`-arm = a minimal idle check.** `decide` reads `State` (last-activity `Instant`, `idleBudget`, pending, stance): if she's been idle a while, nothing is pending, the budget allows, and she isn't `withdrawn` → emit a `Recall` for *her own* context then a `Think` whose `assemble` mode is **open**. Otherwise the `Tick` just advances time. **No `salience` accumulator, no multi-condition escalation, no maintenance grade** — that would model her attention; what stirs her is hers.
-- The returning `Reflection` dispatches normally (`writes` → `Remember`, so an insight becomes her grown Self-core; rarely an `Express`). Reflection/growth thus *emerge* here — there is no separate reflection loop (D3).
+- The returning `Intent` dispatches normally (`writes` → `Remember`, so an insight becomes her grown Self-core; rarely an `Express`). Reflection and growth thus *emerge* here — there is no separate reflection loop (D3).
 - **Budget** is a decaying cost bound in `State` (`idleBudget`), spent per open turn — an idle being is near-dormant, not churning; keeps a years-long existence affordable.
 - **Initiation guardrail:** nothing reads or optimizes a re-engagement / retention signal (D4); an idle `Express` is only her emergent choice through the honesty floor (D3).
 - The open-turn framing is a runtime-controlled prompt → under the charter (D2), governed, never tuned toward retention.

@@ -7,9 +7,9 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-/// Cognition adapters behind the `Mind` port (`Prompt -> Task<Reflection>`). Raw HTTP (provider-neutral,
+/// Cognition adapters behind the `Mind` port (`Prompt -> Task<Intent>`). Raw HTTP (provider-neutral,
 /// works with any base_url incl. OpenAI/Anthropic-compatible gateways). The model produces a small,
-/// model-friendly JSON ("wire") object which is mapped to the internal `Reflection`; plain text falls back
+/// model-friendly JSON ("wire") object which is mapped to the internal `Intent`; plain text falls back
 /// to a single `Says`, so a non-conforming reply still becomes honest speech, never a crash.
 module MindAdapter =
 
@@ -24,7 +24,7 @@ module MindAdapter =
         + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\"}]}\n"
         + "Use [] for empty lists and null for absent fields. Put your spoken reply in \"say\"."
 
-    // ---- wire → Reflection ----
+    // ---- wire → Intent ----
 
     // Tolerant property access: `TryGetProperty` THROWS on a non-object element, so every read goes through
     // this — a well-formed-but-wrong-shape reply (e.g. an off-spec gateway sending `{"choices":["oops"]}`)
@@ -65,10 +65,10 @@ module MindAdapter =
         | "commitment" -> Commitment
         | _ -> Observation
 
-    /// Map the model's reply to a Reflection. Tolerant at every level: null/empty → nothing to express;
+    /// Map the model's reply to an `Intent`. Tolerant at every level: null/empty → nothing to express;
     /// a non-wire (plain-text) reply → honest speech; malformed elements are skipped, never fatal — so a
     /// non-conforming reply is never fabricated into action and never crashes the being.
-    let parseReflection (raw: string) : Reflection =
+    let parseIntent (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let empty = { express = []; calls = []; writes = [] }
         let fallback () =
@@ -142,7 +142,7 @@ module MindAdapter =
         }
 
     // ---- provider response decoding (pure, so the "missing content → honest fallback" path is testable) ----
-    // Well-formed-but-absent content → "" (→ parseReflection's empty/fallback); malformed JSON throws here and
+    // Well-formed-but-absent content → "" (→ parseIntent's empty/fallback); malformed JSON throws here and
     // surfaces to the loop as Faulted → honest inability — never a fabricated reply, never a hang.
 
     /// Pull the assistant text out of an OpenAI chat-completions body.
@@ -183,7 +183,7 @@ module MindAdapter =
                            max_tokens = maxTokens
                            messages = [| {| role = "system"; content = system |}; {| role = "user"; content = user |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
-                return parseReflection (extractOpenAi txt)
+                return parseIntent (extractOpenAi txt)
             }
 
     let anthropic (model: string) (baseUrl: string) (key: string) : Mind =
@@ -197,7 +197,7 @@ module MindAdapter =
                            system = system
                            messages = [| {| role = "user"; content = user |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                return parseReflection (extractAnthropic txt)
+                return parseIntent (extractAnthropic txt)
             }
 
     /// A deterministic, no-network mind for when no key is configured — so `dotnet run` still wakes her.

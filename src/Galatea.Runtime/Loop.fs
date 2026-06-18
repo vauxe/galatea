@@ -72,8 +72,8 @@ module Loop =
             | Think(req, prompt) ->
                 setStatus Started
                 try
-                    let! refl = awaited (env.mind prompt)
-                    return Some(Replied(req, Thought refl))
+                    let! intent = awaited (env.mind prompt)
+                    return Some(Replied(req, Thought intent))
                 with ex ->
                     return Some(Replied(req, Faulted(faultOf ex)))
             | Recall(req, q) ->

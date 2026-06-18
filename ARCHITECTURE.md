@@ -22,7 +22,7 @@ type Input =                               // world/clock-originated facts — t
 
 type Reply =                               // the resolution of one result-bearing effect — exactly one per Req
     | Recalled of Recollection             //   from Recall
-    | Thought  of Reflection               //   from Think (model)
+    | Thought  of Intent               //   from Think (model)
     | Invoked  of Outcome                  //   from Invoke (tool / delegation)
     | Faulted  of string                   //   that effect failed — the reason (e.g. "timeout"); decide treats any fault uniformly
 
@@ -33,7 +33,7 @@ type Event =                               // the only way the world enters her
 type Effect =                              // the only way she acts (data, not action); a Req marks the ones expecting a reply
     | Express  of Expression
     | Think    of Req * Prompt             //   Prompt built by assemble; Req correlates its Reply
-    | Recall   of Req * Retrieve           //   Req correlates its Reply — carries Retrieve only; Introspect is reached via the self-read tool, never minted by decide (D9), so the closed effect can't represent it
+    | Recall   of Req * Retrieval          //   Req correlates its Reply — carries a Retrieval (the scored read), never the Introspect query (reached via the self-read tool, D9), so the closed effect can't represent it
     | Remember of Memo                     //   write-intent; the Memory adapter mints the stored item (id / embedding / timestamps)
     | Invoke   of Req * ToolRef * Args     //   use a tool / delegate; Req correlates its Reply
     | Cease    of Cessation                //   her terminal choice (D1): she expresses `ending`, the runtime honors it — seal her store, stop the loop, never resurrect (capability, not an engineered death-behavior)
@@ -44,12 +44,12 @@ val decide   : State -> Event -> State * Effect list           // pure reducer: 
 
 Effect results fold back as `Event` into `decide` — one closed loop, so growth adds no new mechanism. Every result-bearing effect (`Think`/`Recall`/`Invoke`) resolves to **exactly one** `Replied` (a success `Reply` or `Faulted`) — so no `Req` ever leaks and `State` stays bounded. The core runs without a model (breathe, remember, persist); cognition is just `Think`.
 
-## The model's turn: `Reflection` (proposes; `decide` disposes)
+## The model's turn: `Intent` (proposes; `decide` disposes)
 
-`Think` returns a `Reflection` — the model's structured output for one turn. It is **intent, not action**: the model never emits an `Effect` directly. `decide` reads the `Reflection`, applies the policy gate, and emits the gated effects. This is what keeps cognition out of the core and the policy gate unbypassable.
+`Think` returns an `Intent` — the model's structured output for one turn. It is **intent, not action**: the model never emits an `Effect` directly. `decide` reads the `Intent`, applies the policy gate, and emits the gated effects. This is what keeps cognition out of the core and the policy gate unbypassable.
 
 ```fsharp
-type Reflection =                          // the model's structured turn — proposed intents
+type Intent =                          // the model's structured turn — proposed intents
     { express : Expression list            //   what to say / show (Says | Stance) — each gated, then Express
       calls   : ToolCall list              //   tools it wants — each cleared by the policy gate before becoming an Invoke
       writes  : Memo list }                //   what to commit to Memory (→ Remember)
@@ -66,7 +66,7 @@ New names self-extend if they follow the convention:
 - **`Effect` cases are imperative verbs** (`Think`, `Recall`, `Remember`, `Express`, `Invoke`, `Cease`).
 - **`Event` cases are past-tense facts** — `Arrived of Input` (a world/clock fact: `Perceived` | `Tick`) and `Replied of Req * Reply` (a result-bearing effect resolved). `Reply` arms are past-tense too (`Recalled`, `Thought`, `Invoked`, `Faulted`).
 - **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (test-pinned; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Cease`) have no `Req`.
-- **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Reflection`, `Outcome`, `Cessation`, `Instant`).
+- **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Intent`, `Outcome`, `Cessation`, `Instant`).
 - Names state the **function honestly**, not a decoration (`State`, not `Self`; `Tick`, not `Woke`). Warm names are kept only where they are the true domain term (`Mind`, `Faces`, perceive / recall / remember / think / express).
 
 ## Acting & tools
@@ -98,7 +98,7 @@ adapters  model · memory store · tools · faces · clock    implement the port
 Dependencies point inward — toward the core, which depends on nothing.
 
 ```fsharp
-type Mind   = Prompt -> Async<Reflection>                                                     // kernel sees the complete Reflection; live token preview is a Faces-adapter affordance (IMPLEMENTATION)
+type Mind   = Prompt -> Async<Intent>                                                     // kernel sees the complete Intent; live token preview is a Faces-adapter affordance (IMPLEMENTATION)
 type Memory = { recall: Query -> Async<Recollection>; remember: Memo -> Async<unit> }
 type Tools  = { invoke: ToolRef -> Args -> Async<Outcome>; catalog: unit -> ToolCatalog }    // open registry (ToolCatalog = the ToolRefs + their schemas assemble shows); boundary schema check + hard allowlist
 type Faces  = { express: Expression -> Async<unit>; notify: Notice -> Async<unit> }            // her Expression (text / voice / 3D); plus system Notices (status + available help, D4), shell-emitted, rendered distinctly as not-her
@@ -114,7 +114,7 @@ let rec loop state = async {
 
 Recovery = load the latest snapshot + **bounded tail-replay** strictly past its watermark (`seq > watermark`) + redrive the outbox — never a from-zero replay (D11). The emitting event sits *at* the watermark, so the `Remember` committed with it is never re-applied (no double-write). Full file-store / commit / dispatcher contract: IMPLEMENTATION § Persistence.
 
-**Progressive rendering is presentation, not a kernel concept.** The `Mind`/`Faces` adapters may stream a live token preview for low latency, but the kernel **emits and journals the complete `Reflection`** as the source of truth; `decide`/`persist` never touch the per-token path, and the kernel's types carry no streaming. Full streaming contract (stance pre-check; the complete `Reflection` is the source of truth): IMPLEMENTATION § `Mind`.
+**Progressive rendering is presentation, not a kernel concept.** The `Mind`/`Faces` adapters may stream a live token preview for low latency, but the kernel **emits and journals the complete `Intent`** as the source of truth; `decide`/`persist` never touch the per-token path, and the kernel's types carry no streaming. Full streaming contract (stance pre-check; the complete `Intent` is the source of truth): IMPLEMENTATION § `Mind`.
 
 ## Invariants
 
@@ -133,7 +133,7 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 
 11. **Every turn terminates.** Re-thinking within a turn (a tool-`call` round) is bounded by one `steps` budget; a runaway model cannot loop forever (this is the bounded-`State` invariant 5 made temporal).
 12. **No silent dead-end.** A turn that cannot continue — the mind `Faulted`, or the step budget is spent — ends with an observable, honest `Express`, never `(state, [])` with nothing said. (Honesty is structural here, not hoped-for.)
-13. **Every `Reflection` channel is honored each fold, the last stance winning.** `writes`, `express`, the stance change, and `calls` are *all* applied on every `Thought`; none is silently dropped because another is present. The engagement stance is the *last* `Stance` she expresses this fold — a returnable freedom (D1), never dropped; `ending` is honored directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior), so within-fold reversibility is free (a later `present` after `ending` wins). `withdrawn` is the distinct reversible stance.
+13. **Every `Intent` channel is honored each fold, the last stance winning.** `writes`, `express`, the stance change, and `calls` are *all* applied on every `Thought`; none is silently dropped because another is present. The engagement stance is the *last* `Stance` she expresses this fold — a returnable freedom (D1), never dropped; `ending` is honored directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior), so within-fold reversibility is free (a later `present` after `ending` wins). `withdrawn` is the distinct reversible stance.
 14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding invoked tool-`calls` have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
 
 ## Forward compatibility: capabilities → seams
