@@ -3,6 +3,7 @@ module Galatea.Runtime.Tests
 open System
 open System.IO
 open System.Threading.Tasks
+open System.Threading.Channels
 open System.Collections.Generic
 open Xunit
 open Galatea.Core
@@ -236,3 +237,96 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
     recover dir mem |> ignore
     // re-emitting the same effect on replay must preserve the Done status, not re-dispatch it:
     Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
+
+// ================= loop / dispatcher (the "she lives" cycle) =================
+
+let recordingFaces () =
+    let said = List<Expression>()
+    let f: Faces = { express = (fun e -> said.Add e; Task.FromResult(())); notify = (fun _ -> Task.FromResult(())) }
+    said, f
+
+let mindReturning (refls: Reflection list) : Mind =
+    let q = Queue<Reflection>(refls)
+    fun _ -> Task.FromResult(q.Dequeue())
+
+let mindFaulting: Mind = fun _ -> Task.FromException<Reflection>(Exception "mind down")
+let loopMemory: Memory = { recall = (fun _ -> Task.FromResult { items = [] }); remember = (fun _ _ -> Task.FromResult(())) }
+let loopTools (outcome: string) : Tools = { invoke = (fun _ _ -> Task.FromResult(Outcome outcome)); catalog = (fun () -> cat0) }
+
+let env dir mind faces tools : Env =
+    { dir = dir; mind = mind; memory = loopMemory; tools = tools; faces = faces; clock = clock; timeout = TimeSpan.FromSeconds 5.0 }
+
+let saidUtterances (said: List<Expression>) = said |> Seq.choose (function Says u -> Some u | _ -> None) |> List.ofSeq
+
+[<Fact>]
+let ``she lives: a perceived stimulus drives a full turn to an expressed reply`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Says { text = "hello, ada" } ]; calls = []; writes = []; seeks = [] } ]
+    let st, _ = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "hi")) ]).Result
+    Assert.Contains(({ text = "hello, ada" }: Utterance), saidUtterances said)
+    Assert.Empty st.turns
+    Assert.Empty st.pending
+    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
+
+[<Fact>]
+let ``a Mind fault drives an honest inability through the loop — never a fabricated reply`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let st, _ = (Loop.drive (env dir mindFaulting faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "are you there?")) ]).Result
+    Assert.Equal<Utterance list>([ Decide.honestInability ], saidUtterances said)
+    Assert.Empty st.turns
+
+[<Fact>]
+let ``a tool-call round-trips through the loop: think -> Invoke -> Invoked -> re-think -> reply`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind =
+        mindReturning
+            [ { express = []; calls = [ { tool = ToolRef "search"; args = Args "cats" } ]; writes = []; seeks = [] }
+              { express = [ Says { text = "found it" } ]; calls = []; writes = []; seeks = [] } ]
+    let st, _ = (Loop.drive (env dir mind faces (loopTools "result")) s0 0 [ Arrived(Perceived(stim "look it up")) ]).Result
+    Assert.Contains(({ text = "found it" }: Utterance), saidUtterances said)
+    Assert.Empty st.pending
+    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
+
+[<Fact>]
+let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded (C1)`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Says { text = "back" } ]; calls = []; writes = []; seeks = [] } ]
+    let e = env dir mind faces (loopTools "ok")
+    let ev1 = Arrived(Perceived(stim "hi"))
+    let s1, e1 = Decide.decide s0 ev1
+    (Persistence.commit dir e.memory clock 0 ev1 s1 e1).Result |> ignore
+    // C1 crash window: the Recall was dispatched (Started) but died before its Replied was journaled.
+    Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
+    let wm, st = recover dir e.memory
+    Assert.False(Map.isEmpty st.pending) // the Req is parked...
+    let redriven = (Loop.dispatchPending e true).Result // re-runs the Started effect (at-least-once)
+    let st2, _ = (Loop.drive e st wm (redriven |> List.map snd)).Result
+    Assert.Contains(({ text = "back" }: Utterance), saidUtterances said) // ...and now resolves
+    Assert.Empty st2.pending
+
+[<Fact>]
+let ``run drives inbox inputs to replies and shuts down cleanly on a closed inbox`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Says { text = "hi there" } ]; calls = []; writes = []; seeks = [] } ]
+    let inbox = Channel.CreateUnbounded<Input>()
+    inbox.Writer.TryWrite(Perceived(stim "hello")) |> ignore
+    inbox.Writer.Complete() // close after one input → run processes it, then shuts down
+    (Loop.run (env dir mind faces (loopTools "ok")) inbox.Reader s0 0).Wait() // completes, does not hang
+    Assert.Contains(({ text = "hi there" }: Utterance), saidUtterances said)
+
+[<Fact>]
+let ``a hung port times out into an honest inability — the being never freezes`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let hangingMind: Mind = fun _ -> task {
+        do! Task.Delay(TimeSpan.FromSeconds 30.0)
+        return { express = []; calls = []; writes = []; seeks = [] } }
+    let e = { env dir hangingMind faces (loopTools "ok") with timeout = TimeSpan.FromMilliseconds 100.0 }
+    let st, _ = (Loop.drive e s0 0 [ Arrived(Perceived(stim "hi")) ]).Result // returns ~100ms, not 30s
+    Assert.Contains(Decide.honestInability, saidUtterances said) // Think timed out -> Faulted -> honest line
+    Assert.Empty st.turns

@@ -94,6 +94,14 @@ module Store =
 
     let updateOutbox (dir: string) (e: OutboxEntry) = File.WriteAllText(outboxFile dir e.id, Json.serialize e)
 
+    /// Mark an entry Done (no-op if absent). Called by the loop when a result-bearing effect's `Replied`
+    /// has been journaled to the ledger — so a crash before this leaves the entry redrivable, never lost.
+    let markDone (dir: string) (id: string) =
+        let f = outboxFile dir id
+        if File.Exists f then
+            let e = Json.deserialize<OutboxEntry>(File.ReadAllText f)
+            File.WriteAllText(f, Json.serialize { e with status = Done })
+
     let readOutbox (dir: string) : OutboxEntry list =
         let d = outboxDir dir
         if Directory.Exists d then
