@@ -2,9 +2,11 @@
   <Folder Name="/src/">
     <Project Path="src/Galatea.Core/Galatea.Core.fsproj" />
     <Project Path="src/Galatea.Runtime/Galatea.Runtime.fsproj" />
+    <Project Path="src/Galatea.App/Galatea.App.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Galatea.Core.Tests/Galatea.Core.Tests.fsproj" />
     <Project Path="tests/Galatea.Runtime.Tests/Galatea.Runtime.Tests.fsproj" />
+    <Project Path="tests/Galatea.App.Tests/Galatea.App.Tests.fsproj" />
   </Folder>
 </Solution>

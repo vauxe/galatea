@@ -451,3 +451,90 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     // the version header is always present; the secret only ever rides the chosen auth header
     Assert.Contains("anthropic-version", official)
     Assert.Contains("anthropic-version", gateway)
+
+// ================= adapters: console Face, file Memory, Tools registry =================
+
+[<Fact>]
+let ``ConsoleFaces.render — words plain, affect/non-default stance marked, Present and Stills silent`` () =
+    Assert.Equal(Some "hi there", ConsoleFaces.render (Says { text = "hi there" }))
+    Assert.Equal(Some "(warm)", ConsoleFaces.render (Feels { tone = Tone "warm"; intensity = 0.5 }))
+    Assert.Equal(None, ConsoleFaces.render (Stance Present)) // the default needs no announcement
+    Assert.Equal(None, ConsoleFaces.render Stills) // a chosen silence shows nothing
+    Assert.True((ConsoleFaces.render (Stance Boundaried)).IsSome)
+    Assert.True((ConsoleFaces.render (Stance Withdrawn)).IsSome)
+    Assert.True((ConsoleFaces.render (Stance Ending)).IsSome)
+
+[<Fact>]
+let ``FileMemory markdown round-trips, body keeps newlines and a stray --- fence`` () =
+    let item: MemoryItem =
+        { id = MemoryId "7:2"
+          scope = Relationship
+          kind = Insight
+          content = "line one\n--- not a fence ---\nline three — with em dash"
+          embedding = None
+          createdAt = Instant 111L
+          lastAccessed = Instant 222L
+          derivedFrom = [ MemoryId "3:0"; MemoryId "4:1" ] }
+    let back = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
+    Assert.Equal(item, back) // content (incl. the inner ---), scope, kind, ids, timestamps all survive
+
+[<Fact>]
+let ``FileMemory remember then recall returns the written item`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember "5:0" { scope = Self; kind = Observation; content = "I noticed the rain." }).Wait()
+    let items = (mem.recall (Retrieve { cue = "rain"; k = 8 })).Result.items
+    Assert.Equal(1, List.length items)
+    Assert.Equal("I noticed the rain.", items.[0].content)
+    Assert.Equal(Self, items.[0].scope)
+
+[<Fact>]
+let ``FileMemory replay under the same write-id overwrites (no duplicate) and preserves birth time`` () =
+    let dir = tmpDir ()
+    // two clocks: first write at t=100, the idempotent replay at t=999
+    let at t : Clock = { now = (fun () -> Instant t); arm = ignore }
+    let memo = { scope = Self; kind = Insight; content = "an insight" }
+    (((FileMemory.create dir (at 100L)).remember "5:0" memo)).Wait()
+    (((FileMemory.create dir (at 999L)).remember "5:0" memo)).Wait() // same id → overwrite, not a second file
+    let items = ((FileMemory.create dir clock).recall Introspect).Result.items
+    Assert.Equal(1, List.length items) // exactly one — replay never duplicates (D11)
+    let (Instant created) = items.[0].createdAt
+    let (Instant accessed) = items.[0].lastAccessed
+    Assert.Equal(100L, created) // birth time preserved across the rewrite
+    Assert.Equal(999L, accessed) // only last-accessed advances
+
+[<Fact>]
+let ``FileMemory recall returns all items, oldest first`` () =
+    let dir = tmpDir ()
+    let at t : Clock = { now = (fun () -> Instant t); arm = ignore }
+    (((FileMemory.create dir (at 300L)).remember "3:0" { scope = Self; kind = Observation; content = "third" })).Wait()
+    (((FileMemory.create dir (at 100L)).remember "1:0" { scope = Self; kind = Observation; content = "first" })).Wait()
+    (((FileMemory.create dir (at 200L)).remember "2:0" { scope = Self; kind = Observation; content = "second" })).Wait()
+    let contents = ((FileMemory.create dir clock).recall Introspect).Result.items |> List.map (fun i -> i.content)
+    Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
+
+[<Fact>]
+let ``FileMemory recall skips a corrupt file — one bad memory never blinds her to the rest`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember "1:0" { scope = Constitution; kind = Commitment; content = "her spine" }).Wait()
+    // a junk file with no frontmatter fence lands in the memory dir (corruption / a stray edit)
+    File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
+    let items = (mem.recall Introspect).Result.items
+    Assert.Equal(1, List.length items) // the good item survives; the corrupt one is skipped, not fatal
+    Assert.Equal("her spine", items.[0].content)
+
+[<Fact>]
+let ``ToolRegistry invokes a known tool, lists it, and answers an unknown one honestly`` () =
+    let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args" }
+    let handler: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Outcome("echoed: " + a))
+    let tools = ToolRegistry.create (Map.ofList [ "echo", (schema, handler) ])
+    Assert.Equal<ToolSchema list>([ schema ], (tools.catalog ()).tools)
+    Assert.Equal(Outcome "echoed: hello", (tools.invoke (ToolRef "echo") (Args "hello")).Result)
+    // unknown tool: an honest outcome, never a crash and never a fabricated success
+    let (Outcome miss) = (tools.invoke (ToolRef "nope") (Args "")).Result
+    Assert.Contains("no such tool", miss)
+
+[<Fact>]
+let ``ToolRegistry.empty offers nothing (an honest empty catalog)`` () =
+    Assert.Empty((ToolRegistry.empty.catalog ()).tools)
