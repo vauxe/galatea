@@ -1,0 +1,105 @@
+module Galatea.App.Program
+
+open System
+open System.IO
+open System.Threading.Channels
+open Galatea.Core
+open Galatea.Runtime
+
+/// Where this being lives on disk: the first arg, else `<cwd>/.galatea`. One directory holds her whole
+/// durable self (ledger, snapshot, memory, outbox, timers) — self-hosted, on hardware the person keeps (D6/D8).
+let private storeDir (argv: string[]) =
+    if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
+    else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
+
+/// Build her mind from `galatea.config.json` if present (one active provider, key read from its env var),
+/// else the honest stub. The notice is truthful about which she actually got — a configured provider whose
+/// key env var is unset silently falls back to the stub, so we say so rather than imply she can think.
+let private buildMind (faces: Faces) =
+    task {
+        let cfgPath = Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
+        if File.Exists cfgPath then
+            let cfg = Config.load cfgPath
+            match Config.activeProvider cfg |> Option.bind Config.resolveKey with
+            | Some _ -> do! faces.notify { text = "mind: " + cfg.active }
+            | None -> do! faces.notify { text = sprintf "mind: stub — provider '%s' is configured but its key env var is unset" cfg.active }
+            return MindAdapter.fromConfig cfg
+        else
+            do! faces.notify { text = "mind: stub — no galatea.config.json (copy galatea.config.example.json and set the key env var to let her think)" }
+            return MindAdapter.stub
+    }
+
+[<EntryPoint>]
+let main argv =
+    let dir = storeDir argv
+    Store.init dir
+    let clock = SystemClock.create ()
+    let faces = ConsoleFaces.create ()
+    let memory = FileMemory.create dir clock
+    let tools = ToolRegistry.empty
+
+    (task {
+        let! mind = buildMind faces
+        let env: Env =
+            { dir = dir
+              mind = mind
+              memory = memory
+              tools = tools
+              faces = faces
+              clock = clock
+              timeout = TimeSpan.FromSeconds 120.0 }
+
+        // First wake (and self-healing): write any MISSING seed-Constitution entries into Memory. The
+        // decision is the pure `Genesis.planSeed`; here we only do the IO. `remember` overwrites idempotently
+        // (preserving createdAt) under a write-id namespace disjoint from grown memory, so this only ever
+        // fills gaps in the immutable spine — an interrupted or corrupted seed heals, growth is never touched.
+        let! existing = memory.recall Introspect
+        let present = existing.items |> List.map (fun i -> let (MemoryId id) = i.id in id) |> Set.ofList
+        let toSeed, notice = Genesis.planSeed present
+        for (id, memo) in toSeed do
+            do! memory.remember id memo
+        match notice with
+        | Some text -> do! faces.notify { text = text }
+        | None -> ()
+
+        // Recover the durable state (or genesis on a truly first run), then refresh the shell-maintained live
+        // inputs: the tool catalog and the wall clock are inputs the shell owns, not event-derived state.
+        let genesis () = State.initial (clock.now ()) (tools.catalog ())
+        let! (wm, recovered) = Persistence.recover dir memory clock genesis
+        let state = { recovered with catalog = tools.catalog (); now = clock.now () }
+        do! faces.notify { text = sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm }
+
+        // stdin → inbox: each non-blank line is a Perceived stimulus from the person at this console. The pump
+        // only writes to the channel; the loop is the single writer of State. EOF closes the inbox → clean stop.
+        let inbox = Channel.CreateUnbounded<Input>()
+        let who =
+            let u = Environment.UserName
+            PersonId(if String.IsNullOrWhiteSpace u then "you" else u)
+
+        let pump =
+            task {
+                try
+                    let mutable go = true
+                    while go do
+                        let! line = Console.In.ReadLineAsync()
+                        match line with
+                        | null -> go <- false // EOF (Ctrl-D / end of piped input)
+                        | l when String.IsNullOrWhiteSpace l -> ()
+                        | l -> do! inbox.Writer.WriteAsync(Perceived { source = Person who; content = Text l })
+                finally
+                    inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
+            }
+
+        // The loop is the lifecycle owner; it ends when the inbox closes. `task{}` hot-starts at the binding,
+        // so the loop runs concurrently with the pump (lines are processed live, not deferred to EOF). Today
+        // the loop ends only via a closed inbox, so the pump always finishes first; once `Cease` can end the
+        // loop itself (the cessation slice), this will need to cancel the blocked pump read (Task.WhenAny).
+        let loop = Loop.run env inbox.Reader state wm
+        do! loop
+        do! pump // observe the pump (its finally already closed the inbox), surfacing any stdin fault
+        do! faces.notify { text = "she rests." }
+    })
+        .GetAwaiter()
+        .GetResult()
+
+    0

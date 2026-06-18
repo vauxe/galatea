@@ -1,0 +1,156 @@
+namespace Galatea.Runtime
+
+open System
+open System.IO
+open System.Threading.Tasks
+open Galatea.Core
+
+// The real, swappable port adapters (D5): wall-clock, file-backed Memory, a Tools registry, and a console
+// Face. Each implements a port from Ports.fs; the app wires them into the loop's Env. Module names avoid the
+// port *type* names (Clock/Memory/Tools/Faces) so the type and its adapter don't clash.
+
+/// Wall-clock time. `arm` is the in-process nudge for the timer-firing loop (a later component): a Schedule
+/// is already recorded as a durable timer, but turning a *due* timer into an `Input` is not wired yet, so a
+/// scheduled wake is persisted, not yet delivered. `now` is real and is what stamps memory timestamps.
+module SystemClock =
+    let create () : Clock =
+        { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+          arm = fun _ -> () }
+
+/// File-backed Memory (D11/D14): one human-legible markdown file per item, named by its write-id. The shell
+/// passes a deterministic "seq:index" write-id, so a tail-replayed `Remember` overwrites the same file rather
+/// than duplicating (the item's birth time is preserved across the rewrite). Semantic (embedding) relevance
+/// for `recall` is the memory slice; this recall returns the whole store and lets the pure `assemble` select,
+/// order, and budget what the mind actually sees.
+module FileMemory =
+
+    let private memDir (dir: string) = Path.Combine(dir, "memory")
+    let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; injective %-encoding, no collisions
+
+    let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
+    let private scopeOf = function "constitution" -> Constitution | "relationship" -> Relationship | _ -> Self
+    let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
+    let private kindOf = function "insight" -> Insight | "commitment" -> Commitment | _ -> Observation
+    let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
+
+    /// Serialize an item to markdown: a small scalar frontmatter block + the content as the body.
+    let toMarkdown (it: MemoryItem) : string =
+        let (MemoryId id) = it.id
+        let (Instant c) = it.createdAt
+        let (Instant a) = it.lastAccessed
+        let derived = it.derivedFrom |> List.map (fun (MemoryId d) -> d) |> String.concat ","
+        String.concat "\n"
+            [ "---"
+              "id: " + id
+              "scope: " + scopeStr it.scope
+              "kind: " + kindStr it.kind
+              "createdAt: " + string c
+              "lastAccessed: " + string a
+              "derivedFrom: " + derived
+              "---"
+              it.content ]
+
+    /// Parse a markdown item back. Frontmatter is the lines between the first two `---` fences; the body
+    /// (which may itself contain `---`) is everything after the closing fence, so content is never mangled.
+    let ofMarkdown (text: string) : MemoryItem =
+        let lines = text.Replace("\r\n", "\n").Split('\n')
+        let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---")) // index of the closing fence
+        let front =
+            lines.[1 .. close - 1]
+            |> Array.choose (fun l ->
+                match l.IndexOf ':' with
+                | i when i > 0 -> Some(l.Substring(0, i).Trim(), l.Substring(i + 1).Trim())
+                | _ -> None)
+            |> Map.ofArray
+        let get k = Map.tryFind k front |> Option.defaultValue ""
+        let derived = (get "derivedFrom").Split(',') |> Array.filter (fun s -> s <> "") |> Array.map MemoryId |> List.ofArray
+        { id = MemoryId(get "id")
+          scope = scopeOf (get "scope")
+          kind = kindOf (get "kind")
+          content = lines.[close + 1 ..] |> String.concat "\n"
+          embedding = None // embeddings are the memory slice
+          createdAt = Instant(parseLong (get "createdAt"))
+          lastAccessed = Instant(parseLong (get "lastAccessed"))
+          derivedFrom = derived }
+
+    /// All stored items, oldest first (so the Constitution/Self/Relationship frame reads chronologically). A
+    /// single unreadable file is skipped — one corrupt memory must not blind her to the rest (esp. her spine).
+    let private readAll (dir: string) : MemoryItem list =
+        let d = memDir dir
+        if not (Directory.Exists d) then
+            []
+        else
+            Directory.GetFiles(d, "*.md")
+            |> Array.choose (fun f ->
+                try
+                    Some(ofMarkdown (File.ReadAllText f))
+                with ex ->
+                    eprintfn "galatea: skipping unreadable memory %s (%s)" (Path.GetFileName f) ex.Message
+                    None)
+            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in c)
+            |> List.ofArray
+
+    let create (dir: string) (clock: Clock) : Memory =
+        Directory.CreateDirectory(memDir dir) |> ignore
+        { recall = fun _query -> Task.FromResult { items = readAll dir } // cue/k relevance ranking = memory slice
+          remember =
+            fun writeId memo ->
+                let path = Path.Combine(memDir dir, safe writeId + ".md")
+                let (Instant now) = clock.now ()
+                // preserve birth time across an idempotent replay; only lastAccessed advances on a rewrite
+                let createdAt =
+                    if File.Exists path then
+                        try let (Instant c) = (ofMarkdown (File.ReadAllText path)).createdAt in c
+                        with _ -> now
+                    else
+                        now
+                let item =
+                    { id = MemoryId writeId
+                      scope = memo.scope
+                      kind = memo.kind
+                      content = memo.content
+                      embedding = None
+                      createdAt = Instant createdAt
+                      lastAccessed = Instant now
+                      derivedFrom = [] }
+                File.WriteAllText(path, toMarkdown item)
+                Task.FromResult() }
+
+/// A Tools registry: capabilities are data (a name → schema + handler map), added without touching the core
+/// (AGENTS.md). An unknown tool returns an honest outcome, never a crash — the model is never lied to, and a
+/// stray call degrades to a recorded note rather than a fault.
+module ToolRegistry =
+    type Handler = Args -> Task<Outcome>
+
+    let create (handlers: Map<string, ToolSchema * Handler>) : Tools =
+        { catalog = fun () -> { tools = handlers |> Map.toList |> List.map (fun (_, (s, _)) -> s) }
+          invoke =
+            fun (ToolRef name) args ->
+                match Map.tryFind name handlers with
+                | Some(_, h) -> h args
+                | None -> Task.FromResult(Outcome("no such tool: " + name)) }
+
+    /// The base runtime ships with no tools — she can still perceive, think, speak, and remember. Capabilities
+    /// are registered as they are added; an empty catalog is honest (the prompt simply offers none).
+    let empty: Tools = create Map.empty
+
+/// A console Face: renders her semantic expression to stdout (her voice) and system notices distinctly as
+/// not-her. Rendering is a pure function so the face's interpretation is testable without a console.
+module ConsoleFaces =
+
+    /// One expression → a console line, or None when nothing should be shown: the default `Present` stance
+    /// needs no announcement, and `Stills` is a chosen silence. Her words are plain; affect and a non-default
+    /// stance are marked as not-speech so they don't read as something she said.
+    let render (expr: Expression) : string option =
+        match expr with
+        | Says u -> Some u.text
+        | Feels a -> let (Tone t) = a.tone in Some("(" + t + ")")
+        | Stance Present -> None
+        | Stance Boundaried -> Some "— she holds a boundary —"
+        | Stance Withdrawn -> Some "— she withdraws —"
+        | Stance Ending -> Some "— she is ending this —"
+        | Stills -> None
+
+    let create () : Faces =
+        { express = fun expr -> task { match render expr with | Some line -> printfn "%s" line | None -> () }
+          notify = fun (n: Notice) -> task { printfn "[%s]" n.text } } // bracketed: clearly the shell, not her

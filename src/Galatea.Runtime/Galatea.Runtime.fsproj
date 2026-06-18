@@ -13,6 +13,7 @@
     <Compile Include="Persistence.fs" />
     <Compile Include="Loop.fs" />
     <Compile Include="Mind.fs" />
+    <Compile Include="Adapters.fs" />
   </ItemGroup>
 
   <ItemGroup>
