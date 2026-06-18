@@ -451,6 +451,17 @@ let ``renderPrompt puts the frame + JSON instruction in system and the transcrip
     Assert.Equal("ada: hi", user)
 
 [<Fact>]
+let ``renderPrompt carries the Stance section into system (D1 — pins the exact-label wiring)`` () =
+    // guards the one silent-failure mode: a label drift between assemble and renderPrompt would drop the
+    // stance from the model prompt with no compile error and no failing core test (section returns "").
+    let p: Prompt =
+        { sections =
+            [ { label = "Stance"; content = "Your current engagement stance: boundaried (a boundary you have set)." }
+              { label = "Recent"; content = "ada: hi" } ] }
+    let system, _ = MindAdapter.renderPrompt p
+    Assert.Contains("boundaried", system)
+
+[<Fact>]
 let ``stub mind echoes honestly and never pretends to think`` () =
     let p: Prompt = { sections = [ { label = "Recent"; content = "ada: hello" } ] }
     match (MindAdapter.stub p).Result.express with
