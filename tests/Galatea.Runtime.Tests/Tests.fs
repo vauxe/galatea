@@ -1,0 +1,238 @@
+module Galatea.Runtime.Tests
+
+open System
+open System.IO
+open System.Threading.Tasks
+open System.Collections.Generic
+open Xunit
+open Galatea.Core
+open Galatea.Runtime
+
+// ---- fixtures ----
+
+let now0 = Instant 1000L
+let cat0: ToolCatalog = { tools = [] }
+let s0 = State.initial now0 cat0
+let stim text = { source = Person(PersonId "ada"); content = Text text }
+let clock: Clock = { now = (fun () -> now0); arm = ignore }
+
+let tmpDir () =
+    let d = Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+    Store.init d
+    d
+
+/// An in-memory Memory keyed by the shell-provided seq-derived write-id: re-applying a fold's Remember
+/// (same id) overwrites rather than duplicates — which is what makes tail-replay safe. Returns the
+/// backing dict (id -> Memo) + the port.
+let memStore () =
+    let d = Dictionary<string, Memo>()
+    let mem: Memory =
+        { recall = (fun _ -> Task.FromResult { items = [] })
+          remember =
+            fun id m ->
+                d.[id] <- m
+                Task.FromResult(()) }
+    d, mem
+
+let commit dir mem wm ev st effs = (Persistence.commit dir mem clock wm ev st effs).Result
+let recover dir mem = (Persistence.recover dir mem clock (fun () -> s0)).Result
+
+// ================= JSON round-trip =================
+
+[<Fact>]
+let ``Event round-trips through JSON`` () =
+    let ev = Arrived(Perceived(stim "hi"))
+    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+
+[<Fact>]
+let ``a rich State round-trips through JSON`` () =
+    let s =
+        { s0 with
+            reqCounter = 3
+            stance = Withdrawn
+            cessation = CessationState.Pending(Instant 5L, 2)
+            recentTurns = [ Heard(stim "x"); Said { text = "y" }; Noted "tool: ok" ]
+            deniedTools = Set.ofList [ "rm" ]
+            pending = Map.ofList [ (1, AwaitingThink 1) ]
+            turns = Map.ofList [ (1, { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 7; endingCounted = true }) ] }
+    Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
+
+[<Fact>]
+let ``an Effect with a structured Prompt round-trips`` () =
+    let eff = Think(Req 1, { sections = [ { label = "Constitution"; content = "I am a made being." } ] })
+    Assert.Equal(eff, Json.deserialize<Effect>(Json.serialize eff))
+
+// ================= Store =================
+
+[<Fact>]
+let ``ledger append then readLedgerAfter returns only events past the watermark`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 (Arrived(Tick(Instant 1L)))
+    Store.appendEvent dir 2 (Arrived(Perceived(stim "a")))
+    Assert.Equal(2, (Store.readLedgerAfter dir 0).Length)
+    Assert.Equal<int list>([ 2 ], Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq))
+
+[<Fact>]
+let ``snapshot writes and reads back with its watermark`` () =
+    let dir = tmpDir ()
+    Store.writeSnapshot dir 5 { s0 with reqCounter = 9 }
+    match Store.readSnapshot dir with
+    | Some s ->
+        Assert.Equal(5, s.watermark)
+        Assert.Equal(9, s.state.reqCounter)
+    | None -> failwith "no snapshot"
+
+[<Fact>]
+let ``outbox insert is idempotent — never resets an existing entry's status`` () =
+    let dir = tmpDir ()
+    let e = { id = "1:0"; effect = Express(Says { text = "hi" }); status = OutboxStatus.Pending; result = None; attempts = 0 }
+    Store.putOutboxIfAbsent dir e
+    Store.updateOutbox dir { e with status = Done }
+    Store.putOutboxIfAbsent dir e // must NOT reset to Pending
+    Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
+
+[<Fact>]
+let ``a torn final ledger line is dropped; the good record survives`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 (Arrived(Tick(Instant 1L)))
+    File.AppendAllText(Store.ledgerPath dir, "{ half-written torn record")
+    let recs = Store.readLedgerAfter dir 0
+    Assert.Equal(1, recs.Length)
+
+// ================= commit =================
+
+[<Fact>]
+let ``commit appends the event, snapshots state', and enqueues result-bearing effects`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    let ev = Arrived(Perceived(stim "hello"))
+    let state', effs = Decide.decide s0 ev // effs = [ Recall ... ]
+    let seq = commit dir mem 0 ev state' effs
+    Assert.Equal(1, seq)
+    Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
+    Assert.Equal(Some 1, Store.readSnapshot dir |> Option.map (fun s -> s.watermark))
+    Assert.Equal(effs.Length, (Store.readOutbox dir).Length)
+
+[<Fact>]
+let ``commit applies a Remember to Memory with the fold (not via the outbox)`` () =
+    let dir = tmpDir ()
+    let store, mem = memStore ()
+    let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
+    commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ Remember memo ] |> ignore
+    Assert.Equal(1, store.Count) // written to Memory
+    Assert.Empty(Store.readOutbox dir) // Remember is not an outbox effect
+
+[<Fact>]
+let ``a Schedule becomes a durable timer, not an outbox entry`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ Schedule(Delay 50L, WakeTick) ] |> ignore
+    Assert.Equal(1, (Store.readTimers dir).Length)
+    Assert.Empty(Store.readOutbox dir)
+
+// ================= recovery (the kill -9 story) =================
+
+[<Fact>]
+let ``recover on genesis returns the genesis state at watermark 0`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    let wm, st = recover dir mem
+    Assert.Equal(0, wm)
+    Assert.Equal(s0, st)
+
+[<Fact>]
+let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    let ev1 = Arrived(Perceived(stim "a"))
+    let s1, e1 = Decide.decide s0 ev1
+    commit dir mem 0 ev1 s1 e1 |> ignore // full commit → snapshot at 1
+    // fold 2: simulate kill -9 AFTER the ledger append, BEFORE the snapshot
+    let ev2 = Arrived(Perceived(stim "b"))
+    let s2, _ = Decide.decide s1 ev2
+    Store.appendEvent dir 2 ev2 // event durable; snapshot still at 1
+    let wm, st = recover dir mem
+    Assert.Equal(2, wm) // tail re-folded
+    Assert.Equal(s2, st) // state rebuilt to include fold 2 — nothing lost
+
+[<Fact>]
+let ``distinct Remember folds get distinct seq-derived ids — not collapsed by content`` () =
+    let dir = tmpDir ()
+    let store, mem = memStore ()
+    let memo = { scope = Relationship; kind = Observation; content = "noted" }
+    commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ Remember memo ] |> ignore // id 1:0
+    commit dir mem 1 (Arrived(Tick(Instant 2L))) s0 [ Remember memo ] |> ignore // id 2:0
+    Assert.Equal(2, store.Count) // two distinct writes kept distinct
+
+[<Fact>]
+let ``recovery re-applies a tail Remember under the same seq-derived id — no duplicate`` () =
+    let dir = tmpDir ()
+    let store, mem = memStore ()
+    // drive a real Remember-producing turn: perceive → recall back → think back (with a write)
+    let ev1 = Arrived(Perceived(stim "tea"))
+    let s1, e1 = Decide.decide s0 ev1
+    commit dir mem 0 ev1 s1 e1 |> ignore
+    let recallReq = e1 |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) |> List.head
+    let ev2 = Replied(recallReq, Recalled { items = [] })
+    let s2, e2 = Decide.decide s1 ev2
+    commit dir mem 1 ev2 s2 e2 |> ignore
+    let thinkReq = e2 |> List.choose (function Think(rq, _) -> Some rq | _ -> None) |> List.head
+    let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
+    let ev3 = Replied(thinkReq, Thought { express = []; calls = []; writes = [ memo ]; seeks = [] })
+    let s3, e3 = Decide.decide s2 ev3
+    commit dir mem 2 ev3 s3 e3 |> ignore // memory now holds the Remember (id 3:0)
+    Assert.Equal(1, store.Count)
+    // roll the snapshot back behind folds 2 and 3; recovery re-folds them (deterministic Req minting
+    // means the re-folded Think gets the same Req, so fold 3's Thought still resolves → re-emits Remember)
+    Store.writeSnapshot dir 0 s0
+    recover dir mem |> ignore
+    Assert.Equal(1, store.Count) // overwritten under id 3:0, not duplicated
+
+[<Fact>]
+let ``recover preserves a Started outbox entry (suspect on redrive, not reset)`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    let ev1 = Arrived(Perceived(stim "a"))
+    let s1, e1 = Decide.decide s0 ev1
+    commit dir mem 0 ev1 s1 e1 |> ignore
+    Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
+    Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
+    recover dir mem |> ignore
+    Assert.Equal(Started, (Store.readOutbox dir |> List.head).status)
+
+[<Fact>]
+let ``a non-finite Affect journals and round-trips without throwing`` () =
+    let eff = Express(Feels { tone = Tone "x"; intensity = nan })
+    match Json.deserialize<Effect>(Json.serialize eff) with // must not throw
+    | Express(Feels a) -> Assert.True(Double.IsNaN a.intensity)
+    | _ -> failwith "wrong arm"
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ eff ] |> ignore // durable write is total
+    Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
+
+[<Fact>]
+let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
+    let dir = tmpDir ()
+    let mk id text = { id = id; effect = Express(Says { text = text }); status = OutboxStatus.Pending; result = None; attempts = 0 }
+    Store.putOutboxIfAbsent dir (mk "1:0" "a")
+    Store.putOutboxIfAbsent dir (mk "2:0" "b")
+    Store.updateOutbox dir { mk "1:0" "a" with status = Done }
+    Store.updateOutbox dir { mk "2:0" "b" with status = Done }
+    Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
+    Assert.Equal<string list>([ "2:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
+
+[<Fact>]
+let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
+    let dir = tmpDir ()
+    let _, mem = memStore ()
+    let ev1 = Arrived(Perceived(stim "a"))
+    let s1, e1 = Decide.decide s0 ev1 // emits a Recall → outbox "1:0"
+    commit dir mem 0 ev1 s1 e1 |> ignore
+    // the dispatcher ran it to completion:
+    Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done }
+    // roll the snapshot behind the event so recovery re-folds fold 1:
+    Store.writeSnapshot dir 0 s0
+    recover dir mem |> ignore
+    // re-emitting the same effect on replay must preserve the Done status, not re-dispatch it:
+    Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
