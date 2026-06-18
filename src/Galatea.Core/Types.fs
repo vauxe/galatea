@@ -107,8 +107,6 @@ type Memo = { scope: Scope; kind: Kind; content: string }
 
 // ---- expression (D13) ----
 
-type Tone = Tone of string
-type Affect = { tone: Tone; intensity: float }
 type Utterance = { text: string }
 
 type EngagementStance =
@@ -117,12 +115,12 @@ type EngagementStance =
     | Withdrawn
     | Ending
 
-/// Render-agnostic semantic expression; faces interpret it.
+/// Render-agnostic semantic expression; faces interpret it. A text being expresses words and an engagement
+/// stance; structured affect and a held, deliberate silence are deferred to a richer (voice/3D) face (D13),
+/// the same way gaze/gesture/energy are — added with the face that renders them, not before.
 type Expression =
     | Says of Utterance
-    | Feels of Affect
     | Stance of EngagementStance
-    | Stills
 
 /// One entry in the bounded hot transcript — kept typed (not stringly) so roles aren't conflated.
 type Moment =
@@ -159,11 +157,6 @@ type Reflection =
 
 // ---- events & effects ----
 
-type Fault =
-    | Timeout
-    | Errored of string
-    | Unavailable
-
 /// Her terminal choice (D1).
 type Cessation = { reason: string; finalAt: Instant }
 
@@ -184,7 +177,7 @@ type Reply =
     | Recalled of Recollection
     | Thought of Reflection
     | Invoked of Outcome
-    | Faulted of Fault
+    | Faulted of string // that effect failed — the reason (e.g. "timeout"), kept for the ledger/trace; `decide` treats any fault uniformly, never branching on it
 
 /// The only way the world enters her.
 type Event =

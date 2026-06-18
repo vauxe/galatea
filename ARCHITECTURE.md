@@ -24,7 +24,7 @@ type Reply =                               // the resolution of one result-beari
     | Recalled of Recollection             //   from Recall
     | Thought  of Reflection               //   from Think (model)
     | Invoked  of Outcome                  //   from Invoke (tool / delegation)
-    | Faulted  of Fault                    //   that effect failed: timeout / error / unavailable
+    | Faulted  of string                   //   that effect failed — the reason (e.g. "timeout"); decide treats any fault uniformly
 
 type Event =                               // the only way the world enters her
     | Arrived of Input                     //   a world/clock fact arrived
@@ -51,7 +51,7 @@ Effect results fold back as `Event` into `decide` — one closed loop, so growth
 
 ```fsharp
 type Reflection =                          // the model's structured turn — proposed intents
-    { express : Expression list            //   what to say / feel / show (Says | Feels | Stance | Stills) — each gated, then Express
+    { express : Expression list            //   what to say / show (Says | Stance) — each gated, then Express
       calls   : ToolCall list              //   tools it wants — each cleared by the policy gate before becoming an Invoke
       writes  : Memo list }                //   what to commit to Memory (→ Remember)
 and ToolCall = { tool : ToolRef; args : Args }
@@ -67,7 +67,7 @@ New names self-extend if they follow the convention:
 - **`Effect` cases are imperative verbs** (`Think`, `Recall`, `Remember`, `Express`, `Invoke`, `Schedule`, `Cease`).
 - **`Event` cases are past-tense facts** — `Arrived of Input` (a world/clock fact: `Perceived` | `Tick`) and `Replied of Req * Reply` (a result-bearing effect resolved). `Reply` arms are past-tense too (`Recalled`, `Thought`, `Invoked`, `Faulted`).
 - **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (test-pinned; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Schedule`, `Cease`) have no `Req`; `Schedule` carries a `Wake` (a future `Tick` or deferred `Stimulus`) — a `Reply` is unschedulable, and the core never stamps the wake's clock value.
-- **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Reflection`, `Outcome`, `Fault`, `Cessation`, `Instant`).
+- **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Reflection`, `Outcome`, `Cessation`, `Instant`).
 - Names state the **function honestly**, not a decoration (`State`, not `Self`; `Tick`, not `Woke`). Warm names are kept only where they are the true domain term (`Mind`, `Faces`, perceive / recall / remember / think / express).
 
 ## Acting & tools
@@ -143,10 +143,10 @@ Every promised capability — those built later (3D, voice) and the society of b
 
 | Deferred capability | Seam it plugs into | v1 must preserve |
 |---|---|---|
-| Web / 3D faces | a `Faces` adapter; `Expression` is render-agnostic | core emits semantic `Expression`/`Affect`, never pixels/audio; faces own all rendering + aliveness |
+| Web / 3D faces | a `Faces` adapter; `Expression` is render-agnostic | core emits semantic `Expression`, never pixels/audio; faces own all rendering + aliveness |
 | Voice / 3D **real-time** (duplex, lip-sync, barge-in) | a real-time `Faces` adapter on the streamed-`Says` output path; barge-in as a high-priority interrupt `Event` | core stays **turn-based**; the adapter absorbs media latency; `decide` is never on the per-frame path; an interrupted utterance is journaled as said (IMPL § `Mind`) |
 | Vision / audio / multimodal **input**; multi-speaker | `Stimulus` is a structured record — a `source` (**which** person / being, by id; or system) + content; `Prompt` is structured, not a flat string | `Stimulus` carries the speaker's identity from v1 (not bare text), and `assemble` keys relationship memory on it; perception enters only as `Perceived` |
-| Richer 3D expression (gaze, gesture, energy/arousal) | a new `Expression` arm / `Affect` field (closed DU + record) | additive + compiler-forced — but honestly it also grows the `Reflection` schema + `assemble`, so it is bounded, not free |
+| Richer expression (structured affect, a held silence, gaze, gesture, energy/arousal) | a new `Expression` arm / an `Affect` record (closed DU + record) | additive + compiler-forced — added with the voice/3D face that renders it; a text being expresses words + stance only |
 | A society of beings (D6) + shared scene | a message bus (a being's `Express` → others' `Perceived`) + a shared-presentation face | each being is a full `loop`; another being is just more world — no core primitive; relationships among them stay emergent |
 | Self-authored skills | `Remember` + `Tools` loading from `Memory` + a code-exec tool | a skill is durable data the registry reads, registered after validation; no new effect |
 

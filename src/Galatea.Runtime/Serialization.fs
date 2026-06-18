@@ -10,9 +10,9 @@ module Json =
     let private options =
         let o = JsonSerializerOptions()
         o.Converters.Add(JsonFSharpConverter())
-        // The durable write must never throw on a value the core can carry. A model-proposed Affect
-        // could be non-finite; allow NaN/Infinity literals so journaling is total (value-sanity/clamping
-        // is the Mind adapter's strict-schema job, a later component).
+        // The durable write must never throw on a value the core can carry: allow NaN/Infinity literals so a
+        // float `State` field (salience / idleBudget, D15) can never make journaling fail — defensive, since
+        // value sanity is the producing slice's job.
         o.NumberHandling <- JsonNumberHandling.AllowNamedFloatingPointLiterals
         o
 
