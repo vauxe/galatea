@@ -1,0 +1,132 @@
+namespace Galatea.Runtime
+
+open System
+open System.IO
+open Galatea.Core
+
+/// An in-flight effect awaiting dispatch. `started` distinguishes "began executing, suspect on redrive"
+/// from "never ran"; `result` journals nondeterministic outcomes (D11; § Persistence).
+type OutboxStatus =
+    | Pending
+    | Started
+    | Done
+
+type OutboxEntry =
+    { id: string // "seq:index" — a stable idempotency key, passed to the sink so a re-driven call self-dedups
+      effect: Effect
+      status: OutboxStatus
+      result: string option
+      attempts: int }
+
+/// A durable scheduled wake. `fireAt` is wall-clock-ms; on fire the shell turns the `Wake` into an `Input`.
+type TimerEntry = { id: string; fireAt: int64; wake: Wake }
+
+type LedgerRecord = { seq: int; event: Event }
+type Snapshot = { watermark: int; state: State }
+
+/// The being's on-disk store: plain files, no database (D11/D14). A directory holds an append-only JSONL
+/// ledger, the State snapshot, and small per-entry outbox/timer files. Inserts are idempotent so tail-replay
+/// can re-apply a fold's caches without disturbing already-progressed effects.
+module Store =
+
+    let ledgerPath (dir: string) = Path.Combine(dir, "ledger.jsonl")
+    let snapshotPath (dir: string) = Path.Combine(dir, "snapshot.json")
+    let private outboxDir (dir: string) = Path.Combine(dir, "outbox")
+    let private timersDir (dir: string) = Path.Combine(dir, "timers")
+    let private safe (id: string) = id.Replace(":", "%3A") // injective: ids are "seq:index"; %-encoding never collides
+    let private seqOf (id: string) = id.Split(':').[0] |> int
+
+    let init (dir: string) =
+        Directory.CreateDirectory dir |> ignore
+        Directory.CreateDirectory(outboxDir dir) |> ignore
+        Directory.CreateDirectory(timersDir dir) |> ignore
+
+    // ---- ledger (append-only, fsync'd; the commit point) ----
+
+    let appendEvent (dir: string) (seq: int) (event: Event) =
+        let line = Json.serialize { seq = seq; event = event } + "\n"
+        use fs = new FileStream(ledgerPath dir, FileMode.Append, FileAccess.Write, FileShare.Read)
+        let bytes = Text.Encoding.UTF8.GetBytes line
+        fs.Write(bytes, 0, bytes.Length)
+        fs.Flush(true) // fsync
+
+    /// Records with `seq > watermark`, oldest first. A torn FINAL line (crash mid-append) is dropped;
+    /// a malformed earlier line is genuine corruption and throws (never silently skipped).
+    /// PRECONDITION: a single appending writer with `Flush(true)` per record — so only the last physical
+    /// line can be torn. (A per-record checksum, D14, would decide torn-vs-corrupt by content not position.)
+    let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
+        if not (File.Exists(ledgerPath dir)) then
+            []
+        else
+            let lines = File.ReadAllLines(ledgerPath dir) |> Array.filter (String.IsNullOrWhiteSpace >> not)
+            lines
+            |> Array.mapi (fun i line ->
+                try
+                    Some(Json.deserialize<LedgerRecord> line)
+                with _ ->
+                    if i = lines.Length - 1 then None // torn last record — drop
+                    else failwithf "corrupt ledger record at line %d" (i + 1))
+            |> Array.choose id
+            |> Array.filter (fun r -> r.seq > watermark)
+            |> List.ofArray
+
+    // ---- snapshot (temp-write + atomic rename; watermark = the seq it reflects) ----
+
+    let writeSnapshot (dir: string) (watermark: int) (state: State) =
+        let tmp = snapshotPath dir + ".tmp"
+        File.WriteAllText(tmp, Json.serialize { watermark = watermark; state = state })
+        File.Move(tmp, snapshotPath dir, true) // atomic replace
+
+    let readSnapshot (dir: string) : Snapshot option =
+        if File.Exists(snapshotPath dir) then
+            try Some(Json.deserialize<Snapshot>(File.ReadAllText(snapshotPath dir)))
+            with _ -> None
+        else
+            None
+
+    // ---- outbox (one file per entry; insert is idempotent — preserves an existing entry's status) ----
+
+    let private outboxFile dir id = Path.Combine(outboxDir dir, safe id + ".json")
+
+    let putOutboxIfAbsent (dir: string) (e: OutboxEntry) =
+        let f = outboxFile dir e.id
+        if not (File.Exists f) then File.WriteAllText(f, Json.serialize e)
+
+    let updateOutbox (dir: string) (e: OutboxEntry) = File.WriteAllText(outboxFile dir e.id, Json.serialize e)
+
+    let readOutbox (dir: string) : OutboxEntry list =
+        let d = outboxDir dir
+        if Directory.Exists d then
+            Directory.GetFiles(d, "*.json")
+            |> Array.map (fun f -> Json.deserialize<OutboxEntry>(File.ReadAllText f))
+            |> List.ofArray
+        else
+            []
+
+    /// Watermark-gated GC: delete only `Done` entries whose fold is at-or-below the snapshot watermark.
+    /// Such a fold will never be re-folded (recovery is strictly `seq > watermark`), so deletion can't be
+    /// undone by a replay re-creating the entry. This is the ONLY safe way to drop a completed effect —
+    /// an unconditional delete would let recovery resurrect a done effect for redrive (double-dispatch).
+    let pruneCompleted (dir: string) (watermark: int) =
+        readOutbox dir
+        |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
+        |> List.iter (fun e -> File.Delete(outboxFile dir e.id))
+
+    // ---- timers (idempotent insert) ----
+
+    let private timerFile dir id = Path.Combine(timersDir dir, safe id + ".json")
+
+    let putTimerIfAbsent (dir: string) (t: TimerEntry) =
+        let f = timerFile dir t.id
+        if not (File.Exists f) then File.WriteAllText(f, Json.serialize t)
+
+    let readTimers (dir: string) : TimerEntry list =
+        let d = timersDir dir
+        if Directory.Exists d then
+            Directory.GetFiles(d, "*.json")
+            |> Array.map (fun f -> Json.deserialize<TimerEntry>(File.ReadAllText f))
+            |> List.ofArray
+        else
+            []
+    // Timer firing + removal is the loop/dispatcher's concern (a later component): removing a fired timer
+    // must be replay-safe the same way (watermark-gated), so no unconditional delete is exposed here.
