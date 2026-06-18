@@ -330,3 +330,124 @@ let ``a hung port times out into an honest inability — the being never freezes
     let st, _ = (Loop.drive e s0 0 [ Arrived(Perceived(stim "hi")) ]).Result // returns ~100ms, not 30s
     Assert.Contains(Decide.honestInability, saidUtterances said) // Think timed out -> Faulted -> honest line
     Assert.Empty st.turns
+
+// ================= Mind adapter: config + wire mapping (provider-neutral) =================
+
+[<Fact>]
+let ``Config parses active + providers; null baseUrl is None; key lives only as an env var name`` () =
+    let cfg =
+        Config.parse
+            """{"mind":{"active":"openai","providers":{
+                 "openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"FOO"},
+                 "anthropic":{"model":"a","baseUrl":null,"keyEnv":"BAR"}}}}"""
+    Assert.Equal("openai", cfg.active)
+    Assert.Equal("m", cfg.providers.["openai"].model)
+    Assert.Equal(Some "http://x/v3", cfg.providers.["openai"].baseUrl)
+    Assert.Equal("FOO", cfg.providers.["openai"].keyEnv)
+    Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
+
+[<Fact>]
+let ``resolveKey reads the key from the named env var, None when unset`` () =
+    Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
+    Assert.Equal(Some "sk-test", Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1" })
+    Assert.Equal(None, Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z" })
+    Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
+
+[<Fact>]
+let ``parseReflection maps the wire JSON to a Reflection across all channels`` () =
+    let r =
+        MindAdapter.parseReflection
+            """{"say":"hello there","stance":"present",
+                "tools":[{"tool":"search","args":"cats"}],
+                "remember":[{"scope":"relationship","kind":"observation","content":"ada likes cats"}],
+                "seek":["earlier chat"]}"""
+    Assert.Contains(Says { text = "hello there" }, r.express)
+    Assert.Contains(Stance Present, r.express)
+    Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
+    Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = "ada likes cats" } ], r.writes)
+    Assert.Equal<string list>([ "earlier chat" ], r.seeks |> List.map (fun s -> s.cue))
+
+[<Fact>]
+let ``parseReflection falls back to a single Says when the reply is plain text`` () =
+    let r = MindAdapter.parseReflection "just talking, no json here"
+    Assert.Equal<Expression list>([ Says { text = "just talking, no json here" } ], r.express)
+
+[<Fact>]
+let ``parseReflection extracts the JSON object even when wrapped in prose`` () =
+    let r = MindAdapter.parseReflection "Sure! {\"say\":\"ok\",\"tools\":[],\"remember\":[],\"seek\":[]} done"
+    Assert.Contains(Says { text = "ok" }, r.express)
+
+[<Fact>]
+let ``parseReflection skips malformed (non-object) tool/remember elements without losing the rest`` () =
+    let r = MindAdapter.parseReflection """{"say":"hi","tools":["oops"],"remember":[123],"seek":["c"]}"""
+    Assert.Contains(Says { text = "hi" }, r.express) // kept
+    Assert.Empty r.calls // a bare-string tool is skipped, not fatal
+    Assert.Empty r.writes // a number in remember is skipped
+    Assert.Equal<string list>([ "c" ], r.seeks |> List.map (fun s -> s.cue))
+
+[<Fact>]
+let ``parseReflection on empty or null yields nothing to express, never a crash`` () =
+    Assert.Empty((MindAdapter.parseReflection "").express)
+    Assert.Empty((MindAdapter.parseReflection null).express)
+
+[<Fact>]
+let ``renderPrompt puts the frame + JSON instruction in system and the transcript in user`` () =
+    let p: Prompt =
+        { sections =
+            [ { label = "Constitution"; content = "I am a made being." }
+              { label = "Recent"; content = "ada: hi" } ] }
+    let system, user = MindAdapter.renderPrompt p
+    Assert.Contains("I am a made being.", system)
+    Assert.Contains("JSON", system) // the wire instruction
+    Assert.Equal("ada: hi", user)
+
+[<Fact>]
+let ``stub mind echoes honestly and never pretends to think`` () =
+    let p: Prompt = { sections = [ { label = "Recent"; content = "ada: hello" } ] }
+    match (MindAdapter.stub p).Result.express with
+    | [ Says u ] -> Assert.Contains("ada: hello", u.text)
+    | other -> failwithf "expected one Says, got %A" other
+
+[<Fact>]
+let ``fromConfig falls back to the stub when the active provider has no key`` () =
+    let cfg =
+        Config.parse
+            """{"mind":{"active":"openai","providers":{
+                 "openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_KEY_77"}}}}"""
+    let mind = MindAdapter.fromConfig cfg
+    match (mind { sections = [ { label = "Recent"; content = "hi" } ] }).Result.express with
+    | [ Says u ] -> Assert.Contains("stub", u.text)
+    | other -> failwithf "expected stub Says, got %A" other
+
+[<Fact>]
+let ``extractOpenAi reads the assistant text, and missing content yields "" (→ honest fallback)`` () =
+    Assert.Equal("hello", MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant","content":"hello"}}]}""")
+    // refusal / tool-only finish / empty choices: well-formed but no content → "" (never a crash, never a fake reply)
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant"}}]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"object":"error"}""")
+    // well-formed JSON, wrong-shape container (off-spec gateway): "" → honest fallback, never an exception
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":["oops"]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[{"message":"oops"}]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """[1,2,3]""")
+
+[<Fact>]
+let ``extractAnthropic concatenates text blocks, ignores non-text, and missing content yields ""`` () =
+    Assert.Equal("ab", MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x"},{"type":"text","text":"b"}]}""")
+    Assert.Equal("", MindAdapter.extractAnthropic """{"content":[]}""")
+    Assert.Equal("", MindAdapter.extractAnthropic """{"type":"message"}""")
+    // non-object content block (off-spec): ignored, not a crash
+    Assert.Equal("", MindAdapter.extractAnthropic """{"content":[123]}""")
+
+[<Fact>]
+let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
+    let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
+    let official = keysOf "https://api.anthropic.com"
+    Assert.Contains("x-api-key", official)
+    Assert.DoesNotContain("Authorization", official) // no dual credential to the official endpoint
+    let gateway = keysOf "https://ark.cn-beijing.volces.com/api/v3"
+    Assert.Contains("Authorization", gateway)
+    Assert.DoesNotContain("x-api-key", gateway)
+    // the version header is always present; the secret only ever rides the chosen auth header
+    Assert.Contains("anthropic-version", official)
+    Assert.Contains("anthropic-version", gateway)
