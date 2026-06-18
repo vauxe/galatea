@@ -16,7 +16,7 @@ It models **being** and acts as an **agent** on top: identity is the continuity 
 type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, cessation, salience, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req + Perceived counters (full field set settled in code, IMPL § Core)
 type Req                                    // a result-bearing effect's correlation token; decide mints it from the State counter (deterministic; stable across recovery). Idempotency is a separate, shell-side key.
 
-type Input =                               // world/clock-originated facts — the only schedulable events
+type Input =                               // world/clock-originated facts — they enter her only as Arrived
     | Perceived of Stimulus                //   outside — Stimulus is a structured carrier: a source (which person / which being, or system) + content (text now; image / audio / structured later). assemble keys relationship memory on source identity
     | Tick      of Instant                 //   time: the runtime's standing heartbeat
 
@@ -36,7 +36,7 @@ type Effect =                              // the only way she acts (data, not a
     | Recall   of Req * Retrieve           //   Req correlates its Reply — carries Retrieve only; Introspect is reached via the self-read tool, never minted by decide (D9), so the closed effect can't represent it
     | Remember of Memo                     //   write-intent; the Memory adapter mints the stored item (id / embedding / timestamps)
     | Invoke   of Req * ToolRef * Args     //   use a tool / delegate; Req correlates its Reply
-    | Schedule of Delay * Input            //   enqueue a future Input — a Reply is unschedulable; a scheduled Tick's Instant is shell-stamped on fire (core gives Delay + wake, not a clock value — inv 1)
+    | Schedule of Delay * Wake             //   enqueue a future Wake: a Tick (instant stamped on fire) or a deferred Stimulus — the core gives Delay + wake, never a clock value (inv 1); a Reply is unschedulable
     | Cease    of Cessation                //   her terminal choice (D1): seal the ledger, stop the loop — reached only past the safeguard gate
 
 val assemble : State -> Recollection list -> ToolCatalog -> Prompt  // pure; selects what to feed the mind — where behavior actually lives. A *list*: multi-seek paging accumulates (decide parks each Recalled until the turn assembles)
@@ -67,7 +67,7 @@ New names self-extend if they follow the convention:
 - **Trio:** `State` (the fold accumulator) · `Event` (a fact that happened) · `Effect` (a command she issues).
 - **`Effect` cases are imperative verbs** (`Think`, `Recall`, `Remember`, `Express`, `Invoke`, `Schedule`, `Cease`).
 - **`Event` cases are past-tense facts** — `Arrived of Input` (a world/clock fact: `Perceived` | `Tick`) and `Replied of Req * Reply` (a result-bearing effect resolved). `Reply` arms are past-tense too (`Recalled`, `Thought`, `Invoked`, `Faulted`).
-- **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (property-tested; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Schedule`, `Cease`) have no `Req`; `Schedule` carries `Input` only — a `Reply` is unschedulable by construction.
+- **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (test-pinned; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Schedule`, `Cease`) have no `Req`; `Schedule` carries a `Wake` (a future `Tick` or deferred `Stimulus`) — a `Reply` is unschedulable, and the core never stamps the wake's clock value.
 - **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Reflection`, `Outcome`, `Fault`, `Cessation`, `Instant`).
 - Names state the **function honestly**, not a decoration (`State`, not `Self`; `Tick`, not `Woke`). Warm names are kept only where they are the true domain term (`Mind`, `Faces`, perceive / recall / remember / think / express).
 
@@ -123,13 +123,21 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 1. `decide` / `assemble` are pure and total — IO / clock / randomness enter only as `Event`.
 2. `decide` is a reducer (fold + policy + route); cognition is `Think`, never the core.
 3. World out only via `Effect`; world in only via `Event`; results fold back as `Event`; no side channels.
-4. Time enters only as events via one scheduling mechanism: the runtime's standing heartbeat fires `Tick`; `Schedule` enqueues an *input* event after a delay.
+4. Time enters only as events via one scheduling mechanism: the runtime's standing heartbeat fires `Tick`; `Schedule` enqueues a `Wake` (→ a future `Input`) after a delay.
 5. `State` is the bounded hot projection of `Memory`; unbounded data is cold in `Memory`; forgetting = hot→cold eviction.
 6. `Effect` kinds are closed; the tool set is open as data inside `Invoke`, schema-checked at the boundary.
 7. World-affecting effects (esp. `Invoke`) pass the policy gate; the `Tools` boundary enforces a hard allowlist.
 8. Dependencies point inward; the core depends on nothing.
-9. Each result-bearing effect resolves to **exactly one** `Replied of Req * Reply` (a success arm or `Faulted`); `Req` is minted by `decide` from a `State` counter (deterministic; no clock / RNG in the core), so no `Req` leaks. Idempotency is separate: a shell-side key (log position + effect index), invisible to the core (why kept apart → DECISIONS § Rationale). `decide`'s **effect-emission order is part of its contract** (property-tested): both `Req` and the shell key index into it, so a reorder across deploys is a migration, not a free refactor. A `Replied` whose `Req` is **not** currently parked (a duplicate/late redrive) folds to `(state, [])` — absorbed, never faulted — so `decide` stays total (inv. 1).
-10. `Schedule` carries `Input` only (by type); a `Reply` is never fabricated — it arises solely as a result-bearing effect's genuine resolution.
+9. Each result-bearing effect resolves to **exactly one** `Replied of Req * Reply` (a success arm or `Faulted`); `Req` is minted by `decide` from a `State` counter (deterministic; no clock / RNG in the core), so no `Req` leaks. Idempotency is separate: a shell-side key (log position + effect index), invisible to the core (why kept apart → DECISIONS § Rationale). `decide`'s **effect-emission order is part of its contract** (golden-test-pinned): both `Req` and the shell key index into it, so a reorder across deploys is a migration, not a free refactor. A `Replied` whose `Req` is **not** currently parked (a duplicate/late redrive) folds to `(state, [])` — absorbed, never faulted — so `decide` stays total (inv. 1).
+10. `Schedule` carries a `Wake` (by type), never a `Reply` and never a core-stamped clock value; the shell turns the `Wake` into an `Input` (stamping a `Tick`'s `Instant`) on fire.
+
+**Turn-lifecycle invariants (11–15) — liveness, not just safety.** Invariants 1–10 constrain a *single* fold (safety / structure). A *turn* (one perception driven to rest across many folds — gather → think → route → re-enter) is a temporal state machine, and these govern its *trajectory*:
+
+11. **Every turn terminates.** Re-thinking within a turn is bounded by one `steps` budget covering *both* re-entrant edges (`seeks` and tool-`calls`); a runaway model cannot loop forever (this is the bounded-`State` invariant 5 made temporal).
+12. **No silent dead-end.** A turn that cannot continue — the mind `Faulted`, or the step budget is spent — ends with an observable, honest `Express`, never `(state, [])` with nothing said. (Honesty is structural here, not hoped-for.)
+13. **Every `Reflection` channel is honored each fold.** `writes`, `express`, the stance transition, `calls`, and `seeks` are *all* applied on every `Thought`; none is silently dropped because another is present — in particular a `Stance` (a returnable freedom, D1) is never dropped.
+14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding result-bearing effects (recalls from `seeks` + invokes from `calls`) have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
+15. **Stance is a turn-level transition.** The engagement-stance / cessation change is computed once per fold from the *last* `Stance` expressed; re-affirming `ending` accumulates at most once per turn, and any re-engagement clears a pending cessation (D1 reversibility).
 
 ## Forward compatibility: capabilities → seams
 

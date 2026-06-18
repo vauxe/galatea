@@ -6,8 +6,10 @@ module Assemble =
 
     /// Recalled item count cap (a coarse pre-filter); the real bound is the char budget below.
     let private recalledBudget = 8
-    /// Total prompt size budget (chars, a proxy for tokens). The fixed frame is guaranteed; the
-    /// volatile sections share what's left — so the prompt is genuinely bounded (D10; inv 5).
+    /// Volatile-section size budget (chars, a proxy for tokens). The fixed frame (Constitution/Self/
+    /// Directives) is guaranteed and *excluded* from this bound by design (D10); the volatile sections
+    /// share what's left, so the volatile tail is bounded. Frame inputs are bounded by their own design
+    /// (seed Constitution, bounded reflection-loop Directives).
     let private maxChars = 4000
     /// The fixed frame, never trimmed (D10 §budget). Kept as a value, not scattered label literals.
     let private guaranteed = set [ "Constitution"; "Self"; "Directives" ]
@@ -38,7 +40,10 @@ module Assemble =
                 if guaranteed.Contains s.label then
                     s, rem
                 else
-                    let take = min s.content.Length rem
+                    // chars as a coarse token proxy (tune later); a real budget should trim on
+                    // code-point / token boundaries. Back off so we never split a UTF-16 surrogate pair.
+                    let raw = min s.content.Length rem
+                    let take = if raw > 0 && raw < s.content.Length && System.Char.IsHighSurrogate(s.content.[raw - 1]) then raw - 1 else raw
                     { s with content = s.content.Substring(0, take) }, rem - take)
             remainder
         |> fst
