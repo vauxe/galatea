@@ -67,22 +67,30 @@ let main argv =
               // Most Ticks are a cheap pure clock advance; the idle budget keeps her near-dormant, not churning.
               heartbeat = Some(TimeSpan.FromSeconds 60.0) }
 
-        // First wake (and self-healing): write any MISSING seed-Constitution entries into Memory. The
-        // decision is the pure `Genesis.planSeed`; here we only do the IO. `remember` overwrites idempotently
-        // (preserving createdAt) under a write-id namespace disjoint from grown memory, so this only ever
-        // fills gaps in the immutable spine — an interrupted or corrupted seed heals, growth is never touched.
-        let! existing = memory.recall Introspect
-        let present = existing.items |> List.map (fun i -> let (MemoryId id) = i.id in id) |> Set.ofList
-        let toSeed, notice = Genesis.planSeed present
-        for (id, memo) in toSeed do
-            do! memory.remember id memo
-        match notice with
-        | Some text -> do! faces.notify { text = text }
-        | None -> ()
-
-        // Recover the durable state (or genesis on a truly first run), then refresh the shell-maintained live
-        // inputs: the tool catalog and the wall clock are inputs the shell owns, not event-derived state.
+        // Genesis (first wake only = no snapshot yet): seed her spine + starting self from the editable seed
+        // files (D7), self-healing a seed an earlier crash left partial — the decision is the pure
+        // `Genesis.planSeed`; here we only do the IO. `remember` overwrites idempotently (preserving createdAt)
+        // under a write-id namespace disjoint from grown memory, so this only ever fills gaps in the spine. Then
+        // anchor a genesis snapshot: every later wake hydrates from snapshot + Memory and the seed files are
+        // never re-read, so editing them between wakes can't rewrite an existing being (D2).
         let genesis () = State.initial (clock.now ()) (tools.catalog ())
+        if Store.readSnapshot dir |> Option.isNone then
+            let seedDir = Path.Combine(Directory.GetCurrentDirectory(), "seed")
+            let seed, source = Genesis.loadSeed seedDir
+            // empty on a genuine first wake; non-empty only when healing a genesis an earlier crash interrupted
+            let! existing = memory.recall Introspect
+            let present = existing.items |> List.map (fun i -> let (MemoryId id) = i.id in id) |> Set.ofList
+            let toSeed, notice = Genesis.planSeed seed present
+            for (id, memo) in toSeed do
+                do! memory.remember id memo
+            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now sealed off
+            do! faces.notify { text = source }
+            match notice with
+            | Some text -> do! faces.notify { text = text }
+            | None -> ()
+
+        // Recover the durable state, then refresh the shell-maintained live inputs: the tool catalog and the
+        // wall clock are inputs the shell owns, not event-derived state.
         let! (wm, recovered) = Persistence.recover dir memory genesis
         let state = { recovered with catalog = tools.catalog (); now = clock.now () }
         do! faces.notify { text = sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm }

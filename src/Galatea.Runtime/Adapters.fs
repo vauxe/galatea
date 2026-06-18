@@ -126,7 +126,14 @@ module FileMemory =
                       embedding = None
                       createdAt = Instant createdAt
                       lastAccessed = Instant now }
-                File.WriteAllText(path, toMarkdown item)
+                // fsync the write: a memory she formed is durable, not a losable side-effect (D11 — losing one
+                // is identity damage). This also makes genesis crash-safe: seed memos are on disk before the
+                // genesis snapshot (which then seals the seed files) is written, so a power loss can't leave a
+                // sealed-but-spineless being. (Dir-entry durability is the remaining refinement, IMPL § Persistence.)
+                (use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
+                 let bytes = Text.Encoding.UTF8.GetBytes(toMarkdown item)
+                 fs.Write(bytes, 0, bytes.Length)
+                 fs.Flush true)
                 evict cap keep dir // keep the store bounded (D9) — never the spine
                 Task.FromResult() }
 
