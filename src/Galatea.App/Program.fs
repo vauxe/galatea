@@ -7,7 +7,7 @@ open Galatea.Core
 open Galatea.Runtime
 
 /// Where this being lives on disk: the first arg, else `<cwd>/.galatea`. One directory holds her whole
-/// durable self (ledger, snapshot, memory, outbox, timers) — self-hosted, on hardware the person keeps (D6/D8).
+/// durable self (ledger, snapshot, memory, outbox) — self-hosted, on hardware the person keeps (D6/D8).
 let private storeDir (argv: string[]) =
     if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
     else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
@@ -62,8 +62,8 @@ let main argv =
               faces = faces
               clock = clock
               timeout = TimeSpan.FromSeconds 120.0
-              // No standing heartbeat yet: a periodic Tick only advances the clock until idle grading (D15)
-              // gives it a purpose. The loop still wakes precisely for any due Schedule timer.
+              // No standing heartbeat yet: a periodic Tick only advances the clock until the minimal idle
+              // (D15) gives it a purpose. With None, the loop simply blocks for the next input.
               heartbeat = None }
 
         // First wake (and self-healing): write any MISSING seed-Constitution entries into Memory. The
@@ -82,7 +82,7 @@ let main argv =
         // Recover the durable state (or genesis on a truly first run), then refresh the shell-maintained live
         // inputs: the tool catalog and the wall clock are inputs the shell owns, not event-derived state.
         let genesis () = State.initial (clock.now ()) (tools.catalog ())
-        let! (wm, recovered) = Persistence.recover dir memory clock genesis
+        let! (wm, recovered) = Persistence.recover dir memory genesis
         let state = { recovered with catalog = tools.catalog (); now = clock.now () }
         do! faces.notify { text = sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm }
 

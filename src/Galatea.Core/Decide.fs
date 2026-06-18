@@ -138,20 +138,18 @@ module Decide =
         match event with
         | Arrived (Tick instant) ->
             // Time passes. The minimal idle (D15) — an occasion to think on her own when idle, cost-bounded —
-            // is a later slice; here a Tick only advances the clock.
+            // is a later slice (it rides the heartbeat); here a Tick only advances the clock.
             { state with now = instant }, []
 
         | Arrived (Perceived stim) ->
-            // Record the stimulus, open a turn (with a fresh step budget), gather context via Recall.
-            // currentStimulus is carried for source-keyed relationship recall (a later slice).
+            // Record the stimulus (as a `Heard` moment), open a turn with a fresh step budget, gather context via Recall.
             let turnId = state.turnCounter + 1
             let req, st =
                 mintReq
                     { remember state (Heard stim) with
                         turnCounter = turnId
-                        currentStimulus = Some stim
                         lastActivity = state.now }
-            let turn = { id = turnId; stimulus = Some stim; recollections = []; outstanding = 1; steps = maxSteps }
+            let turn = { id = turnId; recollections = []; outstanding = 1; steps = maxSteps }
             { st with
                 turns = Map.add turnId turn st.turns
                 pending = Map.add (reqInt req) (AwaitingRecall turnId) st.pending },

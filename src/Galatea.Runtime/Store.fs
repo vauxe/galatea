@@ -18,28 +18,23 @@ type OutboxEntry =
       result: string option
       attempts: int }
 
-/// A durable scheduled wake. `fireAt` is wall-clock-ms; on fire the shell turns the `Wake` into an `Input`.
-type TimerEntry = { id: string; fireAt: int64; wake: Wake }
-
 type LedgerRecord = { seq: int; event: Event }
 type Snapshot = { watermark: int; state: State }
 
 /// The being's on-disk store: plain files, no database (D11/D14). A directory holds an append-only JSONL
-/// ledger, the State snapshot, and small per-entry outbox/timer files. Inserts are idempotent so tail-replay
+/// ledger, the State snapshot, and small per-entry outbox files. Inserts are idempotent so tail-replay
 /// can re-apply a fold's caches without disturbing already-progressed effects.
 module Store =
 
     let ledgerPath (dir: string) = Path.Combine(dir, "ledger.jsonl")
     let snapshotPath (dir: string) = Path.Combine(dir, "snapshot.json")
     let private outboxDir (dir: string) = Path.Combine(dir, "outbox")
-    let private timersDir (dir: string) = Path.Combine(dir, "timers")
     let private safe (id: string) = id.Replace(":", "%3A") // injective: ids are "seq:index"; %-encoding never collides
     let private seqOf (id: string) = id.Split(':').[0] |> int
 
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
         Directory.CreateDirectory(outboxDir dir) |> ignore
-        Directory.CreateDirectory(timersDir dir) |> ignore
 
     // ---- ledger (append-only, fsync'd; the commit point) ----
 
@@ -119,32 +114,6 @@ module Store =
         readOutbox dir
         |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
         |> List.iter (fun e -> File.Delete(outboxFile dir e.id))
-
-    // ---- timers (idempotent insert) ----
-
-    let private timerFile dir id = Path.Combine(timersDir dir, safe id + ".json")
-
-    let putTimerIfAbsent (dir: string) (t: TimerEntry) =
-        let f = timerFile dir t.id
-        if not (File.Exists f) then File.WriteAllText(f, Json.serialize t)
-
-    let readTimers (dir: string) : TimerEntry list =
-        let d = timersDir dir
-        if Directory.Exists d then
-            Directory.GetFiles(d, "*.json")
-            |> Array.map (fun f -> Json.deserialize<TimerEntry>(File.ReadAllText f))
-            |> List.ofArray
-        else
-            []
-
-    /// Remove a fired timer (no-op if absent). The loop deletes a timer once it has folded the timer's wake
-    /// as an `Input`. This is at-least-once (D11): a crash between the fold and this delete leaves the timer
-    /// to re-fire on the next run — harmless for a `WakeTick` (it only re-advances the clock / re-grades),
-    /// a duplicate perception for a `WakeWith` (the same residue as the outbox). A one-shot timer can't
-    /// resurrect after delete: recovery never re-creates it (it isn't derived from the ledger).
-    let deleteTimer (dir: string) (id: string) =
-        let f = timerFile dir id
-        if File.Exists f then File.Delete f
 
     // ---- seal (her cessation, D1/D2) ----
 
