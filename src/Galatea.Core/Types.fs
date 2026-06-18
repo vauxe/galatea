@@ -41,6 +41,17 @@ type Content =
 /// A structured perception: a source + content.
 type Stimulus = { source: Source; content: Content }
 
+module Format =
+    /// A one-line transcript rendering of a stimulus (shared by `assemble` and `decide`'s history-keeping).
+    let stimulusLine (s: Stimulus) =
+        let who =
+            match s.source with
+            | Person (PersonId p) -> p
+            | Being (BeingId b) -> b
+            | System -> "system"
+        match s.content with
+        | Text t -> who + ": " + t
+
 // ---- memory (D9) ----
 
 type Scope =
@@ -112,6 +123,12 @@ type Expression =
     | Feels of Affect
     | Stance of EngagementStance
     | Stills
+
+/// One entry in the bounded hot transcript — kept typed (not stringly) so roles aren't conflated.
+type Moment =
+    | Heard of Stimulus // a stimulus arrived
+    | Said of Utterance // she spoke
+    | Noted of string // a tool outcome / failure / refusal — opaque, from the shell boundary
 
 // ---- tools (open data inside Invoke) ----
 
@@ -188,33 +205,43 @@ type CessationState =
 
 /// What a parked `Req`'s returning `Reply` is for — `decide`'s join bookkeeping.
 type Parked =
-    | AwaitingRecall of turn: int
-    | AwaitingThink of turn: int
-    | AwaitingInvoke of turn: int
+    | AwaitingRecall of turnId: int
+    | AwaitingThink of turnId: int
+    | AwaitingInvoke of turnId: int
 
 /// One in-flight turn: gather context (Recall*) → think → act, accumulating across folds.
+/// `steps` is the turn's think budget — every re-think (via seek OR tool-call) decrements it, so
+/// *both* re-entrant edges of the trajectory share one bound and every turn provably terminates (inv 5).
 type Turn =
     { id: int
       stimulus: Stimulus option
       recollections: Recollection list
-      outstanding: int }
+      outstanding: int
+      steps: int }
 
 /// Hot projection of durable Memory + operational state. (Full field set settled here in code.)
+/// Some fields are written this slice but only *read* by later slices — marked below, so an
+/// inert-but-staged field is never mistaken for a wired one.
 type State =
-    { stance: EngagementStance
+    { // engagement & lifecycle
+      stance: EngagementStance
       cessation: CessationState
-      currentStimulus: Stimulus option
-      recentTurns: string list
+      // hot context
+      currentStimulus: Stimulus option // staged: source-keyed relationship recall (memory slice)
+      recentTurns: Moment list
       directives: string list
+      // autonomous inner life (D15) — carried now, read by the idle slice
       salience: float
       idleBudget: float
       lastActivity: Instant
       now: Instant
+      // correlation & trajectory bookkeeping
       reqCounter: int
-      perceivedCounter: int
+      perceivedCounter: int // staged: the cessation staleness guard (lifecycle slice)
       pending: Map<int, Parked>
       turns: Map<int, Turn>
       turnCounter: int
+      // shell-maintained inputs
       catalog: ToolCatalog
       deniedTools: Set<string> }
 
