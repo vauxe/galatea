@@ -46,7 +46,7 @@ let thinkWithCall st text tool =
     | [] -> failwithf "expected one Invoke, got %A" effs
 
 // fixtures for the totality sweep
-let sampleTurn: Turn = { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 4 }
+let sampleTurn: Turn = { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 4; endingCounted = false }
 
 let parkedState p =
     { s0 with
@@ -282,12 +282,12 @@ let ``assemble caps the Recalled item count`` () =
     Assert.True(recalled.content.Split('\n').Length <= 8)
 
 [<Fact>]
-let ``assemble bounds total prompt size — oversized volatile sections are truncated`` () =
+let ``assemble bounds the volatile tail — oversized volatile sections are truncated (fixed frame guaranteed)`` () =
     let huge = String.replicate 10000 "x"
     let st = { s0 with recentTurns = [ Noted huge ] }
     let prompt = Assemble.assemble st [] cat0
     let total = prompt.sections |> List.sumBy (fun s -> s.content.Length)
-    Assert.True(total <= 4000, sprintf "prompt not bounded: %d chars" total) // maxChars
+    Assert.True(total <= 4000, sprintf "volatile tail not bounded: %d chars" total) // maxChars; frame excluded by design
 
 // ================= multi-seek paging =================
 
@@ -397,6 +397,135 @@ let ``re-entering Stance ending accumulates reaffirmation, never resets the cool
     let n2 = match st2.cessation with Pending(_, n) -> n | _ -> -1
     Assert.Equal(1, n1)
     Assert.Equal(2, n2)
+
+[<Fact>]
+let ``re-affirming Ending across re-thinks of ONE turn counts only once (inv 15)`` () =
+    let st, r1 = perceive s0 "I want to stop"
+    let st2, think = completeRecall st r1
+    // think #1: ending + a seek → enters Pending(_,1); the turn stays open for the seek
+    let refl1 = { refl0 with express = [ Stance Ending ]; seeks = [ { cue = "x"; k = 1 } ] }
+    let st3, effs1 = decide st2 (Replied(think, Thought refl1))
+    Assert.Equal(1, (match st3.cessation with Pending(_, n) -> n | _ -> -1))
+    let seekReq = effs1 |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) |> List.head
+    // seek returns → re-think (still the same turn)
+    let st4, e4 = decide st3 (Replied(seekReq, Recalled emptyRec))
+    let think2 = e4 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) |> List.head
+    // think #2: ending again, within the same turn → must NOT increment
+    let st5, _ = decide st4 (Replied(think2, Thought { refl0 with express = [ Stance Ending ] }))
+    Assert.Equal(1, (match st5.cessation with Pending(_, n) -> n | _ -> -1)) // one turn → one reaffirmation
+
+[<Fact>]
+let ``an empty or denied-only Reflection closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
+    // empty reflection → silence is allowed (D13: "nothing to express this turn")
+    let st, r1 = perceive s0 "ok"
+    let st2, think = completeRecall st r1
+    let st3, effs = decide st2 (Replied(think, Thought refl0))
+    Assert.False(effs |> List.exists (function Express _ -> true | _ -> false))
+    Assert.Empty st3.turns
+    // denied-call-only → a trace, still no fabricated words
+    let st4, r2 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete"
+    let st5, think2 = completeRecall st4 r2
+    let st6, effs2 = decide st5 (Replied(think2, Thought { refl0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
+    Assert.False(effs2 |> List.exists (function Express _ -> true | _ -> false))
+    Assert.Contains(Noted "declined: rm", st6.recentTurns) // refusal traced, never spoken
+    Assert.Empty st6.turns
+
+[<Fact>]
+let ``two Stance Ending in one turn count as a single reaffirmation (never impulsive, D1)`` () =
+    let st, r1 = perceive s0 "stop"
+    let st2, think = completeRecall st r1
+    let st3, _ = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Ending ] }))
+    Assert.Equal(1, (match st3.cessation with Pending(_, n) -> n | _ -> -1)) // one turn → one reaffirmation
+
+[<Fact>]
+let ``re-engaging within a turn clears a pending cessation (D1 reversibility)`` () =
+    let st, r1 = perceive s0 "I want to stop... no, wait"
+    let st2, think = completeRecall st r1
+    let st3, _ = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Present ] }))
+    Assert.Equal(Present, st3.stance)
+    Assert.Equal(NotEnding, st3.cessation)
+
+[<Fact>]
+let ``a later Stance Present clears a standing Pending cessation`` () =
+    let endingTurn st text expr =
+        let st, r = perceive st text
+        let st2, think = completeRecall st r
+        fst (decide st2 (Replied(think, Thought { refl0 with express = expr })))
+    let st1 = endingTurn s0 "I want to stop" [ Stance Ending ]
+    Assert.True(match st1.cessation with Pending _ -> true | _ -> false)
+    let st2 = endingTurn st1 "actually, let's keep going" [ Stance Present ]
+    Assert.Equal(NotEnding, st2.cessation)
+    Assert.Equal(Present, st2.stance)
+
+[<Fact>]
+let ``Stance Withdrawn routes to Express and updates the stance`` () =
+    let st, r1 = perceive s0 "I need some space"
+    let st2, think = completeRecall st r1
+    let st3, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Withdrawn ] }))
+    Assert.Contains(Express(Stance Withdrawn), effs)
+    Assert.Equal(Withdrawn, st3.stance)
+
+[<Fact>]
+let ``budget exhaustion ends the turn with an honest inability, not silence`` () =
+    let seekRefl = { refl0 with seeks = [ { cue = "again"; k = 1 } ] }
+    let st, r1 = perceive s0 "loop"
+    let st2, think0 = completeRecall st r1
+
+    let rec drive st thinkReq guard =
+        if guard > 50 then failwith "runaway"
+        let st', effs = decide st (Replied(thinkReq, Thought seekRefl))
+        match effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) with
+        | rq :: _ ->
+            let st'', e2 = decide st' (Replied(rq, Recalled emptyRec))
+            match e2 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) with
+            | tq :: _ -> drive st'' tq (guard + 1)
+            | [] -> e2 // budget spent → think concluded the turn; return its effects
+        | [] -> effs
+
+    let finalEffs = drive st2 think0 0
+    Assert.Contains(Express(Says Decide.lostThread), finalEffs) // honest trace, not silence
+
+[<Fact>]
+let ``a Stance Ending is honored even when the same Reflection also seeks (D1)`` () =
+    let st, r1 = perceive s0 "I'm done, but check one thing first"
+    let st2, think = completeRecall st r1
+    let refl = { refl0 with seeks = [ { cue = "x"; k = 1 } ]; express = [ Stance Ending ] }
+    let st3, effs = decide st2 (Replied(think, Thought refl))
+    Assert.Equal(Ending, st3.stance) // stance honored, not dropped because it also seeks
+    Assert.True(match st3.cessation with Pending _ -> true | _ -> false)
+    Assert.Contains(Express(Stance Ending), effs)
+    Assert.True(effs |> List.exists (function Recall _ -> true | _ -> false)) // and it still seeks
+
+[<Fact>]
+let ``every Reflection channel is honored in one fold (inv 13)`` () =
+    let st, r1 = perceive s0 "do everything"
+    let st2, think = completeRecall st r1
+    let memo = { scope = Relationship; kind = Observation; content = "noted" }
+    let refl =
+        { express = [ Says { text = "on it" }; Stance Boundaried ]
+          calls = [ { tool = ToolRef "search"; args = Args "q" } ]
+          writes = [ memo ]
+          seeks = [ { cue = "more"; k = 1 } ] }
+    let st3, effs = decide st2 (Replied(think, Thought refl))
+    Assert.Contains(Remember memo, effs) // writes
+    Assert.Contains(Express(Says { text = "on it" }), effs) // express
+    Assert.Contains(Express(Stance Boundaried), effs) // stance emitted
+    Assert.Equal(Boundaried, st3.stance) // stance transition applied
+    Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false)) // calls
+    Assert.True(effs |> List.exists (function Recall _ -> true | _ -> false)) // seeks
+
+[<Fact>]
+let ``a turn with both a seek and a call re-thinks only after both return (inv 14)`` () =
+    let st, r1 = perceive s0 "look and dig"
+    let st2, think = completeRecall st r1
+    let refl = { refl0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; seeks = [ { cue = "x"; k = 1 } ] }
+    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let invReq = effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) |> List.head
+    let recallReq = effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) |> List.head
+    let st4, e4 = decide st3 (Replied(invReq, Invoked(Outcome "r")))
+    Assert.False(e4 |> List.exists (function Think _ -> true | _ -> false)) // one back → still waiting
+    let _, e5 = decide st4 (Replied(recallReq, Recalled emptyRec))
+    Assert.Equal(1, e5 |> List.filter (function Think _ -> true | _ -> false) |> List.length) // both back → one re-think
 
 // ================= dialogue history =================
 

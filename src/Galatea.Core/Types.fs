@@ -168,10 +168,17 @@ type Fault =
 /// Her terminal choice (D1).
 type Cessation = { reason: string; finalAt: Instant }
 
-/// World / clock-originated facts — the only schedulable events.
+/// World / clock-originated facts — they enter her only as `Arrived`.
 type Input =
     | Perceived of Stimulus
     | Tick of Instant
+
+/// What a `Schedule` enqueues to fire after a delay — `Input` minus the clock value a `Tick` carries.
+/// The shell stamps wall-clock-now when it turns a `Wake` into an `Input` on fire, so the pure core
+/// never fabricates a clock value (inv 1; ARCHITECTURE § Core). A `Reply` is unschedulable by construction.
+type Wake =
+    | WakeTick // fires as `Tick` — its `Instant` is stamped on fire by the shell
+    | WakeWith of Stimulus // fires as `Perceived` — a deferred input (no clock needed)
 
 /// The resolution of one result-bearing effect — exactly one per `Req`.
 type Reply =
@@ -192,7 +199,7 @@ type Effect =
     | Recall of Req * Retrieve
     | Remember of Memo
     | Invoke of Req * ToolRef * Args
-    | Schedule of Delay * Input
+    | Schedule of Delay * Wake
     | Cease of Cessation
 
 // ---- state (the bounded hot projection + operational bookkeeping) ----
@@ -217,7 +224,8 @@ type Turn =
       stimulus: Stimulus option
       recollections: Recollection list
       outstanding: int
-      steps: int }
+      steps: int
+      endingCounted: bool } // whether this turn has already counted toward cessation reaffirmation (inv 15)
 
 /// Hot projection of durable Memory + operational state. (Full field set settled here in code.)
 /// Some fields are written this slice but only *read* by later slices — marked below, so an

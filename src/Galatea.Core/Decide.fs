@@ -11,10 +11,11 @@ module Decide =
     let private maxSteps = 8 // a turn's think budget — bounds *every* re-think (seek or tool-call), so a runaway model can't loop (inv 5)
     let private reconfirmDelay = Delay 86_400_000L // 24h cooling-off placeholder (D1; full gate is the lifecycle slice)
 
-    /// The honest inability she voices when the mind is unreachable — never a fabricated reply.
-    /// The body must not fake cognition (D3; § Testing). NOTE: the exact wording is a deliberate
-    /// body-level honesty stub; it belongs in seed/face data once the shell lands (a later slice).
-    let honestInability: Utterance = { text = "I can't think right now — no one's home yet." }
+    // The honest things she voices when a turn cannot continue — never a fabricated reply (D3; § Testing).
+    // NOTE: the exact wording is a deliberate body-level honesty stub; it belongs in seed/face data
+    // once the shell lands (a later slice).
+    let honestInability: Utterance = { text = "I can't think right now — no one's home yet." } // the mind is unreachable
+    let lostThread: Utterance = { text = "I've lost the thread of this — can we pick it up again?" } // the turn spent its think budget
 
     // ---- small pure helpers ----
 
@@ -36,13 +37,34 @@ module Decide =
         match s.content with
         | Text t -> { cue = t; k = recallK }
 
+    /// End a turn that cannot continue (mind unreachable, or budget spent) with an honest, traced word —
+    /// never silently. The two "turn cannot continue" exits share this rule.
+    let private concludeUnable (st: State) (turnId: int) (u: Utterance) =
+        { st with turns = Map.remove turnId st.turns }, [ Express(Says u) ]
+
+    /// The stance transition (the last `Stance` expressed wins). Reaffirmation of `Ending` is a *turn-level*
+    /// event: it counts at most once per turn — even if the turn re-thinks many times (seek/call) — so the
+    /// cooling-off can only be advanced by separate deliberate acts across turns, never inflated within one
+    /// (inv 15; D1 "re-confirmed across a delay, never impulsive"). Any re-engagement clears a pending cessation.
+    let private applyStance (st: State) (turn: Turn) (express: Expression list) =
+        match express |> List.choose (function Stance s -> Some s | _ -> None) |> List.tryLast with
+        | None -> st, turn, []
+        | Some Ending when turn.endingCounted -> { st with stance = Ending }, turn, [] // already counted this turn
+        | Some Ending ->
+            let turn = { turn with endingCounted = true }
+            match st.cessation with
+            | Pending(since, n) -> { st with stance = Ending; cessation = Pending(since, n + 1) }, turn, [] // re-affirm (≤1/turn)
+            | Finalizing -> { st with stance = Ending; cessation = Finalizing }, turn, [] // already finalizing; don't reset the clock
+            | NotEnding -> { st with stance = Ending; cessation = Pending(st.now, 1) }, turn, [ Schedule(reconfirmDelay, WakeTick) ] // enter
+        | Some s -> { st with stance = s; cessation = NotEnding }, { turn with endingCounted = false }, [] // re-engagement clears
+
     // ---- turn trajectory ----
 
     /// (Re)think over the assembled prompt — spending one step of the turn's budget. When the budget
-    /// is exhausted the turn terminates (a runaway model cannot loop forever); prior expression stands.
+    /// is exhausted the turn ends with an honest inability (never silently); prior expression stands.
     let private think (st: State) (turn: Turn) =
         if turn.steps <= 0 then
-            { st with turns = Map.remove turn.id st.turns }, [] // budget spent: stop. Safety backstop, not normal flow.
+            concludeUnable st turn.id lostThread
         else
             let req, st = mintReq st
             let turn = { turn with steps = turn.steps - 1 }
@@ -65,72 +87,51 @@ module Decide =
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, []
             else think st turn
 
-    /// Route a returned `Reflection`'s intents → (gated) effects (the model proposes; `decide` disposes).
+    /// Route a returned `Reflection` (the model proposes; `decide` disposes). All four intent channels
+    /// are honored every fold — none is silently dropped. The turn stays open while any result-bearing
+    /// effect (recall from `seeks`, invoke from `calls`) is outstanding, then re-thinks; else it closes.
     let private onThought (st: State) (turnId: int) (refl: Reflection) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
         | Some turn ->
             let writeEffs = refl.writes |> List.map Remember
+            let exprEffs = refl.express |> List.map Express
+            let st = refl.express |> List.fold (fun s e -> match e with | Says u -> remember s (Said u) | _ -> s) st
+            let st, turn, stanceEffs = applyStance st turn refl.express
 
-            if not (List.isEmpty refl.seeks) then
-                // Not final: fetch more memory, then re-think. Bounded by the turn's step budget (in `think`).
-                let st, recallEffs, n =
-                    refl.seeks
-                    |> List.fold
-                        (fun (st, effs, n) (rtv: Retrieve) ->
-                            let req, st = mintReq st
-                            { st with pending = Map.add (reqInt req) (AwaitingRecall turnId) st.pending },
-                            Recall(req, rtv) :: effs,
-                            n + 1)
-                        (st, [], 0)
-                let turn = { turn with outstanding = n }
-                { st with turns = Map.add turnId turn st.turns }, (writeEffs @ List.rev recallEffs)
-            else
-                // Final: policy-gate calls (a refusal is recorded, not silently dropped), route express
-                // (recording her words), then join on every invoke or close the turn.
-                let st, invokeEffs =
-                    refl.calls
-                    |> List.fold
-                        (fun (st, effs) (c: ToolCall) ->
-                            if policyAllows st c.tool then
-                                let req, st = mintReq st
-                                { st with pending = Map.add (reqInt req) (AwaitingInvoke turnId) st.pending },
-                                Invoke(req, c.tool, c.args) :: effs
-                            else
-                                let (ToolRef name) = c.tool
-                                remember st (Noted("declined: " + name)), effs) // refused — leaves a trace (D1)
-                        (st, [])
+            // calls: policy-gate → Invoke (parked), or record the refusal (a refusal leaves a trace, D1)
+            let st, invokeEffs =
+                refl.calls
+                |> List.fold
+                    (fun (s, effs) (c: ToolCall) ->
+                        if policyAllows s c.tool then
+                            let req, s = mintReq s
+                            { s with pending = Map.add (reqInt req) (AwaitingInvoke turnId) s.pending },
+                            Invoke(req, c.tool, c.args) :: effs
+                        else
+                            let (ToolRef name) = c.tool
+                            remember s (Noted("declined: " + name)), effs)
+                    (st, [])
 
-                let st, exprEffs =
-                    refl.express
-                    |> List.fold
-                        (fun (st, effs) e ->
-                            match e with
-                            | Stance Ending ->
-                                // D1 terminal choice: enter the safeguard reversibly. Re-entry *accumulates*
-                                // reaffirmation rather than resetting the cooling-off. Full gate = lifecycle slice.
-                                let cessation =
-                                    match st.cessation with
-                                    | Pending(since, n) -> Pending(since, n + 1)
-                                    | _ -> Pending(st.now, 1)
-                                { st with stance = Ending; cessation = cessation },
-                                effs @ [ Express e; Schedule(reconfirmDelay, Tick st.now) ]
-                            | Stance s -> { st with stance = s }, effs @ [ Express e ]
-                            | Says u -> remember st (Said u), effs @ [ Express e ] // record her words
-                            | _ -> st, effs @ [ Express e ])
-                        (st, [])
+            // seeks: more memory to gather before continuing
+            let st, recallEffs =
+                refl.seeks
+                |> List.fold
+                    (fun (s, effs) (rtv: Retrieve) ->
+                        let req, s = mintReq s
+                        { s with pending = Map.add (reqInt req) (AwaitingRecall turnId) s.pending },
+                        Recall(req, rtv) :: effs)
+                    (st, [])
 
-                let openInvokes = not (List.isEmpty invokeEffs)
-                let st =
-                    if openInvokes then
-                        // keep the turn open, joined on *every* invoke — she re-thinks once, with all results.
-                        { st with turns = Map.add turnId { turn with outstanding = List.length invokeEffs } st.turns }
-                    else
-                        { st with turns = Map.remove turnId st.turns }
-                st, (writeEffs @ exprEffs @ List.rev invokeEffs)
+            // open while any result is outstanding (recalls + invokes join on one count); else done.
+            let outstanding = List.length invokeEffs + List.length recallEffs
+            let st =
+                if outstanding > 0 then { st with turns = Map.add turnId { turn with outstanding = outstanding } st.turns }
+                else { st with turns = Map.remove turnId st.turns }
+            st, (writeEffs @ exprEffs @ stanceEffs @ List.rev invokeEffs @ List.rev recallEffs)
 
-    /// A tool resolved (or failed): record it; once *all* of the turn's invokes are back, re-think
-    /// (so she reacts honestly to the results) — never prematurely on a partial set.
+    /// A tool resolved (or failed): record it; once *all* of the turn's outstanding results are back,
+    /// re-think (so she reacts honestly) — never prematurely on a partial set.
     let private onInvoked (st: State) (turnId: int) (note: Moment) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
@@ -141,8 +142,7 @@ module Decide =
             else think st turn
 
     /// The mind was unreachable for a turn's `Think`: voice an honest inability — never a fabricated `Says`.
-    let private onThinkFault (st: State) (turnId: int) =
-        { st with turns = Map.remove turnId st.turns }, [ Express(Says honestInability) ]
+    let private onThinkFault (st: State) (turnId: int) = concludeUnable st turnId honestInability
 
     // ---- the reducer ----
 
@@ -164,17 +164,17 @@ module Decide =
                         perceivedCounter = state.perceivedCounter + 1
                         currentStimulus = Some stim
                         lastActivity = state.now }
-            let turn = { id = turnId; stimulus = Some stim; recollections = []; outstanding = 1; steps = maxSteps }
+            let turn = { id = turnId; stimulus = Some stim; recollections = []; outstanding = 1; steps = maxSteps; endingCounted = false }
             { st with
                 turns = Map.add turnId turn st.turns
                 pending = Map.add (reqInt req) (AwaitingRecall turnId) st.pending },
             [ Recall(req, retrieveFor stim) ]
 
         | Replied (req, reply) ->
-            // Consume the Req only when an arm actually *handles* it. So: an unparked Req (duplicate / late
+            // Consume the Req only when an arm actually *handles* it. An unparked Req (duplicate / late
             // redrive) is absorbed (inv 9); a live parked Req whose reply arm *mismatches* its context is a
-            // root-pairing defect — unreachable in valid trajectories — and we drop the spurious reply,
-            // leaving the Req parked so the correct reply can still resolve (never silently stranding a turn).
+            // root-pairing defect — unreachable in valid trajectories — so we drop the spurious reply and
+            // leave the Req parked, letting the correct reply still resolve (never silently stranding a turn).
             let key = reqInt req
             match Map.tryFind key state.pending, reply with
             | None, _ -> state, []
