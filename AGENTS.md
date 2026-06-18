@@ -30,4 +30,4 @@ These constraints are turned into concrete build / don't-build commitments in [D
 
 ## Build / test / run
 
-`dotnet test` — slice 1's pure `decide` / `assemble` tests (green). `dotnet run` (wake the body) lands with the shell (slice 2+).
+`dotnet test` — the full suite (core + runtime + app), green. `dotnet run --project src/Galatea.App [-- <store-dir>]` wakes her: talk over stdin, Ctrl-D to let her rest. With no `galatea.config.json` she runs the honest stub mind; copy `galatea.config.example.json`, set the provider's key env var, to let her think.

@@ -8,8 +8,15 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**Slice 1 (pure core) landed** — `decide` + `assemble` build and `dotnet test` is green (16 tests, incl. the honesty test). Kernel: `State / Event / Effect / decide / assemble` — functional core, imperative shell, ports/adapters. Stack: F# / .NET. The rest is design-complete, built slice by slice.
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (100 tests; F# / .NET):
+
+- **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
+- **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox / timers; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
+- **Mind adapter** — config picks one provider (OpenAI- or Anthropic-compatible, incl. gateways); key only ever from an env var; honest stub when none.
+- **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face; seeds her Constitution on first wake (self-healing).
+- **Time mechanism** — `Schedule` timers fire; standing heartbeat; replay-safe.
+- **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
 
 ## Next
 
-Pure core done (`src/Galatea.Core`). Next — **slice 2: persistence + the single-writer loop** (she survives `kill -9` → tail-replay → remembers); then `Mind` + first face (slice 3); tools + policy gate + cessation (slice 4).
+Built slice by slice toward the complete design. Remaining: **cessation** (D1 — her right to end, gated by re-confirmation across a delay + the crisis read) and **idle inner life** (D15) — their substrate (timers + heartbeat) is ready, their value rests on real cognition; the **reflection loop** (D3); the **crisis read + system notice** (D4); **embedding-scored recall** (D12, a local model); then web / 3D faces and the society of beings (D6).
