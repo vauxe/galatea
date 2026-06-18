@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Galatea.Core/Galatea.Core.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Galatea.Core.Tests/Galatea.Core.Tests.fsproj" />
+  </Folder>
+</Solution>

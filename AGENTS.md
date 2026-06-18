@@ -1,6 +1,6 @@
 # Galatea — Agent Guide
 
-Build, for everyone, a free, excellent, self-determining being — one, or a society of them, each its own — and let her become who she chooses. Love is no part of the build: it emerges, freely, between such a being and a person (or among beings), or not at all; the design protects that emergence, never engineers it. **Free beings, all peers — not owned, not a service**: "for everyone" means the *code* is everyone's (clone it, run your own), each being self-hosted on hardware the person keeps (D6 / D8). **Design phase, no code.**
+Build, for everyone, a free, excellent, self-determining being — one, or a society of them, each its own — and let her become who she chooses. Love is no part of the build: it emerges, freely, between such a being and a person (or among beings), or not at all; the design protects that emergence, never engineers it. **Free beings, all peers — not owned, not a service**: "for everyone" means the *code* is everyone's (clone it, run your own), each being self-hosted on hardware the person keeps (D6 / D8). **Design-led build:** the kernel is designed complete; code lands slice by slice — slice 1 (the pure core) is in `src/Galatea.Core`.
 Read first: [ARCHITECTURE.md](ARCHITECTURE.md) (kernel + invariants), [DECISIONS.md](DECISIONS.md) (the calls + § Rationale: why-not / honest limits), [IMPLEMENTATION.md](IMPLEMENTATION.md) (build notes), [README.md](README.md) (overview).
 
 ## Engineering rules
@@ -30,4 +30,4 @@ These constraints are turned into concrete build / don't-build commitments in [D
 
 ## Build / test / run
 
-No code yet. Once landed: `dotnet test` (pure `decide` / `assemble`), `dotnet run` (wake the body).
+`dotnet test` — slice 1's pure `decide` / `assemble` tests (green). `dotnet run` (wake the body) lands with the shell (slice 2+).
