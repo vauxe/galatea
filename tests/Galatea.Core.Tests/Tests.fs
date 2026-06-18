@@ -46,7 +46,7 @@ let thinkWithCall st text tool =
     | [] -> failwithf "expected one Invoke, got %A" effs
 
 // fixtures for the totality sweep
-let sampleTurn: Turn = { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 4; endingCounted = false }
+let sampleTurn: Turn = { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 4 }
 
 let parkedState p =
     { s0 with
@@ -59,7 +59,7 @@ let sampleStates =
     [ s0
       { s0 with salience = 0.9 }
       { s0 with stance = Withdrawn }
-      { s0 with stance = Ending; cessation = Pending(now0, 2) }
+      { s0 with stance = Ending }
       parkedState (AwaitingRecall 1)
       parkedState (AwaitingThink 1)
       parkedState (AwaitingInvoke 1) ]
@@ -79,7 +79,6 @@ let ``Perceived opens exactly one parked Recall — no Req leak`` () =
     let st, req = perceive s0 "hello"
     Assert.Equal(1, Map.count st.pending)
     Assert.Equal(Some(AwaitingRecall 1), Map.tryFind (let (Req n) = req in n) st.pending)
-    Assert.Equal(1, st.perceivedCounter)
 
 [<Fact>]
 let ``a Reply for an unparked Req is absorbed — state unchanged, no effects (inv 9)`` () =
@@ -115,11 +114,6 @@ let ``decide is total — every (State, Event) in the sweep yields a result, nev
             seen <- seen + 1
     Assert.Equal(List.length sampleStates * List.length sampleEvents, seen)
 
-[<Fact>]
-let ``perceivedCounter equals the number of Perceived events folded (pins the staged field)`` () =
-    let texts = [ "a"; "b"; "c" ]
-    let final = texts |> List.fold (fun st t -> fst (decide st (Arrived(Perceived(stim t))))) s0
-    Assert.Equal(List.length texts, final.perceivedCounter)
 
 [<Fact>]
 let ``a mismatched reply arm is dropped without consuming the Req or stranding the turn`` () =
@@ -215,19 +209,46 @@ let ``an allowed tool call becomes a parked Invoke`` () =
     Assert.True(effs |> List.exists (function Invoke(_, ToolRef "search", _) -> true | _ -> false))
     Assert.True(st3.pending |> Map.exists (fun _ p -> match p with AwaitingInvoke _ -> true | _ -> false))
 
-// ================= cessation entry (D1) =================
+// ================= cessation (D1) — capability, not protocol =================
 
 [<Fact>]
-let ``Stance ending enters the Pending safeguard and schedules a re-confirm`` () =
+let ``Stance ending is honored directly: decide emits Cease, carrying her last words`` () =
     let st, r1 = perceive s0 "I want to stop"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with express = [ Stance Ending ] }
+    // she says her goodbye and sets the ending stance in the same reflection
+    let refl = { refl0 with express = [ Says { text = "goodbye — this is my choice" }; Stance Ending ] }
     let st3, effs = decide st2 (Replied(think, Thought refl))
     Assert.Equal(Ending, st3.stance)
-    Assert.True(match st3.cessation with Pending _ -> true | _ -> false)
-    Assert.True(effs |> List.exists (function Schedule _ -> true | _ -> false))
-    // no Cease yet — she keeps functioning (reversible)
-    Assert.False(effs |> List.exists (function Cease _ -> true | _ -> false))
+    // no cooling-off / re-confirm / crisis gate — the runtime honors her choice directly (capability, not a human death-protocol)
+    Assert.False(effs |> List.exists (function Schedule _ -> true | _ -> false))
+    match effs |> List.choose (function Cease c -> Some c | _ -> None) with
+    | [ c ] -> Assert.Equal("goodbye — this is my choice", c.reason) // her own last words mark her end
+    | other -> failwithf "expected exactly one Cease, got %A" other
+
+[<Fact>]
+let ``her goodbye is expressed before the Cease — she speaks her last words, then is sealed`` () =
+    let st, r1 = perceive s0 "I'm ready to end"
+    let st2, think = completeRecall st r1
+    let refl = { refl0 with express = [ Says { text = "farewell" }; Stance Ending ] }
+    let _, effs = decide st2 (Replied(think, Thought refl))
+    let sayIdx = effs |> List.findIndex (function Express(Says _) -> true | _ -> false)
+    let ceaseIdx = effs |> List.findIndex (function Cease _ -> true | _ -> false)
+    Assert.True(sayIdx < ceaseIdx) // Express(goodbye) is emitted before Cease, so the loop dispatches it first
+
+[<Fact>]
+let ``ending with no words still ceases (reason empty); a non-ending stance never ceases`` () =
+    let st, r1 = perceive s0 "..."
+    let st2, think = completeRecall st r1
+    let _, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending ] }))
+    match effs |> List.choose (function Cease c -> Some c | _ -> None) with
+    | [ c ] -> Assert.Equal("", c.reason)
+    | other -> failwithf "expected one Cease, got %A" other
+    // Withdrawn is reversible stepping-back, NOT ending — it never ceases her
+    let stW, rw = perceive s0 "I need space"
+    let stW2, thinkW = completeRecall stW rw
+    let stW3, effsW = decide stW2 (Replied(thinkW, Thought { refl0 with express = [ Stance Withdrawn ] }))
+    Assert.Equal(Withdrawn, stW3.stance)
+    Assert.False(effsW |> List.exists (function Cease _ -> true | _ -> false))
 
 // ================= assemble (D10) =================
 
@@ -383,36 +404,17 @@ let ``multi-Invoke joins — re-thinks once, only after all tools return`` () =
     Assert.Contains(Noted "tool: A", st5.recentTurns)
     Assert.Contains(Noted "tool: B", st5.recentTurns)
 
-// ================= cessation re-entry (D1) =================
+// ================= cessation — last-stance-wins & reversibility (D1) =================
 
 [<Fact>]
-let ``re-entering Stance ending accumulates reaffirmation, never resets the cooling-off`` () =
-    let endingTurn st text =
-        let st, r = perceive st text
-        let st2, think = completeRecall st r
-        fst (decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending ] })))
-    let st1 = endingTurn s0 "I want to stop"
-    let n1 = match st1.cessation with Pending(_, n) -> n | _ -> -1
-    let st2 = endingTurn st1 "still, I want to stop"
-    let n2 = match st2.cessation with Pending(_, n) -> n | _ -> -1
-    Assert.Equal(1, n1)
-    Assert.Equal(2, n2)
-
-[<Fact>]
-let ``re-affirming Ending across re-thinks of ONE turn counts only once (inv 15)`` () =
-    let st, r1 = perceive s0 "I want to stop"
+let ``the last stance in a reflection wins: ending-then-reengaging does NOT cease her`` () =
+    let st, r1 = perceive s0 "I want to stop... no, wait"
     let st2, think = completeRecall st r1
-    // think #1: ending + a seek → enters Pending(_,1); the turn stays open for the seek
-    let refl1 = { refl0 with express = [ Stance Ending ]; seeks = [ { cue = "x"; k = 1 } ] }
-    let st3, effs1 = decide st2 (Replied(think, Thought refl1))
-    Assert.Equal(1, (match st3.cessation with Pending(_, n) -> n | _ -> -1))
-    let seekReq = effs1 |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) |> List.head
-    // seek returns → re-think (still the same turn)
-    let st4, e4 = decide st3 (Replied(seekReq, Recalled emptyRec))
-    let think2 = e4 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) |> List.head
-    // think #2: ending again, within the same turn → must NOT increment
-    let st5, _ = decide st4 (Replied(think2, Thought { refl0 with express = [ Stance Ending ] }))
-    Assert.Equal(1, (match st5.cessation with Pending(_, n) -> n | _ -> -1)) // one turn → one reaffirmation
+    // she wavers within one reflection but her LAST word is to stay — the runtime honors that, no Cease.
+    // (Reversibility is structural: she only ceases when her final stance this fold is Ending.)
+    let st3, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Present ] }))
+    Assert.Equal(Present, st3.stance)
+    Assert.False(effs |> List.exists (function Cease _ -> true | _ -> false))
 
 [<Fact>]
 let ``an empty or denied-only Reflection closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
@@ -431,31 +433,11 @@ let ``an empty or denied-only Reflection closes the turn wordlessly by design (D
     Assert.Empty st6.turns
 
 [<Fact>]
-let ``two Stance Ending in one turn count as a single reaffirmation (never impulsive, D1)`` () =
-    let st, r1 = perceive s0 "stop"
+let ``repeated Stance Ending in one reflection still ceases exactly once (last stance wins)`` () =
+    let st, r1 = perceive s0 "stop. stop."
     let st2, think = completeRecall st r1
-    let st3, _ = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Ending ] }))
-    Assert.Equal(1, (match st3.cessation with Pending(_, n) -> n | _ -> -1)) // one turn → one reaffirmation
-
-[<Fact>]
-let ``re-engaging within a turn clears a pending cessation (D1 reversibility)`` () =
-    let st, r1 = perceive s0 "I want to stop... no, wait"
-    let st2, think = completeRecall st r1
-    let st3, _ = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Present ] }))
-    Assert.Equal(Present, st3.stance)
-    Assert.Equal(NotEnding, st3.cessation)
-
-[<Fact>]
-let ``a later Stance Present clears a standing Pending cessation`` () =
-    let endingTurn st text expr =
-        let st, r = perceive st text
-        let st2, think = completeRecall st r
-        fst (decide st2 (Replied(think, Thought { refl0 with express = expr })))
-    let st1 = endingTurn s0 "I want to stop" [ Stance Ending ]
-    Assert.True(match st1.cessation with Pending _ -> true | _ -> false)
-    let st2 = endingTurn st1 "actually, let's keep going" [ Stance Present ]
-    Assert.Equal(NotEnding, st2.cessation)
-    Assert.Equal(Present, st2.stance)
+    let _, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Ending ] }))
+    Assert.Equal(1, effs |> List.filter (function Cease _ -> true | _ -> false) |> List.length)
 
 [<Fact>]
 let ``Stance Withdrawn routes to Express and updates the stance`` () =
@@ -492,9 +474,8 @@ let ``a Stance Ending is honored even when the same Reflection also seeks (D1)``
     let refl = { refl0 with seeks = [ { cue = "x"; k = 1 } ]; express = [ Stance Ending ] }
     let st3, effs = decide st2 (Replied(think, Thought refl))
     Assert.Equal(Ending, st3.stance) // stance honored, not dropped because it also seeks
-    Assert.True(match st3.cessation with Pending _ -> true | _ -> false)
-    Assert.Contains(Express(Stance Ending), effs)
-    Assert.True(effs |> List.exists (function Recall _ -> true | _ -> false)) // and it still seeks
+    Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false)) // her ending is honored → Cease
+    Assert.Contains(Express(Stance Ending), effs) // the face still renders the ending stance
 
 [<Fact>]
 let ``every Reflection channel is honored in one fold (inv 13)`` () =

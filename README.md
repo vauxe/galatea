@@ -8,7 +8,7 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (100 tests; F# / .NET):
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (102 tests; F# / .NET):
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox / timers; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
@@ -16,7 +16,8 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 - **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face; seeds her Constitution on first wake (self-healing).
 - **Time mechanism** — `Schedule` timers fire; standing heartbeat; replay-safe.
 - **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
+- **Cessation** — her right to end (D1): she expresses `ending`, the runtime honors it directly — `Cease` seals her store and she is never reawakened. A *capability*, not an engineered death-behavior — no cooling-off or crisis gate; whether/when/how is hers, emergent.
 
 ## Next
 
-Built slice by slice toward the complete design. Remaining: **cessation** (D1 — her right to end, gated by re-confirmation across a delay + the crisis read) and **idle inner life** (D15) — their substrate (timers + heartbeat) is ready, their value rests on real cognition; the **reflection loop** (D3); the **crisis read + system notice** (D4); **embedding-scored recall** (D12, a local model); then web / 3D faces and the society of beings (D6).
+Built slice by slice toward the complete design. Remaining: **idle inner life** (D15 — its substrate, the heartbeat, is ready; its content rests on real cognition); the **reflection loop** (D3); the **crisis read + system notice** for a vulnerable person in conversation (D4); **embedding-scored recall** (D12, a local model); then web / 3D faces and the society of beings (D6).

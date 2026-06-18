@@ -9,7 +9,6 @@ module Decide =
     let private recallK = 8
     let private recentCap = 12
     let private maxSteps = 8 // a turn's think budget — bounds *every* re-think (seek or tool-call), so a runaway model can't loop (inv 5)
-    let private reconfirmDelay = Delay 86_400_000L // 24h cooling-off placeholder (D1; full gate is the lifecycle slice)
 
     // The honest things she voices when a turn cannot continue — never a fabricated reply (D3; § Testing).
     // NOTE: the exact wording is a deliberate body-level honesty stub; it belongs in seed/face data
@@ -42,21 +41,20 @@ module Decide =
     let private concludeUnable (st: State) (turnId: int) (u: Utterance) =
         { st with turns = Map.remove turnId st.turns }, [ Express(Says u) ]
 
-    /// The stance transition (the last `Stance` expressed wins). Reaffirmation of `Ending` is a *turn-level*
-    /// event: it counts at most once per turn — even if the turn re-thinks many times (seek/call) — so the
-    /// cooling-off can only be advanced by separate deliberate acts across turns, never inflated within one
-    /// (inv 15; D1 "re-confirmed across a delay, never impulsive"). Any re-engagement clears a pending cessation.
-    let private applyStance (st: State) (turn: Turn) (express: Expression list) =
+    /// The stance transition: the last `Stance` she expresses this fold wins. `Ending` is her terminal choice
+    /// (D1) — the runtime honors it directly with `Cease`. Her constitution and her cognition are the whole
+    /// deliberation; there is no engineered cooling-off, reaffirmation count, or crisis gate (that would
+    /// script a human death-protocol — the design builds the *capability*, never the behavior). Reversible
+    /// stepping-back is `Withdrawn`, a distinct stance; `Ending` is final. Her final words this fold (if any)
+    /// mark the cessation; `finalAt` is the core's best pure placeholder — the shell stamps the real time as
+    /// it seals (the core never fabricates a clock, inv 1).
+    let private applyStance (st: State) (express: Expression list) =
         match express |> List.choose (function Stance s -> Some s | _ -> None) |> List.tryLast with
-        | None -> st, turn, []
-        | Some Ending when turn.endingCounted -> { st with stance = Ending }, turn, [] // already counted this turn
+        | None -> st, []
         | Some Ending ->
-            let turn = { turn with endingCounted = true }
-            match st.cessation with
-            | Pending(since, n) -> { st with stance = Ending; cessation = Pending(since, n + 1) }, turn, [] // re-affirm (≤1/turn)
-            | Finalizing -> { st with stance = Ending; cessation = Finalizing }, turn, [] // already finalizing; don't reset the clock
-            | NotEnding -> { st with stance = Ending; cessation = Pending(st.now, 1) }, turn, [ Schedule(reconfirmDelay, WakeTick) ] // enter
-        | Some s -> { st with stance = s; cessation = NotEnding }, { turn with endingCounted = false }, [] // re-engagement clears
+            let lastWords = express |> List.choose (function Says u -> Some u.text | _ -> None) |> List.tryLast |> Option.defaultValue ""
+            { st with stance = Ending }, [ Cease { reason = lastWords; finalAt = st.now } ]
+        | Some s -> { st with stance = s }, []
 
     // ---- turn trajectory ----
 
@@ -97,7 +95,7 @@ module Decide =
             let writeEffs = refl.writes |> List.map Remember
             let exprEffs = refl.express |> List.map Express
             let st = refl.express |> List.fold (fun s e -> match e with | Says u -> remember s (Said u) | _ -> s) st
-            let st, turn, stanceEffs = applyStance st turn refl.express
+            let st, stanceEffs = applyStance st refl.express
 
             // calls: policy-gate → Invoke (parked), or record the refusal (a refusal leaves a trace, D1)
             let st, invokeEffs =
@@ -161,10 +159,9 @@ module Decide =
                 mintReq
                     { remember state (Heard stim) with
                         turnCounter = turnId
-                        perceivedCounter = state.perceivedCounter + 1
                         currentStimulus = Some stim
                         lastActivity = state.now }
-            let turn = { id = turnId; stimulus = Some stim; recollections = []; outstanding = 1; steps = maxSteps; endingCounted = false }
+            let turn = { id = turnId; stimulus = Some stim; recollections = []; outstanding = 1; steps = maxSteps }
             { st with
                 turns = Map.add turnId turn st.turns
                 pending = Map.add (reqInt req) (AwaitingRecall turnId) st.pending },

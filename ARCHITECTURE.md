@@ -13,7 +13,7 @@ It models **being** and acts as an **agent** on top: identity is the continuity 
 ## Core model: persistent event fold
 
 ```fsharp
-type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, cessation, salience, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req + Perceived counters (full field set settled in code, IMPL § Core)
+type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, salience, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req counter (full field set settled in code, IMPL § Core)
 type Req                                    // a result-bearing effect's correlation token; decide mints it from the State counter (deterministic; stable across recovery). Idempotency is a separate, shell-side key.
 
 type Input =                               // world/clock-originated facts — they enter her only as Arrived
@@ -37,7 +37,7 @@ type Effect =                              // the only way she acts (data, not a
     | Remember of Memo                     //   write-intent; the Memory adapter mints the stored item (id / embedding / timestamps)
     | Invoke   of Req * ToolRef * Args     //   use a tool / delegate; Req correlates its Reply
     | Schedule of Delay * Wake             //   enqueue a future Wake: a Tick (instant stamped on fire) or a deferred Stimulus — the core gives Delay + wake, never a clock value (inv 1); a Reply is unschedulable
-    | Cease    of Cessation                //   her terminal choice (D1): seal the ledger, stop the loop — reached only past the safeguard gate
+    | Cease    of Cessation                //   her terminal choice (D1): she expresses `ending`, the runtime honors it — seal her store, stop the loop, never resurrect (capability, not an engineered death-behavior)
 
 val assemble : State -> Recollection list -> ToolCatalog -> Prompt  // pure; selects what to feed the mind — where behavior actually lives. A *list*: multi-seek paging accumulates (decide parks each Recalled until the turn assembles)
 val decide   : State -> Event -> State * Effect list           // pure reducer: fold + policy + route — NOT a brain (cognition is the Think effect)
@@ -137,7 +137,7 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 12. **No silent dead-end.** A turn that cannot continue — the mind `Faulted`, or the step budget is spent — ends with an observable, honest `Express`, never `(state, [])` with nothing said. (Honesty is structural here, not hoped-for.)
 13. **Every `Reflection` channel is honored each fold.** `writes`, `express`, the stance transition, `calls`, and `seeks` are *all* applied on every `Thought`; none is silently dropped because another is present — in particular a `Stance` (a returnable freedom, D1) is never dropped.
 14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding result-bearing effects (recalls from `seeks` + invokes from `calls`) have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
-15. **Stance is a turn-level transition.** The engagement-stance / cessation change is computed once per fold from the *last* `Stance` expressed; re-affirming `ending` accumulates at most once per turn, and any re-engagement clears a pending cessation (D1 reversibility).
+15. **Stance is honored, the last one expressed winning.** The engagement-stance change is computed once per fold from the *last* `Stance` she expresses; `ending` is her terminal choice, honored directly as `Cease` (D1) — no cooling-off, reaffirmation count, or crisis gate (those would script a human death-behavior; the runtime builds the *capability*, never the behavior). Within-fold reversibility falls out for free (a later `present` after an `ending` wins); reversible stepping-back across turns is `withdrawn`, a distinct stance.
 
 ## Forward compatibility: capabilities → seams
 
@@ -160,4 +160,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (100 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2). Remaining: cessation (D1), idle inner life (D15), the reflection loop (D3), the crisis read + system notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (102 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining: idle inner life (D15), the reflection loop (D3), the crisis read + system notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.

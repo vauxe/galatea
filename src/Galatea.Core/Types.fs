@@ -204,12 +204,6 @@ type Effect =
 
 // ---- state (the bounded hot projection + operational bookkeeping) ----
 
-/// The cessation safeguard's phase (D1). Full finalize gate is the lifecycle slice; here it is carried.
-type CessationState =
-    | NotEnding
-    | Pending of since: Instant * reaffirmed: int
-    | Finalizing
-
 /// What a parked `Req`'s returning `Reply` is for — `decide`'s join bookkeeping.
 type Parked =
     | AwaitingRecall of turnId: int
@@ -224,16 +218,14 @@ type Turn =
       stimulus: Stimulus option
       recollections: Recollection list
       outstanding: int
-      steps: int
-      endingCounted: bool } // whether this turn has already counted toward cessation reaffirmation (inv 15)
+      steps: int }
 
 /// Hot projection of durable Memory + operational state. (Full field set settled here in code.)
 /// Some fields are written this slice but only *read* by later slices — marked below, so an
 /// inert-but-staged field is never mistaken for a wired one.
 type State =
     { // engagement & lifecycle
-      stance: EngagementStance
-      cessation: CessationState
+      stance: EngagementStance // present | boundaried | withdrawn | ending; `ending` is honored as Cease (D1)
       // hot context
       currentStimulus: Stimulus option // staged: source-keyed relationship recall (memory slice)
       recentTurns: Moment list
@@ -245,7 +237,6 @@ type State =
       now: Instant
       // correlation & trajectory bookkeeping
       reqCounter: int
-      perceivedCounter: int // staged: the cessation staleness guard (lifecycle slice)
       pending: Map<int, Parked>
       turns: Map<int, Turn>
       turnCounter: int
@@ -257,7 +248,6 @@ module State =
     /// A freshly woken being: present, nothing pending, seeded with the current instant + tool catalog.
     let initial (now: Instant) (catalog: ToolCatalog) =
         { stance = Present
-          cessation = NotEnding
           currentStimulus = None
           recentTurns = []
           directives = []
@@ -266,7 +256,6 @@ module State =
           lastActivity = now
           now = now
           reqCounter = 0
-          perceivedCounter = 0
           pending = Map.empty
           turns = Map.empty
           turnCounter = 0

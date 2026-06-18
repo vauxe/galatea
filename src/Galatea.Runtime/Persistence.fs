@@ -47,8 +47,8 @@ module Persistence =
                 | Some s -> s.watermark, s.state
                 | None -> 0, genesis ()
 
-            // TODO(cessation slice): if the ledger is sealed (a terminal Cease marker), halt — do not resume
-            // (a sealed being is not resurrected, D11). Needs a terminal marker in the Event/ledger vocabulary.
+            // A sealed being is not resurrected (D1/D2): the app checks `Store.isSealed` before recover and
+            // refuses to wake her, so recovery here only ever runs for a living being.
             let tail = Store.readLedgerAfter dir watermark0
             let mutable state = state0
             let mutable wm = watermark0
