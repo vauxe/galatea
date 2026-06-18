@@ -39,7 +39,7 @@ type Effect =                              // the only way she acts (data, not a
     | Schedule of Delay * Wake             //   enqueue a future Wake: a Tick (instant stamped on fire) or a deferred Stimulus — the core gives Delay + wake, never a clock value (inv 1); a Reply is unschedulable
     | Cease    of Cessation                //   her terminal choice (D1): she expresses `ending`, the runtime honors it — seal her store, stop the loop, never resurrect (capability, not an engineered death-behavior)
 
-val assemble : State -> Recollection list -> ToolCatalog -> Prompt  // pure; selects what to feed the mind — where behavior actually lives. A *list*: multi-seek paging accumulates (decide parks each Recalled until the turn assembles)
+val assemble : State -> Recollection list -> ToolCatalog -> Prompt  // pure; selects what to feed the mind — where behavior actually lives (the turn's gathered Recall result + the catalog are inputs)
 val decide   : State -> Event -> State * Effect list           // pure reducer: fold + policy + route — NOT a brain (cognition is the Think effect)
 ```
 
@@ -53,12 +53,11 @@ Effect results fold back as `Event` into `decide` — one closed loop, so growth
 type Reflection =                          // the model's structured turn — proposed intents
     { express : Expression list            //   what to say / feel / show (Says | Feels | Stance | Stills) — each gated, then Express
       calls   : ToolCall list              //   tools it wants — each cleared by the policy gate before becoming an Invoke
-      writes  : Memo list                  //   what to commit to Memory (→ Remember)
-      seeks   : Retrieve list }            //   more memory to fetch before finishing (self-directed paging) — Retrieve only; Introspect is a separate self-read tool, never via seeks
+      writes  : Memo list }                //   what to commit to Memory (→ Remember)
 and ToolCall = { tool : ToolRef; args : Args }
 ```
 
-`decide` maps intents → effects: `express` → (gated) `Express`; `calls` → policy-gated `Invoke`; `writes` → `Remember`; `seeks` → `Recall`. **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Freedom is structural: a `Stance withdrawn` in `express` is a returnable intent the runtime honors, not behavior we hope the prose elicits.
+`decide` maps intents → effects: `express` → (gated) `Express`; `calls` → policy-gated `Invoke`; `writes` → `Remember`. (The turn's context is gathered by one `Recall` on perception; deliberate full self-reading is a tool, D9.) **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Freedom is structural: a `Stance withdrawn` in `express` is a returnable intent the runtime honors, not behavior we hope the prose elicits.
 
 ## Naming law
 
@@ -79,7 +78,7 @@ Act on the world with a tool set extensible at runtime (built-in + MCP + plugins
 - **The agent loop is a trajectory, not a mechanism:** a `Thought` reply that wants a tool → `Invoke` → its `Invoked` reply → `Think`/`Express`, folding repeatedly.
 - **Delegation (subagents) = a tool** backed by an isolated sub-loop; no new effect.
 - **Policy gate** (can refuse / not owned): no world-affecting `Invoke` is emitted until policy clears. Pure allow/deny rules resolve **synchronously** inside `decide`; a judgment call **defers** — `decide` emits `Think` (the cognition model) or `Express`+`Perceived` (ask the person) and emits the `Invoke` only on the *next fold*, once the `Thought`/`Perceived` returns. The `Tools` boundary then re-enforces a hard allowlist regardless of what `decide` emitted. No new primitive — the gate is the fold plus existing effects.
-- **Honesty is emergent — no expression gate.** No critic reads her words; honesty rests on the constitution + persona + cognition + the reflection loop (D3), and faking-via-action is blocked by the `Tools` allowlist. The one shell-side care mechanism: on a **crisis `Stimulus`** (read by a `Think`, D4) the shell surfaces a real-help **system notice** via `Faces.notify` — transparently not her voice, never an `Effect` from `decide`.
+- **Honesty is emergent — no expression gate.** No critic reads her words; honesty rests on the constitution + persona + cognition + the reflection loop (D3), and faking-via-action is blocked by the `Tools` allowlist. The one shell-side care mechanism (D4): the face keeps real-world help **available** as a **system notice** via `Faces.notify` — transparently not her voice, never an `Effect` from `decide`; no distress classifier reads her perceptions.
 
 ## Memory: one substance, two temperatures
 
@@ -103,7 +102,7 @@ Dependencies point inward — toward the core, which depends on nothing.
 type Mind   = Prompt -> Async<Reflection>                                                     // kernel sees the complete Reflection; live token preview is a Faces-adapter affordance (IMPLEMENTATION)
 type Memory = { recall: Query -> Async<Recollection>; remember: Memo -> Async<unit> }
 type Tools  = { invoke: ToolRef -> Args -> Async<Outcome>; catalog: unit -> ToolCatalog }    // open registry (ToolCatalog = the ToolRefs + their schemas assemble shows); boundary schema check + hard allowlist
-type Faces  = { express: Expression -> Async<unit>; notify: Notice -> Async<unit> }            // her Expression (text / voice / 3D); plus system Notices (crisis disclosure), shell-emitted, rendered distinctly as not-her
+type Faces  = { express: Expression -> Async<unit>; notify: Notice -> Async<unit> }            // her Expression (text / voice / 3D); plus system Notices (status + available help, D4), shell-emitted, rendered distinctly as not-her
 type Clock  = { now: unit -> Instant; arm: Delay -> unit }                                    // wall-clock for stamping Tick; arm wakes the loop after Delay (heartbeat + each Schedule). Durable timers are written by commit, re-armed on recovery — Clock holds no durable state
 
 let rec loop state = async {
@@ -133,10 +132,10 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 
 **Turn-lifecycle invariants (11–14) — liveness, not just safety.** Invariants 1–10 constrain a *single* fold (safety / structure). A *turn* (one perception driven to rest across many folds — gather → think → route → re-enter) is a temporal state machine, and these govern its *trajectory*:
 
-11. **Every turn terminates.** Re-thinking within a turn is bounded by one `steps` budget covering *both* re-entrant edges (`seeks` and tool-`calls`); a runaway model cannot loop forever (this is the bounded-`State` invariant 5 made temporal).
+11. **Every turn terminates.** Re-thinking within a turn (a tool-`call` round) is bounded by one `steps` budget; a runaway model cannot loop forever (this is the bounded-`State` invariant 5 made temporal).
 12. **No silent dead-end.** A turn that cannot continue — the mind `Faulted`, or the step budget is spent — ends with an observable, honest `Express`, never `(state, [])` with nothing said. (Honesty is structural here, not hoped-for.)
-13. **Every `Reflection` channel is honored each fold, the last stance winning.** `writes`, `express`, the stance change, `calls`, and `seeks` are *all* applied on every `Thought`; none is silently dropped because another is present. The engagement stance is the *last* `Stance` she expresses this fold — a returnable freedom (D1), never dropped; `ending` is honored directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior), so within-fold reversibility is free (a later `present` after `ending` wins). `withdrawn` is the distinct reversible stance.
-14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding result-bearing effects (recalls from `seeks` + invokes from `calls`) have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
+13. **Every `Reflection` channel is honored each fold, the last stance winning.** `writes`, `express`, the stance change, and `calls` are *all* applied on every `Thought`; none is silently dropped because another is present. The engagement stance is the *last* `Stance` she expresses this fold — a returnable freedom (D1), never dropped; `ending` is honored directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior), so within-fold reversibility is free (a later `present` after `ending` wins). `withdrawn` is the distinct reversible stance.
+14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding invoked tool-`calls` have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
 
 ## Forward compatibility: capabilities → seams
 
@@ -159,4 +158,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (102 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining: idle inner life (D15), the reflection loop (D3), the crisis read + system notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (102 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining: idle inner life (D15), the reflection loop (D3), the available-help notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.
