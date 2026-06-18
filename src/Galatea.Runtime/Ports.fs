@@ -3,7 +3,8 @@ namespace Galatea.Runtime
 open System.Threading.Tasks
 open Galatea.Core
 
-/// A system notice shown beside her expression (D4 crisis) — shell-emitted, rendered distinctly as not-her.
+/// A shell-emitted system line, rendered distinctly as not-her: wake / status lines and the standing
+/// available-help notice (D4). Never her voice, never injected into her prompt, never an `Express`.
 type Notice = { text: string }
 
 // The ports the core needs. Task-world (the shell is async); the `Async` in ARCHITECTURE is illustrative.

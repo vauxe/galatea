@@ -95,6 +95,13 @@ let main argv =
         let state = { recovered with catalog = tools.catalog (); now = clock.now () }
         do! faces.notify { text = sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm }
 
+        // The operator's non-harm floor (D4): a standing, transparent availability notice — NOT a distress
+        // classifier, NOT her voice, never her prompt. The face surfaces it once at wake (a richer face can
+        // keep it persistently reachable). Care stays emergent; this only keeps real-world help in view.
+        match AvailableHelp.load (Directory.GetCurrentDirectory()) with
+        | Some text -> do! faces.notify { text = text }
+        | None -> ()
+
         // stdin → inbox: each non-blank line is a Perceived stimulus from the person at this console. The pump
         // only writes to the channel; the loop is the single writer of State. EOF closes the inbox → clean stop.
         let inbox = Channel.CreateUnbounded<Input>()
