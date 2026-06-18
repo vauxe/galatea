@@ -136,5 +136,12 @@ module Store =
             |> List.ofArray
         else
             []
-    // Timer firing + removal is the loop/dispatcher's concern (a later component): removing a fired timer
-    // must be replay-safe the same way (watermark-gated), so no unconditional delete is exposed here.
+
+    /// Remove a fired timer (no-op if absent). The loop deletes a timer once it has folded the timer's wake
+    /// as an `Input`. This is at-least-once (D11): a crash between the fold and this delete leaves the timer
+    /// to re-fire on the next run — harmless for a `WakeTick` (it only re-advances the clock / re-grades),
+    /// a duplicate perception for a `WakeWith` (the same residue as the outbox). A one-shot timer can't
+    /// resurrect after delete: recovery never re-creates it (it isn't derived from the ledger).
+    let deleteTimer (dir: string) (id: string) =
+        let f = timerFile dir id
+        if File.Exists f then File.Delete f
