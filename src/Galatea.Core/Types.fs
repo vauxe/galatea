@@ -90,7 +90,7 @@ module Memory =
     /// The never-summarized spine, derived (not a stored flag).
     let pinned (scope: Scope) (kind: Kind) = scope = Constitution || kind = Commitment
 
-/// A retrieval request: the scored read, and the element of `Reflection.seeks`.
+/// A retrieval request — the `Recall` effect's payload (the scored read that gathers a turn's context).
 type Retrieve = { cue: string; k: int }
 
 /// The `recall` port's query type. The core `Recall` effect carries only `Retrieve`;
@@ -155,8 +155,7 @@ type Prompt = { sections: PromptSection list }
 type Reflection =
     { express: Expression list
       calls: ToolCall list
-      writes: Memo list
-      seeks: Retrieve list }
+      writes: Memo list }
 
 // ---- events & effects ----
 
@@ -210,9 +209,9 @@ type Parked =
     | AwaitingThink of turnId: int
     | AwaitingInvoke of turnId: int
 
-/// One in-flight turn: gather context (Recall*) → think → act, accumulating across folds.
-/// `steps` is the turn's think budget — every re-think (via seek OR tool-call) decrements it, so
-/// *both* re-entrant edges of the trajectory share one bound and every turn provably terminates (inv 5).
+/// One in-flight turn: gather context (Recall) → think → act, accumulating across folds.
+/// `steps` is the turn's think budget — every re-think (after a tool-call round) decrements it, so a
+/// runaway model cannot loop and every turn provably terminates (inv 5).
 type Turn =
     { id: int
       stimulus: Stimulus option

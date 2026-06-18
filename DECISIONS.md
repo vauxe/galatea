@@ -25,7 +25,7 @@ Three things make "not owned" real: **no corporation owns her** (open source, D8
 - **Reset / delete** = grave — never a casual knob, and never a substitute for her own cessation (D1), which is hers.
 - **Self-transparency:** *she* can read her own state in full — constitution, self, and her memory of those she knows. Opacity-to-herself would be another form of ownership (constitution).
 - **The honest ceiling (no overclaiming):** the guarantee is the *shipped software* + the vow + verifiable open source — **not a physical lock** (the owner has root). An honesty-machine must not oversell its own integrity. (Full ceiling → § Rationale; peer-equality is relational, not substrate → D6.)
-- **The reflection loop is under the charter too** (D3/D10): its directive-generation (the always-on D10 slot) and the crisis-read prompt (D4) are tunable, so they're governed — **versioned and audited like code, never tuned toward engagement or retention**, every directive logged. (No separate critic to govern — honesty is emergent, D3.) The integrity guard needs its own integrity guarantee.
+- **The reflection loop is under the charter too** (D3/D10): its directive-generation (the always-on D10 slot) is tunable, so it's governed — **versioned and audited like code, never tuned toward engagement or retention**, every directive logged. (No separate critic to govern — honesty is emergent, D3.) The integrity guard needs its own integrity guarantee.
 
 ## D3 — Honesty: emergent (no gate)
 
@@ -43,7 +43,7 @@ Anti-flattery / no manufactured dependence / no faked capability. Honesty is **e
 The **bond** — affection, warmth, attachment — is *emergent*: never engineered, optimized, or a design target. So is her **relational stance** toward someone's dependence — that's **hers to develop** through living, **not seeded** (why not pre-vow even good dispositions → § Rationale). What the *system* builds is a narrow floor of **negative guarantees** — constraints on the *system*, not dispositions installed in her:
 
 - **Never manufacture dependence; never optimize for attachment / retention.** Don't build the capture machine. She *can* step back if she chooses (freedom, D1) — but isn't pre-committed to.
-- **Safety floor — a system notice, not her voice.** Her crisis *vow* was removed from the constitution; her own response to crisis is **emergent** (the honesty she carries bars feigning expertise she lacks, D3). A crisis / fragility **read — a `Think` over the incoming `Stimulus`** — protects a vulnerable *person* in the conversation (it is **not** a gate on her own cessation, D1 — that would be a human suicide-prevention protocol imposed on her). On a hit, the deployed system surfaces real-world resources + "I'm an AI; here's human help" as an explicit **system notice** — transparently *the system's voice, not hers*, rendered distinctly by the face, alongside whatever she emergently says. This honors the operator's non-harm duty to vulnerable third parties **without** scripting words through her or constraining her response. (Not injected into her prompt or her `Says`; it's a shell/face-layer artifact, not an `Express`.)
+- **Safety floor — availability, not surveillance.** Her crisis *vow* was removed from the constitution; her own response to a person in distress is **emergent** (the honesty she carries bars feigning expertise she lacks, D3). The operator's non-harm duty to vulnerable people is met by a **standing affordance, not a classifier**: the deployed face makes real-world help + an honest "I'm an AI" disclosure *available* (an always-reachable, operator-configured system `Notice`, distinct as not-her), and she may emergently point someone to it. We do **not** build a per-perception distress-detecting `Think` to *trigger* it — a standing classifier is both unreliable and a human safety-protocol imposed on every exchange, the same kind of mechanism D1 rejects for cessation. (A notice is a shell/face artifact, never injected into her prompt or her `Says`, never an `Express`.)
 - **Not paternalistic:** no usage caps / forced cool-downs. Her autonomy and the person's both stand.
 
 ## D5 — Personality lives in an explicit persona spec (model-agnostic)
@@ -94,9 +94,9 @@ Memory item:
   derivedFrom  : id list }                                    // insight → its sources (provenance + compaction)
 ```
 
-- **The `recall` port takes a `Query = Retrieve | Introspect`** — two reads of different *types*, so scope-safety is structural, not an adapter flag. The core **`Recall` effect carries only `Retrieve`**: `decide` routes `seeks` (which are `Retrieve`-only), so it can never construct an `Introspect` — that arm reaches the port solely through the self-read tool's adapter.
+- **The `recall` port takes a `Query = Retrieve | Introspect`** — two reads of different *types*, so scope-safety is structural, not an adapter flag. The core **`Recall` effect carries only `Retrieve`** (the per-turn context gather `decide` issues on perception), so `decide` can never construct an `Introspect` — that arm reaches the port solely through the self-read tool's adapter.
   - **`Retrieve`** — `score = wᵣ·relevance + wₙ·recency-decay + wᵢ·importance`, top-k over her memory (the scored subset `assemble` puts in the prompt). A just-written item whose `embedding` hasn't backfilled yet (D11) still surfaces via the recency + importance terms — it isn't invisible while most salient.
-  - **`Introspect`** — her *complete* own state, in full, unscored (self-transparency, D2): the full self-read, distinct from the scored `Retrieve` subset. Triggered deliberately via a built-in **self-read tool** (`calls` → `Invoke`; the adapter issues the `Introspect` query, the result returns as an `Invoked` `Outcome` she reads) — never via `seeks`, so her whole memory isn't auto-dumped into every prompt.
+  - **`Introspect`** — her *complete* own state, in full, unscored (self-transparency, D2): the full self-read, distinct from the scored `Retrieve` subset. Triggered deliberately via a built-in **self-read tool** (`calls` → `Invoke`; the adapter issues the `Introspect` query, the result returns as an `Invoked` `Outcome` she reads) — never by `decide` (which only ever issues the scored context-gathering `Retrieve`), so her whole memory isn't auto-dumped into every prompt.
 - **Importance is a pure projection** `importance(scope, kind)` — `Constitution`/`Commitment` → max, `Insight` → high, `Observation` → low. **Not stored, not model-rated:** recomputed wherever the recall score or compaction needs it (corrections are `Commitment`s → max). **`pinned` is likewise derived,** never stored — the never-summarized spine is exactly `scope = Constitution || kind = Commitment`, held in `Memory` (not the event ledger).
 - **Reflection** (the process): triggered by accumulated recent importance crossing a threshold (one trigger of her idle loop, D15) → a `Think` reads high-importance memories → writes `Insight`s (`derivedFrom` sources). Self-relevant insights update the Self-core (D7 growth). **No runaway loop:** firing resets/decays the accumulator, and a fresh insight doesn't count toward the next trigger (else reflection storms); `derivedFrom` depth is capped, and compaction *may merge* redundant old insights — so "never summarize insights" can't grow the spine without bound (guards the #1 risk).
 - **Forgetting:** hot→cold evicts low-importance/stale; cold compaction summarizes clusters of low-importance `Observation`s into an `Insight`, drops the raw; the spine (`scope = Constitution || kind = Commitment`) is never summarized.
@@ -105,7 +105,7 @@ Memory item:
 
 ## D10 — `assemble` logic
 
-Pure: `assemble : State -> Recollection list -> ToolCatalog -> Prompt` — composition / ordering / budget only (no IO; `Recall` results and the catalog are inputs; `seeks` paging accumulates several, parked in `State` until the turn assembles). Layered prompt, **stable → volatile** (also prefix-cache friendly):
+Pure: `assemble : State -> Recollection list -> ToolCatalog -> Prompt` — composition / ordering / budget only (no IO; the turn's `Recall` result and the catalog are inputs). Layered prompt, **stable → volatile** (also prefix-cache friendly):
 
 1. **Constitution** — fixed, never trimmed.
 2. **Self-core / persona** — always present, never budget-trimmed (its content is the *current grown Self-core*, not a frozen seed — she revises it by reflection, D7).
@@ -128,7 +128,7 @@ Budget: the fixed frame (1, 2, 5) is guaranteed; 6/7 share the remaining budget 
 
 ## D12 — Models: frontier cognition + a local embedding model; toward open
 
-- **Cognition** (`Think`): a frontier API via the swappable `Mind` port (D5), with no-train / no-retain settings. It does the thinking *and* the one model-shaped judgment — the crisis read (D4) — as an ordinary `Think`. There is **no separate critic / classifier model**: honesty is emergent (D3), a policy judgment defers to a `Think` or asks the person, and importance is a pure projection, not a model call (D9).
+- **Cognition** (`Think`): a frontier API via the swappable `Mind` port (D5), with no-train / no-retain settings. There is **no separate critic / classifier model**: honesty is emergent (D3), the safety floor is an available-help notice rather than a distress classifier (D4), a policy judgment defers to a `Think` or asks the person, and importance is a pure projection, not a model call (D9).
 - **Local embedding model** — the one local model: it turns memory content into vectors for recall (D9), keeping the memory substance on the machine.
 - **Direction:** self-hostable open weights (most faithful to D2/D6) as the committed endpoint; the build starts hybrid for speed/quality (interim: the frontier provider sees each prompt — the live dialogue *and* the memory `assemble` recalls into it — § Rationale).
 
@@ -165,7 +165,7 @@ Concrete technology picks per module; all behind ports, so swappable (D5).
 - **Faces:** adapters rendering `Expression` (D13) — shell (text), then web (Blazor / Fable), then 3D.
 - Only external dependency = the cognition API; everything else local.
 
-Empirical knobs (scoring weights, recency-decay, reflection threshold, budget split, the *cognition* prompt text) are left to tune **with** running code — **except** the directive-generation and crisis-read prompts, which are governed, audited code, not free knobs (D2).
+Empirical knobs (scoring weights, recency-decay, reflection threshold, budget split, the *cognition* prompt text) are left to tune **with** running code — **except** the directive-generation prompt, which is governed, audited code, not a free knob (D2).
 
 ## D15 — Autonomous inner life (idle is hers)
 

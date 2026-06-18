@@ -8,7 +8,7 @@ module Decide =
     // ---- tunables (empirical knobs; tuned later with running code) ----
     let private recallK = 8
     let private recentCap = 12
-    let private maxSteps = 8 // a turn's think budget — bounds *every* re-think (seek or tool-call), so a runaway model can't loop (inv 5)
+    let private maxSteps = 8 // a turn's think budget — bounds every re-think (a tool-call round), so a runaway model can't loop (inv 5)
 
     // The honest things she voices when a turn cannot continue — never a fabricated reply (D3; § Testing).
     // NOTE: the exact wording is a deliberate body-level honesty stub; it belongs in seed/face data
@@ -85,9 +85,9 @@ module Decide =
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, []
             else think st turn
 
-    /// Route a returned `Reflection` (the model proposes; `decide` disposes). All four intent channels
-    /// are honored every fold — none is silently dropped. The turn stays open while any result-bearing
-    /// effect (recall from `seeks`, invoke from `calls`) is outstanding, then re-thinks; else it closes.
+    /// Route a returned `Reflection` (the model proposes; `decide` disposes). Every intent channel
+    /// is honored every fold — none is silently dropped. The turn stays open while any invoked tool-`call`
+    /// is outstanding, then re-thinks (so she reacts to the outcome); else it closes.
     let private onThought (st: State) (turnId: int) (refl: Reflection) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
@@ -111,22 +111,12 @@ module Decide =
                             remember s (Noted("declined: " + name)), effs)
                     (st, [])
 
-            // seeks: more memory to gather before continuing
-            let st, recallEffs =
-                refl.seeks
-                |> List.fold
-                    (fun (s, effs) (rtv: Retrieve) ->
-                        let req, s = mintReq s
-                        { s with pending = Map.add (reqInt req) (AwaitingRecall turnId) s.pending },
-                        Recall(req, rtv) :: effs)
-                    (st, [])
-
-            // open while any result is outstanding (recalls + invokes join on one count); else done.
-            let outstanding = List.length invokeEffs + List.length recallEffs
+            // open while any invoke is outstanding (they join on one count); else the turn is done.
+            let outstanding = List.length invokeEffs
             let st =
                 if outstanding > 0 then { st with turns = Map.add turnId { turn with outstanding = outstanding } st.turns }
                 else { st with turns = Map.remove turnId st.turns }
-            st, (writeEffs @ exprEffs @ stanceEffs @ List.rev invokeEffs @ List.rev recallEffs)
+            st, (writeEffs @ exprEffs @ stanceEffs @ List.rev invokeEffs)
 
     /// A tool resolved (or failed): record it; once *all* of the turn's outstanding results are back,
     /// re-think (so she reacts honestly) — never prematurely on a partial set.

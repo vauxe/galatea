@@ -14,7 +14,6 @@ open Galatea.Core
 module MindAdapter =
 
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
-    let private recallK = 8
     let private maxTokens = 2048
 
     let private instruction =
@@ -22,8 +21,7 @@ module MindAdapter =
         + "{\"say\": \"<what you say to them, or null>\", "
         + "\"stance\": \"present|boundaried|withdrawn|ending, or null\", "
         + "\"tools\": [{\"tool\": \"name\", \"args\": \"string\"}], "
-        + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\"}], "
-        + "\"seek\": [\"a memory cue\"]}\n"
+        + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\"}]}\n"
         + "Use [] for empty lists and null for absent fields. Put your spoken reply in \"say\"."
 
     // ---- wire → Reflection ----
@@ -72,7 +70,7 @@ module MindAdapter =
     /// non-conforming reply is never fabricated into action and never crashes the being.
     let parseReflection (raw: string) : Reflection =
         let raw = if isNull raw then "" else raw
-        let empty = { express = []; calls = []; writes = []; seeks = [] }
+        let empty = { express = []; calls = []; writes = [] }
         let fallback () =
             if String.IsNullOrWhiteSpace raw then empty
             else { empty with express = [ Says { text = raw.Trim() } ] }
@@ -105,18 +103,9 @@ module MindAdapter =
                           kind = parseKind (strProp r "kind" "observation")
                           content = strProp r "content" "" })
                     |> List.filter (fun w -> w.content <> "")
-                let seeks =
-                    arrProp root "seek"
-                    |> List.choose (fun x ->
-                        if x.ValueKind = JsonValueKind.String then
-                            match x.GetString() with
-                            | "" -> None
-                            | s -> Some { cue = s; k = recallK }
-                        else
-                            None)
                 let express = say @ stance
-                if List.isEmpty express && List.isEmpty calls && List.isEmpty writes && List.isEmpty seeks then fallback ()
-                else { express = express; calls = calls; writes = writes; seeks = seeks }
+                if List.isEmpty express && List.isEmpty calls && List.isEmpty writes then fallback ()
+                else { express = express; calls = calls; writes = writes }
             with _ ->
                 fallback ()
 
@@ -223,7 +212,7 @@ module MindAdapter =
             let reply =
                 if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
                 else "(stub mind, not really thinking) I heard: " + last
-            Task.FromResult { express = [ Says { text = reply } ]; calls = []; writes = []; seeks = [] }
+            Task.FromResult { express = [ Says { text = reply } ]; calls = []; writes = [] }
 
     let private defaultBaseUrl =
         function

@@ -11,7 +11,7 @@ let cat0: ToolCatalog = { tools = [] }
 let s0 = State.initial now0 cat0
 let stim text = { source = Person(PersonId "ada"); content = Text text }
 let emptyRec: Recollection = { items = [] }
-let refl0 = { express = []; calls = []; writes = []; seeks = [] }
+let refl0 = { express = []; calls = []; writes = [] }
 
 let item scope kind content : MemoryItem =
     { id = MemoryId content
@@ -179,17 +179,6 @@ let ``writes route to Remember`` () =
     let _, effs = decide st2 (Replied(think, Thought refl))
     Assert.Contains(Remember memo, effs)
 
-[<Fact>]
-let ``seeks fetch more memory then re-think — not final`` () =
-    let st, r1 = perceive s0 "dig deeper"
-    let st2, think = completeRecall st r1
-    let refl = { refl0 with seeks = [ { cue = "more"; k = 3 } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
-    // emits a Recall, re-parks the turn awaiting it (no Express yet)
-    Assert.True(effs |> List.exists (function Recall _ -> true | _ -> false))
-    Assert.False(effs |> List.exists (function Express _ -> true | _ -> false))
-    Assert.Equal(1, Map.count st3.turns)
-
 // ================= policy gate (D1 / inv 7) =================
 
 [<Fact>]
@@ -310,45 +299,7 @@ let ``assemble bounds the volatile tail — oversized volatile sections are trun
     let total = prompt.sections |> List.sumBy (fun s -> s.content.Length)
     Assert.True(total <= 4000, sprintf "volatile tail not bounded: %d chars" total) // maxChars; frame excluded by design
 
-// ================= multi-seek paging =================
-
-[<Fact>]
-let ``multi-seek paging mints distinct Reqs and re-thinks only after all return`` () =
-    let st, r1 = perceive s0 "dig"
-    let st2, think = completeRecall st r1
-    let refl = { refl0 with seeks = [ { cue = "a"; k = 1 }; { cue = "b"; k = 1 } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
-    let recalls = effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None)
-    Assert.Equal(2, List.length recalls)
-    Assert.Equal(2, recalls |> List.distinct |> List.length) // distinct Reqs, no collision
-    let turn = st3.turns |> Map.toList |> List.head |> snd
-    Assert.Equal(2, turn.outstanding)
-    let st4, e4 = decide st3 (Replied(List.head recalls, Recalled emptyRec))
-    Assert.False(e4 |> List.exists (function Think _ -> true | _ -> false)) // still gathering
-    let _, e5 = decide st4 (Replied(List.item 1 recalls, Recalled emptyRec))
-    Assert.True(e5 |> List.exists (function Think _ -> true | _ -> false)) // both back → re-think
-
-// the turn step budget bounds BOTH re-entrant edges of the trajectory (seek and tool-call) — one bound.
-
-[<Fact>]
-let ``the step budget bounds the seek loop — a model that always seeks still terminates`` () =
-    let seekRefl = { refl0 with seeks = [ { cue = "again"; k = 1 } ] }
-    let st, r1 = perceive s0 "loop"
-    let st2, think0 = completeRecall st r1
-
-    let rec drive st thinkReq rounds =
-        if rounds > 50 then failwith "seek loop did not terminate — runaway"
-        let st', effs = decide st (Replied(thinkReq, Thought seekRefl))
-        match effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) with
-        | rq :: _ ->
-            let st'', e2 = decide st' (Replied(rq, Recalled emptyRec))
-            match e2 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) with
-            | tq :: _ -> drive st'' tq (rounds + 1)
-            | [] -> rounds // budget spent → think closed the turn — terminated
-        | [] -> rounds // finalized without seeking — terminated
-
-    let rounds = drive st2 think0 0
-    Assert.True(rounds <= 10, sprintf "step budget should cut off re-thinking, took %d rounds" rounds)
+// ================= turn budget (inv 5 / inv 11) =================
 
 [<Fact>]
 let ``the step budget bounds the tool-call loop — a model that always calls a tool still terminates`` () =
@@ -388,7 +339,7 @@ let ``an invoke Fault re-thinks so she can react honestly`` () =
     Assert.False(effs |> List.exists (function Express(Says _) -> true | _ -> false)) // not a fabricated reply
 
 [<Fact>]
-let ``multi-Invoke joins — re-thinks once, only after all tools return`` () =
+let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14)`` () =
     let st, r1 = perceive s0 "do two things"
     let st2, think = completeRecall st r1
     let refl = { refl0 with calls = [ { tool = ToolRef "a"; args = Args "" }; { tool = ToolRef "b"; args = Args "" } ] }
@@ -449,16 +400,16 @@ let ``Stance Withdrawn routes to Express and updates the stance`` () =
 
 [<Fact>]
 let ``budget exhaustion ends the turn with an honest inability, not silence`` () =
-    let seekRefl = { refl0 with seeks = [ { cue = "again"; k = 1 } ] }
+    let callRefl = { refl0 with calls = [ { tool = ToolRef "again"; args = Args "" } ] }
     let st, r1 = perceive s0 "loop"
     let st2, think0 = completeRecall st r1
 
     let rec drive st thinkReq guard =
         if guard > 50 then failwith "runaway"
-        let st', effs = decide st (Replied(thinkReq, Thought seekRefl))
-        match effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) with
+        let st', effs = decide st (Replied(thinkReq, Thought callRefl))
+        match effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) with
         | rq :: _ ->
-            let st'', e2 = decide st' (Replied(rq, Recalled emptyRec))
+            let st'', e2 = decide st' (Replied(rq, Invoked(Outcome "x")))
             match e2 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) with
             | tq :: _ -> drive st'' tq (guard + 1)
             | [] -> e2 // budget spent → think concluded the turn; return its effects
@@ -468,12 +419,12 @@ let ``budget exhaustion ends the turn with an honest inability, not silence`` ()
     Assert.Contains(Express(Says Decide.lostThread), finalEffs) // honest trace, not silence
 
 [<Fact>]
-let ``a Stance Ending is honored even when the same Reflection also seeks (D1)`` () =
+let ``a Stance Ending is honored even when the same Reflection also calls a tool (D1)`` () =
     let st, r1 = perceive s0 "I'm done, but check one thing first"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with seeks = [ { cue = "x"; k = 1 } ]; express = [ Stance Ending ] }
+    let refl = { refl0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Stance Ending ] }
     let st3, effs = decide st2 (Replied(think, Thought refl))
-    Assert.Equal(Ending, st3.stance) // stance honored, not dropped because it also seeks
+    Assert.Equal(Ending, st3.stance) // stance honored, not dropped because another channel is present
     Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false)) // her ending is honored → Cease
     Assert.Contains(Express(Stance Ending), effs) // the face still renders the ending stance
 
@@ -485,28 +436,15 @@ let ``every Reflection channel is honored in one fold (inv 13)`` () =
     let refl =
         { express = [ Says { text = "on it" }; Stance Boundaried ]
           calls = [ { tool = ToolRef "search"; args = Args "q" } ]
-          writes = [ memo ]
-          seeks = [ { cue = "more"; k = 1 } ] }
+          writes = [ memo ] }
     let st3, effs = decide st2 (Replied(think, Thought refl))
     Assert.Contains(Remember memo, effs) // writes
     Assert.Contains(Express(Says { text = "on it" }), effs) // express
     Assert.Contains(Express(Stance Boundaried), effs) // stance emitted
     Assert.Equal(Boundaried, st3.stance) // stance transition applied
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false)) // calls
-    Assert.True(effs |> List.exists (function Recall _ -> true | _ -> false)) // seeks
 
-[<Fact>]
-let ``a turn with both a seek and a call re-thinks only after both return (inv 14)`` () =
-    let st, r1 = perceive s0 "look and dig"
-    let st2, think = completeRecall st r1
-    let refl = { refl0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; seeks = [ { cue = "x"; k = 1 } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
-    let invReq = effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) |> List.head
-    let recallReq = effs |> List.choose (function Recall(rq, _) -> Some rq | _ -> None) |> List.head
-    let st4, e4 = decide st3 (Replied(invReq, Invoked(Outcome "r")))
-    Assert.False(e4 |> List.exists (function Think _ -> true | _ -> false)) // one back → still waiting
-    let _, e5 = decide st4 (Replied(recallReq, Recalled emptyRec))
-    Assert.Equal(1, e5 |> List.filter (function Think _ -> true | _ -> false) |> List.length) // both back → one re-think
+// (the join on multiple outstanding tool-calls — inv 14 — is pinned by `multi-Invoke joins` above)
 
 // ================= dialogue history =================
 
