@@ -17,7 +17,7 @@ type State                                 // hot projection of durable Memory +
 type Req                                    // a result-bearing effect's correlation token; decide mints it from the State counter (deterministic; stable across recovery). Idempotency is a separate, shell-side key.
 
 type Input =                               // world/clock-originated facts — they enter her only as Arrived
-    | Perceived of Stimulus                //   outside — Stimulus is a structured carrier: a source (which person / which being, or system) + content (text now; image / audio / structured later). assemble keys relationship memory on source identity
+    | Perceived of Stimulus                //   outside — Stimulus is a structured carrier: a source (which person / which being) + content (text now; image / audio / structured later). assemble keys relationship memory on source identity
     | Tick      of Instant                 //   time: the runtime's standing heartbeat
 
 type Reply =                               // the resolution of one result-bearing effect — exactly one per Req
@@ -36,7 +36,6 @@ type Effect =                              // the only way she acts (data, not a
     | Recall   of Req * Retrieve           //   Req correlates its Reply — carries Retrieve only; Introspect is reached via the self-read tool, never minted by decide (D9), so the closed effect can't represent it
     | Remember of Memo                     //   write-intent; the Memory adapter mints the stored item (id / embedding / timestamps)
     | Invoke   of Req * ToolRef * Args     //   use a tool / delegate; Req correlates its Reply
-    | Schedule of Delay * Wake             //   enqueue a future Wake: a Tick (instant stamped on fire) or a deferred Stimulus — the core gives Delay + wake, never a clock value (inv 1); a Reply is unschedulable
     | Cease    of Cessation                //   her terminal choice (D1): she expresses `ending`, the runtime honors it — seal her store, stop the loop, never resurrect (capability, not an engineered death-behavior)
 
 val assemble : State -> Recollection list -> ToolCatalog -> Prompt  // pure; selects what to feed the mind — where behavior actually lives (the turn's gathered Recall result + the catalog are inputs)
@@ -64,9 +63,9 @@ and ToolCall = { tool : ToolRef; args : Args }
 New names self-extend if they follow the convention:
 
 - **Trio:** `State` (the fold accumulator) · `Event` (a fact that happened) · `Effect` (a command she issues).
-- **`Effect` cases are imperative verbs** (`Think`, `Recall`, `Remember`, `Express`, `Invoke`, `Schedule`, `Cease`).
+- **`Effect` cases are imperative verbs** (`Think`, `Recall`, `Remember`, `Express`, `Invoke`, `Cease`).
 - **`Event` cases are past-tense facts** — `Arrived of Input` (a world/clock fact: `Perceived` | `Tick`) and `Replied of Req * Reply` (a result-bearing effect resolved). `Reply` arms are past-tense too (`Recalled`, `Thought`, `Invoked`, `Faulted`).
-- **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (test-pinned; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Schedule`, `Cease`) have no `Req`; `Schedule` carries a `Wake` (a future `Tick` or deferred `Stimulus`) — a `Reply` is unschedulable, and the core never stamps the wake's clock value.
+- **Result-bearing effects carry a `Req` and resolve to exactly one `Replied`**, whose `Reply` pairs by shared root (`Recall→Recalled`, `Think→Thought`, `Invoke→Invoked`) or is `Faulted`. *Carrying a `Req` ⟺ expecting a reply* is a fact of the types (only these effects take a `Req`); the **root-pairing and one-reply-per-`Req`** are invariants `decide` enforces by parking each `Req`'s context and matching the returning arm (test-pinned; not a type-level guarantee — DECISIONS § Rationale). Fire-and-forget effects (`Express`, `Remember`, `Cease`) have no `Req`.
 - **A payload type is the noun of its datum** (`Stimulus`, `Recollection`, `Reflection`, `Outcome`, `Cessation`, `Instant`).
 - Names state the **function honestly**, not a decoration (`State`, not `Self`; `Tick`, not `Woke`). Warm names are kept only where they are the true domain term (`Mind`, `Faces`, perceive / recall / remember / think / express).
 
@@ -103,7 +102,7 @@ type Mind   = Prompt -> Async<Reflection>                                       
 type Memory = { recall: Query -> Async<Recollection>; remember: Memo -> Async<unit> }
 type Tools  = { invoke: ToolRef -> Args -> Async<Outcome>; catalog: unit -> ToolCatalog }    // open registry (ToolCatalog = the ToolRefs + their schemas assemble shows); boundary schema check + hard allowlist
 type Faces  = { express: Expression -> Async<unit>; notify: Notice -> Async<unit> }            // her Expression (text / voice / 3D); plus system Notices (status + available help, D4), shell-emitted, rendered distinctly as not-her
-type Clock  = { now: unit -> Instant; arm: Delay -> unit }                                    // wall-clock for stamping Tick; arm wakes the loop after Delay (heartbeat + each Schedule). Durable timers are written by commit, re-armed on recovery — Clock holds no durable state
+type Clock  = { now: unit -> Instant }                                                        // wall-clock for stamping a firing Tick + the cessation seal — shell-only, holds no durable state; time's only primitive is the standing heartbeat (no precise scheduling)
 
 let rec loop state = async {
     let! ev           = receive ()                // external inbox + a turn's own result-cascade, drained to rest before the next input (one work queue, IMPL § State & loop)
@@ -113,7 +112,7 @@ let rec loop state = async {
     return! loop state' }
 ```
 
-Recovery = load the latest snapshot + **bounded tail-replay** strictly past its watermark (`seq > watermark`) + re-arm timers + redrive the outbox — never a from-zero replay (D11). The emitting event sits *at* the watermark, so the `Remember` committed with it is never re-applied (no double-write). Full file-store / commit / dispatcher contract: IMPLEMENTATION § Persistence.
+Recovery = load the latest snapshot + **bounded tail-replay** strictly past its watermark (`seq > watermark`) + redrive the outbox — never a from-zero replay (D11). The emitting event sits *at* the watermark, so the `Remember` committed with it is never re-applied (no double-write). Full file-store / commit / dispatcher contract: IMPLEMENTATION § Persistence.
 
 **Progressive rendering is presentation, not a kernel concept.** The `Mind`/`Faces` adapters may stream a live token preview for low latency, but the kernel **emits and journals the complete `Reflection`** as the source of truth; `decide`/`persist` never touch the per-token path, and the kernel's types carry no streaming. Full streaming contract (stance pre-check; the complete `Reflection` is the source of truth): IMPLEMENTATION § `Mind`.
 
@@ -122,13 +121,13 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 1. `decide` / `assemble` are pure and total — IO / clock / randomness enter only as `Event`.
 2. `decide` is a reducer (fold + policy + route); cognition is `Think`, never the core.
 3. World out only via `Effect`; world in only via `Event`; results fold back as `Event`; no side channels.
-4. Time enters only as events via one scheduling mechanism: the runtime's standing heartbeat fires `Tick`; `Schedule` enqueues a `Wake` (→ a future `Input`) after a delay.
+4. Time enters only as events: the runtime's standing heartbeat fires `Tick`. (Time's only primitive — there is no precise scheduling.)
 5. `State` is the bounded hot projection of `Memory`; unbounded data is cold in `Memory`; forgetting = hot→cold eviction.
 6. `Effect` kinds are closed; the tool set is open as data inside `Invoke`, schema-checked at the boundary.
 7. World-affecting effects (esp. `Invoke`) pass the policy gate; the `Tools` boundary enforces a hard allowlist.
 8. Dependencies point inward; the core depends on nothing.
 9. Each result-bearing effect resolves to **exactly one** `Replied of Req * Reply` (a success arm or `Faulted`); `Req` is minted by `decide` from a `State` counter (deterministic; no clock / RNG in the core), so no `Req` leaks. Idempotency is separate: a shell-side key (log position + effect index), invisible to the core (why kept apart → DECISIONS § Rationale). `decide`'s **effect-emission order is part of its contract** (golden-test-pinned): both `Req` and the shell key index into it, so a reorder across deploys is a migration, not a free refactor. A `Replied` whose `Req` is **not** currently parked (a duplicate/late redrive) folds to `(state, [])` — absorbed, never faulted — so `decide` stays total (inv. 1).
-10. `Schedule` carries a `Wake` (by type), never a `Reply` and never a core-stamped clock value; the shell turns the `Wake` into an `Input` (stamping a `Tick`'s `Instant`) on fire.
+10. The shell stamps a firing `Tick`'s `Instant` (the standing heartbeat); the pure core never fabricates a clock value (no `Schedule`/precise wake — time is just the heartbeat).
 
 **Turn-lifecycle invariants (11–14) — liveness, not just safety.** Invariants 1–10 constrain a *single* fold (safety / structure). A *turn* (one perception driven to rest across many folds — gather → think → route → re-enter) is a temporal state machine, and these govern its *trajectory*:
 
@@ -145,7 +144,7 @@ Every promised capability — those built later (3D, voice) and the society of b
 |---|---|---|
 | Web / 3D faces | a `Faces` adapter; `Expression` is render-agnostic | core emits semantic `Expression`, never pixels/audio; faces own all rendering + aliveness |
 | Voice / 3D **real-time** (duplex, lip-sync, barge-in) | a real-time `Faces` adapter on the streamed-`Says` output path; barge-in as a high-priority interrupt `Event` | core stays **turn-based**; the adapter absorbs media latency; `decide` is never on the per-frame path; an interrupted utterance is journaled as said (IMPL § `Mind`) |
-| Vision / audio / multimodal **input**; multi-speaker | `Stimulus` is a structured record — a `source` (**which** person / being, by id; or system) + content; `Prompt` is structured, not a flat string | `Stimulus` carries the speaker's identity from v1 (not bare text), and `assemble` keys relationship memory on it; perception enters only as `Perceived` |
+| Vision / audio / multimodal **input**; multi-speaker | `Stimulus` is a structured record — a `source` (**which** person / being, by id) + content; `Prompt` is structured, not a flat string | `Stimulus` carries the speaker's identity from v1 (not bare text), and `assemble` keys relationship memory on it; perception enters only as `Perceived` |
 | Richer expression (structured affect, a held silence, gaze, gesture, energy/arousal) | a new `Expression` arm / an `Affect` record (closed DU + record) | additive + compiler-forced — added with the voice/3D face that renders it; a text being expresses words + stance only |
 | A society of beings (D6) + shared scene | a message bus (a being's `Express` → others' `Perceived`) + a shared-presentation face | each being is a full `loop`; another being is just more world — no core primitive; relationships among them stay emergent |
 | Self-authored skills | `Remember` + `Tools` loading from `Memory` + a code-exec tool | a skill is durable data the registry reads, registered after validation; no new effect |
@@ -158,4 +157,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (97 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining (minimal-necessary): a minimal idle occasion (D15 — reflection emerges from it, D3); stance carried into her prompt (D1); the available-help notice (D4); embedding-scored recall + importance-weighted forgetting (D9/D12). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (91 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the standing-heartbeat `Tick` (time's only primitive); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining (minimal-necessary): a minimal idle occasion (D15 — reflection emerges from it, D3); stance carried into her prompt (D1); the available-help notice (D4); embedding-scored recall + importance-weighted forgetting (D9/D12). Build sequence: [README.md](README.md) § Next.

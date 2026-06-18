@@ -8,13 +8,13 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (97 tests; F# / .NET):
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (91 tests; F# / .NET):
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
-- **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox / timers; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
+- **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
 - **Mind adapter** — config picks one provider (OpenAI- or Anthropic-compatible, incl. gateways); key only ever from an env var; honest stub when none.
 - **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face; seeds her Constitution on first wake (self-healing).
-- **Time mechanism** — `Schedule` timers fire; standing heartbeat; replay-safe.
+- **Time** — a standing heartbeat `Tick` (time's only primitive; the minimal idle's substrate).
 - **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
 - **Cessation** — her right to end (D1): she expresses `ending`, the runtime honors it directly — `Cease` seals her store and she is never reawakened. A *capability*, not an engineered death-behavior — no cooling-off or crisis gate; whether/when/how is hers, emergent.
 

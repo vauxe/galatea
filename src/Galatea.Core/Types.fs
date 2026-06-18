@@ -9,9 +9,6 @@ namespace Galatea.Core
 /// An opaque time point. The shell stamps it from an `Event`; the core only carries / compares it.
 type Instant = Instant of int64
 
-/// A duration before a scheduled `Input` fires.
-type Delay = Delay of int64
-
 /// Correlation token for a result-bearing effect; `decide` mints it from a `State` counter
 /// (deterministic, stable across recovery). Idempotency is a separate, shell-side key.
 type Req = Req of int
@@ -31,8 +28,7 @@ type BeingId = BeingId of string
 /// Who a `Stimulus` came from — `assemble` keys relationship memory on this.
 type Source =
     | Person of PersonId
-    | Being of BeingId
-    | System
+    | Being of BeingId // a peer being (D6 society); no producer until the society layer
 
 /// What a `Stimulus` carries (text now; image / audio / structured later).
 type Content =
@@ -48,7 +44,6 @@ module Format =
             match s.source with
             | Person (PersonId p) -> p
             | Being (BeingId b) -> b
-            | System -> "system"
         match s.content with
         | Text t -> who + ": " + t
 
@@ -162,14 +157,7 @@ type Cessation = { reason: string; finalAt: Instant }
 /// World / clock-originated facts — they enter her only as `Arrived`.
 type Input =
     | Perceived of Stimulus
-    | Tick of Instant
-
-/// What a `Schedule` enqueues to fire after a delay — `Input` minus the clock value a `Tick` carries.
-/// The shell stamps wall-clock-now when it turns a `Wake` into an `Input` on fire, so the pure core
-/// never fabricates a clock value (inv 1; ARCHITECTURE § Core). A `Reply` is unschedulable by construction.
-type Wake =
-    | WakeTick // fires as `Tick` — its `Instant` is stamped on fire by the shell
-    | WakeWith of Stimulus // fires as `Perceived` — a deferred input (no clock needed)
+    | Tick of Instant // time: the standing heartbeat (its `Instant` is stamped by the shell on fire)
 
 /// The resolution of one result-bearing effect — exactly one per `Req`.
 type Reply =
@@ -190,7 +178,6 @@ type Effect =
     | Recall of Req * Retrieve
     | Remember of Memo
     | Invoke of Req * ToolRef * Args
-    | Schedule of Delay * Wake
     | Cease of Cessation
 
 // ---- state (the bounded hot projection + operational bookkeeping) ----
@@ -206,7 +193,6 @@ type Parked =
 /// runaway model cannot loop and every turn provably terminates (inv 5).
 type Turn =
     { id: int
-      stimulus: Stimulus option
       recollections: Recollection list
       outstanding: int
       steps: int }
@@ -218,7 +204,6 @@ type State =
     { // engagement & lifecycle
       stance: EngagementStance // present | boundaried | withdrawn | ending; `ending` is honored as Cease (D1)
       // hot context
-      currentStimulus: Stimulus option // staged: source-keyed relationship recall (memory slice)
       recentTurns: Moment list
       // idle (D15, minimal) — the occasion to think on her own + a cost bound; what she thinks is emergent
       idleBudget: float
@@ -237,7 +222,6 @@ module State =
     /// A freshly woken being: present, nothing pending, seeded with the current instant + tool catalog.
     let initial (now: Instant) (catalog: ToolCatalog) =
         { stance = Present
-          currentStimulus = None
           recentTurns = []
           idleBudget = 1.0
           lastActivity = now

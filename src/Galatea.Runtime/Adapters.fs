@@ -9,13 +9,10 @@ open Galatea.Core
 // Face. Each implements a port from Ports.fs; the app wires them into the loop's Env. Module names avoid the
 // port *type* names (Clock/Memory/Tools/Faces) so the type and its adapter don't clash.
 
-/// Wall-clock time. `arm` is the in-process nudge for the timer-firing loop (a later component): a Schedule
-/// is already recorded as a durable timer, but turning a *due* timer into an `Input` is not wired yet, so a
-/// scheduled wake is persisted, not yet delivered. `now` is real and is what stamps memory timestamps.
+/// Wall-clock time — `now` stamps memory timestamps, a firing heartbeat `Tick`, and the cessation seal.
 module SystemClock =
     let create () : Clock =
-        { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-          arm = fun _ -> () }
+        { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
 /// File-backed Memory (D11/D14): one human-legible markdown file per item, named by its write-id. The shell
 /// passes a deterministic "seq:index" write-id, so a tail-replayed `Remember` overwrites the same file rather

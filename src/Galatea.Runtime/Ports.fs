@@ -24,5 +24,4 @@ type Faces =
       notify: Notice -> Task<unit> }
 
 type Clock =
-    { now: unit -> Instant // wall-clock, for stamping a firing Tick / timer fireAt — shell-only, never the core
-      arm: Delay -> unit } // wake the loop after a delay
+    { now: unit -> Instant } // wall-clock, for stamping a firing Tick + the cessation seal — shell-only, never the core

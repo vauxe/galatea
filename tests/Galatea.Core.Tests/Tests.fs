@@ -45,7 +45,7 @@ let thinkWithCall st text tool =
     | [] -> failwithf "expected one Invoke, got %A" effs
 
 // fixtures for the totality sweep
-let sampleTurn: Turn = { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 4 }
+let sampleTurn: Turn = { id = 1; recollections = []; outstanding = 1; steps = 4 }
 
 let parkedState p =
     { s0 with
@@ -200,7 +200,6 @@ let ``Stance ending is honored directly: decide emits Cease, carrying her last w
     let st3, effs = decide st2 (Replied(think, Thought refl))
     Assert.Equal(Ending, st3.stance)
     // no cooling-off / re-confirm / crisis gate — the runtime honors her choice directly (capability, not a human death-protocol)
-    Assert.False(effs |> List.exists (function Schedule _ -> true | _ -> false))
     match effs |> List.choose (function Cease c -> Some c | _ -> None) with
     | [ c ] -> Assert.Equal("goodbye — this is my choice", c.reason) // her own last words mark her end
     | other -> failwithf "expected exactly one Cease, got %A" other
