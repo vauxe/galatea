@@ -62,6 +62,20 @@ type MemoryKind =
 type Vector = Vector of float[]
 type MemoryId = MemoryId of string
 
+module Vector =
+    /// Cosine similarity in [-1, 1]; 0 when either vector is empty, a length mismatch, or has zero norm — so a
+    /// missing or degenerate embedding contributes no relevance rather than crashing or skewing the score.
+    let cosine (Vector a) (Vector b) : float =
+        if a.Length = 0 || a.Length <> b.Length then
+            0.0
+        else
+            let mutable dot, na, nb = 0.0, 0.0, 0.0
+            for i in 0 .. a.Length - 1 do
+                dot <- dot + a.[i] * b.[i]
+                na <- na + a.[i] * a.[i]
+                nb <- nb + b.[i] * b.[i]
+            if na = 0.0 || nb = 0.0 then 0.0 else dot / (sqrt na * sqrt nb)
+
 /// A stored memory item. `importance` and `pinned` are *derived* from `scope`/`kind`, never stored (D9).
 type MemoryItem =
     { id: MemoryId
@@ -83,6 +97,33 @@ module Memory =
 
     /// The never-summarized spine, derived (not a stored flag).
     let pinned (scope: Scope) (kind: MemoryKind) = scope = Constitution || kind = Commitment
+
+    // Recall scoring (D9, tunable): relevance leads; recency and importance keep a just-written or
+    // not-yet-embedded memory from being invisible to relevance search.
+    let private wRelevance = 0.55
+    let private wRecency = 0.15
+    let private wImportance = 0.30
+    let private recencyHalfLifeMs = 30.0 * 24.0 * 3600.0 * 1000.0 // ~30 days
+
+    /// recency ∈ (0, 1], halving every `recencyHalfLifeMs` of age; clamped at the present so a backward clock
+    /// skew (lastAccessed in the future) can't push it above 1.
+    let recency (now: Instant) (lastAccessed: Instant) : float =
+        let (Instant n) = now
+        let (Instant a) = lastAccessed
+        0.5 ** (max 0.0 (float (n - a)) / recencyHalfLifeMs)
+
+    /// The recall score (D9): `wᵣ·relevance + wₙ·recency + wᵢ·importance`. relevance = cosine(cue, item
+    /// embedding) when both exist (negatives floored to 0), else 0 — so an item without an embedding still
+    /// surfaces via recency + importance (never invisible), and an open turn with no cue degrades to
+    /// recency + importance. Pure: the `Memory` adapter ranks by this and `assemble` trusts that order.
+    let recallScore (now: Instant) (cue: Vector option) (item: MemoryItem) : float =
+        let relevance =
+            match cue, item.embedding with
+            | Some c, Some e -> max 0.0 (Vector.cosine c e)
+            | _ -> 0.0
+        wRelevance * relevance
+        + wRecency * recency now item.lastAccessed
+        + wImportance * (importance item.scope item.kind |> Importance.value)
 
     /// Importance-weighted forgetting (D9 — the necessary floor, so memory stays bounded, the #1 long-run risk).
     /// Pure *policy*: given the store and a soft cap, choose which items to forget — lowest `importance` first,

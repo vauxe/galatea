@@ -344,14 +344,15 @@ let ``assemble omits the Stance section when she is present (the default — not
     Assert.True(stance.IsNone, "a present being has no stance to surface — no empty noise in the prompt")
 
 [<Fact>]
-let ``assemble's Recalled section prefers Insights`` () =
+let ``assemble's Recalled preserves recall's ranking — ordering is the adapter's job, not the prompt-builder's (D9)`` () =
+    // recall returns items already scored (relevance + recency + importance); assemble must not re-order them
     let recs =
         [ { items =
-              [ item Relationship Observation "a passing detail"
-                item Self Insight "a hard-won realization" ] } ]
+              [ item Self Insight "ranked first by recall"
+                item Relationship Observation "ranked second by recall" ] } ]
     let prompt = Assemble.assemble s0 recs cat0
     let recalled = prompt.sections |> List.find (fun s -> s.label = "Recalled")
-    Assert.StartsWith("a hard-won realization", recalled.content)
+    Assert.StartsWith("ranked first by recall", recalled.content)
 
 [<Fact>]
 let ``assemble's Recalled keeps a high-importance Commitment (not Insights-only)`` () =
@@ -425,6 +426,41 @@ let ``evictions with a non-positive cap keeps nothing but the spine (D9)`` () =
     let items = [ item Constitution Observation "a vow"; item Self Observation "a"; item Self Insight "b" ]
     let dropped = Memory.evictions 0 0 items |> List.map (fun i -> i.content) |> List.sort
     Assert.Equal<string list>([ "a"; "b" ], dropped) // both non-spine forgotten; the vow stays
+
+// ================= recall scoring (D9/D12 — relevance + recency + importance) =================
+
+[<Fact>]
+let ``cosine is 1 for identical, 0 for orthogonal, 0 for empty or mismatched lengths`` () =
+    Assert.Equal(1.0, Vector.cosine (Vector [| 1.0; 0.0 |]) (Vector [| 2.0; 0.0 |]), 6) // direction, not magnitude
+    Assert.Equal(0.0, Vector.cosine (Vector [| 1.0; 0.0 |]) (Vector [| 0.0; 1.0 |]), 6)
+    Assert.Equal(0.0, Vector.cosine (Vector [||]) (Vector [||]), 6) // empty → 0, never NaN
+    Assert.Equal(0.0, Vector.cosine (Vector [| 1.0 |]) (Vector [| 1.0; 0.0 |]), 6) // length mismatch → 0
+
+[<Fact>]
+let ``recallScore without a cue ranks by importance then recency — an Insight outranks an Observation (D9)`` () =
+    let insight = item Self Insight "a realization"
+    let obs = item Self Observation "a detail"
+    Assert.True(Memory.recallScore now0 None insight > Memory.recallScore now0 None obs)
+
+[<Fact>]
+let ``recallScore lets relevance win — a matching Observation outranks a non-matching Insight (D9/D12)`` () =
+    let cue = Vector [| 1.0; 0.0 |]
+    let relevantObs = { item Self Observation "right on topic" with embedding = Some(Vector [| 1.0; 0.0 |]) }
+    let offTopicInsight = { item Self Insight "important but unrelated" with embedding = Some(Vector [| 0.0; 1.0 |]) }
+    Assert.True(Memory.recallScore now0 (Some cue) relevantObs > Memory.recallScore now0 (Some cue) offTopicInsight)
+
+[<Fact>]
+let ``recallScore: an item with no embedding still scores above zero — never invisible to recall (D9)`` () =
+    // a just-written / not-yet-embedded memory must still surface via recency + importance
+    let unembedded = item Self Observation "freshly written, not yet embedded"
+    Assert.True(Memory.recallScore now0 (Some(Vector [| 1.0; 0.0 |])) unembedded > 0.0)
+
+[<Fact>]
+let ``recency is bounded at 1 even under backward clock skew — never above the present (D9)`` () =
+    // lastAccessed in the future (an NTP correction) must clamp to the present, never exceed recency 1.0
+    let future = { item Self Observation "x" with lastAccessed = Instant 1_000_000L }
+    Assert.True(Memory.recency (Instant 0L) future.lastAccessed <= 1.0)
+    Assert.Equal(1.0, Memory.recency (Instant 0L) (Instant 0L), 9) // present → exactly 1
 
 // ================= turn budget (inv 5 / inv 11) =================
 

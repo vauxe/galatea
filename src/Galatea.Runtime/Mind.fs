@@ -237,3 +237,57 @@ module MindAdapter =
                 | "openai" -> openAi p.model baseUrl key
                 | "anthropic" -> anthropic p.model baseUrl key
                 | _ -> stub
+
+/// The `Embedder` port (D9/D12): an OpenAI-compatible `/embeddings` endpoint — a local model (e.g. Ollama,
+/// keyless) or a hosted one. Best-effort throughout: any failure yields `None`, so a missing/unreachable
+/// embedder degrades recall to recency + importance and never crashes a write or a recall (memory stays local).
+module EmbedderAdapter =
+
+    // A tight timeout: the embed runs inside the single-writer commit (memory write), so a slow/hung endpoint
+    // must not stall the loop for long — it times out → None → recall degrades to recency + importance.
+    let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 15.0)
+
+    /// Parse an OpenAI-compatible embeddings body: `{ "data": [ { "embedding": [floats] } ] }`. Tolerant — an
+    /// off-spec or empty body yields `None`, never a crash.
+    let parseEmbedding (txt: string) : Vector option =
+        try
+            use doc = JsonDocument.Parse txt
+            match doc.RootElement.TryGetProperty "data" with
+            | true, data when data.ValueKind = JsonValueKind.Array && data.GetArrayLength() > 0 ->
+                match data.[0].TryGetProperty "embedding" with
+                | true, emb when emb.ValueKind = JsonValueKind.Array ->
+                    let arr = [| for x in emb.EnumerateArray() do if x.ValueKind = JsonValueKind.Number then yield x.GetDouble() |]
+                    if arr.Length > 0 then Some(Vector arr) else None
+                | _ -> None
+            | _ -> None
+        with _ ->
+            None
+
+    /// An embedder against `baseUrl`/embeddings. `key` is optional — sent as a Bearer token when present,
+    /// omitted for a keyless local model.
+    let openAi (model: string) (baseUrl: string) (key: string option) : Embedder =
+        fun text ->
+            task {
+                try
+                    use req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + "/embeddings")
+                    match key with
+                    | Some k -> req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + k) |> ignore
+                    | None -> ()
+                    req.Content <- new StringContent(Json.serialize {| model = model; input = text |}, Encoding.UTF8, "application/json")
+                    let! resp = http.SendAsync req
+                    let! body = resp.Content.ReadAsStringAsync()
+                    return if resp.IsSuccessStatusCode then parseEmbedding body else None
+                with _ ->
+                    return None // unreachable / timeout / malformed → degrade, never crash the write or recall
+            }
+
+    /// No embedder configured → recall degrades to recency + importance (writes store no vector).
+    let none: Embedder = fun _ -> Task.FromResult None
+
+    /// Build the embedder from the optional config profile (same shape as a mind provider). The key is
+    /// optional (keyless local models are supported); an unset configured key env still yields a live embedder
+    /// only if the model is keyless — otherwise the endpoint will 401 and recall degrades, honestly.
+    let fromConfig (cfg: ProviderConfig option) : Embedder =
+        match cfg with
+        | None -> none
+        | Some p -> openAi p.model (p.baseUrl |> Option.defaultValue "https://api.openai.com/v1") (Config.resolveKey p)

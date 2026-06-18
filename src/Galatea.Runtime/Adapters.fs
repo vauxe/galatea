@@ -16,9 +16,11 @@ module SystemClock =
 
 /// File-backed Memory (D11/D14): one human-legible markdown file per item, named by its write-id. The shell
 /// passes a deterministic "seq:index" write-id, so a tail-replayed `Remember` overwrites the same file rather
-/// than duplicating (the item's birth time is preserved across the rewrite). Semantic (embedding) relevance
-/// for `recall` is the memory slice; this recall returns the whole store and lets the pure `assemble` select,
-/// order, and budget what the mind actually sees.
+/// than duplicating (the item's birth time is preserved across the rewrite). `recall (Retrieve …)` ranks the
+/// store by the pure `Memory.recallScore` (relevance + recency + importance, D9/D12) and returns it in that
+/// order; `assemble` trusts the order. Each item's embedding lives in a small JSON **sidecar** (kept out of
+/// the legible markdown AND out of the journaled recollection — vectors never bloat the ledger); recall reads
+/// them only when a cue embedding exists. With no `Embedder` configured, recall degrades to recency + importance.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
@@ -93,52 +95,125 @@ module FileMemory =
         let (MemoryId s) = id
         Path.Combine(memDir dir, safe s + ".md")
 
+    // The embedding sidecar: a small JSON float array beside the item, named by the same write-id. Kept out of
+    // the legible markdown and out of the journaled recollection; it is a derived cache (re-derivable from the
+    // content), so it is written best-effort without an fsync — losing it only drops that item to recency +
+    // importance until `backfillEmbeddings` re-embeds it on a later wake (D11).
+    let private embPath (dir: string) (id: MemoryId) =
+        let (MemoryId s) = id
+        Path.Combine(memDir dir, safe s + ".emb.json")
+
+    let private readEmbedding (dir: string) (id: MemoryId) : Vector option =
+        let p = embPath dir id
+        if File.Exists p then
+            try Some(Vector(Json.deserialize<float[]> (File.ReadAllText p)))
+            with _ -> None
+        else
+            None
+
     /// Importance-weighted forgetting (D9): the cheap path is a directory listing — only when the store is over
-    /// the cap do we read + rank (via the pure `Memory.evictions`) and delete the chosen files. Single-writer
-    /// (the loop), so the count gate and the `readAll` agree; the spine (Constitution / Commitments) is never
-    /// selected, and a delete race (file already gone) is harmless.
+    /// the cap do we read + rank (via the pure `Memory.evictions`) and delete the chosen files (and their
+    /// embedding sidecars). Single-writer (the loop), so the count gate and the `readAll` agree; the spine
+    /// (Constitution / Commitments) is never selected, and a delete race (file already gone) is harmless.
     let private evict (cap: int) (keep: int) (dir: string) =
         if Directory.GetFiles(memDir dir, "*.md").Length > cap then
             for it in Memory.evictions cap keep (readAll dir) do
                 try File.Delete(fileOf dir it.id) with _ -> ()
+                try File.Delete(embPath dir it.id) with _ -> ()
 
-    /// As `create`, but with explicit forgetting bounds (D9) — for tuning and for tests that exercise eviction
-    /// without writing thousands of files.
-    let createWith (cap: int) (keep: int) (dir: string) (clock: Clock) : Memory =
+    /// Write a file durably: truncate-create + write + fsync, the handle closed before we return. A memory she
+    /// formed is durable, not a losable side-effect (D11 — losing one is identity damage); and it makes genesis
+    /// crash-safe (seed memos hit disk before the genesis snapshot seals the seed files, so a power loss can't
+    /// leave a sealed-but-spineless being). Dir-entry durability remains the refinement (IMPL § Persistence).
+    let private writeDurable (path: string) (text: string) =
+        use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
+        let bytes = Text.Encoding.UTF8.GetBytes text
+        fs.Write(bytes, 0, bytes.Length)
+        fs.Flush true
+
+    let private noEmbedder: Embedder = fun _ -> Task.FromResult None
+
+    /// The full constructor: explicit forgetting bounds (D9) + an `Embedder` for relevance recall (D9/D12).
+    let build (cap: int) (keep: int) (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
-        { recall = fun _query -> Task.FromResult { items = readAll dir } // cue/k relevance ranking = memory slice
+        { recall =
+            fun query ->
+                task {
+                    match query with
+                    | Introspect ->
+                        // the full, unscored self (self-read, D9) — oldest-first for legibility
+                        return { items = readAll dir }
+                    | Retrieve r ->
+                        let items = readAll dir
+                        // embed the cue (best-effort); an empty cue (the open idle turn) imposes no topic
+                        let! cue = if r.cue = "" then Task.FromResult None else embedder r.cue
+                        let now = clock.now ()
+                        // read each item's embedding only when there is a cue to compare against (else relevance
+                        // is 0 regardless, and the O(n) sidecar reads are pure waste)
+                        let embOf (i: MemoryItem) = match cue with Some _ -> readEmbedding dir i.id | None -> None
+                        let ranked =
+                            items
+                            |> List.sortByDescending (fun i -> Memory.recallScore now cue { i with embedding = embOf i })
+                        return { items = ranked }
+                }
           remember =
             fun writeId memo ->
-                let path = Path.Combine(memDir dir, safe writeId + ".md")
-                let (Instant now) = clock.now ()
-                // preserve birth time across an idempotent replay; only lastAccessed advances on a rewrite
-                let createdAt =
-                    if File.Exists path then
-                        try let (Instant c) = (ofMarkdown (File.ReadAllText path)).createdAt in c
-                        with _ -> now
-                    else
-                        now
-                let item =
-                    { id = MemoryId writeId
-                      scope = memo.scope
-                      kind = memo.kind
-                      content = memo.content
-                      embedding = None
-                      createdAt = Instant createdAt
-                      lastAccessed = Instant now }
-                // fsync the write: a memory she formed is durable, not a losable side-effect (D11 — losing one
-                // is identity damage). This also makes genesis crash-safe: seed memos are on disk before the
-                // genesis snapshot (which then seals the seed files) is written, so a power loss can't leave a
-                // sealed-but-spineless being. (Dir-entry durability is the remaining refinement, IMPL § Persistence.)
-                (use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
-                 let bytes = Text.Encoding.UTF8.GetBytes(toMarkdown item)
-                 fs.Write(bytes, 0, bytes.Length)
-                 fs.Flush true)
-                evict cap keep dir // keep the store bounded (D9) — never the spine
-                Task.FromResult() }
+                task {
+                    let path = Path.Combine(memDir dir, safe writeId + ".md")
+                    let (Instant now) = clock.now ()
+                    // preserve birth time across an idempotent replay; only lastAccessed advances on a rewrite
+                    let createdAt =
+                        if File.Exists path then
+                            try let (Instant c) = (ofMarkdown (File.ReadAllText path)).createdAt in c
+                            with _ -> now
+                        else
+                            now
+                    let item =
+                        { id = MemoryId writeId
+                          scope = memo.scope
+                          kind = memo.kind
+                          content = memo.content
+                          embedding = None
+                          createdAt = Instant createdAt
+                          lastAccessed = Instant now }
+                    writeDurable path (toMarkdown item)
+                    // embed for relevance recall (D9/D12), best-effort: a failed/absent embedder leaves no
+                    // sidecar and the item still recalls via recency + importance — never invisible, never a crash.
+                    match! embedder memo.content with
+                    | Some(Vector arr) -> File.WriteAllText(embPath dir (MemoryId writeId), Json.serialize arr)
+                    | None -> ()
+                    evict cap keep dir // keep the store bounded (D9) — never the spine
+                } }
 
-    /// File-backed Memory with the default forgetting bounds (production wiring).
-    let create (dir: string) (clock: Clock) : Memory = createWith defaultCap defaultKeep dir clock
+    /// As `create`, but with explicit forgetting bounds — for tuning and for tests that exercise eviction
+    /// without writing thousands of files. No embedder (recall degrades to recency + importance).
+    let createWith (cap: int) (keep: int) (dir: string) (clock: Clock) : Memory = build cap keep noEmbedder dir clock
+
+    /// File-backed Memory with the default forgetting bounds and no embedder (recall = recency + importance).
+    let create (dir: string) (clock: Clock) : Memory = build defaultCap defaultKeep noEmbedder dir clock
+
+    /// File-backed Memory with relevance recall (D9/D12) — production wiring when an embedder is configured.
+    let createEmbedding (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
+        build defaultCap defaultKeep embedder dir clock
+
+    /// Redriven embedding backfill (D11): re-embed any stored item whose sidecar is missing — a write-time
+    /// embed that failed (embedder down), or a store written before an embedder was configured. Best-effort +
+    /// idempotent (skips items already embedded), bounded (one pass over the store), runs at startup. Without
+    /// this, such an item could stay permanently invisible to relevance search once its recency decays; with
+    /// it, a missing embedding is repaired on the next wake. Returns how many were (re)embedded. A `none`
+    /// embedder makes every embed a no-op, so the caller should only invoke it when an embedder is configured.
+    let backfillEmbeddings (embedder: Embedder) (dir: string) : Task<int> =
+        task {
+            let mutable n = 0
+            for it in readAll dir do
+                if not (File.Exists(embPath dir it.id)) then
+                    match! embedder it.content with
+                    | Some(Vector arr) ->
+                        File.WriteAllText(embPath dir it.id, Json.serialize arr)
+                        n <- n + 1
+                    | None -> ()
+            return n
+        }
 
 /// A Tools registry: capabilities are data (a name → schema + handler map), added without touching the core
 /// (AGENTS.md). An unknown tool returns an honest outcome, never a crash — the model is never lied to, and a
