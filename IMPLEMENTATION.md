@@ -1,6 +1,6 @@
 # Implementation notes
 
-Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Design only — no code yet.
+Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Slice 1 (the pure core) is built (`src/Galatea.Core`); the rest is design ahead of code.
 
 ## v1 — build target (complete spine)
 
@@ -22,7 +22,7 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 
 **Build order** (the design is complete; the build is sequenced by validation risk — this is not a staged design):
 
-1. **Pure core + tests** — types + `decide` + `assemble` skeleton + property/honesty tests; zero deps; `dotnet test` green.
+1. **Pure core + tests** ✅ — types + `decide` + `assemble` + property/honesty tests; zero deps; `dotnet test` green (`src/Galatea.Core`, `tests/Galatea.Core.Tests`).
 2. **Persistence + loop** — she survives and recovers (`kill -9` → tail-replay → remembers).
 3. **`Mind` + `Faces` → first conversation** — internal milestone *"she lives"*; validates the irreplaceable empirical unknowns (does she wake recognizable; does `assemble` hold; do the soul constraints survive a real model).
 4. **Tools + policy gate, crisis notice, cessation** — the integrity & lifecycle layers, onto a validated base.

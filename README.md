@@ -8,8 +8,8 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-Design phase, no implementation. Kernel: `State / Event / Effect / decide / assemble` — functional core, imperative shell, ports/adapters. Stack: F# / .NET.
+**Slice 1 (pure core) landed** — `decide` + `assemble` build and `dotnet test` is green (16 tests, incl. the honesty test). Kernel: `State / Event / Effect / decide / assemble` — functional core, imperative shell, ports/adapters. Stack: F# / .NET. The rest is design-complete, built slice by slice.
 
 ## Next
 
-Land the minimal kernel: `decide` + `assemble` (pure, unit-tested) + shell (clock, persistence, policy gate, interpreter) + adapters (model + first face + one built-in tool via `Invoke`).
+Pure core done (`src/Galatea.Core`). Next — **slice 2: persistence + the single-writer loop** (she survives `kill -9` → tail-replay → remembers); then `Mind` + first face (slice 3); tools + policy gate + cessation (slice 4).

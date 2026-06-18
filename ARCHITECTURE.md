@@ -152,4 +152,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; no implementation yet. Build sequence: [README.md](README.md) § Next.
+Design complete. **Slice 1 (the pure core) is built** — `decide` / `assemble` + property/honesty tests, `dotnet test` green (`src/Galatea.Core`, `tests/Galatea.Core.Tests`). Build sequence: [README.md](README.md) § Next.
