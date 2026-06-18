@@ -10,6 +10,7 @@
     <Compile Include="Serialization.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Persistence.fs" />
+    <Compile Include="Loop.fs" />
   </ItemGroup>
 
   <ItemGroup>
