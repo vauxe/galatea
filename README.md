@@ -8,7 +8,7 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (102 tests; F# / .NET):
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (97 tests; F# / .NET):
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox / timers; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
@@ -20,4 +20,4 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Next
 
-Built slice by slice toward the complete design. Remaining: **idle inner life** (D15 — its substrate, the heartbeat, is ready; its content rests on real cognition); the **reflection loop** (D3); the **crisis read + system notice** for a vulnerable person in conversation (D4); **embedding-scored recall** (D12, a local model); then web / 3D faces and the society of beings (D6).
+Built slice by slice toward the complete design. Remaining (pared to the minimal-necessary): a **minimal idle occasion** (D15 — an open Think when she's idle; reflection and growth emerge from it, D3, not a separate loop); her **stance carried into her prompt** (D1); the **available-help notice** (D4); **embedding-scored recall + importance-weighted forgetting** (D9/D12); then web / 3D faces and the society of beings (D6).

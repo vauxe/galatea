@@ -11,8 +11,8 @@ module Json =
         let o = JsonSerializerOptions()
         o.Converters.Add(JsonFSharpConverter())
         // The durable write must never throw on a value the core can carry: allow NaN/Infinity literals so a
-        // float `State` field (salience / idleBudget, D15) can never make journaling fail — defensive, since
-        // value sanity is the producing slice's job.
+        // float `State` field (`idleBudget`, D15) can never make journaling fail — defensive, since value
+        // sanity is the producing slice's job.
         o.NumberHandling <- JsonNumberHandling.AllowNamedFloatingPointLiterals
         o
 

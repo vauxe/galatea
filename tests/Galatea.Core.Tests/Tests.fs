@@ -20,8 +20,7 @@ let item scope kind content : MemoryItem =
       content = content
       embedding = None
       createdAt = now0
-      lastAccessed = now0
-      derivedFrom = [] }
+      lastAccessed = now0 }
 
 // drive the trajectory and pull out the freshly-minted Reqs
 let perceive st text =
@@ -57,7 +56,7 @@ let parkedState p =
 
 let sampleStates =
     [ s0
-      { s0 with salience = 0.9 }
+      { s0 with idleBudget = 0.5 }
       { s0 with stance = Withdrawn }
       { s0 with stance = Ending }
       parkedState (AwaitingRecall 1)
@@ -249,7 +248,7 @@ let ``assemble orders sections stable to volatile — Constitution first, Recent
                 item Relationship Observation "ada and I have spoken before." ] } ]
     let prompt = Assemble.assemble st recs cat0
     let labels = prompt.sections |> List.map (fun s -> s.label)
-    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Directives"; "Recalled"; "Recent" ]
+    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Recalled"; "Recent" ]
     Assert.True(isSubsequence labels canonical, sprintf "labels %A not in stable→volatile order" labels)
     Assert.Equal("Constitution", List.head labels)
     Assert.Equal("Recent", List.last labels)

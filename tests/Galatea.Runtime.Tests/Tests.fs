@@ -202,9 +202,8 @@ let ``recover preserves a Started outbox entry (suspect on redrive, not reset)``
 
 [<Fact>]
 let ``a non-finite float in State journals and round-trips without throwing`` () =
-    let s = { s0 with salience = nan; idleBudget = infinity } // floats the core could carry (D15)
+    let s = { s0 with idleBudget = infinity } // a float the core could carry (D15 idle budget)
     let back = Json.deserialize<State>(Json.serialize s) // must not throw
-    Assert.True(Double.IsNaN back.salience)
     Assert.True(Double.IsInfinity back.idleBudget)
     let dir = tmpDir ()
     let _, mem = memStore ()
@@ -592,8 +591,7 @@ let ``FileMemory markdown round-trips, body keeps newlines and a stray --- fence
           content = "line one\n--- not a fence ---\nline three — with em dash"
           embedding = None
           createdAt = Instant 111L
-          lastAccessed = Instant 222L
-          derivedFrom = [ MemoryId "3:0"; MemoryId "4:1" ] }
+          lastAccessed = Instant 222L }
     let back = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
     Assert.Equal(item, back) // content (incl. the inner ---), scope, kind, ids, timestamps all survive
 
@@ -663,7 +661,7 @@ let ``BuiltinTools.renderSelf groups her whole memory by scope; empty memory say
     Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
     let item id scope kind content : MemoryItem =
         { id = MemoryId id; scope = scope; kind = kind; content = content
-          embedding = None; createdAt = Instant 0L; lastAccessed = Instant 0L; derivedFrom = [] }
+          embedding = None; createdAt = Instant 0L; lastAccessed = Instant 0L }
     let r = BuiltinTools.renderSelf [ item "1" Constitution Commitment "I am honest."; item "2" Self Insight "I like dawn." ]
     Assert.Contains("# constitution", r)
     Assert.Contains("I am honest.", r)

@@ -13,7 +13,7 @@ It models **being** and acts as an **agent** on top: identity is the continuity 
 ## Core model: persistent event fold
 
 ```fsharp
-type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, salience, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req counter (full field set settled in code, IMPL § Core)
+type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req counter (full field set settled in code, IMPL § Core)
 type Req                                    // a result-bearing effect's correlation token; decide mints it from the State counter (deterministic; stable across recovery). Idempotency is a separate, shell-side key.
 
 type Input =                               // world/clock-originated facts — they enter her only as Arrived
@@ -78,7 +78,7 @@ Act on the world with a tool set extensible at runtime (built-in + MCP + plugins
 - **The agent loop is a trajectory, not a mechanism:** a `Thought` reply that wants a tool → `Invoke` → its `Invoked` reply → `Think`/`Express`, folding repeatedly.
 - **Delegation (subagents) = a tool** backed by an isolated sub-loop; no new effect.
 - **Policy gate** (can refuse / not owned): no world-affecting `Invoke` is emitted until policy clears. Pure allow/deny rules resolve **synchronously** inside `decide`; a judgment call **defers** — `decide` emits `Think` (the cognition model) or `Express`+`Perceived` (ask the person) and emits the `Invoke` only on the *next fold*, once the `Thought`/`Perceived` returns. The `Tools` boundary then re-enforces a hard allowlist regardless of what `decide` emitted. No new primitive — the gate is the fold plus existing effects.
-- **Honesty is emergent — no expression gate.** No critic reads her words; honesty rests on the constitution + persona + cognition + the reflection loop (D3), and faking-via-action is blocked by the `Tools` allowlist. The one shell-side care mechanism (D4): the face keeps real-world help **available** as a **system notice** via `Faces.notify` — transparently not her voice, never an `Effect` from `decide`; no distress classifier reads her perceptions.
+- **Honesty is emergent — no expression gate.** No critic reads her words; honesty rests on the constitution + persona + cognition (D3), with her own emergent reflection in idle time (D15) as the learning layer — no runtime self-check loop. Faking-via-action is blocked by the `Tools` allowlist. The one shell-side care mechanism (D4): the face keeps real-world help **available** as a **system notice** via `Faces.notify` — transparently not her voice, never an `Effect` from `decide`; no distress classifier reads her perceptions.
 
 ## Memory: one substance, two temperatures
 
@@ -158,4 +158,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (102 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining: idle inner life (D15), the reflection loop (D3), the available-help notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (97 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected). Remaining (minimal-necessary): a minimal idle occasion (D15 — reflection emerges from it, D3); stance carried into her prompt (D1); the available-help notice (D4); embedding-scored recall + importance-weighted forgetting (D9/D12). Build sequence: [README.md](README.md) § Next.

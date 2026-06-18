@@ -6,13 +6,13 @@ module Assemble =
 
     /// Recalled item count cap (a coarse pre-filter); the real bound is the char budget below.
     let private recalledBudget = 8
-    /// Volatile-section size budget (chars, a proxy for tokens). The fixed frame (Constitution/Self/
-    /// Directives) is guaranteed and *excluded* from this bound by design (D10); the volatile sections
-    /// share what's left, so the volatile tail is bounded. Frame inputs are bounded by their own design
-    /// (seed Constitution, bounded reflection-loop Directives).
+    /// Volatile-section size budget (chars, a proxy for tokens). The fixed frame (Constitution/Self) is
+    /// guaranteed and *excluded* from this bound by design (D10); the volatile sections share what's left,
+    /// so the volatile tail is bounded. Frame inputs are bounded by their own design (seed Constitution,
+    /// her grown Self-core).
     let private maxChars = 4000
     /// The fixed frame, never trimmed (D10 §budget). Kept as a value, not scattered label literals.
-    let private guaranteed = set [ "Constitution"; "Self"; "Directives" ]
+    let private guaranteed = set [ "Constitution"; "Self" ]
 
     let private join (items: MemoryItem list) =
         items |> List.map (fun i -> i.content) |> String.concat "\n"
@@ -49,7 +49,7 @@ module Assemble =
         |> fst
 
     /// Compose the layered prompt, **stable → volatile** (also prefix-cache friendly).
-    /// The fixed frame (Constitution, Self, Directives) is guaranteed; the rest share the budget.
+    /// The fixed frame (Constitution, Self) is guaranteed; the rest share the budget.
     let assemble (state: State) (recs: Recollection list) (catalog: ToolCatalog) : Prompt =
         let items = recs |> List.collect (fun r -> r.items)
 
@@ -71,9 +71,8 @@ module Assemble =
           { label = "Self"; content = join (bySection items Self) }                  // 2. current grown Self-core
           { label = "Tools"; content = catalog.tools |> List.map toolLine |> String.concat "\n" } // 3.
           { label = "Relationship"; content = join (bySection items Relationship) }  // 4. where things stand
-          { label = "Directives"; content = state.directives |> String.concat "\n" } // 5. honesty findings, always-on
-          { label = "Recalled"; content = join recalled }                            // 6. scored memory
-          { label = "Recent"; content = recent } ]                                   // 7. immediate context, last
+          { label = "Recalled"; content = join recalled }                            // 5. scored memory
+          { label = "Recent"; content = recent } ]                                   // 6. immediate context, last
         |> fitBudget
         |> List.filter (fun s -> s.content <> "" || guaranteed.Contains s.label) // keep the fixed frame even if empty
         |> fun sections -> { sections = sections }

@@ -16,7 +16,7 @@ type Delay = Delay of int64
 /// (deterministic, stable across recovery). Idempotency is a separate, shell-side key.
 type Req = Req of int
 
-/// A memory's salience weight, clamped to 0..1. Built only via `Importance.ofFloat`.
+/// A memory's importance weight, clamped to 0..1. Built only via `Importance.ofFloat`.
 type Importance = private Importance of float
 
 module Importance =
@@ -75,8 +75,7 @@ type MemoryItem =
       content: string
       embedding: Vector option
       createdAt: Instant
-      lastAccessed: Instant
-      derivedFrom: MemoryId list }
+      lastAccessed: Instant }
 
 module Memory =
     /// Importance as a pure projection of (scope, kind) — the only source of an item's weight.
@@ -221,9 +220,7 @@ type State =
       // hot context
       currentStimulus: Stimulus option // staged: source-keyed relationship recall (memory slice)
       recentTurns: Moment list
-      directives: string list
-      // autonomous inner life (D15) — carried now, read by the idle slice
-      salience: float
+      // idle (D15, minimal) — the occasion to think on her own + a cost bound; what she thinks is emergent
       idleBudget: float
       lastActivity: Instant
       now: Instant
@@ -242,8 +239,6 @@ module State =
         { stance = Present
           currentStimulus = None
           recentTurns = []
-          directives = []
-          salience = 0.0
           idleBudget = 1.0
           lastActivity = now
           now = now

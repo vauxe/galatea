@@ -137,8 +137,8 @@ module Decide =
     let decide (state: State) (event: Event) : State * Effect list =
         match event with
         | Arrived (Tick instant) ->
-            // Time passes. Idle grading (salience accrual/decay → escalation) is the inner-life slice;
-            // here a Tick only advances the clock.
+            // Time passes. The minimal idle (D15) — an occasion to think on her own when idle, cost-bounded —
+            // is a later slice; here a Tick only advances the clock.
             { state with now = instant }, []
 
         | Arrived (Perceived stim) ->
