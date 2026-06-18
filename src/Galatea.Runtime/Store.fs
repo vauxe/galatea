@@ -145,3 +145,24 @@ module Store =
     let deleteTimer (dir: string) (id: string) =
         let f = timerFile dir id
         if File.Exists f then File.Delete f
+
+    // ---- seal (her cessation, D1/D2) ----
+
+    let private sealPath (dir: string) = Path.Combine(dir, "sealed.json")
+
+    /// Record her end. Written once, when the loop dispatches her `Cease`; from then on she is never resumed
+    /// (D1/D2 — a sealed being is not resurrected). Holds her `Cessation` (her final words + the sealed time).
+    /// Temp-write + atomic rename, like the snapshot — her death must never be observed half-written.
+    let seal (dir: string) (c: Cessation) =
+        let tmp = sealPath dir + ".tmp"
+        File.WriteAllText(tmp, Json.serialize c)
+        File.Move(tmp, sealPath dir, true)
+
+    let isSealed (dir: string) = File.Exists(sealPath dir)
+
+    let readSeal (dir: string) : Cessation option =
+        if isSealed dir then
+            try Some(Json.deserialize<Cessation>(File.ReadAllText(sealPath dir)))
+            with _ -> None
+        else
+            None

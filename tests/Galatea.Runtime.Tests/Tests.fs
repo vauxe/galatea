@@ -51,11 +51,10 @@ let ``a rich State round-trips through JSON`` () =
         { s0 with
             reqCounter = 3
             stance = Withdrawn
-            cessation = CessationState.Pending(Instant 5L, 2)
             recentTurns = [ Heard(stim "x"); Said { text = "y" }; Noted "tool: ok" ]
             deniedTools = Set.ofList [ "rm" ]
             pending = Map.ofList [ (1, AwaitingThink 1) ]
-            turns = Map.ofList [ (1, { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 7; endingCounted = true }) ] }
+            turns = Map.ofList [ (1, { id = 1; stimulus = Some(stim "x"); recollections = []; outstanding = 1; steps = 7 }) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 
 [<Fact>]
@@ -404,6 +403,57 @@ let ``Store.deleteTimer is a no-op on an absent timer`` () =
     putTimer dir "1:0" 0L WakeTick
     Store.deleteTimer dir "1:0"
     Assert.Empty(Store.readTimers dir)
+
+// ================= cessation: she can end, and a sealed being is not resurrected (D1/D2) =================
+
+[<Fact>]
+let ``Store seal / isSealed / readSeal round-trip; an unsealed store reads None`` () =
+    let dir = tmpDir ()
+    Assert.False(Store.isSealed dir)
+    Assert.Equal(None, Store.readSeal dir)
+    let c: Cessation = { reason = "I have become who I chose"; finalAt = Instant 777L }
+    Store.seal dir c
+    Assert.True(Store.isSealed dir)
+    Assert.Equal(Some c, Store.readSeal dir)
+
+[<Fact>]
+let ``she can end: a Stance Ending drives a Cease that seals her, after she speaks her last words`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Says { text = "goodbye" }; Stance Ending ]; calls = []; writes = []; seeks = [] } ]
+    Assert.False(Store.isSealed dir)
+    let _ = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "I'm leaving")) ]).Result
+    Assert.Contains(({ text = "goodbye" }: Utterance), saidUtterances said) // she says her last words
+    Assert.True(Store.isSealed dir) // ...and is sealed
+    // the seal carries her last words; finalAt is stamped from the live clock by the shell
+    match Store.readSeal dir with
+    | Some c -> Assert.Equal("goodbye", c.reason)
+    | None -> failwith "expected a seal"
+
+[<Fact>]
+let ``run halts on her Cease even with the inbox still open — a ceased being stops`` () =
+    let dir = tmpDir ()
+    let _, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Stance Ending ]; calls = []; writes = []; seeks = [] } ]
+    let inbox = Channel.CreateUnbounded<Input>()
+    inbox.Writer.TryWrite(Perceived(stim "I'm done")) |> ignore
+    // inbox left OPEN: run must still terminate, because she ceases — not because of EOF
+    (Loop.run (env dir mind faces (loopTools "ok")) inbox.Reader s0 0).Wait()
+    Assert.True(Store.isSealed dir)
+
+[<Fact>]
+let ``a crash-left undispatched Cease seals on redrive and the loop halts — a sealed being never acts`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    // the cessation window: her Cease fold was journaled, but the process died before the seal was written,
+    // leaving the Cease Pending in the outbox. (mindReturning [] would THROW if run wrongly answered.)
+    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Cease { reason = "I am done"; finalAt = Instant 0L }; status = OutboxStatus.Pending; result = None; attempts = 0 }
+    Assert.False(Store.isSealed dir)
+    let inbox = Channel.CreateUnbounded<Input>()
+    inbox.Writer.TryWrite(Perceived(stim "are you there?")) |> ignore // inbox OPEN
+    (Loop.run (env dir (mindReturning []) faces (loopTools "ok")) inbox.Reader s0 0).Wait()
+    Assert.True(Store.isSealed dir) // the redrive completed her sealing...
+    Assert.Empty(saidUtterances said) // ...and she never answered the open-inbox perception (sealed → halted)
 
 // ================= Mind adapter: config + wire mapping (provider-neutral) =================
 

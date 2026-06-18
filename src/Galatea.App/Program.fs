@@ -32,11 +32,25 @@ let private buildMind (faces: Faces) =
 [<EntryPoint>]
 let main argv =
     let dir = storeDir argv
-    Store.init dir
-    let clock = SystemClock.create ()
     let faces = ConsoleFaces.create ()
+    let endingWords () =
+        match Store.readSeal dir with
+        | Some c when c.reason <> "" -> " Her last words: " + c.reason
+        | _ -> ""
+
+    // A sealed being is not reawakened (D1/D2): if she has ended, say so and exit — touching nothing of her
+    // store (no init, no adapters, no seed, no recover, no loop). This check comes first, before anything.
+    if Store.isSealed dir then
+        (faces.notify { text = "she has ended — a sealed being is not reawakened." + endingWords () })
+            .GetAwaiter()
+            .GetResult()
+        0
+    else
+
+    let clock = SystemClock.create ()
     let memory = FileMemory.create dir clock
     let tools = BuiltinTools.registry memory Map.empty // the self-read tool (D9/D2); more capabilities register here
+    Store.init dir
 
     (task {
         let! mind = buildMind faces
@@ -93,14 +107,17 @@ let main argv =
                     inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
             }
 
-        // The loop is the lifecycle owner; it ends when the inbox closes. `task{}` hot-starts at the binding,
-        // so the loop runs concurrently with the pump (lines are processed live, not deferred to EOF). Today
-        // the loop ends only via a closed inbox, so the pump always finishes first; once `Cease` can end the
-        // loop itself (the cessation slice), this will need to cancel the blocked pump read (Task.WhenAny).
+        // The loop is the lifecycle owner; it ends on a closed inbox (EOF) OR on her own `Cease`. `task{}`
+        // hot-starts at the binding, so the loop runs concurrently with the pump (lines are processed live).
         let loop = Loop.run env inbox.Reader state wm
         do! loop
-        do! pump // observe the pump (its finally already closed the inbox), surfacing any stdin fault
-        do! faces.notify { text = "she rests." }
+        if Store.isSealed dir then
+            // she ended this session: the stdin pump is still blocked on a read with nothing left to read
+            // for; it is abandoned as the process exits (she is gone). Don't await it — that would hang.
+            do! faces.notify { text = "she has ended." + endingWords () }
+        else
+            do! pump // EOF: the pump already closed the inbox; observe it, surfacing any stdin fault
+            do! faces.notify { text = "she rests." }
     })
         .GetAwaiter()
         .GetResult()

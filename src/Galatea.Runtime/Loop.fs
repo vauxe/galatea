@@ -42,7 +42,7 @@ module Scheduler =
 
     /// `nextBeat` is `Int64.MaxValue` when there is no heartbeat. Returns `(firings, newNextBeat, deadline)`:
     /// due timers fire first (coalesced — every past-due timer fires once, now, so an outage can't collapse a
-    /// cooling-off, D11); else a due heartbeat fires (its next beat measured from now, so missed beats during
+    /// self-scheduled wake, D11); else a due heartbeat fires (its next beat measured from now, so missed beats during
     /// an outage collapse to one). When nothing is due, `deadline` is the wall-clock-ms to wake by (the sooner
     /// of the next beat and the earliest future timer), or `None` to block until an input arrives.
     let decide (now: int64) (nextBeat: int64) (beatMs: int64 option) (timers: TimerEntry list) =
@@ -88,8 +88,13 @@ module Loop =
                 do! env.faces.express expr
                 setStatus Done
                 return None
-            | Cease _ ->
-                setStatus Done // the loop halts on a Cease; sealing is the cessation slice
+            | Cease c ->
+                // her terminal choice (D1): seal her end — stamped with the real wall-clock now, since the
+                // core's finalAt is a pure placeholder — then the loop halts and she is never resurrected (D2).
+                // Idempotent: a crash after the seal but before `Done` re-dispatches this on redrive, re-stamping
+                // finalAt to the completing wake (her reason is stable) and re-sealing harmlessly.
+                Store.seal env.dir { c with finalAt = env.clock.now () }
+                setStatus Done
                 return None
             | Remember _
             | Schedule _ -> return None // committed with the fold / written as a timer — never in the outbox
@@ -198,6 +203,11 @@ module Loop =
             // redrive a prior run's in-flight effects (Pending + crash-suspect Started) before new input
             let! redriven = dispatchPending env true
             for (id, ev) in redriven do work.Enqueue(AckOutbox id, ev)
+
+            // A crash in the cessation window can leave a committed-but-undispatched `Cease`; the redrive above
+            // dispatches it (sealing her), but `Cease` is fire-and-forget so it never reaches foldOnce's `ceased`
+            // check — so a redriven cessation must halt the loop here, or a sealed being would keep acting (D1).
+            if Store.isSealed env.dir then alive <- false
 
             while alive do
                 if work.Count > 0 then
