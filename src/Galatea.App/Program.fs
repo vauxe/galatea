@@ -36,7 +36,7 @@ let main argv =
     let clock = SystemClock.create ()
     let faces = ConsoleFaces.create ()
     let memory = FileMemory.create dir clock
-    let tools = ToolRegistry.empty
+    let tools = BuiltinTools.registry memory Map.empty // the self-read tool (D9/D2); more capabilities register here
 
     (task {
         let! mind = buildMind faces
