@@ -138,20 +138,17 @@ Core emits semantic expression; each face interprets it (text / voice / 3D). Ren
 
 ```fsharp
 type Expression =
-    | Says   of Utterance         // words — the primary (affect rides the Feels arm, not here)
-    | Feels  of Affect            // an affect shift on its own
+    | Says   of Utterance         // words — what she says
     | Stance of EngagementStance  // present | boundaried | withdrawn | ending (D1; ending → Cease directly, no gate)
-    | Stills                      // deliberate, expressed withholding — a held pause, not mere absence of words
 
 and Utterance = { text: string }                                    // the complete utterance; live-preview rendering is adapter-layer (IMPLEMENTATION § Mind)
-and Affect    = { tone: Tone; intensity: float }                    // named emotion + intensity (3D maps to continuous dims later)
 ```
 
-- `Affect` = tone + intensity (human-legible; 3D maps to continuous dims later).
-- **Aliveness (breathing, idle motion) is the face's own job** — D13's rendering boundary. The face animates it autonomously (modulated by the `Affect` it's given); the core emits no aliveness signal. An `energy` / arousal dimension is **deferred** — added to `Affect` only when a 3D face needs it (like gaze / gesture).
+- **A text being expresses words + an engagement stance** — that is the whole v1 vocabulary. Richer expression is **deferred to the face that renders it**, not built before:
+  - **Structured affect** (`Feels of Affect`, where `Affect = tone + intensity`) — added with a voice/3D face that can show it; until then affect rides her words.
+  - **A held, deliberate silence** (`Stills`, distinct from an empty `express`) — added with a face that can animate a present pause; on a text console it would be indistinguishable from saying nothing.
+  - **Aliveness** (breathing, idle motion), gaze, gesture, energy/arousal — the face's own job; the core emits no aliveness signal. (All of these are the same closed-DU/record extension — added when a face needs them, compiler-forced.)
 - A live token preview is an adapter affordance, so `Expression` carries no `phase` (ARCHITECTURE § Layering; IMPLEMENTATION § Mind).
-- `Stills` is *deliberate, expressed* silence — a face renders a held, present pause; distinct from an **empty `express`** (simply nothing to express this turn).
-- 3D-only variants (gaze, gesture) deferred — added when a face needs them (closed DU → the compiler forces every face to handle a new variant).
 
 ## D14 — Implementation stack (F# / .NET)
 

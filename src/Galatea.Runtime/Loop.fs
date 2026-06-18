@@ -15,7 +15,7 @@ type Env =
       tools: Tools
       faces: Faces
       clock: Clock
-      /// Deadline for a result-bearing port. A stall surfaces as `Faulted Timeout` so the single-writer
+      /// Deadline for a result-bearing port. A stall surfaces as `Faulted "timeout"` so the single-writer
       /// being never freezes on a hung adapter. (True in-port cancellation — threading a CancellationToken
       /// into the adapters — is an adapter-boundary refinement; this deadline keeps the loop live regardless.)
       timeout: System.TimeSpan
@@ -66,11 +66,11 @@ module Scheduler =
 /// for an already-resolved `Req` is absorbed by `decide` (inv 9).
 module Loop =
 
-    let private faultOf (ex: exn) =
+    let private faultOf (ex: exn) : string =
         match ex with
         | :? TimeoutException
-        | :? OperationCanceledException -> Timeout
-        | _ -> Errored ex.Message
+        | :? OperationCanceledException -> "timeout"
+        | _ -> ex.Message
 
     /// Dispatch one outbox effect through its port. Result-bearing effects (Think/Recall/Invoke) are
     /// marked `Started` before the await (suspect on redrive) and return the `Replied` they resolve to —
@@ -80,7 +80,7 @@ module Loop =
     let private dispatchOne (env: Env) (e: OutboxEntry) : Task<Event option> =
         task {
             let setStatus s = Store.updateOutbox env.dir { e with status = s; attempts = e.attempts + 1 }
-            // bound every result-bearing port by the deadline — a stall raises TimeoutException → Faulted Timeout
+            // bound every result-bearing port by the deadline — a stall raises TimeoutException → Faulted "timeout"
             let inline awaited (t: Task<'a>) = t.WaitAsync(env.timeout)
 
             match e.effect with

@@ -65,7 +65,7 @@ let sampleStates =
       parkedState (AwaitingInvoke 1) ]
 
 let sampleReplies =
-    [ Recalled emptyRec; Thought refl0; Invoked(Outcome "o"); Faulted Timeout; Faulted(Errored "e"); Faulted Unavailable ]
+    [ Recalled emptyRec; Thought refl0; Invoked(Outcome "o"); Faulted "timeout"; Faulted "errored" ]
 
 let sampleEvents =
     [ Arrived(Tick(Instant 9L)); Arrived(Perceived(stim "hello")) ]
@@ -130,7 +130,7 @@ let ``a mismatched reply arm is dropped without consuming the Req or stranding t
 let ``a Faulted Think voices honest inability — never a fabricated Says`` () =
     let st, r1 = perceive s0 "are you there?"
     let st2, think = completeRecall st r1
-    let st3, effs = decide st2 (Replied(think, Faulted Timeout))
+    let st3, effs = decide st2 (Replied(think, Faulted "timeout"))
     Assert.Equal<Effect list>([ Express(Says honestInability) ], effs)
     // the only Says emitted is the honest one; no invented reply
     let saids = effs |> List.choose (function Express(Says u) -> Some u | _ -> None)
@@ -150,14 +150,6 @@ let ``a final Reflection with one Says routes to one Express, closing the turn``
     Assert.Empty st3.turns
     Assert.Empty st3.pending
 
-[<Fact>]
-let ``Feels and Stills route to Express`` () =
-    let st, r1 = perceive s0 "how are you"
-    let st2, think = completeRecall st r1
-    let refl = { refl0 with express = [ Feels { tone = Tone "calm"; intensity = 0.5 }; Stills ] }
-    let _, effs = decide st2 (Replied(think, Thought refl))
-    Assert.Contains(Express(Feels { tone = Tone "calm"; intensity = 0.5 }), effs)
-    Assert.Contains(Express Stills, effs)
 
 [<Fact>]
 let ``a mixed Reflection emits writes before express (effect order is part of the contract, inv 9)`` () =
@@ -334,7 +326,7 @@ let ``an Invoked outcome re-thinks and folds the result into the transcript`` ()
 [<Fact>]
 let ``an invoke Fault re-thinks so she can react honestly`` () =
     let st, inv = thinkWithCall s0 "look it up" "search"
-    let _, effs = decide st (Replied(inv, Faulted Unavailable))
+    let _, effs = decide st (Replied(inv, Faulted "unreachable"))
     Assert.True(effs |> List.exists (function Think _ -> true | _ -> false))
     Assert.False(effs |> List.exists (function Express(Says _) -> true | _ -> false)) // not a fabricated reply
 

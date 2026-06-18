@@ -201,14 +201,14 @@ let ``recover preserves a Started outbox entry (suspect on redrive, not reset)``
     Assert.Equal(Started, (Store.readOutbox dir |> List.head).status)
 
 [<Fact>]
-let ``a non-finite Affect journals and round-trips without throwing`` () =
-    let eff = Express(Feels { tone = Tone "x"; intensity = nan })
-    match Json.deserialize<Effect>(Json.serialize eff) with // must not throw
-    | Express(Feels a) -> Assert.True(Double.IsNaN a.intensity)
-    | _ -> failwith "wrong arm"
+let ``a non-finite float in State journals and round-trips without throwing`` () =
+    let s = { s0 with salience = nan; idleBudget = infinity } // floats the core could carry (D15)
+    let back = Json.deserialize<State>(Json.serialize s) // must not throw
+    Assert.True(Double.IsNaN back.salience)
+    Assert.True(Double.IsInfinity back.idleBudget)
     let dir = tmpDir ()
     let _, mem = memStore ()
-    commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ eff ] |> ignore // durable write is total
+    commit dir mem 0 (Arrived(Tick(Instant 1L))) s [] |> ignore // the snapshot write is total
     Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
 
 [<Fact>]
@@ -576,11 +576,9 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
 // ================= adapters: console Face, file Memory, Tools registry =================
 
 [<Fact>]
-let ``ConsoleFaces.render — words plain, affect/non-default stance marked, Present and Stills silent`` () =
+let ``ConsoleFaces.render — words plain, non-default stance marked, Present silent`` () =
     Assert.Equal(Some "hi there", ConsoleFaces.render (Says { text = "hi there" }))
-    Assert.Equal(Some "(warm)", ConsoleFaces.render (Feels { tone = Tone "warm"; intensity = 0.5 }))
     Assert.Equal(None, ConsoleFaces.render (Stance Present)) // the default needs no announcement
-    Assert.Equal(None, ConsoleFaces.render Stills) // a chosen silence shows nothing
     Assert.True((ConsoleFaces.render (Stance Boundaried)).IsSome)
     Assert.True((ConsoleFaces.render (Stance Withdrawn)).IsSome)
     Assert.True((ConsoleFaces.render (Stance Ending)).IsSome)
