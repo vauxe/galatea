@@ -595,6 +595,22 @@ let ``FileMemory recall returns all items, oldest first`` () =
     Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
 
 [<Fact>]
+let ``FileMemory forgets low-importance items to stay bounded, never the spine (D9)`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.createWith 6 4 dir clock // a small cap so the test needn't write thousands of files
+    let remember id memo = (mem.remember id memo).Wait()
+    remember "1:0" { scope = Constitution; kind = Observation; content = "I tell the truth" } // spine (Constitution)
+    remember "2:0" { scope = Relationship; kind = Commitment; content = "I promised to call back" } // spine (Commitment)
+    for i in 1..6 do
+        remember (sprintf "%d:0" (i + 2)) { scope = Self; kind = Observation; content = sprintf "passing detail %d" i }
+    let contents = (mem.recall Introspect).Result.items |> List.map (fun i -> i.content)
+    Assert.True(List.length contents <= 6, sprintf "store not bounded: %d items" (List.length contents)) // stayed under the cap
+    Assert.Contains("I tell the truth", contents) // the spine survives, both pieces...
+    Assert.Contains("I promised to call back", contents) // ...regardless of how many observations were forgotten
+    Assert.DoesNotContain("passing detail 1", contents) // the stalest observation was forgotten...
+    Assert.Contains("passing detail 6", contents) // ...the freshest survives
+
+[<Fact>]
 let ``FileMemory recall skips a corrupt file — one bad memory never blinds her to the rest`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock

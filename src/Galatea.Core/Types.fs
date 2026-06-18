@@ -84,6 +84,28 @@ module Memory =
     /// The never-summarized spine, derived (not a stored flag).
     let pinned (scope: Scope) (kind: MemoryKind) = scope = Constitution || kind = Commitment
 
+    /// Importance-weighted forgetting (D9 — the necessary floor, so memory stays bounded, the #1 long-run risk).
+    /// Pure *policy*: given the store and a soft cap, choose which items to forget — lowest `importance` first,
+    /// stalest (oldest `lastAccessed`) as the tiebreaker; the spine (`pinned`) is never chosen, even when it
+    /// alone exceeds the cap. Batched down to `keep` (< `softCap`) so writes don't thrash one-eviction-per-write
+    /// at the cap. Returns [] while under the cap. The adapter performs the deletes; summarizing clusters into an
+    /// `Insight` (via a `Think`) is a later quality refinement, not this floor.
+    let evictions (softCap: int) (keep: int) (items: MemoryItem list) : MemoryItem list =
+        if List.length items <= softCap then
+            []
+        else
+            // A triggered eviction must make progress — the bound is the whole point (#1 long-run risk). Clamp a
+            // mis-tuned `keep` strictly below the cap so `length - keep ≥ 1`; a non-positive cap keeps nothing
+            // but the spine. So the policy is total: no parameter regime can silently leave the store unbounded.
+            let keep = keep |> max 0 |> min (max 0 (softCap - 1))
+            items
+            |> List.filter (fun i -> not (pinned i.scope i.kind))
+            |> List.sortBy (fun i ->
+                let w = importance i.scope i.kind |> Importance.value
+                let (Instant a) = i.lastAccessed
+                w, a)
+            |> List.truncate (List.length items - keep)
+
 /// A retrieval request — the `Recall` effect's payload (the scored read that gathers a turn's context).
 type Retrieval = { cue: string; k: int }
 

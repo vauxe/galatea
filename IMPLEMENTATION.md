@@ -1,6 +1,6 @@
 # Implementation notes
 
-Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, cessation (D1), stance-in-prompt (D1), and the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn; reflection emerges from it, D3). Remaining (minimal-necessary): the available-help notice (D4), embedding-scored recall + importance-weighted forgetting (D9/D12), then web/3D faces and the society layer.
+Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, cessation (D1), stance-in-prompt (D1), the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn; reflection emerges from it, D3), and importance-weighted forgetting (D9 — the store stays bounded; the spine is never dropped). Remaining (minimal-necessary): the available-help notice (D4), embedding-scored recall (D9/D12), then web/3D faces and the society layer.
 
 ## v1 — build target (complete spine)
 

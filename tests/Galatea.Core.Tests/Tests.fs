@@ -375,6 +375,57 @@ let ``assemble bounds the volatile tail — oversized volatile sections are trun
     let total = prompt.sections |> List.sumBy (fun s -> s.content.Length)
     Assert.True(total <= 4000, sprintf "volatile tail not bounded: %d chars" total) // maxChars; frame excluded by design
 
+// ================= forgetting (D9 — memory stays bounded) =================
+
+[<Fact>]
+let ``evictions forgets nothing while under the cap — no premature forgetting (D9)`` () =
+    let items = [ for i in 1..10 -> item Self Observation (sprintf "obs %d" i) ]
+    Assert.Empty(Memory.evictions 100 90 items)
+
+[<Fact>]
+let ``evictions trims down to keep in one batch — no thrash at the cap (D9)`` () =
+    let items = [ for i in 1..120 -> item Self Observation (sprintf "obs %d" i) ]
+    Assert.Equal(30, List.length (Memory.evictions 100 90 items)) // 120 - keep(90)
+
+[<Fact>]
+let ``evictions never forgets the spine — Constitution and Commitments survive even past the cap (D9)`` () =
+    let spine =
+        [ for i in 1..60 -> item Constitution Observation (sprintf "vow %d" i) ]
+        @ [ for i in 1..60 -> item Relationship Commitment (sprintf "promise %d" i) ]
+    Assert.Empty(Memory.evictions 100 90 spine) // nothing is evictable, so nothing is dropped though it exceeds the cap
+
+[<Fact>]
+let ``evictions forgets low-importance first — Observations before an Insight, the spine never (D9)`` () =
+    let items =
+        [ item Relationship Commitment "I promised to call back" // pinned — never
+          item Self Insight "a hard-won realization"             // 0.75
+          item Self Observation "a passing detail"               // 0.25
+          item Relationship Observation "they mentioned a dog" ] // 0.25
+    // cap 3, keep 2, total 4 → drop 2: the two lowest are the Observations (Insight & Commitment survive)
+    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> i.content) |> List.sort
+    Assert.Equal<string list>([ "a passing detail"; "they mentioned a dog" ], dropped)
+
+[<Fact>]
+let ``evictions breaks importance ties by staleness — the oldest-accessed go first (D9)`` () =
+    let itemAt content t = { item Self Observation content with lastAccessed = Instant t }
+    let items = [ itemAt "newest" 400L; itemAt "oldest" 100L; itemAt "newer" 300L; itemAt "older" 200L ]
+    // cap 3, keep 2, total 4 → drop the 2 stalest (equal importance, so the oldest lastAccessed lose)
+    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> i.content) |> List.sort
+    Assert.Equal<string list>([ "older"; "oldest" ], dropped)
+
+[<Fact>]
+let ``evictions makes progress even when mis-tuned — keep >= cap never silently leaves the store unbounded (D9)`` () =
+    let items = [ for i in 1..120 -> item Self Observation (sprintf "obs %d" i) ]
+    // keep == cap and keep > cap are misconfigurations; a triggered eviction must still forget something
+    Assert.True(List.length (Memory.evictions 100 100 items) > 0, "keep = cap must not no-op")
+    Assert.True(List.length (Memory.evictions 100 200 items) > 0, "keep > cap must not no-op")
+
+[<Fact>]
+let ``evictions with a non-positive cap keeps nothing but the spine (D9)`` () =
+    let items = [ item Constitution Observation "a vow"; item Self Observation "a"; item Self Insight "b" ]
+    let dropped = Memory.evictions 0 0 items |> List.map (fun i -> i.content) |> List.sort
+    Assert.Equal<string list>([ "a"; "b" ], dropped) // both non-spine forgotten; the vow stays
+
 // ================= turn budget (inv 5 / inv 11) =================
 
 [<Fact>]
