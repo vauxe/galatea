@@ -1,0 +1,17 @@
+{
+  "mind": {
+    "active": "anthropic",
+    "providers": {
+      "anthropic": {
+        "model": "claude-opus-4-8",
+        "baseUrl": null,
+        "keyEnv": "ANTHROPIC_API_KEY"
+      },
+      "openai": {
+        "model": "gpt-5.1",
+        "baseUrl": null,
+        "keyEnv": "OPENAI_API_KEY"
+      }
+    }
+  }
+}

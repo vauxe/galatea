@@ -8,9 +8,11 @@
   <ItemGroup>
     <Compile Include="Ports.fs" />
     <Compile Include="Serialization.fs" />
+    <Compile Include="Config.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Persistence.fs" />
     <Compile Include="Loop.fs" />
+    <Compile Include="Mind.fs" />
   </ItemGroup>
 
   <ItemGroup>
