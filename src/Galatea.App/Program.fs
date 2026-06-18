@@ -47,7 +47,10 @@ let main argv =
               tools = tools
               faces = faces
               clock = clock
-              timeout = TimeSpan.FromSeconds 120.0 }
+              timeout = TimeSpan.FromSeconds 120.0
+              // No standing heartbeat yet: a periodic Tick only advances the clock until idle grading (D15)
+              // gives it a purpose. The loop still wakes precisely for any due Schedule timer.
+              heartbeat = None }
 
         // First wake (and self-healing): write any MISSING seed-Constitution entries into Memory. The
         // decision is the pure `Genesis.planSeed`; here we only do the IO. `remember` overwrites idempotently

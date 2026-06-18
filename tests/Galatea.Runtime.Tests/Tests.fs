@@ -254,7 +254,7 @@ let loopMemory: Memory = { recall = (fun _ -> Task.FromResult { items = [] }); r
 let loopTools (outcome: string) : Tools = { invoke = (fun _ _ -> Task.FromResult(Outcome outcome)); catalog = (fun () -> cat0) }
 
 let env dir mind faces tools : Env =
-    { dir = dir; mind = mind; memory = loopMemory; tools = tools; faces = faces; clock = clock; timeout = TimeSpan.FromSeconds 5.0 }
+    { dir = dir; mind = mind; memory = loopMemory; tools = tools; faces = faces; clock = clock; timeout = TimeSpan.FromSeconds 5.0; heartbeat = None }
 
 let saidUtterances (said: List<Expression>) = said |> Seq.choose (function Says u -> Some u | _ -> None) |> List.ofSeq
 
@@ -330,6 +330,80 @@ let ``a hung port times out into an honest inability — the being never freezes
     let st, _ = (Loop.drive e s0 0 [ Arrived(Perceived(stim "hi")) ]).Result // returns ~100ms, not 30s
     Assert.Contains(Decide.honestInability, saidUtterances said) // Think timed out -> Faulted -> honest line
     Assert.Empty st.turns
+
+// ================= time mechanism: Schedule timers fire; the heartbeat; replay-safe removal =================
+
+let clockAt t : Clock = { now = (fun () -> Instant t); arm = ignore }
+let putTimer dir id fireAt wake = Store.putTimerIfAbsent dir { id = id; fireAt = fireAt; wake = wake }
+
+[<Fact>]
+let ``Scheduler.decide fires due timers (coalesced), the beat when due, else waits for the soonest deadline`` () =
+    let t fireAt = { id = string fireAt; fireAt = fireAt; wake = WakeTick }
+    let noBeat = Int64.MaxValue
+    // two past-due timers both fire at once (coalesced); a future one does not
+    let firings, _, _ = Scheduler.decide 1000L noBeat None [ t 500L; t 900L; t 2000L ]
+    Assert.Equal<Scheduler.Firing list>([ Scheduler.FireTimer(t 500L); Scheduler.FireTimer(t 900L) ], firings)
+    // nothing due, no heartbeat → block until an input arrives (no deadline)
+    Assert.Equal(([], noBeat, None), Scheduler.decide 1000L noBeat None [])
+    // nothing due → wake by the soonest of the next beat and the earliest future timer
+    let _, _, deadline = Scheduler.decide 1000L 1500L (Some 1000L) [ t 1200L ]
+    Assert.Equal(Some 1200L, deadline)
+    // the heartbeat is due → fire it, and the next beat is measured from now (missed beats coalesce to one)
+    let beatFirings, nb, _ = Scheduler.decide 5000L 1500L (Some 1000L) []
+    Assert.Equal<Scheduler.Firing list>([ Scheduler.FireBeat ], beatFirings)
+    Assert.Equal(6000L, nb)
+
+[<Fact>]
+let ``a timer left behind by a crash (not yet deleted) is fired again — at-least-once (D11)`` () =
+    // the loop deletes a fired timer only AFTER folding its wake; if a crash intervenes the timer survives,
+    // and Scheduler.decide returns it as due again on the next run — re-fired, never lost or stranded.
+    let t = { id = "1:0"; fireAt = 500L; wake = WakeTick }
+    let firings, _, _ = Scheduler.decide 1000L Int64.MaxValue None [ t ]
+    Assert.Equal<Scheduler.Firing list>([ Scheduler.FireTimer t ], firings)
+
+[<Fact>]
+let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat the ledger`` () =
+    let dir = tmpDir ()
+    let e = env dir (mindReturning []) (snd (recordingFaces ())) (loopTools "ok")
+    // a Tick with no resulting effects (a pure clock-advance) must not append to the ledger or move the watermark
+    let _, wm = (Loop.drive e s0 0 [ Arrived(Tick(Instant 1234L)) ]).Result
+    Assert.Equal(0, wm)
+    Assert.Empty(Store.readLedgerAfter dir 0)
+
+[<Fact>]
+let ``run fires a due timer's deferred stimulus as a perception, then deletes the timer`` () =
+    let dir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let mind = mindReturning [ { express = [ Says { text = "the thought I set aside" } ]; calls = []; writes = []; seeks = [] } ]
+    putTimer dir "1:0" 500L (WakeWith(stim "a deferred thought")) // fireAt 500, before the clock's 1000
+    let inbox = Channel.CreateUnbounded<Input>()
+    inbox.Writer.Complete() // no external input; the timer is the only thing to fire
+    let e = { env dir mind faces (loopTools "ok") with clock = clockAt 1000L }
+    (Loop.run e inbox.Reader s0 0).Wait() // fires the timer, runs the turn, then shuts down on the closed inbox — no hang
+    Assert.Contains(({ text = "the thought I set aside" }: Utterance), saidUtterances said)
+    Assert.Empty(Store.readTimers dir) // the fired timer is consumed
+    Assert.NotEmpty(Store.readLedgerAfter dir 0) // the perception was journaled
+
+[<Fact>]
+let ``run consumes due WakeTick timers (coalesced) without bloating the ledger`` () =
+    let dir = tmpDir ()
+    let _, faces = recordingFaces ()
+    putTimer dir "1:0" 300L WakeTick
+    putTimer dir "2:0" 700L WakeTick // both past-due at the clock's 1000 → both fire, coalesced
+    let inbox = Channel.CreateUnbounded<Input>()
+    inbox.Writer.Complete()
+    let e = { env dir (mindReturning []) faces (loopTools "ok") with clock = clockAt 1000L }
+    (Loop.run e inbox.Reader s0 0).Wait()
+    Assert.Empty(Store.readTimers dir) // both consumed
+    Assert.Empty(Store.readLedgerAfter dir 0) // effect-less Ticks are not journaled
+
+[<Fact>]
+let ``Store.deleteTimer is a no-op on an absent timer`` () =
+    let dir = tmpDir ()
+    Store.deleteTimer dir "9:9" // must not throw
+    putTimer dir "1:0" 0L WakeTick
+    Store.deleteTimer dir "1:0"
+    Assert.Empty(Store.readTimers dir)
 
 // ================= Mind adapter: config + wire mapping (provider-neutral) =================
 
