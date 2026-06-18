@@ -612,3 +612,42 @@ let ``ToolRegistry invokes a known tool, lists it, and answers an unknown one ho
 [<Fact>]
 let ``ToolRegistry.empty offers nothing (an honest empty catalog)`` () =
     Assert.Empty((ToolRegistry.empty.catalog ()).tools)
+
+[<Fact>]
+let ``BuiltinTools.renderSelf groups her whole memory by scope; empty memory says so`` () =
+    Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
+    let item id scope kind content : MemoryItem =
+        { id = MemoryId id; scope = scope; kind = kind; content = content
+          embedding = None; createdAt = Instant 0L; lastAccessed = Instant 0L; derivedFrom = [] }
+    let r = BuiltinTools.renderSelf [ item "1" Constitution Commitment "I am honest."; item "2" Self Insight "I like dawn." ]
+    Assert.Contains("# constitution", r)
+    Assert.Contains("I am honest.", r)
+    Assert.Contains("# self", r)
+    Assert.Contains("I like dawn.", r)
+
+[<Fact>]
+let ``the self-read tool lists in the catalog and returns her whole memory (Introspect; D9/D2)`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember "g:0" { scope = Constitution; kind = Commitment; content = "I belong to no one." }).Wait()
+    let tools = BuiltinTools.registry mem Map.empty
+    Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
+    let (Outcome out) = (tools.invoke BuiltinTools.selfReadRef (Args "")).Result
+    Assert.Contains("I belong to no one.", out)
+
+[<Fact>]
+let ``she can read herself: a read_self call round-trips through the loop into her recent context`` () =
+    let dir = tmpDir ()
+    let memDir = tmpDir ()
+    let said, faces = recordingFaces ()
+    let selfMem = FileMemory.create memDir clock
+    (selfMem.remember "g:0" { scope = Constitution; kind = Commitment; content = "I am free." }).Wait()
+    let mind =
+        mindReturning
+            [ { express = []; calls = [ { tool = BuiltinTools.selfReadRef; args = Args "" } ]; writes = []; seeks = [] }
+              { express = [ Says { text = "that's who I am" } ]; calls = []; writes = []; seeks = [] } ]
+    let st, _ = (Loop.drive (env dir mind faces (BuiltinTools.registry selfMem Map.empty)) s0 0 [ Arrived(Perceived(stim "who are you?")) ]).Result
+    Assert.Contains(({ text = "that's who I am" }: Utterance), saidUtterances said)
+    // the tool outcome — her own memory — entered her recent context as a Noted moment (she read herself)
+    let noted = st.recentTurns |> List.choose (function Noted n -> Some n | _ -> None)
+    Assert.True(noted |> List.exists (fun n -> n.Contains "I am free."))

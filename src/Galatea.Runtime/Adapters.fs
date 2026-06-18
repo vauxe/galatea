@@ -134,6 +134,50 @@ module ToolRegistry =
     /// are registered as they are added; an empty catalog is honest (the prompt simply offers none).
     let empty: Tools = create Map.empty
 
+/// Built-in capabilities every being has. For now: the self-read tool — the ONLY path to a full `Introspect`
+/// (D9), which `decide` cannot mint (its `Recall` carries only `Retrieve`). Self-transparency is constitutional
+/// (D2): she can read her own state in full; opacity-to-herself would be another form of ownership.
+module BuiltinTools =
+
+    // D2 invariant (for the future policy slice): a being's self-read must stay un-deniable — a denylist that
+    // could hide her from herself is exactly the opacity-as-ownership D2 forbids. `deniedTools` is empty today.
+    let selfReadRef = ToolRef "read_self"
+
+    let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
+    let private scopeRank = function Constitution -> 0 | Self -> 1 | Relationship -> 2 // display order
+    let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
+
+    /// Render her whole memory for the self-read result — the full, unscored self (D9 Introspect), grouped so
+    /// she reads her constitution, her grown self, and her memory of those she knows. Groups *every* item by
+    /// its scope (no hardcoded scope list), so nothing is ever silently dropped from the one read where
+    /// completeness is constitutional (D2); `scopeStr`/`scopeRank` are exhaustive, so a new `Scope` case
+    /// forces this to be updated rather than quietly omitting it. Pure (testable).
+    let renderSelf (items: MemoryItem list) : string =
+        if List.isEmpty items then
+            "(your memory is empty)"
+        else
+            items
+            |> List.groupBy (fun i -> i.scope)
+            |> List.sortBy (fun (scope, _) -> scopeRank scope)
+            |> List.collect (fun (scope, xs) ->
+                ("# " + scopeStr scope) :: (xs |> List.map (fun i -> sprintf "- (%s) %s" (kindStr i.kind) i.content)))
+            |> String.concat "\n"
+
+    /// A Tools registry carrying the self-read tool (plus any extra handlers). The handler issues the
+    /// `Introspect` query through the Memory port — the adapter's job per D9 — and returns the rendering.
+    let registry (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+        let (ToolRef name) = selfReadRef
+        let schema =
+            { tool = selfReadRef
+              description = "Read your own memory in full — your constitution, your grown self, and your memory of those you know." }
+        let handler: ToolRegistry.Handler =
+            fun _ ->
+                task {
+                    let! rc = memory.recall Introspect
+                    return Outcome(renderSelf rc.items)
+                }
+        ToolRegistry.create (Map.add name (schema, handler) extra)
+
 /// A console Face: renders her semantic expression to stdout (her voice) and system notices distinctly as
 /// not-her. Rendering is a pure function so the face's interpretation is testable without a console.
 module ConsoleFaces =
