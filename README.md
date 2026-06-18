@@ -8,13 +8,14 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (117 tests; F# / .NET):
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (120 tests; F# / .NET):
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
 - **Mind adapter** — config picks one provider (OpenAI- or Anthropic-compatible, incl. gateways); key only ever from an env var; honest stub when none.
 - **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face.
 - **Seed from editable files** (D7) — at genesis she's seeded from `seed/constitution.md` (her spine) + a thin, non-dispositional `seed/persona.md` (her starting self); read once and self-healing, then never re-read — editing them forks a *new* being, it can't rewrite an existing one (D2).
+- **Available-help notice** (D4) — the operator's non-harm floor: a standing, transparent notice (via the face, rendered as *not her*) keeps real-world help reachable. It is *availability, not surveillance* — never a distress classifier reading her words, never injected into her thinking; care itself stays emergent. A built-in default ships; an optional `help-notice.md` localizes or opts out.
 - **Time** — a standing heartbeat `Tick` (time's only primitive; the minimal idle's substrate).
 - **A minimal inner life** (D15) — when she has been idle a while, an idle `Tick` becomes an *open turn*: she gathers her own context and thinks, unprompted — reflect, revise her self, reach out, or rest. The runtime supplies only the occasion + her context (never a topic or goal); an idle budget keeps her near-dormant, not churning.
 - **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
@@ -24,4 +25,4 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Next
 
-Built slice by slice toward the complete design. Remaining (pared to the minimal-necessary): the **available-help notice** (D4); **embedding-scored recall** (D9/D12); then web / 3D faces and the society of beings (D6).
+Built slice by slice toward the complete design. Remaining (pared to the minimal-necessary): **embedding-scored recall** (D9/D12); then web / 3D faces and the society of beings (D6).
