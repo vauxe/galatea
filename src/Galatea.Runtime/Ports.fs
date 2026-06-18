@@ -9,7 +9,7 @@ type Notice = { text: string }
 // The ports the core needs. Task-world (the shell is async); the `Async` in ARCHITECTURE is illustrative.
 // Adapters implement these and are swappable (D5).
 
-type Mind = Prompt -> Task<Reflection>
+type Mind = Prompt -> Task<Intent>
 
 type Memory =
     { recall: Query -> Task<Recollection>

@@ -54,7 +54,7 @@ type Scope =
     | Self
     | Relationship
 
-type Kind =
+type MemoryKind =
     | Observation
     | Insight
     | Commitment
@@ -66,7 +66,7 @@ type MemoryId = MemoryId of string
 type MemoryItem =
     { id: MemoryId
       scope: Scope
-      kind: Kind
+      kind: MemoryKind
       content: string
       embedding: Vector option
       createdAt: Instant
@@ -74,7 +74,7 @@ type MemoryItem =
 
 module Memory =
     /// Importance as a pure projection of (scope, kind) — the only source of an item's weight.
-    let importance (scope: Scope) (kind: Kind) : Importance =
+    let importance (scope: Scope) (kind: MemoryKind) : Importance =
         match scope, kind with
         | Constitution, _ -> Importance.ofFloat 1.0
         | _, Commitment -> Importance.ofFloat 1.0
@@ -82,22 +82,22 @@ module Memory =
         | _, Observation -> Importance.ofFloat 0.25
 
     /// The never-summarized spine, derived (not a stored flag).
-    let pinned (scope: Scope) (kind: Kind) = scope = Constitution || kind = Commitment
+    let pinned (scope: Scope) (kind: MemoryKind) = scope = Constitution || kind = Commitment
 
 /// A retrieval request — the `Recall` effect's payload (the scored read that gathers a turn's context).
-type Retrieve = { cue: string; k: int }
+type Retrieval = { cue: string; k: int }
 
-/// The `recall` port's query type. The core `Recall` effect carries only `Retrieve`;
+/// The `recall` port's query type. The core `Recall` effect carries only the `Retrieve` case;
 /// `Introspect` reaches the port through the self-read tool's adapter, never `decide`.
 type Query =
-    | Retrieve of Retrieve
+    | Retrieve of Retrieval
     | Introspect
 
-/// The result of a `Retrieve` — the scored subset `assemble` may put in the prompt.
+/// The result of a `Retrieval` — the scored subset `assemble` may put in the prompt.
 type Recollection = { items: MemoryItem list }
 
 /// A write-intent (not the stored item): the adapter mints id / embedding / timestamps.
-type Memo = { scope: Scope; kind: Kind; content: string }
+type Memo = { scope: Scope; kind: MemoryKind; content: string }
 
 // ---- expression (D13) ----
 
@@ -142,9 +142,9 @@ type ToolCatalog = { tools: ToolSchema list }
 type PromptSection = { label: string; content: string }
 type Prompt = { sections: PromptSection list }
 
-/// The model's structured output for one turn — intent, not action.
+/// The model's structured output for one turn — her proposed **intent, not action** (hence the name).
 /// The model never emits an `Effect`; `decide` reads this and routes (gated) effects.
-type Reflection =
+type Intent =
     { express: Expression list
       calls: ToolCall list
       writes: Memo list }
@@ -162,7 +162,7 @@ type Input =
 /// The resolution of one result-bearing effect — exactly one per `Req`.
 type Reply =
     | Recalled of Recollection
-    | Thought of Reflection
+    | Thought of Intent
     | Invoked of Outcome
     | Faulted of string // that effect failed — the reason (e.g. "timeout"), kept for the ledger/trace; `decide` treats any fault uniformly, never branching on it
 
@@ -175,7 +175,7 @@ type Event =
 type Effect =
     | Express of Expression
     | Think of Req * Prompt
-    | Recall of Req * Retrieve
+    | Recall of Req * Retrieval
     | Remember of Memo
     | Invoke of Req * ToolRef * Args
     | Cease of Cessation

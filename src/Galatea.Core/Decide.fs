@@ -26,7 +26,8 @@ module Decide =
         Req n, { st with reqCounter = n }
 
     /// Record a moment in the bounded hot transcript (newest-first; `assemble` reverses to chronological).
-    let private remember (st: State) (m: Moment) =
+    /// NB: this is the *hot transcript*, distinct from the `Remember` effect / `Memory.remember` (long-term).
+    let private recordMoment (st: State) (m: Moment) =
         { st with recentTurns = (m :: st.recentTurns) |> List.truncate recentCap }
 
     /// Pure allow/deny (policy, core side). The hard allowlist lives at the `Tools` boundary (shell).
@@ -85,21 +86,21 @@ module Decide =
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, []
             else think st turn
 
-    /// Route a returned `Reflection` (the model proposes; `decide` disposes). Every intent channel
-    /// is honored every fold — none is silently dropped. The turn stays open while any invoked tool-`call`
-    /// is outstanding, then re-thinks (so she reacts to the outcome); else it closes.
-    let private onThought (st: State) (turnId: int) (refl: Reflection) =
+    /// Route a returned `Intent` (the model proposes; `decide` disposes). Every intent channel is honored
+    /// every fold — none is silently dropped. The turn stays open while any invoked tool-`call` is
+    /// outstanding, then re-thinks (so she reacts to the outcome); else it closes.
+    let private onThought (st: State) (turnId: int) (intent: Intent) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
         | Some turn ->
-            let writeEffs = refl.writes |> List.map Remember
-            let exprEffs = refl.express |> List.map Express
-            let st = refl.express |> List.fold (fun s e -> match e with | Says u -> remember s (Said u) | _ -> s) st
-            let st, stanceEffs = applyStance st refl.express
+            let writeEffs = intent.writes |> List.map Remember
+            let exprEffs = intent.express |> List.map Express
+            let st = intent.express |> List.fold (fun s e -> match e with | Says u -> recordMoment s (Said u) | _ -> s) st
+            let st, stanceEffs = applyStance st intent.express
 
             // calls: policy-gate → Invoke (parked), or record the refusal (a refusal leaves a trace, D1)
             let st, invokeEffs =
-                refl.calls
+                intent.calls
                 |> List.fold
                     (fun (s, effs) (c: ToolCall) ->
                         if policyAllows s c.tool then
@@ -108,7 +109,7 @@ module Decide =
                             Invoke(req, c.tool, c.args) :: effs
                         else
                             let (ToolRef name) = c.tool
-                            remember s (Noted("declined: " + name)), effs)
+                            recordMoment s (Noted("declined: " + name)), effs)
                     (st, [])
 
             // open while any invoke is outstanding (they join on one count); else the turn is done.
@@ -124,7 +125,7 @@ module Decide =
         match Map.tryFind turnId st.turns with
         | None -> st, []
         | Some turn ->
-            let st = remember st note
+            let st = recordMoment st note
             let turn = { turn with outstanding = turn.outstanding - 1 }
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, [] // await the rest
             else think st turn
@@ -146,7 +147,7 @@ module Decide =
             let turnId = state.turnCounter + 1
             let req, st =
                 mintReq
-                    { remember state (Heard stim) with
+                    { recordMoment state (Heard stim) with
                         turnCounter = turnId
                         lastActivity = state.now }
             let turn = { id = turnId; recollections = []; outstanding = 1; steps = maxSteps }
@@ -165,7 +166,7 @@ module Decide =
             | None, _ -> state, []
             | Some(AwaitingRecall turnId), Recalled recl -> onRecalled (consume key state) turnId (Some recl)
             | Some(AwaitingRecall turnId), Faulted _ -> onRecalled (consume key state) turnId None
-            | Some(AwaitingThink turnId), Thought refl -> onThought (consume key state) turnId refl
+            | Some(AwaitingThink turnId), Thought intent -> onThought (consume key state) turnId intent
             | Some(AwaitingThink turnId), Faulted _ -> onThinkFault (consume key state) turnId
             | Some(AwaitingInvoke turnId), Invoked (Outcome out) -> onInvoked (consume key state) turnId (Noted("tool: " + out))
             | Some(AwaitingInvoke turnId), Faulted _ -> onInvoked (consume key state) turnId (Noted "tool failed")

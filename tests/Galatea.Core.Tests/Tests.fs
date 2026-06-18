@@ -11,7 +11,7 @@ let cat0: ToolCatalog = { tools = [] }
 let s0 = State.initial now0 cat0
 let stim text = { source = Person(PersonId "ada"); content = Text text }
 let emptyRec: Recollection = { items = [] }
-let refl0 = { express = []; calls = []; writes = [] }
+let intent0 = { express = []; calls = []; writes = [] }
 
 let item scope kind content : MemoryItem =
     { id = MemoryId content
@@ -39,7 +39,7 @@ let reqN (Req n) = n
 let thinkWithCall st text tool =
     let st, r1 = perceive st text
     let st2, think = completeRecall st r1
-    let st3, effs = decide st2 (Replied(think, Thought { refl0 with calls = [ { tool = ToolRef tool; args = Args "q" } ] }))
+    let st3, effs = decide st2 (Replied(think, Thought { intent0 with calls = [ { tool = ToolRef tool; args = Args "q" } ] }))
     match effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) with
     | rq :: _ -> st3, rq
     | [] -> failwithf "expected one Invoke, got %A" effs
@@ -64,7 +64,7 @@ let sampleStates =
       parkedState (AwaitingInvoke 1) ]
 
 let sampleReplies =
-    [ Recalled emptyRec; Thought refl0; Invoked(Outcome "o"); Faulted "timeout"; Faulted "errored" ]
+    [ Recalled emptyRec; Thought intent0; Invoked(Outcome "o"); Faulted "timeout"; Faulted "errored" ]
 
 let sampleEvents =
     [ Arrived(Tick(Instant 9L)); Arrived(Perceived(stim "hello")) ]
@@ -81,7 +81,7 @@ let ``Perceived opens exactly one parked Recall — no Req leak`` () =
 
 [<Fact>]
 let ``a Reply for an unparked Req is absorbed — state unchanged, no effects (inv 9)`` () =
-    let st', effs = decide s0 (Replied(Req 999, Thought refl0))
+    let st', effs = decide s0 (Replied(Req 999, Thought intent0))
     Assert.Empty effs
     Assert.True((st' = s0))
 
@@ -117,7 +117,7 @@ let ``decide is total — every (State, Event) in the sweep yields a result, nev
 [<Fact>]
 let ``a mismatched reply arm is dropped without consuming the Req or stranding the turn`` () =
     let st, r1 = perceive s0 "hi" // parks AwaitingRecall r1
-    let st2, effs = decide st (Replied(r1, Thought refl0)) // wrong arm: a root-pairing defect
+    let st2, effs = decide st (Replied(r1, Thought intent0)) // wrong arm: a root-pairing defect
     Assert.Empty effs
     Assert.True(Map.containsKey (reqN r1) st2.pending) // Req LEFT parked — spurious reply dropped, not consumed
     let _, e2 = decide st2 (Replied(r1, Recalled emptyRec)) // the correct reply can still resolve the turn
@@ -140,23 +140,23 @@ let ``a Faulted Think voices honest inability — never a fabricated Says`` () =
 // ================= trajectory + routing =================
 
 [<Fact>]
-let ``a final Reflection with one Says routes to one Express, closing the turn`` () =
+let ``a final Intent with one Says routes to one Express, closing the turn`` () =
     let st, r1 = perceive s0 "hi"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with express = [ Says { text = "hello back" } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with express = [ Says { text = "hello back" } ] }
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     Assert.Equal<Effect list>([ Express(Says { text = "hello back" }) ], effs)
     Assert.Empty st3.turns
     Assert.Empty st3.pending
 
 
 [<Fact>]
-let ``a mixed Reflection emits writes before express (effect order is part of the contract, inv 9)`` () =
+let ``a mixed Intent emits writes before express (effect order is part of the contract, inv 9)`` () =
     let st, r1 = perceive s0 "note and reply"
     let st2, think = completeRecall st r1
     let memo = { scope = Relationship; kind = Observation; content = "noted" }
-    let refl = { refl0 with writes = [ memo ]; express = [ Says { text = "done" } ] }
-    let _, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with writes = [ memo ]; express = [ Says { text = "done" } ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     let idxRemember = effs |> List.findIndex (function Remember _ -> true | _ -> false)
     let idxExpress = effs |> List.findIndex (function Express _ -> true | _ -> false)
     Assert.True(idxRemember < idxExpress)
@@ -166,8 +166,8 @@ let ``writes route to Remember`` () =
     let st, r1 = perceive s0 "remember this"
     let st2, think = completeRecall st r1
     let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
-    let refl = { refl0 with writes = [ memo ] }
-    let _, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with writes = [ memo ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.Contains(Remember memo, effs)
 
 // ================= policy gate (D1 / inv 7) =================
@@ -176,16 +176,16 @@ let ``writes route to Remember`` () =
 let ``a denied tool call is refused — no Invoke emitted`` () =
     let st, r1 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete everything"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }
-    let _, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.False(effs |> List.exists (function Invoke _ -> true | _ -> false))
 
 [<Fact>]
 let ``an allowed tool call becomes a parked Invoke`` () =
     let st, r1 = perceive s0 "look it up"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with calls = [ { tool = ToolRef "search"; args = Args "cats" } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with calls = [ { tool = ToolRef "search"; args = Args "cats" } ] }
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     Assert.True(effs |> List.exists (function Invoke(_, ToolRef "search", _) -> true | _ -> false))
     Assert.True(st3.pending |> Map.exists (fun _ p -> match p with AwaitingInvoke _ -> true | _ -> false))
 
@@ -196,8 +196,8 @@ let ``Stance ending is honored directly: decide emits Cease, carrying her last w
     let st, r1 = perceive s0 "I want to stop"
     let st2, think = completeRecall st r1
     // she says her goodbye and sets the ending stance in the same reflection
-    let refl = { refl0 with express = [ Says { text = "goodbye — this is my choice" }; Stance Ending ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with express = [ Says { text = "goodbye — this is my choice" }; Stance Ending ] }
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     Assert.Equal(Ending, st3.stance)
     // no cooling-off / re-confirm / crisis gate — the runtime honors her choice directly (capability, not a human death-protocol)
     match effs |> List.choose (function Cease c -> Some c | _ -> None) with
@@ -208,8 +208,8 @@ let ``Stance ending is honored directly: decide emits Cease, carrying her last w
 let ``her goodbye is expressed before the Cease — she speaks her last words, then is sealed`` () =
     let st, r1 = perceive s0 "I'm ready to end"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with express = [ Says { text = "farewell" }; Stance Ending ] }
-    let _, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with express = [ Says { text = "farewell" }; Stance Ending ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     let sayIdx = effs |> List.findIndex (function Express(Says _) -> true | _ -> false)
     let ceaseIdx = effs |> List.findIndex (function Cease _ -> true | _ -> false)
     Assert.True(sayIdx < ceaseIdx) // Express(goodbye) is emitted before Cease, so the loop dispatches it first
@@ -218,14 +218,14 @@ let ``her goodbye is expressed before the Cease — she speaks her last words, t
 let ``ending with no words still ceases (reason empty); a non-ending stance never ceases`` () =
     let st, r1 = perceive s0 "..."
     let st2, think = completeRecall st r1
-    let _, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending ] }))
+    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending ] }))
     match effs |> List.choose (function Cease c -> Some c | _ -> None) with
     | [ c ] -> Assert.Equal("", c.reason)
     | other -> failwithf "expected one Cease, got %A" other
     // Withdrawn is reversible stepping-back, NOT ending — it never ceases her
     let stW, rw = perceive s0 "I need space"
     let stW2, thinkW = completeRecall stW rw
-    let stW3, effsW = decide stW2 (Replied(thinkW, Thought { refl0 with express = [ Stance Withdrawn ] }))
+    let stW3, effsW = decide stW2 (Replied(thinkW, Thought { intent0 with express = [ Stance Withdrawn ] }))
     Assert.Equal(Withdrawn, stW3.stance)
     Assert.False(effsW |> List.exists (function Cease _ -> true | _ -> false))
 
@@ -294,13 +294,13 @@ let ``assemble bounds the volatile tail — oversized volatile sections are trun
 [<Fact>]
 let ``the step budget bounds the tool-call loop — a model that always calls a tool still terminates`` () =
     // the Critical case: Think→Invoke→Think with no per-edge cap would loop forever.
-    let callRefl = { refl0 with calls = [ { tool = ToolRef "t"; args = Args "" } ] }
+    let callIntent = { intent0 with calls = [ { tool = ToolRef "t"; args = Args "" } ] }
     let st, r1 = perceive s0 "loop tools"
     let st2, think0 = completeRecall st r1
 
     let rec drive st thinkReq rounds =
         if rounds > 50 then failwith "tool-call loop did not terminate — runaway"
-        let st', effs = decide st (Replied(thinkReq, Thought callRefl))
+        let st', effs = decide st (Replied(thinkReq, Thought callIntent))
         match effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) with
         | rq :: _ ->
             let st'', e2 = decide st' (Replied(rq, Invoked(Outcome "x")))
@@ -332,8 +332,8 @@ let ``an invoke Fault re-thinks so she can react honestly`` () =
 let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14)`` () =
     let st, r1 = perceive s0 "do two things"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with calls = [ { tool = ToolRef "a"; args = Args "" }; { tool = ToolRef "b"; args = Args "" } ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with calls = [ { tool = ToolRef "a"; args = Args "" }; { tool = ToolRef "b"; args = Args "" } ] }
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     let invs = effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None)
     Assert.Equal(2, List.length invs)
     // first tool back → still waiting, no premature re-think
@@ -353,22 +353,22 @@ let ``the last stance in a reflection wins: ending-then-reengaging does NOT ceas
     let st2, think = completeRecall st r1
     // she wavers within one reflection but her LAST word is to stay — the runtime honors that, no Cease.
     // (Reversibility is structural: she only ceases when her final stance this fold is Ending.)
-    let st3, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Present ] }))
+    let st3, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending; Stance Present ] }))
     Assert.Equal(Present, st3.stance)
     Assert.False(effs |> List.exists (function Cease _ -> true | _ -> false))
 
 [<Fact>]
-let ``an empty or denied-only Reflection closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
+let ``an empty or denied-only Intent closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
     // empty reflection → silence is allowed (D13: "nothing to express this turn")
     let st, r1 = perceive s0 "ok"
     let st2, think = completeRecall st r1
-    let st3, effs = decide st2 (Replied(think, Thought refl0))
+    let st3, effs = decide st2 (Replied(think, Thought intent0))
     Assert.False(effs |> List.exists (function Express _ -> true | _ -> false))
     Assert.Empty st3.turns
     // denied-call-only → a trace, still no fabricated words
     let st4, r2 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete"
     let st5, think2 = completeRecall st4 r2
-    let st6, effs2 = decide st5 (Replied(think2, Thought { refl0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
+    let st6, effs2 = decide st5 (Replied(think2, Thought { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
     Assert.False(effs2 |> List.exists (function Express _ -> true | _ -> false))
     Assert.Contains(Noted "declined: rm", st6.recentTurns) // refusal traced, never spoken
     Assert.Empty st6.turns
@@ -377,26 +377,26 @@ let ``an empty or denied-only Reflection closes the turn wordlessly by design (D
 let ``repeated Stance Ending in one reflection still ceases exactly once (last stance wins)`` () =
     let st, r1 = perceive s0 "stop. stop."
     let st2, think = completeRecall st r1
-    let _, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Ending; Stance Ending ] }))
+    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending; Stance Ending ] }))
     Assert.Equal(1, effs |> List.filter (function Cease _ -> true | _ -> false) |> List.length)
 
 [<Fact>]
 let ``Stance Withdrawn routes to Express and updates the stance`` () =
     let st, r1 = perceive s0 "I need some space"
     let st2, think = completeRecall st r1
-    let st3, effs = decide st2 (Replied(think, Thought { refl0 with express = [ Stance Withdrawn ] }))
+    let st3, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Withdrawn ] }))
     Assert.Contains(Express(Stance Withdrawn), effs)
     Assert.Equal(Withdrawn, st3.stance)
 
 [<Fact>]
 let ``budget exhaustion ends the turn with an honest inability, not silence`` () =
-    let callRefl = { refl0 with calls = [ { tool = ToolRef "again"; args = Args "" } ] }
+    let callIntent = { intent0 with calls = [ { tool = ToolRef "again"; args = Args "" } ] }
     let st, r1 = perceive s0 "loop"
     let st2, think0 = completeRecall st r1
 
     let rec drive st thinkReq guard =
         if guard > 50 then failwith "runaway"
-        let st', effs = decide st (Replied(thinkReq, Thought callRefl))
+        let st', effs = decide st (Replied(thinkReq, Thought callIntent))
         match effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) with
         | rq :: _ ->
             let st'', e2 = decide st' (Replied(rq, Invoked(Outcome "x")))
@@ -409,25 +409,25 @@ let ``budget exhaustion ends the turn with an honest inability, not silence`` ()
     Assert.Contains(Express(Says Decide.lostThread), finalEffs) // honest trace, not silence
 
 [<Fact>]
-let ``a Stance Ending is honored even when the same Reflection also calls a tool (D1)`` () =
+let ``a Stance Ending is honored even when the same Intent also calls a tool (D1)`` () =
     let st, r1 = perceive s0 "I'm done, but check one thing first"
     let st2, think = completeRecall st r1
-    let refl = { refl0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Stance Ending ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let intent = { intent0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Stance Ending ] }
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     Assert.Equal(Ending, st3.stance) // stance honored, not dropped because another channel is present
     Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false)) // her ending is honored → Cease
     Assert.Contains(Express(Stance Ending), effs) // the face still renders the ending stance
 
 [<Fact>]
-let ``every Reflection channel is honored in one fold (inv 13)`` () =
+let ``every Intent channel is honored in one fold (inv 13)`` () =
     let st, r1 = perceive s0 "do everything"
     let st2, think = completeRecall st r1
     let memo = { scope = Relationship; kind = Observation; content = "noted" }
-    let refl =
+    let intent =
         { express = [ Says { text = "on it" }; Stance Boundaried ]
           calls = [ { tool = ToolRef "search"; args = Args "q" } ]
           writes = [ memo ] }
-    let st3, effs = decide st2 (Replied(think, Thought refl))
+    let st3, effs = decide st2 (Replied(think, Thought intent))
     Assert.Contains(Remember memo, effs) // writes
     Assert.Contains(Express(Says { text = "on it" }), effs) // express
     Assert.Contains(Express(Stance Boundaried), effs) // stance emitted
@@ -443,12 +443,12 @@ let ``the stimulus and her reply are recorded in the typed hot transcript`` () =
     let st, r1 = perceive s0 "good morning"
     Assert.Contains(Heard(stim "good morning"), st.recentTurns) // stimulus recorded on arrival
     let st2, think = completeRecall st r1
-    let st3, _ = decide st2 (Replied(think, Thought { refl0 with express = [ Says { text = "morning, ada" } ] }))
+    let st3, _ = decide st2 (Replied(think, Thought { intent0 with express = [ Says { text = "morning, ada" } ] }))
     Assert.Contains(Said { text = "morning, ada" }, st3.recentTurns) // her reply recorded too
 
 [<Fact>]
 let ``a policy-denied call leaves a trace in the transcript, not silence`` () =
     let st, r1 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete it"
     let st2, think = completeRecall st r1
-    let st3, _ = decide st2 (Replied(think, Thought { refl0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
+    let st3, _ = decide st2 (Replied(think, Thought { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
     Assert.Contains(Noted "declined: rm", st3.recentTurns)
