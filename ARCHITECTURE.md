@@ -160,4 +160,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete. **Slice 1 (the pure core) is built** — `decide` / `assemble` + property/honesty tests, `dotnet test` green (`src/Galatea.Core`, `tests/Galatea.Core.Tests`). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (100 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the time mechanism (`Schedule` timers fire + heartbeat); the self-read tool (Introspect, D9/D2). Remaining: cessation (D1), idle inner life (D15), the reflection loop (D3), the crisis read + system notice (D4), embedding-scored recall (D12). Build sequence: [README.md](README.md) § Next.
