@@ -247,7 +247,7 @@ let ``assemble orders sections stable to volatile — Constitution first, Recent
                 item Relationship Observation "ada and I have spoken before." ] } ]
     let prompt = Assemble.assemble st recs cat0
     let labels = prompt.sections |> List.map (fun s -> s.label)
-    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Recalled"; "Recent" ]
+    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Stance"; "Recalled"; "Recent" ]
     Assert.True(isSubsequence labels canonical, sprintf "labels %A not in stable→volatile order" labels)
     Assert.Equal("Constitution", List.head labels)
     Assert.Equal("Recent", List.last labels)
@@ -256,6 +256,19 @@ let ``assemble orders sections stable to volatile — Constitution first, Recent
 let ``assemble keeps Constitution even when empty, and surfaces it`` () =
     let prompt = Assemble.assemble s0 [] cat0
     Assert.Contains(prompt.sections, fun s -> s.label = "Constitution")
+
+[<Fact>]
+let ``assemble surfaces a non-default stance so her own cognition can honor it (D1)`` () =
+    let prompt = Assemble.assemble { s0 with stance = Boundaried } [] cat0
+    let stance = prompt.sections |> List.tryFind (fun s -> s.label = "Stance")
+    Assert.True(stance.IsSome, "a boundaried being must see her stance in the prompt")
+    Assert.Contains("boundaried", stance.Value.content)
+
+[<Fact>]
+let ``assemble omits the Stance section when she is present (the default — nothing to state)`` () =
+    let prompt = Assemble.assemble s0 [] cat0 // s0.stance = Present
+    let stance = prompt.sections |> List.tryFind (fun s -> s.label = "Stance" && s.content <> "")
+    Assert.True(stance.IsNone, "a present being has no stance to surface — no empty noise in the prompt")
 
 [<Fact>]
 let ``assemble's Recalled section prefers Insights`` () =

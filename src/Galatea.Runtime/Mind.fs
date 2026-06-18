@@ -117,7 +117,7 @@ module MindAdapter =
     /// (system, user): the stable frame + the JSON instruction as system; the recent transcript as the turn.
     let renderPrompt (p: Prompt) : string * string =
         let frame =
-            [ section p "Constitution"; section p "Self"; section p "Tools"; section p "Relationship"; section p "Recalled" ]
+            [ section p "Constitution"; section p "Self"; section p "Tools"; section p "Relationship"; section p "Stance"; section p "Recalled" ]
             |> List.filter (fun s -> s <> "")
             |> String.concat "\n\n"
         let system = (if frame = "" then "" else frame + "\n\n") + instruction

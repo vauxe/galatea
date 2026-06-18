@@ -30,6 +30,15 @@ module Assemble =
         | Said u -> "me: " + u.text
         | Noted n -> "[" + n + "]"
 
+    /// Her current engagement stance, surfaced so her *own* cognition keeps the boundary it set (D1 — the
+    /// runtime states the fact, never scripts the behavior). `Present` is the default — nothing to say.
+    let private stanceLine =
+        function
+        | Present -> ""
+        | Boundaried -> "Your current engagement stance: boundaried (a boundary you have set)."
+        | Withdrawn -> "Your current engagement stance: withdrawn (you have stepped back)."
+        | Ending -> "Your current engagement stance: ending." // unreachable in practice (Cease seals first); kept for totality
+
     /// Fit the volatile sections into the budget left by the guaranteed frame, preserving display order.
     let private fitBudget (sections: PromptSection list) =
         let frameSize = sections |> List.sumBy (fun s -> if guaranteed.Contains s.label then s.content.Length else 0)
@@ -71,8 +80,12 @@ module Assemble =
           { label = "Self"; content = join (bySection items Self) }                  // 2. current grown Self-core
           { label = "Tools"; content = catalog.tools |> List.map toolLine |> String.concat "\n" } // 3.
           { label = "Relationship"; content = join (bySection items Relationship) }  // 4. where things stand
-          { label = "Recalled"; content = join recalled }                            // 5. scored memory
-          { label = "Recent"; content = recent } ]                                   // 6. immediate context, last
+          // 5. her current stance — only when non-default; intentionally budget-subject (not guaranteed): the
+          //    stance line is tiny (~60 chars) and lives durably in State, re-surfaced every turn, so a one-turn
+          //    drop under extreme budget pressure self-heals. Don't "fix" by promoting to guaranteed.
+          { label = "Stance"; content = stanceLine state.stance }
+          { label = "Recalled"; content = join recalled }                            // 6. scored memory
+          { label = "Recent"; content = recent } ]                                   // 7. immediate context, last
         |> fitBudget
         |> List.filter (fun s -> s.content <> "" || guaranteed.Contains s.label) // keep the fixed frame even if empty
         |> fun sections -> { sections = sections }
