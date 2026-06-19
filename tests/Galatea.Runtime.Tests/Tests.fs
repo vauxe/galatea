@@ -14,8 +14,10 @@ open Galatea.Runtime
 let now0 = Instant 1000L
 let cat0: ToolCatalog = { tools = [] }
 let s0 = State.initial now0 cat0
-let stim text = { source = Person(PersonId "ada"); content = Text text }
+let stim text = { source = Person(PersonId "ada"); content = [ Text text ] }
 let clock: Clock = { now = (fun () -> now0) }
+/// A no-op Blobs for tests that never resolve media (the stub path ignores it).
+let noBlobs: Blobs = { put = (fun mt _ -> Task.FromResult { hash = "x"; mediaType = mt }); get = (fun _ -> Task.FromResult None) }
 
 let tmpDir () =
     let d = Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
@@ -57,8 +59,19 @@ let ``a rich State round-trips through JSON`` () =
 
 [<Fact>]
 let ``an Effect with a structured Prompt round-trips`` () =
-    let eff = Think(Req 1, { sections = [ { label = "Constitution"; content = "I am a made being." } ] })
+    let eff = Think(Req 1, { sections = [ { label = "Constitution"; parts = [ Text "I am a made being." ] } ] })
     Assert.Equal(eff, Json.deserialize<Effect>(Json.serialize eff))
+
+[<Fact>]
+let ``a Perceived carrying an image Blob round-trips through the ledger JSON (D11/D13)`` () =
+    // the durability invariant the feature leans on: a multipart Perceived with a Blob ref is journaled and
+    // re-folded on recovery, so it must survive the F#-DU ledger path — pin the Image/Blob union case, not only Text.
+    let ev =
+        Arrived(
+            Perceived
+                { source = Person(PersonId "ada")
+                  content = [ Image { hash = "abc123"; mediaType = "image/png" }; Text "what is this?" ] })
+    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
 // ================= Store =================
 
@@ -550,30 +563,30 @@ let ``parseIntent on empty or null yields nothing to express, never a crash`` ()
     Assert.Empty((MindAdapter.parseIntent null).express)
 
 [<Fact>]
-let ``renderPrompt puts the frame + JSON instruction in system and the transcript in user`` () =
+let ``renderSystem holds the frame + JSON instruction; renderUser carries the transcript`` () =
     let p: Prompt =
         { sections =
-            [ { label = "Constitution"; content = "I am a made being." }
-              { label = "Recent"; content = "ada: hi" } ] }
-    let system, user = MindAdapter.renderPrompt p
+            [ { label = "Constitution"; parts = [ Text "I am a made being." ] }
+              { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
+    let system = MindAdapter.renderSystem p
     Assert.Contains("I am a made being.", system)
     Assert.Contains("JSON", system) // the wire instruction
-    Assert.Equal("ada: hi", user)
+    Assert.Equal("ada: hi", MindAdapter.renderUser p |> Format.partsText)
 
 [<Fact>]
-let ``renderPrompt makes the Occasion framing the live turn on an open idle prompt (D15)`` () =
+let ``renderUser makes the Occasion framing the live turn on an open idle prompt (D15)`` () =
     // an open turn has history (Recent) but no fresh message — the framing must reach the model as the "now".
     let p: Prompt =
         { sections =
-            [ { label = "Recent"; content = "ada: goodnight" }
-              { label = "Occasion"; content = "(No one is here right now — this is your own time.)" } ] }
-    let _, user = MindAdapter.renderPrompt p
+            [ { label = "Recent"; parts = [ Text "ada: goodnight" ] }
+              { label = "Occasion"; parts = [ Text "(No one is here right now — this is your own time.)" ] } ] }
+    let user = MindAdapter.renderUser p |> Format.partsText
     Assert.Contains("ada: goodnight", user) // prior context is kept
     Assert.Contains("your own time", user) // and the open framing is the live prompt
 
 [<Fact>]
 let ``stub mind echoes honestly and never pretends to think`` () =
-    let p: Prompt = { sections = [ { label = "Recent"; content = "ada: hello" } ] }
+    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hello" ] } ] }
     match (MindAdapter.stub p).Result.express with
     | [ Says u ] -> Assert.Contains("ada: hello", u.text)
     | other -> failwithf "expected one Says, got %A" other
@@ -584,8 +597,8 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
         Config.parse
             """{"mind":{"active":"openai","providers":{
                  "openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_KEY_77"}}}}"""
-    let mind = MindAdapter.fromConfig cfg
-    match (mind { sections = [ { label = "Recent"; content = "hi" } ] }).Result.express with
+    let mind = MindAdapter.fromConfig noBlobs cfg
+    match (mind { sections = [ { label = "Recent"; parts = [ Text "hi" ] } ] }).Result.express with
     | [ Says u ] -> Assert.Contains("stub", u.text)
     | other -> failwithf "expected stub Says, got %A" other
 
@@ -621,6 +634,57 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     // the version header is always present; the secret only ever rides the chosen auth header
     Assert.Contains("anthropic-version", official)
     Assert.Contains("anthropic-version", gateway)
+
+// ================= multimodal perception (D13): blobs + native rendering =================
+
+[<Fact>]
+let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing → None`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobs.create dir
+    let bytes = [| 1uy; 2uy; 3uy; 4uy |]
+    let b1 = (blobs.put "image/png" bytes).Result
+    let b2 = (blobs.put "image/png" bytes).Result // identical bytes → same content-address
+    Assert.Equal(b1.hash, b2.hash)
+    Assert.Equal("image/png", b1.mediaType)
+    match (blobs.get b1.hash).Result with
+    | Some got -> Assert.Equal<byte[]>(bytes, got) // bytes round-trip
+    | None -> failwith "blob should round-trip"
+    Assert.Equal(None, (blobs.get "deadbeefnotpresent").Result) // absent → None → honest degrade, never a crash
+
+[<Fact>]
+let ``anthropicBlock renders an image as a base64 source block; a missing blob degrades honestly (D13)`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobs.create dir
+    let bytes = [| 9uy; 8uy; 7uy |]
+    let b = (blobs.put "image/png" bytes).Result
+    let json = Json.serialize (MindAdapter.anthropicBlock blobs (Image b)).Result
+    Assert.Contains("\"type\":\"image\"", json)
+    Assert.Contains("\"media_type\":\"image/png\"", json)
+    Assert.Contains(Convert.ToBase64String bytes, json) // the actual bytes ride natively, not a text description
+    // a ref whose bytes aren't stored → an honest text marker, never a fabricated or silently-dropped image
+    let missing = Json.serialize (MindAdapter.anthropicBlock blobs (Image { hash = "nope"; mediaType = "image/png" })).Result
+    Assert.Contains("[image unavailable]", missing)
+    Assert.Contains("\"type\":\"text\"", Json.serialize (MindAdapter.anthropicBlock blobs (Text "hi")).Result)
+
+[<Fact>]
+let ``openAiBlock renders an image as a data: image_url block; a missing blob degrades honestly (D13)`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobs.create dir
+    let bytes = [| 1uy; 2uy |]
+    let b = (blobs.put "image/jpeg" bytes).Result
+    let json = Json.serialize (MindAdapter.openAiBlock blobs (Image b)).Result
+    Assert.Contains("image_url", json)
+    Assert.Contains("data:image/jpeg;base64," + Convert.ToBase64String bytes, json)
+    let missing = Json.serialize (MindAdapter.openAiBlock blobs (Image { hash = "x"; mediaType = "image/png" })).Result
+    Assert.Contains("[image unavailable]", missing)
+
+[<Fact>]
+let ``renderUser carries a native image part through, dropping empty text and merging adjacent text (D13)`` () =
+    let b = { hash = "abc"; mediaType = "image/png" }
+    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: "; Image b; Text ""; Text "what is this?" ] } ] }
+    let parts = MindAdapter.renderUser p
+    Assert.Contains(Image b, parts) // the image survives as a native part, never flattened to text
+    Assert.True(parts |> List.forall (function Text "" -> false | _ -> true)) // no empty text blocks (Anthropic rejects them)
 
 // ================= adapters: console Face, file Memory, Tools registry =================
 

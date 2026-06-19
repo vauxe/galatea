@@ -39,9 +39,9 @@ module Decide =
     let private recordMoment (st: State) (m: Moment) =
         { st with recentTurns = (m :: st.recentTurns) |> List.truncate recentCap }
 
-    let private retrieveFor (s: Stimulus) =
-        match s.content with
-        | Text t -> { cue = t; k = recallK }
+    // The recall cue is the stimulus's words (media dropped, D13): an image-only message yields an empty cue and
+    // recall degrades to recency + importance — the same fallback as an empty open-turn cue, never a fake relevance.
+    let private retrieveFor (s: Stimulus) = { cue = Format.textOf s.content; k = recallK }
 
     // Negative on a backward clock skew (an NTP correction making `b < a`): that is simply `< idleOnsetMs`,
     // so the idle check won't fire — intended, no `max 0L` needed.

@@ -103,7 +103,7 @@ Pure: `assemble : State -> Recollection list -> ToolCatalog -> Prompt` — compo
 3. **Tool catalog** — full when few, relevance-filtered when many (progressive disclosure).
 4. **Relationship** — who this person is, where things stand.
 5. **Recalled memories** — top-k by `Recall` score; ranking is `recall`'s job, `assemble` trusts the order.
-6. **Recent turns + current stimulus** — the immediate context, last. (On an idle turn, an open-turn framing replaces the awaited message, D15.)
+6. **Recent turns + current stimulus** — the immediate context, last; carries native image parts within the media window (D13), older media as a `[image]` marker. (On an idle turn, an open-turn framing replaces the awaited message, D15.)
 
 The fixed frame (1, 2) is guaranteed; the rest share the remaining char budget, trimming the lowest-priority volatile content first.
 
@@ -121,9 +121,21 @@ The fixed frame (1, 2) is guaranteed; the rest share the remaining char budget, 
 - **Local embedding model:** the one local model — turns memory content into vectors for recall (D9), keeping the memory substance on the machine.
 - **Direction:** self-hostable open weights (most faithful to D2/D6) as the committed endpoint; the build starts hybrid for quality (interim: the frontier provider sees each prompt — the live dialogue *and* the memory recalled into it → § Rationale).
 
-## D13 — Expression: render-agnostic semantic stream
+## D13 — Perception & Expression: render-agnostic, multimodal semantic streams
 
-The core emits semantic expression; each face interprets it (text / voice / 3D). Rendering — TTS, visemes, blendshapes — is the face's job.
+Symmetric semantic boundaries. **In:** the world reaches her as a structured `Stimulus`; producers (faces / a society bus) author it. **Out:** the core emits semantic `Expression`; faces interpret it (text / voice / 3D). Neither side carries bytes through the core — rendering (TTS, visemes) and decoding (pixels, audio) live at the boundary.
+
+**Perception is multipart and multimodal (image built; audio/video later).** A real message is mixed — a photo *and* a question — so a `Stimulus` carries a *sequence* of parts, mirroring a multimodal model's content blocks. `Text` is the degenerate single-part case.
+
+```fsharp
+type Blob = { hash: string; mediaType: string }    // a content-addressed REFERENCE, never the bytes
+type Part = Text of string | Image of Blob          // closed: Audio/Video later, compiler-forced
+type Stimulus = { source: Source; content: Part list }
+```
+
+- **Media is a content-addressed `Blob` ref behind the `Blobs` port (D5), never bytes-in-core** — the same discipline that keeps embedding vectors in sidecars: only the small ref enters the ledger / snapshot / `State` / outbox. Content-addressing gives free dedup and idempotent writes (a tail-replayed `Perceived` re-references the same blob); the bytes are fsync-durable, written *before* the referencing event is journaled (a perceived image is history, not a losable side-effect).
+- **The model sees images natively (D12).** `assemble` keeps `Image` parts in the prompt; the `Mind` adapter resolves the ref to bytes at the boundary and renders the provider's native block (OpenAI `image_url` data-URL / Anthropic base64 `image` block). Recall stays text: the cue is the message's words, so an image-only message degrades to recency + importance — never a fabricated relevance.
+- **Cost bound:** only the recent media window renders natively (the current message always inside it); older images degrade to a `[image]` transcript marker. Honest degrade throughout: a missing blob or a non-multimodal provider yields a `[image unavailable]` / `[an image was shared]` text marker — never a fabricated or silently-dropped image. A new `Part` arm is additive + compiler-forced.
 
 ```fsharp
 type Expression =
@@ -133,7 +145,7 @@ type Expression =
 and Utterance = { text: string }
 ```
 
-A text being expresses **words, and may express her ending** — the whole v1 vocabulary (engagement postures emerge in her words, D1). Richer expression — structured affect, a held silence, gaze/gesture/aliveness — is **deferred to the face that renders it**: the same closed-DU/record extension, added (compiler-forced) when a face needs it, not before.
+A text being expresses **words, and may express her ending** — the whole v1 *output* vocabulary (engagement postures emerge in her words, D1). Richer expression — structured affect, a held silence, gaze/gesture/aliveness — and her own multimodal *output* (voice, image) are **deferred to the face that renders them**: the same closed-DU/record extension, added (compiler-forced) when a face needs it, not before.
 
 ## D14 — Implementation stack (F# / .NET)
 
@@ -141,7 +153,7 @@ Concrete picks per module, all behind ports, so swappable (D5).
 
 - **Cognition (`Think`):** a frontier model (Claude Opus-class) via the `Mind` port — provider-neutral raw HTTP (OpenAI- and Anthropic-compatible, including gateways), config-driven, zero-retention; the key is read only at runtime from an env var, never stored.
 - **Embedding (recall, D9/D12):** a local model (e.g. via Ollama); memory content stays local.
-- **Persistence (D9/D11):** plain files, no database — a directory per being. Append-only **JSONL ledger** (the single commit point); `State` **snapshot** as JSON (atomic write-then-rename); `Memory` as human-legible **markdown** items, each item's `embedding` in a small per-item JSON sidecar (a derived cache, out of the legible markdown and out of the journaled recollection); small JSON outbox entries. No DB transaction is needed: because `decide` is pure, snapshot / Memory / outbox are deterministic re-derivations of the folded event, redriven from the tail on recovery (idempotent via `seq`-derived ids). Vector recall = in-process cosine. A DB could slot in behind the ports later only if memory ever outgrows in-process scan. (Why files over SQLite → § Rationale.)
+- **Persistence (D9/D11):** plain files, no database — a directory per being. Append-only **JSONL ledger** (the single commit point); `State` **snapshot** as JSON (atomic write-then-rename); `Memory` as human-legible **markdown** items, each item's `embedding` in a small per-item JSON sidecar (a derived cache, out of the legible markdown and out of the journaled recollection); perceived **media** as content-addressed bytes under `blobs/` (named by SHA-256, fsync-durable; only the `Blob` ref is journaled, D13); small JSON outbox entries. No DB transaction is needed: because `decide` is pure, snapshot / Memory / outbox are deterministic re-derivations of the folded event, redriven from the tail on recovery (idempotent via `seq`-derived ids). Vector recall = in-process cosine. A DB could slot in behind the ports later only if memory ever outgrows in-process scan. (Why files over SQLite → § Rationale.)
 - **Loop:** a single-writer loop over `System.Threading.Channels` — an inbox feeding a work queue that drains a turn's results before the next input (the priority discipline, not a second channel). (Why not `MailboxProcessor` → § Rationale.)
 - **Tools:** open registry behind the `Tools` port (built-in + MCP + plugins), schema-validated at the boundary, with a hard allowlist; risky tools (code-exec / shell) are intended to run out-of-process sandboxed — the boundary is the seam (today only a read-only self-read tool ships).
 - **Faces:** adapters rendering `Expression` (D13) — shell (text), then web, then 3D.
@@ -202,4 +214,4 @@ Kept in one place so the spec stays clean and a rejected option isn't quietly re
 
 ## Status
 
-Complete (D1–D15); the v1 kernel is built and runs (122 tests green). Beyond v1: the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+Complete (D1–D15); the v1 kernel is built and runs (134 tests green), now perceiving images natively (D13). Beyond v1: her own multimodal output via the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).

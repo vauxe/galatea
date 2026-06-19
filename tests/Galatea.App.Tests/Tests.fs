@@ -103,3 +103,21 @@ let ``loadSeed with a constitution file but no persona is fine — she grows her
 let ``loadSeed fails loudly when the constitution file is missing — the spine has no hardcoded fallback`` () =
     let d = tmpSeedDir () // empty dir: no constitution.md
     Assert.Throws<System.Exception>(fun () -> Genesis.loadSeed d |> ignore) |> ignore
+
+// ================= @image console producer (D13) — media-type map + line parse (pure) =================
+
+[<Fact>]
+let ``imageMediaType maps the supported image extensions and honestly rejects the rest`` () =
+    Assert.Equal(Some "image/png", Program.imageMediaType "cat.png")
+    Assert.Equal(Some "image/jpeg", Program.imageMediaType "/photos/Cat.JPG") // case-insensitive
+    Assert.Equal(Some "image/jpeg", Program.imageMediaType "x.jpeg")
+    Assert.Equal(Some "image/gif", Program.imageMediaType "x.gif")
+    Assert.Equal(Some "image/webp", Program.imageMediaType "x.webp")
+    Assert.Equal(None, Program.imageMediaType "notes.txt") // unsupported → None → honest "unsupported" notice, never sent
+    Assert.Equal(None, Program.imageMediaType "noextension")
+
+[<Fact>]
+let ``parseImageCommand splits path from caption — caption optional, first space is the boundary`` () =
+    Assert.Equal(("./cat.png", "what is this?"), Program.parseImageCommand "@image ./cat.png what is this?")
+    Assert.Equal(("./cat.png", ""), Program.parseImageCommand "@image ./cat.png") // no caption
+    Assert.Equal(("./cat.png", ""), Program.parseImageCommand "@image   ./cat.png  ") // surrounding whitespace trimmed

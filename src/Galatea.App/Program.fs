@@ -12,10 +12,30 @@ let private storeDir (argv: string[]) =
     if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
     else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
 
+/// The image media types this console face ingests as native multimodal perception (D13, first cut: image
+/// only). `None` for anything else — the producer then says so honestly rather than sending an unsupported blob.
+let imageMediaType (path: string) =
+    match (Path.GetExtension path).ToLowerInvariant() with
+    | ".png" -> Some "image/png"
+    | ".jpg"
+    | ".jpeg" -> Some "image/jpeg"
+    | ".gif" -> Some "image/gif"
+    | ".webp" -> Some "image/webp"
+    | _ -> None
+
+/// Parse an `@image <path> [caption]` console line (D13 producer) into (path, caption). Splits on the first
+/// space after the path, so a path containing spaces isn't supported in this first-cut convenience (a missing
+/// file then degrades honestly at the call site — never a fabricated send); quoting can come later. Pure (testable).
+let parseImageCommand (line: string) : string * string =
+    let rest = line.Substring("@image ".Length).Trim()
+    match rest.IndexOf ' ' with
+    | i when i > 0 -> rest.Substring(0, i), rest.Substring(i + 1).Trim()
+    | _ -> rest, ""
+
 /// Build her mind from `galatea.config.json` if present (one active provider, key read from its env var),
 /// else the honest stub. The notice is truthful about which she actually got — a configured provider whose
 /// key env var is unset silently falls back to the stub, so we say so rather than imply she can think.
-let private buildMind (faces: Faces) =
+let private buildMind (faces: Faces) (blobs: Blobs) =
     task {
         let cfgPath = Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
         if File.Exists cfgPath then
@@ -23,7 +43,7 @@ let private buildMind (faces: Faces) =
             match Config.activeProvider cfg |> Option.bind Config.resolveKey with
             | Some _ -> do! faces.notify { text = "mind: " + cfg.active }
             | None -> do! faces.notify { text = sprintf "mind: stub — provider '%s' is configured but its key env var is unset" cfg.active }
-            return MindAdapter.fromConfig cfg
+            return MindAdapter.fromConfig blobs cfg
         else
             do! faces.notify { text = "mind: stub — no galatea.config.json (copy galatea.config.example.json and set the key env var to let her think)" }
             return MindAdapter.stub
@@ -54,11 +74,12 @@ let main argv =
     let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
     let embedder = EmbedderAdapter.fromConfig embedderCfg
     let memory = FileMemory.createEmbedding embedder dir clock
+    let blobs = FileBlobs.create dir // content-addressed store for perceived media (D13)
     let tools = BuiltinTools.registry memory Map.empty // the self-read tool (D9/D2); more capabilities register here
     Store.init dir
 
     (task {
-        let! mind = buildMind faces
+        let! mind = buildMind faces blobs
         match embedderCfg with
         | Some p ->
             do! faces.notify { text = "recall: relevance via " + p.model }
@@ -124,7 +145,21 @@ let main argv =
                         match line with
                         | null -> go <- false // EOF (Ctrl-D / end of piped input)
                         | l when String.IsNullOrWhiteSpace l -> ()
-                        | l -> do! inbox.Writer.WriteAsync(Perceived { source = Person who; content = Text l })
+                        | l when l.StartsWith "@image " ->
+                            // share an image (D13): `@image <path> [caption]` → a Perceived carrying a native
+                            // Image part. The bytes hit the content-addressed store (durable) before the event,
+                            // so a missing/unsupported file is reported honestly and nothing partial is perceived.
+                            let path, caption = parseImageCommand l
+                            if not (File.Exists path) then
+                                do! faces.notify { text = "no such image file: " + path }
+                            else
+                                match imageMediaType path with
+                                | None -> do! faces.notify { text = "unsupported image type (png/jpg/gif/webp): " + path }
+                                | Some mt ->
+                                    let! blob = blobs.put mt (File.ReadAllBytes path)
+                                    let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
+                                    do! inbox.Writer.WriteAsync(Perceived { source = Person who; content = parts })
+                        | l -> do! inbox.Writer.WriteAsync(Perceived { source = Person who; content = [ Text l ] })
                 finally
                     inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
             }
