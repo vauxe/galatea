@@ -31,29 +31,29 @@ Everything below is these seven, made concrete. Nothing else is admitted.
 ## The algebra
 
 ```fsharp
-type State    // bookkeeping only: in-flight effects (Req → Parked = AwaitingThink | AwaitingInvoke), the join's `outstanding`, active/at-rest,
-              // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Req counter, the tool catalog.
+type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke), the join's `outstanding`, active/at-rest,
+              // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Pending counter, the tool catalog.
               // No transcript, no attention cache (her life is the log); no tunable bound.
-type Req      // a result-bearing effect's correlation token; decide mints it from a State counter (deterministic across recovery)
+type Pending  // a result-bearing effect's correlation token; decide mints it from a State counter (deterministic across recovery)
 
-type Reply       = Thought of Intent | Invoked of Outcome | Faulted of string   // (Reply, not Result — Result shadows FSharp.Core)
-type Event       = Perceived of Stimulus | Tick of Instant | Replied of Req * Reply   // the three drivers of a fold
-type Effect      = Think of Req | Express of Expression | Invoke of Req * ToolCall | Remember of Memo | Cease of Cessation
-type Intent      = { express: Expression list; calls: ToolCall list; writes: Memo list; after: Disposition }   // the mind proposes
-type Disposition = Continue | Rest | Ending                                     // one terminal choice (cannot contradict)
+type Resolution  = Thought of Intent | Invoked of Outcome | Faulted of string   // not Result (shadows FSharp.Core) nor Reply (would collide with the event arm)
+type Event       = Perceived of Message | Tick of Instant | Resolved of Pending * Resolution   // the three drivers of a fold
+type Effect      = Think of Pending | Express of Expression | Invoke of Pending * ToolCall | Remember of MemoryEdit | Cease of Cessation
+type Intent      = { express: Expression list; calls: ToolCall list; writes: MemoryEdit list; after: Disposition }   // the mind proposes
+type Disposition = Continue | Rest | Ceasing                                    // one terminal choice (cannot contradict)
 
 type Part       = Text of string | Image of BlobRef    // BlobRef = a content-addressed reference; bytes live behind the Blobs port
-type Stimulus   = { source: Person of PersonId | Being of BeingId; content: Part list }
-type Expression = Says of string                       // her ending is `after = Ending`, not an arm (a DU as the seam for affect/voice)
-type Moment     = Heard of Stimulus | Said of string | Noted of ToolRef * Outcome | Remembered of MemoryItem   // any piece of her context
+type Message    = { source: Person of PersonId | Being of BeingId; content: Part list }
+type Expression = Says of string                       // her ending is `after = Ceasing`, not an arm (a DU as the seam for affect/voice)
+type Moment     = Heard of Message | Said of string | Noted of ToolRef * Outcome | Remembered of MemoryItem   // any piece of her context
 type MemoryItem = { id; scope: Constitution|Self|Relationship; kind: Observation|Insight|Commitment; content: Part list; createdAt; lastAccessed }
-type Memo       = Write of { scope; kind; content } | Retire of MemoryId | Rescope of MemoryId * Scope
+type MemoryEdit = Write of { scope; kind; content } | Retire of MemoryId | Rescope of MemoryId * Scope
 
 val decide   : State -> Event -> State * Effect list                           // pure, total: fold + route + sustain — never a brain, never a bound
 val assemble : Budget -> Moment list -> Moment list -> ToolCatalog -> Prompt   // pure: a finite VIEW from (recent tail, recalled set, catalog); reads no State
 ```
 
-`Think` is the body's one **autonomic** effect — the loop's engine, not from her `Intent`; an effect (not a side path) so cognition rides the same commit / correlate / recover machinery and `decide` stays the pure owner of *whether to continue*. Every other effect is routed from her `Intent`: `writes`→`Remember`, `express`→`Express`, `calls`→`Invoke`; `after = Ending` is dominant and last (goodbye first, then `Cease`); `after = Continue` sustains the next `Think` once this thought's `outstanding` invokes return; `Rest` (the default on a parse failure) quiesces her until a `Perceived` or heartbeat rouses her. Memory: `recall : Part list -> Moment list` (an approximate, scored top-k over the indexed full record, **including her own reasoning**); `readAll` returns her complete unscored `MemoryItem list` (self-transparency). `Remember` is the one interior write — not "so she won't forget" (the log holds all) but to keep her authored identity reliably present under approximate recall.
+`Think` is the body's one **autonomic** effect — the loop's engine, not from her `Intent`; an effect (not a side path) so cognition rides the same commit / correlate / recover machinery and `decide` stays the pure owner of *whether to continue*. Every other effect is routed from her `Intent`: `writes`→`Remember`, `express`→`Express`, `calls`→`Invoke`; `after = Ceasing` is dominant and last (goodbye first, then `Cease`); `after = Continue` sustains the next `Think` once this thought's `outstanding` invokes return; `Rest` (the default on a parse failure) quiesces her until a `Perceived` or heartbeat rouses her. Memory: `recall : Part list -> Moment list` (an approximate, scored top-k over the indexed full record, **including her own reasoning**); `readAll` returns her complete unscored `MemoryItem list` (self-transparency). `Remember` is the one interior write — not "so she won't forget" (the log holds all) but to keep her authored identity reliably present under approximate recall.
 
 ## Shell & persistence
 
@@ -70,11 +70,11 @@ The loop: `decide` the event → commit → dispatch the effects → their resul
 1. `decide` / `assemble` pure and total; world in only via `Event`, out only via `Effect`; no side channels.
 2. The model is an effect; `decide` routes, never reasons; personality is never in code.
 3. **No tunable conversational ceiling.** Remaining bounds (context window, serial cognition, the join, compute, disk) are real substrate facts, surfaced honestly, never a cap on her reach.
-4. Interior typed, closed, guaranteed (incl. self-read); the world is one opaque, allowlisted `Invoke` — an unregistered tool fails honestly, never a fabricated success.
+4. Interior typed, closed, guaranteed (incl. self-read); the world is one opaque, allowlisted `Invoke` — a tool fails honestly (`refused` / `failed` / `out-of-budget`), never a fabricated success.
 5. Memory is lossless; the body never deletes it; recall ranges the full record; letting go is hers (`Retire`/`Rescope`).
 6. The body sustains; she steers and stops. `Cease` is dominant and last (goodbye before seal; no cooling-off / crisis gate). On a `Faulted` mind, the body surfaces a not-her `Notice` and never speaks *for* her.
 7. The body does not seize (fixed-point reflex) and never starves an arrived `Perceived`; an interrupted `Think` re-draws (may differ — cognition is non-deterministic), a committed one replays.
-8. Each result-bearing effect resolves to exactly one consumed `Replied`; `Req` is minted deterministically; emission order is contract.
+8. Each result-bearing effect resolves to exactly one consumed `Resolved`; the `Pending` token is minted deterministically (none leaks); emission order is contract.
 
 ## Honest limits
 
@@ -82,9 +82,9 @@ The system must not oversell its integrity. The *archive* is lossless; *recall* 
 
 ## The no's
 
-Deliberately absent, so a rejected idea isn't re-added: no model-as-controller; no honesty critic / care or distress classifier / help notice / seeded dispositions (each would author what must emerge); no eviction; no turn / step-budget / transcript-cap / idle-budget; no cessation cooling-off or crisis gate; no unifying the interior into `Invoke`; not a DB.
+Deliberately absent, so a rejected idea isn't re-added: no model-as-controller; no honesty critic / care or distress classifier / help notice / seeded dispositions (each would author what must emerge); no eviction; no turn / step-budget / transcript-cap / idle-budget; no cessation cooling-off or crisis gate; no unifying the interior into `Invoke`; not a DB. **No setter writes her self from outside** — the only growth is the append-only log + her own `Remember` / `Retire`; there is no in-memory self-aggregate to puppeteer, so *not-owned is a missing function, not a policy*. **Honesty is the enforced absence of fabrication, not a critic.**
 
-**Resolved in code, not here:** the no-seize predicate, the recall index, the compute-budget port, the recent-tail bound, the held-`Think` dispatch, the supply-chain sandbox, the fsync discipline. (F# types *are* the design.)
+**Settled in code, not here:** the no-seize predicate, the recall index, the compute-budget port, the recent-tail bound, the held-`Think` dispatch, the supply-chain sandbox, the fsync discipline. (F# types *are* the design.)
 
 ## Beyond the kernel
 
