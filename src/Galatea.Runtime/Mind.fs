@@ -281,9 +281,10 @@ module MindAdapter =
                 | "anthropic" -> anthropic p.model baseUrl key blobs
                 | _ -> stub
 
-/// The `Embedder` port: a MULTIMODAL embeddings endpoint that accepts an `input` array of content blocks
-/// (text + image data-URLs) and embeds them into one vector space. Best-effort: any failure yields `None`, so
-/// recall degrades to recency + importance, never crashing a write or recall.
+/// The `Embedder` port: a MULTIMODAL embeddings endpoint. The whole multipart cue is sent as ONE input (a
+/// `content` array of text + image blocks) so the model returns ONE combined vector — text and images land in
+/// the same fixed-dim space, comparable by cosine. Best-effort: any failure yields `None`, so recall degrades
+/// to recency + importance, never crashing.
 module EmbedderAdapter =
 
     // Tight timeout: the embed runs inside the single-writer commit, so a hung endpoint must not stall the loop
@@ -339,7 +340,10 @@ module EmbedderAdapter =
                         match key with
                         | Some k -> req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + k) |> ignore
                         | None -> ()
-                        req.Content <- new StringContent(Json.serialize {| model = model; input = input |}, Encoding.UTF8, "application/json")
+                        // ONE multimodal input (parts nested under `content`) → ONE combined vector. A flat
+                        // `input` array would be batch-interpreted by some endpoints (a vector per part), and we
+                        // take only data[0] — silently dropping the image. (Field names are provider-tunable.)
+                        req.Content <- new StringContent(Json.serialize {| model = model; inputs = [| {| content = input |} |] |}, Encoding.UTF8, "application/json")
                         let! resp = http.SendAsync req
                         let! body = resp.Content.ReadAsStringAsync()
                         return if resp.IsSuccessStatusCode then parseEmbedding body else None
