@@ -84,11 +84,19 @@ let ``snapshot writes and reads back with its watermark`` () =
 [<Fact>]
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
-    let e = { id = "1:0"; effect = Express(Says { text = "hi" }); status = OutboxStatus.Pending; result = None; attempts = 0 }
+    let e = { id = "1:0"; effect = Express(Says { text = "hi" }); status = OutboxStatus.Pending }
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Pending
     Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
+
+[<Fact>]
+let ``readOutbox returns entries in (seq, index) emission order, not filesystem order (ARCH inv 9)`` () =
+    let dir = tmpDir ()
+    // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
+    for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
+        Store.putOutboxIfAbsent dir { id = id; effect = Express(Says { text = id }); status = OutboxStatus.Pending }
+    Assert.Equal<string list>([ "1:0"; "1:1"; "2:0"; "10:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
 
 [<Fact>]
 let ``a torn final ledger line is dropped; the good record survives`` () =
@@ -204,7 +212,7 @@ let ``a non-finite float in State journals and round-trips without throwing`` ()
 [<Fact>]
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
-    let mk id text = { id = id; effect = Express(Says { text = text }); status = OutboxStatus.Pending; result = None; attempts = 0 }
+    let mk id text = { id = id; effect = Express(Says { text = text }); status = OutboxStatus.Pending }
     Store.putOutboxIfAbsent dir (mk "1:0" "a")
     Store.putOutboxIfAbsent dir (mk "2:0" "b")
     Store.updateOutbox dir { mk "1:0" "a" with status = Done }
@@ -371,6 +379,18 @@ let ``she can end: an Ending drives a Cease that seals her, after she speaks her
     | None -> failwith "expected a seal"
 
 [<Fact>]
+let ``her goodbye is dispatched before the seal — she is not yet sealed at the moment she speaks (ARCH inv 13)`` () =
+    let dir = tmpDir ()
+    let sealedWhenSpoke = ref (Some true) // pessimistic: only flips to false if she truly speaks before the seal
+    let faces: Faces =
+        { express = (fun e -> (match e with Says _ -> sealedWhenSpoke.Value <- Some(Store.isSealed dir) | _ -> ()); Task.FromResult())
+          notify = (fun _ -> Task.FromResult()) }
+    let mind = mindReturning [ { express = [ Says { text = "goodbye" }; Ending ]; calls = []; writes = [] } ]
+    let _ = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "I'm leaving")) ]).Result
+    Assert.Equal(Some false, sealedWhenSpoke.Value) // when her goodbye dispatched, the seal hadn't happened yet
+    Assert.True(Store.isSealed dir) // and afterward she is sealed
+
+[<Fact>]
 let ``run halts on her Cease even with the inbox still open — a ceased being stops`` () =
     let dir = tmpDir ()
     let _, faces = recordingFaces ()
@@ -387,7 +407,7 @@ let ``a crash-left undispatched Cease seals on redrive and the loop halts — a 
     let said, faces = recordingFaces ()
     // the cessation window: her Cease fold was journaled, but the process died before the seal was written,
     // leaving the Cease Pending in the outbox. (mindReturning [] would THROW if run wrongly answered.)
-    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Cease { reason = "I am done"; finalAt = Instant 0L }; status = OutboxStatus.Pending; result = None; attempts = 0 }
+    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Cease { reason = "I am done"; finalAt = Instant 0L }; status = OutboxStatus.Pending }
     Assert.False(Store.isSealed dir)
     let inbox = Channel.CreateUnbounded<Input>()
     inbox.Writer.TryWrite(Perceived(stim "are you there?")) |> ignore // inbox OPEN

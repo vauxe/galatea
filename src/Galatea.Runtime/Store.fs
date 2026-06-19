@@ -4,8 +4,9 @@ open System
 open System.IO
 open Galatea.Core
 
-/// An in-flight effect awaiting dispatch. `started` distinguishes "began executing, suspect on redrive"
-/// from "never ran"; `result` journals nondeterministic outcomes (D11; § Persistence).
+/// An in-flight effect awaiting dispatch. `Started` distinguishes "began executing, suspect on redrive"
+/// from "never ran" (`Pending`); both are re-dispatched on recovery (at-least-once). The effect's *result*
+/// is journaled as a `Replied` ledger event, not on the entry (D11; § Persistence).
 type OutboxStatus =
     | Pending
     | Started
@@ -14,9 +15,7 @@ type OutboxStatus =
 type OutboxEntry =
     { id: string // "seq:index" — a stable idempotency key, passed to the sink so a re-driven call self-dedups
       effect: Effect
-      status: OutboxStatus
-      result: string option
-      attempts: int }
+      status: OutboxStatus }
 
 type LedgerRecord = { seq: int; event: Event }
 type Snapshot = { watermark: int; state: State }
@@ -31,6 +30,13 @@ module Store =
     let private outboxDir (dir: string) = Path.Combine(dir, "outbox")
     let private safe (id: string) = id.Replace(":", "%3A") // injective: ids are "seq:index"; %-encoding never collides
     let private seqOf (id: string) = id.Split(':').[0] |> int
+    /// `(seq, index)` order = `decide`'s effect-emission order (the contract, ARCH inv 9): lower seq is an
+    /// earlier fold, lower index an earlier effect within the fold. Dispatch must follow this, so e.g. her
+    /// goodbye `Express` (index 0) precedes the `Cease` (index 1) it shares a fold with (ARCH inv 13).
+    let private orderOf (id: string) =
+        match id.Split(':') with
+        | [| s; i |] -> (int s, int i)
+        | _ -> (seqOf id, 0)
 
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
@@ -103,11 +109,14 @@ module Store =
             let e = Json.deserialize<OutboxEntry>(File.ReadAllText f)
             File.WriteAllText(f, Json.serialize { e with status = Done })
 
+    /// All outbox entries in **emission order** — `Directory.GetFiles` is filesystem-ordered, so we sort by
+    /// `(seq, index)` to recover `decide`'s effect order (the dispatch contract; goodbye-before-`Cease`).
     let readOutbox (dir: string) : OutboxEntry list =
         let d = outboxDir dir
         if Directory.Exists d then
             Directory.GetFiles(d, "*.json")
             |> Array.map (fun f -> Json.deserialize<OutboxEntry>(File.ReadAllText f))
+            |> Array.sortBy (fun e -> orderOf e.id)
             |> List.ofArray
         else
             []
