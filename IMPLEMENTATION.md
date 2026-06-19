@@ -1,6 +1,6 @@
 # Implementation notes
 
-Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, cessation (D1), stance-in-prompt (D1), the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn; reflection emerges from it, D3), importance-weighted forgetting (D9 — the store stays bounded; the spine is never dropped), the genesis seed loaded from editable files (D7 — `seed/constitution.md` + a thin `seed/persona.md`; read once, never re-read, D2), the available-help notice (D4 — a standing operator-configured availability notice via `Faces.notify`, never a distress classifier), and embedding-scored recall (D9/D12 — an optional `Embedder` port + in-process cosine; relevance + recency + importance, degrading to recency + importance when unconfigured; embeddings cached in per-item sidecars, never in the ledger). **The v1 kernel is complete.** Beyond v1: web/3D faces (D13) and the society layer (D6).
+Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). That doc is the **what**; this is the **how**. Built and running: the pure core, persistence + the single-writer loop, the `Mind` adapter, the Clock/Memory/Tools/Faces adapters + the app entrypoint (`dotnet run`), the time mechanism, the self-read tool, cessation (D1), stance-in-prompt (D1), the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn; reflection emerges from it, D3), importance-weighted forgetting (D9 — the store stays bounded; the spine is never dropped), the genesis seed loaded from editable files (D7 — `seed/constitution.md` + a thin `seed/persona.md`; read once, never re-read, D2), and embedding-scored recall (D9/D12 — an optional `Embedder` port + in-process cosine; relevance + recency + importance, degrading to recency + importance when unconfigured; embeddings cached in per-item sidecars, never in the ledger). **The v1 kernel is complete.** Beyond v1: web/3D faces (D13) and the society layer (D6).
 
 ## v1 — build target (complete spine)
 
@@ -14,7 +14,7 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 - **Memory** — `Remember` / `Recall`, importance-weighted compaction, vector recall (§ Memory).
 - **Faces** — text face (CLI) only (§ `Faces`).
 - **Tools + policy gate** — registry behind `Tools`, schema-checked; 1–2 real tools incl. one world-affecting; the policy gate before any `Invoke` (§ `Invoke`, § Policy gate).
-- **Integrity** — honesty is emergent (constitution + persona + reflection, D3); a standing available-help `Notice`, no distress classifier (D4); the `Tools` allowlist + policy gate before any `Invoke`. The one local model is for **embeddings** (recall) — no critic/classifier model (§ Policy gate; D12).
+- **Integrity** — honesty is emergent (constitution + persona + reflection, D3); care is emergent with no safety mechanism — no distress classifier, no help notice (D4); the `Tools` allowlist + policy gate before any `Invoke`. The one local model is for **embeddings** (recall) — no critic/classifier model (§ Policy gate; D12).
 - **Lifecycle** — cessation, the right to end (§ Cessation) + a minimal idle `Tick` behavior (§ Time).
 - **Seed** — at **genesis only**, hydrate initial `Memory` from `seed/constitution.md` (Constitution) + `seed/persona.md` (Self); a genesis watermark means every later wake hydrates from the snapshot + `Memory` alone — the seed files are **never re-read** (else editing them between wakes would be a rewrite path, D2).
 
@@ -25,7 +25,7 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 1. **Pure core + tests** ✅ — types + `decide` + `assemble` + property/honesty tests; zero deps; `dotnet test` green (`src/Galatea.Core`, `tests/Galatea.Core.Tests`).
 2. **Persistence + loop** — she survives and recovers (`kill -9` → tail-replay → remembers).
 3. **`Mind` + `Faces` → first conversation** — internal milestone *"she lives"*; validates the irreplaceable empirical unknowns (does she wake recognizable; does `assemble` hold; do the soul constraints survive a real model).
-4. **Tools + policy gate, available-help notice, cessation** — the integrity & lifecycle layers, onto a validated base.
+4. **Tools + policy gate, cessation** — the integrity & lifecycle layers, onto a validated base.
 
 **Acceptance (v1 = "her"):** boots from the seed, recognizably her; persists across `kill -9`; perceives / thinks (real model) / remembers / expresses; invariants hold (`decide`/`assemble` pure — totality sweep; `Effect` closed; `Invoke` passes the policy gate; honesty emergent — no gate, no critic; cessation end-to-end reachable); human help is available as a system notice, not her voice. Stack → § Stack specifics.
 
@@ -99,7 +99,7 @@ The ledger is kept for years; before the first incompatible schema change it wil
   - pure allow/deny rules in `decide`;
   - a judgment call defers via a `Think` (the cognition model) or asks the person (`Express` + `Perceived`) — no separate classifier model;
   - **defense in depth:** the `Tools` boundary enforces a hard allowlist regardless of what `decide` emitted.
-- **Safety floor (D4) — availability, not a classifier.** The operator's non-harm duty to a vulnerable *person* is met by a **standing affordance**: the face keeps real human help + an honest AI disclosure *available* as a system `Notice` (operator-configured, non-first-person, transparently not her voice, never in her prompt or `Says`); she may emergently point someone to it. There is **no** per-perception distress-detecting `Think` — a standing classifier is unreliable and imposes a human safety-protocol on every exchange (the mechanism D1 rejects for cessation).
+- **No safety mechanism (D4) — care is emergent.** The runtime builds neither a per-perception distress-detecting `Think` (a standing classifier is unreliable and imposes a human safety-protocol on every exchange — the mechanism D1 rejects for cessation) **nor** a standing available-help notice (an earlier build added one; removed as an engineered behavior — the runtime authoring care, → DECISIONS § Rationale). Her honest response to distress is hers (her honesty bars feigning expertise, D3); an operator with a non-harm duty wraps any safeguard *around* the being (D8), never inside it.
 - **Honesty is not gated here** — it's emergent (D3): no critic reads her `express`.
 
 ## Cessation — the right to end (contract)
@@ -121,7 +121,7 @@ Her terminal choice (D1), built as a **capability, not an engineered behavior**.
 ## `Faces` (presentation)
 
 - Core emits render-agnostic `Expression`; faces subscribe and interpret.
-- Beside her `Expression`, a face also renders **system `Notice`s** (`Faces.notify`) *distinctly* as not-her — shell-emitted, never an `Express` or a `decide` effect. Used now for operational status (awake / rests / ended); the D4 available-help disclosure is a deferred consumer of the same channel.
+- Beside her `Expression`, a face also renders **system `Notice`s** (`Faces.notify`) *distinctly* as not-her — shell-emitted, never an `Express` or a `decide` effect. Used for operational status (awake / rests / ended / mind / recall mode).
 - Shell (text) first, then web (Blazor / Fable — F# end-to-end), then 3D (Fable + Three.js stays F#; native Unity = C# at the edge).
 - **Real-time media (voice / 3D) lands on existing seams, not the core:** the core stays **turn-based**; a real-time face adapter absorbs media latency and feeds barge-in as a high-priority interrupt `Event` — no core change (forward-compat map: ARCHITECTURE). Designed when built.
 

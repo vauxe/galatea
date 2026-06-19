@@ -7,7 +7,6 @@
 
   <ItemGroup>
     <Compile Include="Genesis.fs" />
-    <Compile Include="AvailableHelp.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

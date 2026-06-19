@@ -97,24 +97,3 @@ let ``loadSeed falls back to the built-in spine when no constitution file — sh
     let seed, source = Genesis.loadSeed d
     Assert.Equal<Memo list>(Genesis.constitution, seed) // exactly the built-in spine, no persona
     Assert.Contains("built-in constitution", source)
-
-// ================= AvailableHelp.load — the operator's non-harm floor (D4) =================
-
-[<Fact>]
-let ``available-help defaults to the built-in floor when no help-notice.md — the floor always exists`` () =
-    let d = tmpSeedDir () // empty dir: no help-notice.md
-    match AvailableHelp.load d with
-    | Some text -> Assert.Contains("AI", text); Assert.Contains("help", text) // discloses AI + points to real-world help
-    | None -> failwith "the non-harm floor must exist by default"
-
-[<Fact>]
-let ``available-help uses help-notice.md when the operator provides one (localized resources)`` () =
-    let d = tmpSeedDir ()
-    File.WriteAllText(Path.Combine(d, "help-notice.md"), "  Call 988 (US) or your local crisis line.  \n")
-    Assert.Equal(Some "Call 988 (US) or your local crisis line.", AvailableHelp.load d) // trimmed, verbatim
-
-[<Fact>]
-let ``available-help opts out on an empty help-notice.md — the operator's call (D8)`` () =
-    let d = tmpSeedDir ()
-    File.WriteAllText(Path.Combine(d, "help-notice.md"), "   \n")
-    Assert.Equal(None, AvailableHelp.load d)
