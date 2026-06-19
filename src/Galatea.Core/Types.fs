@@ -272,9 +272,8 @@ type State =
       pending: Map<int, Parked>
       turns: Map<int, Turn>
       turnCounter: int
-      // shell-maintained inputs
-      catalog: ToolCatalog
-      deniedTools: Set<string> }
+      // shell-maintained input
+      catalog: ToolCatalog }
 
 module State =
     /// A freshly woken being: nothing pending, seeded with the current instant + tool catalog.
@@ -287,5 +286,4 @@ module State =
           pending = Map.empty
           turns = Map.empty
           turnCounter = 0
-          catalog = catalog
-          deniedTools = Set.empty }
+          catalog = catalog }

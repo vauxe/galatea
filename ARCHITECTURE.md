@@ -46,17 +46,17 @@ Effect results fold back as `Event` into `decide` — one closed loop, so growth
 
 ## The model's turn: `Intent` (proposes; `decide` disposes)
 
-`Think` returns an `Intent` — the model's structured output for one turn. It is **intent, not action**: the model never emits an `Effect` directly. `decide` reads the `Intent`, applies the policy gate, and emits the gated effects. This is what keeps cognition out of the core and the policy gate unbypassable.
+`Think` returns an `Intent` — the model's structured output for one turn. It is **intent, not action**: the model never emits an `Effect` directly. `decide` reads the `Intent` and emits the effects; a world-affecting `Invoke` then only acts if the `Tools` registry allows it (the allowlist boundary). This is what keeps cognition out of the core and a faked action unreachable.
 
 ```fsharp
 type Intent =                          // the model's structured turn — proposed intents
     { express : Expression list            //   what to say / show (Says | Ending) — each gated, then Express
-      calls   : ToolCall list              //   tools it wants — each cleared by the policy gate before becoming an Invoke
+      calls   : ToolCall list              //   tools it wants — each becomes an Invoke; the Tools registry is the allowlist
       writes  : Memo list }                //   what to commit to Memory (→ Remember)
 and ToolCall = { tool : ToolRef; args : Args }
 ```
 
-`decide` maps intents → effects: `express` → (gated) `Express`; `calls` → policy-gated `Invoke`; `writes` → `Remember`. (The turn's context is gathered by one `Recall` on perception; deliberate full self-reading is a tool, D9.) **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Most freedoms (refuse / boundary / withdraw) are behavioral and emerge in her words; the one the runtime makes *structural* is `Ending` in `express` → `Cease`, because only the substrate can actually stop and never wake her (D1).
+`decide` maps intents → effects: `express` → `Express`; `calls` → `Invoke` (allowlisted at the `Tools` boundary); `writes` → `Remember`. (The turn's context is gathered by one `Recall` on perception; deliberate full self-reading is a tool, D9.) **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Most freedoms (refuse / boundary / withdraw) are behavioral and emerge in her words; the one the runtime makes *structural* is `Ending` in `express` → `Cease`, because only the substrate can actually stop and never wake her (D1).
 
 ## Naming law
 
@@ -76,7 +76,7 @@ Act on the world with a tool set extensible at runtime (built-in + MCP + plugins
 - **`Invoke of Req * ToolRef * Args`** is the action effect; results fold back as `Replied (req, Invoked outcome)`. **Openness lives in the data:** the tool registry is runtime data behind the `Tools` port; args/results are schema-checked at the boundary. So `Effect` kinds stay closed (exhaustive matching = correctness) while the tool universe is open inside `Invoke` (Claude Code's `tool_use` cut).
 - **The agent loop is a trajectory, not a mechanism:** a `Thought` reply that wants a tool → `Invoke` → its `Invoked` reply → `Think`/`Express`, folding repeatedly.
 - **Delegation (subagents) = a tool** backed by an isolated sub-loop; no new effect.
-- **Policy gate** (can refuse / not owned): a world-affecting `Invoke` is emitted only after a pure allow/deny check in `decide` (today a `deniedTools` denylist, an operator seam that ships empty); a denied call is recorded, not invoked. The effective allowlist is the `Tools` registry — only a registered tool runs; an unknown/denied call returns an honest "no such tool" `Outcome`, never a fabricated success, so faking-via-action is blocked at the boundary. (Deferring a judgment call via a `Think` or by asking the person is design intent, not yet built — the gate is allow/deny only today.)
+- **Tool allowlist** (can refuse / not owned): `decide` gates nothing — it emits an `Invoke` for each call. The allowlist is the **`Tools` registry boundary**: only a registered tool runs; an unknown one returns an honest "no such tool" `Outcome`, never a fabricated success, so faking-via-action is blocked there. The operator controls which tools exist by what they register (risky tools sandboxed — a seam). (A decide-side denylist and a judgment-call defer path are design intent, not built — kept out as superfluous until a world-affecting tool needs them.)
 - **Honesty is emergent — no expression gate.** No critic reads her words; honesty rests on the constitution + persona + cognition (D3), with her own emergent reflection in idle time (D15) as the learning layer — no runtime self-check loop. Faking-via-action is blocked by the `Tools` allowlist. **Care is emergent too — no shell-side care mechanism (D4):** no distress classifier reads her perceptions, and there is no standing help notice; her honest response to distress is hers, and an operator with a non-harm duty wraps any safeguard *around* the being (D8), never inside it.
 
 ## Memory: one substance, two temperatures
@@ -91,7 +91,7 @@ Act on the world with a tool set extensible at runtime (built-in + MCP + plugins
 ```
 core      State / Event / Effect · assemble · decide     pure, total, depends on nothing
 ports     Mind · Memory · Tools · Faces · Clock           interfaces the core needs
-shell     loop · persist · policy gate · interpret        uses core + ports; the only impure part
+shell     loop · persist · interpret (tool allowlist)     uses core + ports; the only impure part
 adapters  model · memory store · tools · faces · clock    implement the ports; swappable
 ```
 
@@ -124,7 +124,7 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 4. Time enters only as events: the runtime's standing heartbeat fires `Tick`. (Time's only primitive — there is no precise scheduling.)
 5. `State` is the bounded hot projection of `Memory`; unbounded data is cold in `Memory`; forgetting = hot→cold eviction.
 6. `Effect` kinds are closed; the tool set is open as data inside `Invoke`, schema-checked at the boundary.
-7. World-affecting effects (esp. `Invoke`) pass the policy gate; the `Tools` boundary enforces a hard allowlist.
+7. A world-affecting `Invoke` only acts through the `Tools` registry allowlist — an unregistered tool returns an honest outcome, never a fabricated success (faking-via-action blocked at the boundary).
 8. Dependencies point inward; the core depends on nothing.
 9. Each result-bearing effect resolves to **exactly one** `Replied of Req * Reply` (a success arm or `Faulted`); `Req` is minted by `decide` from a `State` counter (deterministic; no clock / RNG in the core), so no `Req` leaks. Idempotency is separate: a shell-side key (log position + effect index), invisible to the core (why kept apart → DECISIONS § Rationale). `decide`'s **effect-emission order is part of its contract** (golden-test-pinned): both `Req` and the shell key index into it, so a reorder across deploys is a migration, not a free refactor. A `Replied` whose `Req` is **not** currently parked (a duplicate/late redrive) folds to `(state, [])` — absorbed, never faulted — so `decide` stays total (inv. 1).
 10. The shell stamps a firing `Tick`'s `Instant` (the standing heartbeat); the pure core never fabricates a clock value (no `Schedule`/precise wake — time is just the heartbeat).

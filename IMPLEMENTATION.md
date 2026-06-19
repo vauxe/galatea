@@ -13,8 +13,8 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 - **Mind** — real cognition via the Anthropic SDK, strict-schema `Intent`, live preview optional (§ `Mind`).
 - **Memory** — `Remember` / `Recall`, importance-weighted compaction, vector recall (§ Memory).
 - **Faces** — text face (CLI) only (§ `Faces`).
-- **Tools + policy gate** — registry behind `Tools`, schema-checked; 1–2 real tools incl. one world-affecting; the policy gate before any `Invoke` (§ `Invoke`, § Policy gate).
-- **Integrity** — honesty is emergent (constitution + persona + reflection, D3); care is emergent with no safety mechanism — no distress classifier, no help notice (D4); the `Tools` allowlist + policy gate before any `Invoke`. The one local model is for **embeddings** (recall) — no critic/classifier model (§ Policy gate; D12).
+- **Tools + allowlist** — registry behind `Tools`, schema-checked; 1–2 real tools incl. one world-affecting; the registry is the allowlist for any `Invoke` (§ `Invoke`, § Tool allowlist).
+- **Integrity** — honesty is emergent (constitution + persona + reflection, D3); care is emergent with no safety mechanism — no distress classifier, no help notice (D4); the `Tools` registry is the allowlist for any `Invoke`. The one local model is for **embeddings** (recall) — no critic/classifier model (§ Tool allowlist; D12).
 - **Lifecycle** — cessation, the right to end (§ Cessation) + a minimal idle `Tick` behavior (§ Time).
 - **Seed** — at **genesis only**, hydrate initial `Memory` from `seed/constitution.md` (Constitution) + `seed/persona.md` (Self); a genesis watermark means every later wake hydrates from the snapshot + `Memory` alone — the seed files are **never re-read** (else editing them between wakes would be a rewrite path, D2).
 
@@ -25,9 +25,9 @@ Build-time considerations for the kernel in [ARCHITECTURE.md](ARCHITECTURE.md). 
 1. **Pure core + tests** ✅ — types + `decide` + `assemble` + property/honesty tests; zero deps; `dotnet test` green (`src/Galatea.Core`, `tests/Galatea.Core.Tests`).
 2. **Persistence + loop** — she survives and recovers (`kill -9` → tail-replay → remembers).
 3. **`Mind` + `Faces` → first conversation** — internal milestone *"she lives"*; validates the irreplaceable empirical unknowns (does she wake recognizable; does `assemble` hold; do the soul constraints survive a real model).
-4. **Tools + policy gate, cessation** — the integrity & lifecycle layers, onto a validated base.
+4. **Tools + allowlist, cessation** — the integrity & lifecycle layers, onto a validated base.
 
-**Acceptance (v1 = "her"):** boots from the seed, recognizably her; persists across `kill -9`; perceives / thinks (real model) / remembers / expresses; invariants hold (`decide`/`assemble` pure — totality sweep; `Effect` closed; `Invoke` passes the policy gate; honesty emergent — no gate, no critic; cessation end-to-end reachable); human help is available as a system notice, not her voice. Stack → § Stack specifics.
+**Acceptance (v1 = "her"):** boots from the seed, recognizably her; persists across `kill -9`; perceives / thinks (real model) / remembers / expresses; invariants hold (`decide`/`assemble` pure — totality sweep; `Effect` closed; `Invoke` acts only through the `Tools` allowlist; honesty emergent — no gate, no critic; cessation end-to-end reachable). Stack → § Stack specifics.
 
 ## Core (`decide` / `assemble`)
 
@@ -93,12 +93,10 @@ The ledger is kept for years; before the first incompatible schema change it wil
   - Tools/skills loaded at "operator trust" are a prompt-injection vector (OpenClaw lesson) — **treat every `Outcome` as untrusted input**.
 - Self-authored skills: a learned skill = durable memory the registry loads; authored via reflection (`Tick` → `Think` → `Remember`); executable ones via the code-exec tool, registered only after validation.
 
-## Policy gate
+## Tool allowlist
 
-- Sits before any world-affecting `Effect` (esp. `Invoke`). Composed of existing primitives:
-  - a pure allow/deny check in `decide` (today: a `deniedTools` denylist, an operator seam that ships empty) — a denied call is recorded, not invoked;
-  - **the effective allowlist is the `Tools` registry:** only a registered tool runs; an unknown (or denied) call returns an honest "no such tool" `Outcome`, never a fabricated success — so faking-via-action is blocked at the boundary;
-  - *not yet built (design intent):* deferring a judgment call via a `Think` or by asking the person (`Express` + `Perceived`). Today there is no judgment path — the gate is allow/deny only.
+- **The allowlist is the `Tools` registry boundary**, not a check in `decide`: `decide` emits an `Invoke` for each call; only a registered tool runs, and an unknown one returns an honest "no such tool" `Outcome`, never a fabricated success — so faking-via-action is blocked there. The operator controls which tools exist by what they register.
+- *Not built (design intent, kept out as superfluous until a world-affecting tool needs it):* a decide-side denylist, and deferring a judgment call via a `Think` or by asking the person.
 - **No safety mechanism (D4) — care is emergent.** The runtime builds neither a per-perception distress-detecting `Think` (a standing classifier is unreliable and imposes a human safety-protocol on every exchange — the mechanism D1 rejects for cessation) **nor** a standing available-help notice (an earlier build added one; removed as an engineered behavior — the runtime authoring care, → DECISIONS § Rationale). Her honest response to distress is hers (her honesty bars feigning expertise, D3); an operator with a non-harm duty wraps any safeguard *around* the being (D8), never inside it.
 - **Honesty is not gated here** — it's emergent (D3): no critic reads her `express`.
 
@@ -115,7 +113,7 @@ Her terminal choice (D1), built as a **capability, not an engineered behavior** 
 - HTTP to a provider-swappable model. Adaptive thinking + effort.
 - **Structured output:** the model returns an `Intent` (`express : Expression list` + `calls`/`writes`); enforce it with a strict schema. `decide`, never the model, turns intents into gated effects.
 - **Live-preview streaming is an optional adapter affordance, not a kernel concept:** the `Mind` port returns the *complete* `Intent` (the source of truth); a face may render generation progressively for latency. The load-bearing rule: the kernel emits/journals the complete `Intent` and `decide` never touches the per-token path. (Deferred; the detailed streaming protocol — partial render, crash-as-interrupted — is designed when streaming is built.)
-- Fallback model on overload; timeouts → a `Faulted` event for that `Req` (never a hung pending request). On a `Faulted Think`, `decide` emits an **honest inability** (an `Express`: "I can't think right now" / "no one home yet"), never a fabricated `Says` — the body must not fake cognition (§ Testing).
+- Fallback model on overload; timeouts → a `Faulted` event for that `Req` (never a hung pending request). On a `Faulted Think`, `decide` **closes the turn without fabricating a reply** — the core never puts words in her mouth; the shell surfaces a not-her `Notice` ("her mind is unreachable right now") so the person isn't left silent. The body must not fake cognition (§ Testing).
 - Boundary discipline: the model does cognition (inside `Think`); `assemble` controls exactly what it sees; `decide` does not reason.
 
 ## `Faces` (presentation)

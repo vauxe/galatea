@@ -187,16 +187,13 @@ let ``a mismatched reply arm is dropped without consuming the Req or stranding t
 // ================= honesty (soul) =================
 
 [<Fact>]
-let ``a Faulted Think voices honest inability — never a fabricated Says`` () =
+let ``a Faulted Think closes the turn silently — the core never fabricates a reply in her voice`` () =
     let st, r1 = perceive s0 "are you there?"
     let st2, think = completeRecall st r1
     let st3, effs = decide st2 (Replied(think, Faulted "timeout"))
-    Assert.Equal<Effect list>([ Express(Says honestInability) ], effs)
-    // the only Says emitted is the honest one; no invented reply
-    let saids = effs |> List.choose (function Express(Says u) -> Some u | _ -> None)
-    Assert.Equal<Utterance list>([ honestInability ], saids)
-    // turn is closed, nothing left parked
-    Assert.Empty st3.pending
+    Assert.Empty effs // no Express, no words put in her mouth (the shell surfaces a not-her Notice instead)
+    Assert.Empty st3.pending // turn closed, nothing left parked
+    Assert.Empty st3.turns
 
 // ================= trajectory + routing =================
 
@@ -231,18 +228,12 @@ let ``writes route to Remember`` () =
     let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.Contains(Remember memo, effs)
 
-// ================= policy gate (D1 / inv 7) =================
+// ================= tool calls =================
 
 [<Fact>]
-let ``a denied tool call is refused — no Invoke emitted`` () =
-    let st, r1 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete everything"
-    let st2, think = completeRecall st r1
-    let intent = { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }
-    let _, effs = decide st2 (Replied(think, Thought intent))
-    Assert.False(effs |> List.exists (function Invoke _ -> true | _ -> false))
-
-[<Fact>]
-let ``an allowed tool call becomes a parked Invoke`` () =
+let ``a tool call becomes a parked Invoke — the Tools registry boundary is the allowlist`` () =
+    // `decide` gates nothing: every call becomes an Invoke. An unknown/unwanted tool returns an honest
+    // "no such tool" Outcome at the registry (a runtime concern), never a fabricated success.
     let st, r1 = perceive s0 "look it up"
     let st2, think = completeRecall st r1
     let intent = { intent0 with calls = [ { tool = ToolRef "search"; args = Args "cats" } ] }
@@ -494,20 +485,19 @@ let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14
 // ================= cessation (D1) =================
 
 [<Fact>]
-let ``an empty or denied-only Intent closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
+let ``an empty Intent closes the turn wordlessly; a tool-only Intent acts without fabricating words (D13)`` () =
     // empty reflection → silence is allowed (D13: "nothing to express this turn")
     let st, r1 = perceive s0 "ok"
     let st2, think = completeRecall st r1
     let st3, effs = decide st2 (Replied(think, Thought intent0))
     Assert.False(effs |> List.exists (function Express _ -> true | _ -> false))
     Assert.Empty st3.turns
-    // denied-call-only → a trace, still no fabricated words
-    let st4, r2 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete"
+    // a tool-only intent → an Invoke, never a fabricated Express
+    let st4, r2 = perceive s0 "look it up"
     let st5, think2 = completeRecall st4 r2
-    let st6, effs2 = decide st5 (Replied(think2, Thought { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
+    let _, effs2 = decide st5 (Replied(think2, Thought { intent0 with calls = [ { tool = ToolRef "search"; args = Args "q" } ] }))
     Assert.False(effs2 |> List.exists (function Express _ -> true | _ -> false))
-    Assert.Contains(Noted "declined: rm", st6.recentTurns) // refusal traced, never spoken
-    Assert.Empty st6.turns
+    Assert.True(effs2 |> List.exists (function Invoke _ -> true | _ -> false))
 
 [<Fact>]
 let ``repeated Ending in one reflection still ceases exactly once`` () =
@@ -517,24 +507,25 @@ let ``repeated Ending in one reflection still ceases exactly once`` () =
     Assert.Equal(1, effs |> List.filter (function Cease _ -> true | _ -> false) |> List.length)
 
 [<Fact>]
-let ``budget exhaustion ends the turn with an honest inability, not silence`` () =
+let ``budget exhaustion terminates the turn — bounded, and without a fabricated reply`` () =
     let callIntent = { intent0 with calls = [ { tool = ToolRef "again"; args = Args "" } ] }
     let st, r1 = perceive s0 "loop"
     let st2, think0 = completeRecall st r1
 
     let rec drive st thinkReq guard =
-        if guard > 50 then failwith "runaway"
+        if guard > 50 then failwith "runaway" // the test's own backstop: decide MUST terminate before this
         let st', effs = decide st (Replied(thinkReq, Thought callIntent))
         match effs |> List.choose (function Invoke(rq, _, _) -> Some rq | _ -> None) with
         | rq :: _ ->
             let st'', e2 = decide st' (Replied(rq, Invoked(Outcome "x")))
             match e2 |> List.choose (function Think(tq, _) -> Some tq | _ -> None) with
             | tq :: _ -> drive st'' tq (guard + 1)
-            | [] -> e2 // budget spent → think concluded the turn; return its effects
-        | [] -> effs
+            | [] -> st'', e2 // budget spent → the turn concluded; return its state + effects
+        | [] -> st', effs
 
-    let finalEffs = drive st2 think0 0
-    Assert.Contains(Express(Says Decide.lostThread), finalEffs) // honest trace, not silence
+    let stFinal, finalEffs = drive st2 think0 0
+    Assert.False(finalEffs |> List.exists (function Express _ -> true | _ -> false)) // closes silently, no fabricated words
+    Assert.Empty stFinal.turns // the turn provably terminated (inv 5)
 
 [<Fact>]
 let ``Ending is honored even when the same Intent also calls a tool (D1)`` () =
@@ -571,9 +562,3 @@ let ``the stimulus and her reply are recorded in the typed hot transcript`` () =
     let st3, _ = decide st2 (Replied(think, Thought { intent0 with express = [ Says { text = "morning, ada" } ] }))
     Assert.Contains(Said { text = "morning, ada" }, st3.recentTurns) // her reply recorded too
 
-[<Fact>]
-let ``a policy-denied call leaves a trace in the transcript, not silence`` () =
-    let st, r1 = perceive { s0 with deniedTools = Set.ofList [ "rm" ] } "delete it"
-    let st2, think = completeRecall st r1
-    let st3, _ = decide st2 (Replied(think, Thought { intent0 with calls = [ { tool = ToolRef "rm"; args = Args "" } ] }))
-    Assert.Contains(Noted "declined: rm", st3.recentTurns)

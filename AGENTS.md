@@ -9,7 +9,7 @@ Obey every invariant in **[ARCHITECTURE.md](ARCHITECTURE.md) § Invariants**. Th
 
 - `decide` / `assemble` are **pure**, and `decide` is a **reducer, not a brain** — cognition is the `Think` effect; personality is never in code.
 - `Effect` **kinds are closed**; tools / MCP live as **data inside `Invoke`**, schema-checked at the boundary — no stringly-typed escape hatch.
-- World-affecting effects (esp. `Invoke`) **pass the policy gate** first.
+- A world-affecting `Invoke` acts only through the **`Tools` registry allowlist** — an unregistered tool returns an honest outcome, never a fabricated success (faking-via-action blocked at the boundary).
 
 ## Soul constraints (non-negotiable)
 

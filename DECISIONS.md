@@ -117,7 +117,7 @@ The fixed frame (1, 2) is guaranteed; the rest share the remaining char budget, 
 
 ## D12 — Models: frontier cognition + one local embedding model; toward open
 
-- **Cognition (`Think`):** a frontier model behind the swappable `Mind` port (D5), zero-retention. No separate critic or classifier model — honesty (D3), care (D4), and importance (D9) are all emergent or pure, never a second model; a policy judgment defers to a `Think` or asks the person.
+- **Cognition (`Think`):** a frontier model behind the swappable `Mind` port (D5), zero-retention. No separate critic or classifier model — honesty (D3), care (D4), and importance (D9) are all emergent or pure, never a second model.
 - **Local embedding model:** the one local model — turns memory content into vectors for recall (D9), keeping the memory substance on the machine.
 - **Direction:** self-hostable open weights (most faithful to D2/D6) as the committed endpoint; the build starts hybrid for quality (interim: the frontier provider sees each prompt — the live dialogue *and* the memory recalled into it → § Rationale).
 

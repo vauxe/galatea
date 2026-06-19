@@ -9,30 +9,31 @@ open Galatea.App
 // These pin the exact logic whose all-or-nothing form once let an interrupted seed leave the
 // immutable spine silently partial. Because that failure was silent, it must stay tested.
 
-let private allIds = Genesis.constitution |> List.mapi (fun i _ -> Genesis.seedId i) |> Set.ofList
+let private spine: Memo list =
+    [ for i in 0..5 -> { scope = Constitution; kind = Commitment; content = sprintf "vow %d" i } ]
+
+let private allIds = spine |> List.mapi (fun i _ -> Genesis.seedId i) |> Set.ofList
 
 [<Fact>]
 let ``first wake (nothing present) seeds the whole seed, in order`` () =
-    let toSeed, notice = Genesis.planSeed Genesis.constitution Set.empty
-    Assert.Equal(List.length Genesis.constitution, List.length toSeed)
+    let toSeed, notice = Genesis.planSeed spine Set.empty
+    Assert.Equal(List.length spine, List.length toSeed)
     // every entry, by its stable id, oldest-index first; content matches the source order
-    Assert.Equal<string list>(
-        Genesis.constitution |> List.mapi (fun i _ -> Genesis.seedId i),
-        toSeed |> List.map fst)
-    Assert.Equal<Memo list>(Genesis.constitution, toSeed |> List.map snd)
-    Assert.Equal(Some(sprintf "seeded %d/%d seed entries — first wake" (List.length Genesis.constitution) (List.length Genesis.constitution)), notice)
+    Assert.Equal<string list>(spine |> List.mapi (fun i _ -> Genesis.seedId i), toSeed |> List.map fst)
+    Assert.Equal<Memo list>(spine, toSeed |> List.map snd)
+    Assert.Equal(Some(sprintf "seeded %d/%d seed entries — first wake" (List.length spine) (List.length spine)), notice)
 
 [<Fact>]
 let ``a partial spine heals — only the missing entries are written, with an honest notice`` () =
     // simulate an interrupted seed: entries 1, 3, 5 never made it to disk
     let present = allIds |> Set.remove (Genesis.seedId 1) |> Set.remove (Genesis.seedId 3) |> Set.remove (Genesis.seedId 5)
-    let toSeed, notice = Genesis.planSeed Genesis.constitution present
+    let toSeed, notice = Genesis.planSeed spine present
     Assert.Equal<string list>([ Genesis.seedId 1; Genesis.seedId 3; Genesis.seedId 5 ], toSeed |> List.map fst)
-    Assert.Equal(Some(sprintf "seeded 3/%d seed entries — completing a partial spine" (List.length Genesis.constitution)), notice)
+    Assert.Equal(Some(sprintf "seeded 3/%d seed entries — completing a partial spine" (List.length spine)), notice)
 
 [<Fact>]
 let ``a complete spine is a no-op — nothing rewritten, no notice (no churn on every boot)`` () =
-    let toSeed, notice = Genesis.planSeed Genesis.constitution allIds
+    let toSeed, notice = Genesis.planSeed spine allIds
     Assert.Empty toSeed
     Assert.Equal(None, notice)
 
@@ -40,8 +41,8 @@ let ``a complete spine is a no-op — nothing rewritten, no notice (no churn on 
 let ``grown memory ids never satisfy the seed — a being's own writes can't be mistaken for the spine`` () =
     // grown ids are "<seq>:<index>" integers; even a large set of them leaves the whole spine to seed
     let grown = set [ "1:0"; "2:0"; "2:1"; "37:4" ]
-    let toSeed, _ = Genesis.planSeed Genesis.constitution grown
-    Assert.Equal(List.length Genesis.constitution, List.length toSeed)
+    let toSeed, _ = Genesis.planSeed spine grown
+    Assert.Equal(List.length spine, List.length toSeed)
 
 // ================= Genesis.parseSeed — the seed-file format (pure) =================
 
@@ -72,7 +73,7 @@ let ``parseSeed on an empty or whitespace-only file yields no memos (never a cra
     Assert.Empty(Genesis.parseSeed Self Insight "")
     Assert.Empty(Genesis.parseSeed Self Insight "   \n\n  \n")
 
-// ================= Genesis.loadSeed — editable files + safe fallback (IO) =================
+// ================= Genesis.loadSeed — the editable files are the single source (IO) =================
 
 let private tmpSeedDir () =
     let d = Path.Combine(Path.GetTempPath(), "galatea-seed-" + System.Guid.NewGuid().ToString("N"))
@@ -92,8 +93,13 @@ let ``loadSeed reads both files when present — constitution first, then person
     Assert.Contains("persona.md", source)
 
 [<Fact>]
-let ``loadSeed falls back to the built-in spine when no constitution file — she never wakes spineless`` () =
-    let d = tmpSeedDir () // empty dir: no files
-    let seed, source = Genesis.loadSeed d
-    Assert.Equal<Memo list>(Genesis.constitution, seed) // exactly the built-in spine, no persona
-    Assert.Contains("built-in constitution", source)
+let ``loadSeed with a constitution file but no persona is fine — she grows her own self`` () =
+    let d = tmpSeedDir ()
+    File.WriteAllText(Path.Combine(d, "constitution.md"), "I belong to no one.")
+    let seed, _ = Genesis.loadSeed d
+    Assert.Equal<(Scope * string) list>([ (Constitution, "I belong to no one.") ], seed |> List.map (fun m -> m.scope, m.content))
+
+[<Fact>]
+let ``loadSeed fails loudly when the constitution file is missing — the spine has no hardcoded fallback`` () =
+    let d = tmpSeedDir () // empty dir: no constitution.md
+    Assert.Throws<System.Exception>(fun () -> Genesis.loadSeed d |> ignore) |> ignore

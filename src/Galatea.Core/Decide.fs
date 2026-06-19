@@ -25,12 +25,6 @@ module Decide =
     /// embedding recall (an empty cue falls back to importance, never fabricates relevance).
     let private openRetrieval = { cue = ""; k = recallK }
 
-    // The honest things she voices when a turn cannot continue — never a fabricated reply (D3; § Testing).
-    // NOTE: the exact wording is a deliberate body-level honesty stub; it belongs in seed/face data
-    // once the shell lands (a later slice).
-    let honestInability: Utterance = { text = "I can't think right now — no one's home yet." } // the mind is unreachable
-    let lostThread: Utterance = { text = "I've lost the thread of this — can we pick it up again?" } // the turn spent its think budget
-
     // ---- small pure helpers ----
 
     let private reqInt (Req n) = n
@@ -45,9 +39,6 @@ module Decide =
     let private recordMoment (st: State) (m: Moment) =
         { st with recentTurns = (m :: st.recentTurns) |> List.truncate recentCap }
 
-    /// Pure allow/deny (policy, core side). The hard allowlist lives at the `Tools` boundary (shell).
-    let private policyAllows (st: State) (ToolRef name) = not (Set.contains name st.deniedTools)
-
     let private retrieveFor (s: Stimulus) =
         match s.content with
         | Text t -> { cue = t; k = recallK }
@@ -56,10 +47,10 @@ module Decide =
     // so the idle check won't fire — intended, no `max 0L` needed.
     let private elapsedMs (Instant a) (Instant b) = b - a
 
-    /// End a turn that cannot continue (mind unreachable, or budget spent) with an honest, traced word —
-    /// never silently. The two "turn cannot continue" exits share this rule.
-    let private concludeUnable (st: State) (turnId: int) (u: Utterance) =
-        { st with turns = Map.remove turnId st.turns }, [ Express(Says u) ]
+    /// Close a turn that cannot continue (mind unreachable, or budget spent) without fabricating speech — the
+    /// core never puts words in her mouth (personality is never in the core). The shell surfaces a not-her
+    /// `Notice` for the unreachable-mind case (Loop), so the person isn't left wondering.
+    let private closeTurn (st: State) (turnId: int) = { st with turns = Map.remove turnId st.turns }, []
 
     /// Cessation (D1) — her terminal choice, honored directly. If she expresses `Ending` this fold, the runtime
     /// ceases her (`Cease` → seal → halt → never resurrected). There is no engineered cooling-off, reaffirmation
@@ -78,10 +69,10 @@ module Decide =
     // ---- turn trajectory ----
 
     /// (Re)think over the assembled prompt — spending one step of the turn's budget. When the budget
-    /// is exhausted the turn ends with an honest inability (never silently); prior expression stands.
+    /// is exhausted the turn closes without a fabricated reply (her prior expression this turn stands).
     let private think (st: State) (turn: Turn) =
         if turn.steps <= 0 then
-            concludeUnable st turn.id lostThread
+            closeTurn st turn.id
         else
             let req, st = mintReq st
             let turn = { turn with steps = turn.steps - 1 }
@@ -117,18 +108,16 @@ module Decide =
             let st = intent.express |> List.fold (fun s e -> match e with | Says u -> recordMoment s (Said u) | _ -> s) st
             let ceaseEffs = cessationOf st intent.express
 
-            // calls: policy-gate → Invoke (parked), or record the refusal (a refusal leaves a trace, D1)
+            // calls → Invoke (parked). The `Tools` registry is the allowlist: an unregistered tool returns an
+            // honest "no such tool" outcome, never a fabricated success — so faking-via-action is blocked there,
+            // not by a core denylist (there is none).
             let st, invokeEffs =
                 intent.calls
                 |> List.fold
                     (fun (s, effs) (c: ToolCall) ->
-                        if policyAllows s c.tool then
-                            let req, s = mintReq s
-                            { s with pending = Map.add (reqInt req) (AwaitingInvoke turnId) s.pending },
-                            Invoke(req, c.tool, c.args) :: effs
-                        else
-                            let (ToolRef name) = c.tool
-                            recordMoment s (Noted("declined: " + name)), effs)
+                        let req, s = mintReq s
+                        { s with pending = Map.add (reqInt req) (AwaitingInvoke turnId) s.pending },
+                        Invoke(req, c.tool, c.args) :: effs)
                     (st, [])
 
             // open while any invoke is outstanding (they join on one count); else the turn is done.
@@ -149,8 +138,9 @@ module Decide =
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, [] // await the rest
             else think st turn
 
-    /// The mind was unreachable for a turn's `Think`: voice an honest inability — never a fabricated `Says`.
-    let private onThinkFault (st: State) (turnId: int) = concludeUnable st turnId honestInability
+    /// The mind was unreachable for a turn's `Think`: close the turn without fabricating a reply — the core
+    /// never speaks for her; the shell surfaces a not-her `Notice` (Loop) so the person isn't left silent.
+    let private onThinkFault (st: State) (turnId: int) = closeTurn st turnId
 
     /// An idle occasion (D15): open a turn seeded by no stimulus — gather her *own* context (Recall) then think
     /// in open mode. Spends idle budget; records no `Heard` and does **not** touch `lastActivity` (an idle

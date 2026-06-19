@@ -51,7 +51,6 @@ let ``a rich State round-trips through JSON`` () =
         { s0 with
             reqCounter = 3
             recentTurns = [ Heard(stim "x"); Said { text = "y" }; Noted "tool: ok" ]
-            deniedTools = Set.ofList [ "rm" ]
             pending = Map.ofList [ (1, AwaitingThink 1) ]
             turns = Map.ofList [ (1, { id = 1; recollections = []; outstanding = 1; steps = 7; isOpen = false }) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
@@ -267,12 +266,17 @@ let ``she lives: a perceived stimulus drives a full turn to an expressed reply``
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
 
 [<Fact>]
-let ``a Mind fault drives an honest inability through the loop — never a fabricated reply`` () =
+let ``a Mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =
     let dir = tmpDir ()
-    let said, faces = recordingFaces ()
+    let said = List<Expression>()
+    let notices = List<string>()
+    let faces: Faces =
+        { express = (fun e -> said.Add e; Task.FromResult())
+          notify = (fun (n: Notice) -> notices.Add n.text; Task.FromResult()) }
     let st, _ = (Loop.drive (env dir mindFaulting faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "are you there?")) ]).Result
-    Assert.Equal<Utterance list>([ Decide.honestInability ], saidUtterances said)
-    Assert.Empty st.turns
+    Assert.Empty(saidUtterances said) // no reply fabricated in her voice
+    Assert.Empty st.turns // turn closed
+    Assert.Contains("unreachable", String.concat " " notices) // the shell said so, as a not-her notice
 
 [<Fact>]
 let ``a tool-call round-trips through the loop: think -> Invoke -> Invoked -> re-think -> reply`` () =
@@ -325,7 +329,7 @@ let ``a hung port times out into an honest inability — the being never freezes
         return { express = []; calls = []; writes = [] } }
     let e = { env dir hangingMind faces (loopTools "ok") with timeout = TimeSpan.FromMilliseconds 100.0 }
     let st, _ = (Loop.drive e s0 0 [ Arrived(Perceived(stim "hi")) ]).Result // returns ~100ms, not 30s
-    Assert.Contains(Decide.honestInability, saidUtterances said) // Think timed out -> Faulted -> honest line
+    Assert.Empty(saidUtterances said) // Think timed out → Faulted → turn closed, no fabricated reply
     Assert.Empty st.turns
 
 // ================= heartbeat: an effect-less Tick is operational; an idle Tick is a real open turn =================
