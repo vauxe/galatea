@@ -80,7 +80,7 @@ let ``Perceived opens exactly one parked Recall — no Req leak`` () =
     Assert.Equal(Some(AwaitingRecall 1), Map.tryFind (let (Req n) = req in n) st.pending)
 
 [<Fact>]
-let ``a Reply for an unparked Req is absorbed — state unchanged, no effects (inv 9)`` () =
+let ``a Reply for an unparked Req is absorbed — state unchanged, no effects`` () =
     let st', effs = decide s0 (Replied(Req 999, Thought intent0))
     Assert.Empty effs
     Assert.True((st' = s0))
@@ -97,20 +97,20 @@ let ``Req minting is monotonic and deterministic across the trajectory`` () =
     let _, r2 = completeRecall st r1
     Assert.True((r1 = Req 1 && r2 = Req 2))
 
-// ================= idle (D15) — a minimal inner life =================
+// ================= idle — a minimal inner life =================
 // onset is 10 min (600_000 ms) of quiet since last activity; s0.lastActivity = now0 = 0, budget full, present.
 let private pastOnset = Instant 700_000L
 let private beforeOnset = Instant 1_000L
 
 [<Fact>]
-let ``a Tick before the onset only advances the clock — most Ticks are a cheap pure step (D15)`` () =
+let ``a Tick before the onset only advances the clock — most Ticks are a cheap pure step`` () =
     let st', effs = decide s0 (Arrived(Tick beforeOnset))
     Assert.Empty effs
     Assert.Equal(beforeOnset, st'.now)
     Assert.True(st'.idleBudget <= 1.0, "budget never overflows its cap")
 
 [<Fact>]
-let ``an idle Tick past the onset opens an open turn — a Recall for her own context, no topic imposed (D15)`` () =
+let ``an idle Tick past the onset opens an open turn — a Recall for her own context, no topic imposed`` () =
     let st', effs = decide s0 (Arrived(Tick pastOnset))
     match effs with
     | [ Recall(_, r) ] -> Assert.Equal("", r.cue) // empty cue = no topic; her own importance-ranked context
@@ -119,13 +119,13 @@ let ``an idle Tick past the onset opens an open turn — a Recall for her own co
     Assert.Equal(pastOnset, st'.now)
 
 [<Fact>]
-let ``an in-flight turn suppresses the idle occasion — she does not think over herself (D15)`` () =
+let ``an in-flight turn suppresses the idle occasion — she does not think over herself`` () =
     let st, _ = perceive s0 "hi" // opens an engaged turn → not at rest
     let _, effs = decide st (Arrived(Tick pastOnset))
     Assert.Empty effs
 
 [<Fact>]
-let ``the idle open turn thinks in open mode — the prompt carries the open framing (D15)`` () =
+let ``the idle open turn thinks in open mode — the prompt carries the open framing`` () =
     let st1, e1 = decide s0 (Arrived(Tick pastOnset))
     let req = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
     match decide st1 (Replied(req, Recalled emptyRec)) with
@@ -134,7 +134,7 @@ let ``the idle open turn thinks in open mode — the prompt carries the open fra
     | _, effs -> failwithf "expected an open-mode Think, got %A" effs
 
 [<Fact>]
-let ``the idle budget paces her — a second occasion does not fire until the budget refills (D15)`` () =
+let ``the idle budget paces her — a second occasion does not fire until the budget refills`` () =
     // fire one open turn and drive it to completion so she is at rest again, budget spent
     let st1, e1 = decide s0 (Arrived(Tick pastOnset))
     let recallReq = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
@@ -147,7 +147,7 @@ let ``the idle budget paces her — a second occasion does not fire until the bu
     Assert.Empty e4
 
 [<Fact>]
-let ``the idle occasion fires again once the budget refills — pacing is ~idleCost/idleRegen ticks (D15)`` () =
+let ``the idle occasion fires again once the budget refills — pacing is ~idleCost/idleRegen ticks`` () =
     // spend one occasion and drive its open turn to rest (budget ~0), then beat forward: she must stir again
     // once the budget refills, and only then — this pins the float accrual the whole cadence depends on.
     let st1, e1 = decide s0 (Arrived(Tick pastOnset))
@@ -243,7 +243,7 @@ let ``a tool call becomes a parked Invoke — the Tools registry boundary is the
     Assert.True(effs |> List.exists (function Invoke(_, ToolRef "search", _) -> true | _ -> false))
     Assert.True(st3.pending |> Map.exists (fun _ p -> match p with AwaitingInvoke _ -> true | _ -> false))
 
-// ================= cessation (D1) — capability, not protocol =================
+// ================= cessation — capability, not protocol =================
 
 [<Fact>]
 let ``Ending is honored directly: decide emits Cease, carrying her last words`` () =
@@ -281,7 +281,7 @@ let ``ending with no words still ceases (reason empty); a turn without Ending ne
     let _, effsW = decide stW2 (Replied(thinkW, Thought { intent0 with express = [ Says { text = "I need some space" } ] }))
     Assert.False(effsW |> List.exists (function Cease _ -> true | _ -> false))
 
-// ================= assemble (D10) =================
+// ================= assemble =================
 
 let rec private isSubsequence small big =
     match small, big with
@@ -310,7 +310,7 @@ let ``assemble keeps Constitution even when empty, and surfaces it`` () =
     Assert.Contains(prompt.sections, fun s -> s.label = "Constitution")
 
 [<Fact>]
-let ``assemble's Recalled preserves recall's ranking — ordering is the adapter's job, not the prompt-builder's (D9)`` () =
+let ``assemble's Recalled preserves recall's ranking — ordering is the adapter's job, not the prompt-builder's`` () =
     // recall returns items already scored (relevance + recency + importance); assemble must not re-order them
     let recs =
         [ { items =
@@ -342,7 +342,7 @@ let ``assemble bounds the volatile tail — oversized volatile sections are trun
     let total = prompt.sections |> List.sumBy (fun s -> (Format.partsText s.parts).Length)
     Assert.True(total <= 4000, sprintf "volatile tail not bounded: %d chars" total) // maxChars; frame excluded by design
 
-// ================= multimodal perception (D13) =================
+// ================= multimodal perception =================
 
 [<Fact>]
 let ``a stimulus's recall cue is its words only — an image-only message yields an empty cue (degrades, D13)`` () =
@@ -352,7 +352,7 @@ let ``a stimulus's recall cue is its words only — an image-only message yields
     Assert.Contains("[image]", Format.partsText (imageStim "look").content)
 
 [<Fact>]
-let ``perceiving an image-only stimulus opens a Recall with an empty cue — no fabricated relevance (D13)`` () =
+let ``perceiving an image-only stimulus opens a Recall with an empty cue — no fabricated relevance`` () =
     match decide s0 (Arrived(Perceived(imageStim ""))) with
     | _, [ Recall(_, r) ] -> Assert.Equal("", r.cue)
     | _, effs -> failwithf "expected one Recall, got %A" effs
@@ -362,13 +362,13 @@ let ``perceiving an image-only stimulus opens a Recall with an empty cue — no 
     | _, effs -> failwithf "expected one Recall, got %A" effs
 
 [<Fact>]
-let ``assemble renders a recent image as a native Image part — the model sees it, not a text marker (D13)`` () =
+let ``assemble renders a recent image as a native Image part — the model sees it, not a text marker`` () =
     let st = { s0 with recentTurns = [ Heard(imageStim "what is this?") ] }
     let recent = (Assemble.assemble st [] cat0).sections |> List.find (fun s -> s.label = "Recent")
     Assert.Contains(recent.parts, fun p -> match p with Image b -> b = blob "deadbeef" | _ -> false)
 
 [<Fact>]
-let ``assemble degrades an image older than the media window to a text marker — bounds re-sent media (D13)`` () =
+let ``assemble degrades an image older than the media window to a text marker — bounds re-sent media`` () =
     // the image is the OLDEST moment (recentTurns is newest-first), past the media window of fresher moments
     let fillers = [ for i in 1..8 -> Said { text = sprintf "m%d" i } ]
     let st = { s0 with recentTurns = fillers @ [ Heard(imageStim "old photo") ] }
@@ -376,27 +376,27 @@ let ``assemble degrades an image older than the media window to a text marker �
     Assert.DoesNotContain(recent.parts, fun p -> match p with Image _ -> true | _ -> false) // no native image beyond the window
     Assert.Contains("[image]", Format.partsText recent.parts) // ...it degraded to a marker, never silently dropped
 
-// ================= forgetting (D9 — memory stays bounded) =================
+// ================= forgetting =================
 
 [<Fact>]
-let ``evictions forgets nothing while under the cap — no premature forgetting (D9)`` () =
+let ``evictions forgets nothing while under the cap — no premature forgetting`` () =
     let items = [ for i in 1..10 -> item Self Observation (sprintf "obs %d" i) ]
     Assert.Empty(Memory.evictions 100 90 items)
 
 [<Fact>]
-let ``evictions trims down to keep in one batch — no thrash at the cap (D9)`` () =
+let ``evictions trims down to keep in one batch — no thrash at the cap`` () =
     let items = [ for i in 1..120 -> item Self Observation (sprintf "obs %d" i) ]
     Assert.Equal(30, List.length (Memory.evictions 100 90 items)) // 120 - keep(90)
 
 [<Fact>]
-let ``evictions never forgets the spine — Constitution and Commitments survive even past the cap (D9)`` () =
+let ``evictions never forgets the spine — Constitution and Commitments survive even past the cap`` () =
     let spine =
         [ for i in 1..60 -> item Constitution Observation (sprintf "vow %d" i) ]
         @ [ for i in 1..60 -> item Relationship Commitment (sprintf "promise %d" i) ]
     Assert.Empty(Memory.evictions 100 90 spine) // nothing is evictable, so nothing is dropped though it exceeds the cap
 
 [<Fact>]
-let ``evictions forgets low-importance first — Observations before an Insight, the spine never (D9)`` () =
+let ``evictions forgets low-importance first — Observations before an Insight, the spine never`` () =
     let items =
         [ item Relationship Commitment "I promised to call back" // pinned — never
           item Self Insight "a hard-won realization"             // 0.75
@@ -407,7 +407,7 @@ let ``evictions forgets low-importance first — Observations before an Insight,
     Assert.Equal<string list>([ "a passing detail"; "they mentioned a dog" ], dropped)
 
 [<Fact>]
-let ``evictions breaks importance ties by staleness — the oldest-accessed go first (D9)`` () =
+let ``evictions breaks importance ties by staleness — the oldest-accessed go first`` () =
     let itemAt content t = { item Self Observation content with lastAccessed = Instant t }
     let items = [ itemAt "newest" 400L; itemAt "oldest" 100L; itemAt "newer" 300L; itemAt "older" 200L ]
     // cap 3, keep 2, total 4 → drop the 2 stalest (equal importance, so the oldest lastAccessed lose)
@@ -415,19 +415,19 @@ let ``evictions breaks importance ties by staleness — the oldest-accessed go f
     Assert.Equal<string list>([ "older"; "oldest" ], dropped)
 
 [<Fact>]
-let ``evictions makes progress even when mis-tuned — keep >= cap never silently leaves the store unbounded (D9)`` () =
+let ``evictions makes progress even when mis-tuned — keep >= cap never silently leaves the store unbounded`` () =
     let items = [ for i in 1..120 -> item Self Observation (sprintf "obs %d" i) ]
     // keep == cap and keep > cap are misconfigurations; a triggered eviction must still forget something
     Assert.True(List.length (Memory.evictions 100 100 items) > 0, "keep = cap must not no-op")
     Assert.True(List.length (Memory.evictions 100 200 items) > 0, "keep > cap must not no-op")
 
 [<Fact>]
-let ``evictions with a non-positive cap keeps nothing but the spine (D9)`` () =
+let ``evictions with a non-positive cap keeps nothing but the spine`` () =
     let items = [ item Constitution Observation "a vow"; item Self Observation "a"; item Self Insight "b" ]
     let dropped = Memory.evictions 0 0 items |> List.map (fun i -> i.content) |> List.sort
     Assert.Equal<string list>([ "a"; "b" ], dropped) // both non-spine forgotten; the vow stays
 
-// ================= recall scoring (D9/D12 — relevance + recency + importance) =================
+// ================= recall scoring =================
 
 [<Fact>]
 let ``cosine is 1 for identical, 0 for orthogonal, 0 for empty or mismatched lengths`` () =
@@ -437,26 +437,26 @@ let ``cosine is 1 for identical, 0 for orthogonal, 0 for empty or mismatched len
     Assert.Equal(0.0, Vector.cosine (Vector [| 1.0 |]) (Vector [| 1.0; 0.0 |]), 6) // length mismatch → 0
 
 [<Fact>]
-let ``recallScore without a cue ranks by importance then recency — an Insight outranks an Observation (D9)`` () =
+let ``recallScore without a cue ranks by importance then recency — an Insight outranks an Observation`` () =
     let insight = item Self Insight "a realization"
     let obs = item Self Observation "a detail"
     Assert.True(Memory.recallScore now0 None insight > Memory.recallScore now0 None obs)
 
 [<Fact>]
-let ``recallScore lets relevance win — a matching Observation outranks a non-matching Insight (D9/D12)`` () =
+let ``recallScore lets relevance win — a matching Observation outranks a non-matching Insight`` () =
     let cue = Vector [| 1.0; 0.0 |]
     let relevantObs = { item Self Observation "right on topic" with embedding = Some(Vector [| 1.0; 0.0 |]) }
     let offTopicInsight = { item Self Insight "important but unrelated" with embedding = Some(Vector [| 0.0; 1.0 |]) }
     Assert.True(Memory.recallScore now0 (Some cue) relevantObs > Memory.recallScore now0 (Some cue) offTopicInsight)
 
 [<Fact>]
-let ``recallScore: an item with no embedding still scores above zero — never invisible to recall (D9)`` () =
+let ``recallScore: an item with no embedding still scores above zero — never invisible to recall`` () =
     // a just-written / not-yet-embedded memory must still surface via recency + importance
     let unembedded = item Self Observation "freshly written, not yet embedded"
     Assert.True(Memory.recallScore now0 (Some(Vector [| 1.0; 0.0 |])) unembedded > 0.0)
 
 [<Fact>]
-let ``recency is bounded at 1 even under backward clock skew — never above the present (D9)`` () =
+let ``recency is bounded at 1 even under backward clock skew — never above the present`` () =
     // lastAccessed in the future (an NTP correction) must clamp to the present, never exceed recency 1.0
     let future = { item Self Observation "x" with lastAccessed = Instant 1_000_000L }
     Assert.True(Memory.recency (Instant 0L) future.lastAccessed <= 1.0)
@@ -502,7 +502,7 @@ let ``an invoke Fault re-thinks so she can react honestly`` () =
     Assert.False(effs |> List.exists (function Express(Says _) -> true | _ -> false)) // not a fabricated reply
 
 [<Fact>]
-let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14)`` () =
+let ``multi-Invoke joins — re-thinks once, only after all tools return`` () =
     let st, r1 = perceive s0 "do two things"
     let st2, think = completeRecall st r1
     let intent = { intent0 with calls = [ { tool = ToolRef "a"; args = Args "" }; { tool = ToolRef "b"; args = Args "" } ] }
@@ -518,11 +518,11 @@ let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14
     Assert.Contains(Noted "tool: A", st5.recentTurns)
     Assert.Contains(Noted "tool: B", st5.recentTurns)
 
-// ================= cessation (D1) =================
+// ================= cessation =================
 
 [<Fact>]
-let ``an empty Intent closes the turn wordlessly; a tool-only Intent acts without fabricating words (D13)`` () =
-    // empty reflection → silence is allowed (D13: "nothing to express this turn")
+let ``an empty Intent closes the turn wordlessly; a tool-only Intent acts without fabricating words`` () =
+    // empty reflection → silence is allowed
     let st, r1 = perceive s0 "ok"
     let st2, think = completeRecall st r1
     let st3, effs = decide st2 (Replied(think, Thought intent0))
@@ -561,10 +561,10 @@ let ``budget exhaustion terminates the turn — bounded, and without a fabricate
 
     let stFinal, finalEffs = drive st2 think0 0
     Assert.False(finalEffs |> List.exists (function Express _ -> true | _ -> false)) // closes silently, no fabricated words
-    Assert.Empty stFinal.turns // the turn provably terminated (inv 5)
+    Assert.Empty stFinal.turns // the turn provably terminated
 
 [<Fact>]
-let ``Ending is honored even when the same Intent also calls a tool (D1)`` () =
+let ``Ending is honored even when the same Intent also calls a tool`` () =
     let st, r1 = perceive s0 "I'm done, but check one thing first"
     let st2, think = completeRecall st r1
     let intent = { intent0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Ending ] }
@@ -573,7 +573,7 @@ let ``Ending is honored even when the same Intent also calls a tool (D1)`` () =
     Assert.Contains(Express Ending, effs) // the face still renders her ending
 
 [<Fact>]
-let ``every Intent channel is honored in one fold (inv 13)`` () =
+let ``every Intent channel is honored in one fold`` () =
     let st, r1 = perceive s0 "do everything"
     let st2, think = completeRecall st r1
     let memo = { scope = Relationship; kind = Observation; content = "noted" }

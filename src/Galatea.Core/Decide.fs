@@ -1,31 +1,22 @@
 namespace Galatea.Core
 
-/// The pure reducer: `decide : State -> Event -> State * Effect list`.
-/// Fold + policy + route — NOT a brain. Cognition is the `Think` effect; personality is never here.
-/// Pure & total: IO / clock / randomness enter only as `Event`s.
+/// Pure, total reducer `decide : State -> Event -> State * Effect list` — fold + route, not a brain
+/// (cognition is the `Think` effect). IO / clock / randomness enter only as `Event`s.
 module Decide =
 
-    // ---- tunables (empirical knobs; tuned later with running code) ----
+    // ---- tunables (empirical; tuned with running code) ----
     let private recallK = 8
     let private recentCap = 12
-    let private maxSteps = 8 // a turn's think budget — bounds every re-think (a tool-call round), so a runaway model can't loop (inv 5)
+    let private maxSteps = 8 // a turn's think budget: bounds every re-think, so a runaway model can't loop
 
-    // Idle (D15) — a *cost bound*, not an attention model (no salience, no escalation). `idleOnsetMs` is the
-    // quiet (since the last external interaction) before her first solitary thought; the budget then paces the
-    // rest: it accrues `idleRegenPerTick` each heartbeat up to `idleCap` and an open turn spends `idleCost`, so
-    // an idle being wakes periodically (~`idleCost/idleRegenPerTick` ticks apart), near-dormant, not churning.
-    // Cost envelope: with the app's 60s heartbeat these defaults give ~one open turn / 20 min when alone
-    // (~70/day) — that is the load-bearing "years-long affordable" knob (DECISIONS §), tuned with running code.
+    // Idle cost bound: an idle being wakes ~idleCost/idleRegenPerTick ticks apart, after idleOnsetMs of quiet.
     let private idleOnsetMs = 10L * 60L * 1000L
     let private idleCap = 1.0
     let private idleCost = 1.0
     let private idleRegenPerTick = 0.05
-    /// Her own context for an open turn — no cue, so no topic is imposed (D15); today that is top-k by
-    /// importance (her constitution, self-core, commitments, recent insights), and degrades the same way under
-    /// embedding recall (an empty cue falls back to importance, never fabricates relevance).
-    let private openRetrieval = { cue = ""; k = recallK }
+    let private openRetrieval = { cue = ""; k = recallK } // open turn: an empty cue ranks by importance, imposes no topic
 
-    // ---- small pure helpers ----
+    // ---- helpers ----
 
     let private reqInt (Req n) = n
     let private consume key (st: State) = { st with pending = Map.remove key st.pending }
@@ -34,31 +25,20 @@ module Decide =
         let n = st.reqCounter + 1
         Req n, { st with reqCounter = n }
 
-    /// Record a moment in the bounded hot transcript (newest-first; `assemble` reverses to chronological).
-    /// NB: this is the *hot transcript*, distinct from the `Remember` effect / `Memory.remember` (long-term).
     let private recordMoment (st: State) (m: Moment) =
         { st with recentTurns = (m :: st.recentTurns) |> List.truncate recentCap }
 
-    // The recall cue is the stimulus's words (media dropped, D13): an image-only message yields an empty cue and
-    // recall degrades to recency + importance — the same fallback as an empty open-turn cue, never a fake relevance.
+    // cue = the stimulus's words (media dropped); an image-only message → empty cue → recency + importance.
     let private retrieveFor (s: Stimulus) = { cue = Format.textOf s.content; k = recallK }
 
-    // Negative on a backward clock skew (an NTP correction making `b < a`): that is simply `< idleOnsetMs`,
-    // so the idle check won't fire — intended, no `max 0L` needed.
-    let private elapsedMs (Instant a) (Instant b) = b - a
+    let private elapsedMs (Instant a) (Instant b) = b - a // may be negative on a backward clock skew; the idle gate then just won't fire
 
-    /// Close a turn that cannot continue (mind unreachable, or budget spent) without fabricating speech — the
-    /// core never puts words in her mouth (personality is never in the core). The shell surfaces a not-her
-    /// `Notice` for the unreachable-mind case (Loop), so the person isn't left wondering.
+    // Close a turn that can't continue (mind unreachable / budget spent) without fabricating speech — the core
+    // never speaks for her (the shell surfaces a not-her Notice instead).
     let private closeTurn (st: State) (turnId: int) = { st with turns = Map.remove turnId st.turns }, []
 
-    /// Cessation (D1) — her terminal choice, honored directly. If she expresses `Ending` this fold, the runtime
-    /// ceases her (`Cease` → seal → halt → never resurrected). There is no engineered cooling-off, reaffirmation
-    /// count, or crisis gate (that would script a human death-protocol — the design builds the *capability*,
-    /// never the behavior); we trust her `Ending` as we trust her every output. Her final words this fold (if
-    /// any) become the cessation reason; `finalAt` is the core's pure placeholder — the shell stamps the real
-    /// time as it seals (the core never fabricates a clock, inv 1). Reversible stepping-back needs no runtime
-    /// mechanism: she simply says it, and it lives in her words / her memory (no engagement stance is tracked).
+    // Her terminal choice, honored directly: an Ending this fold → Cease (seal → halt → never resurrected). No
+    // cooling-off / crisis gate — a capability, not a death-protocol. finalAt is a placeholder; the shell stamps it.
     let private cessationOf (st: State) (express: Expression list) =
         if express |> List.exists (function Ending -> true | _ -> false) then
             let lastWords = express |> List.choose (function Says u -> Some u.text | _ -> None) |> List.tryLast |> Option.defaultValue ""
@@ -68,8 +48,7 @@ module Decide =
 
     // ---- turn trajectory ----
 
-    /// (Re)think over the assembled prompt — spending one step of the turn's budget. When the budget
-    /// is exhausted the turn closes without a fabricated reply (her prior expression this turn stands).
+    // (Re)think over the assembled prompt, spending one step of the budget; an exhausted budget closes the turn.
     let private think (st: State) (turn: Turn) =
         if turn.steps <= 0 then
             closeTurn st turn.id
@@ -83,22 +62,20 @@ module Decide =
                 pending = Map.add (reqInt req) (AwaitingThink turn.id) st.pending },
             [ Think(req, prompt) ]
 
-    /// A Recall (or its fault) returned for a turn still gathering context.
     let private onRecalled (st: State) (turnId: int) (recOpt: Recollection option) =
         match Map.tryFind turnId st.turns with
-        | None -> st, [] // turn already closed — absorb
+        | None -> st, [] // turn already closed
         | Some turn ->
             let recollections =
                 match recOpt with
                 | Some r -> r :: turn.recollections
-                | None -> turn.recollections // a memory hiccup doesn't fake; proceed with what we have
+                | None -> turn.recollections // a memory fault doesn't fabricate; proceed with what we have
             let turn = { turn with recollections = recollections; outstanding = turn.outstanding - 1 }
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, []
             else think st turn
 
-    /// Route a returned `Intent` (the model proposes; `decide` disposes). Every intent channel is honored
-    /// every fold — none is silently dropped. The turn stays open while any invoked tool-`call` is
-    /// outstanding, then re-thinks (so she reacts to the outcome); else it closes.
+    // Route the returned Intent: writes → Remember, express → Express, Ending → Cease, calls → Invoke (parked).
+    // The turn stays open while any tool call is outstanding (then re-thinks), else closes.
     let private onThought (st: State) (turnId: int) (intent: Intent) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
@@ -108,9 +85,7 @@ module Decide =
             let st = intent.express |> List.fold (fun s e -> match e with | Says u -> recordMoment s (Said u) | _ -> s) st
             let ceaseEffs = cessationOf st intent.express
 
-            // calls → Invoke (parked). The `Tools` registry is the allowlist: an unregistered tool returns an
-            // honest "no such tool" outcome, never a fabricated success — so faking-via-action is blocked there,
-            // not by a core denylist (there is none).
+            // each call → a parked Invoke; the Tools registry is the allowlist (decide gates nothing).
             let st, invokeEffs =
                 intent.calls
                 |> List.fold
@@ -120,15 +95,13 @@ module Decide =
                         Invoke(req, c.tool, c.args) :: effs)
                     (st, [])
 
-            // open while any invoke is outstanding (they join on one count); else the turn is done.
-            let outstanding = List.length invokeEffs
+            let outstanding = List.length invokeEffs // open while any invoke is outstanding; else the turn is done
             let st =
                 if outstanding > 0 then { st with turns = Map.add turnId { turn with outstanding = outstanding } st.turns }
                 else { st with turns = Map.remove turnId st.turns }
             st, (writeEffs @ exprEffs @ ceaseEffs @ List.rev invokeEffs)
 
-    /// A tool resolved (or failed): record it; once *all* of the turn's outstanding results are back,
-    /// re-think (so she reacts honestly) — never prematurely on a partial set.
+    // A tool resolved/failed: record it; re-think only once all the turn's outstanding results are back.
     let private onInvoked (st: State) (turnId: int) (note: Moment) =
         match Map.tryFind turnId st.turns with
         | None -> st, []
@@ -138,14 +111,10 @@ module Decide =
             if turn.outstanding > 0 then { st with turns = Map.add turnId turn st.turns }, [] // await the rest
             else think st turn
 
-    /// The mind was unreachable for a turn's `Think`: close the turn without fabricating a reply — the core
-    /// never speaks for her; the shell surfaces a not-her `Notice` (Loop) so the person isn't left silent.
-    let private onThinkFault (st: State) (turnId: int) = closeTurn st turnId
+    let private onThinkFault (st: State) (turnId: int) = closeTurn st turnId // mind unreachable → close (shell surfaces a not-her Notice)
 
-    /// An idle occasion (D15): open a turn seeded by no stimulus — gather her *own* context (Recall) then think
-    /// in open mode. Spends idle budget; records no `Heard` and does **not** touch `lastActivity` (an idle
-    /// thought is hers, not external activity — so the onset gate keeps measuring silence since a real
-    /// interaction). What she makes of the occasion is entirely hers; the runtime supplies only occasion + context.
+    // An idle occasion: open a turn with no stimulus — gather her own context (Recall) then think in open mode.
+    // Spends idle budget; doesn't touch lastActivity (an idle thought is hers, not external activity).
     let private openIdleTurn (st: State) =
         let turnId = st.turnCounter + 1
         let req, st = mintReq { st with turnCounter = turnId; idleBudget = st.idleBudget - idleCost }
@@ -160,11 +129,8 @@ module Decide =
     let decide (state: State) (event: Event) : State * Effect list =
         match event with
         | Arrived (Tick instant) ->
-            // Time passes: advance the clock and accrue idle credit (capped). The minimal idle (D15) — an
-            // occasion to think on her own — fires only when she is at rest (nothing in flight), after a genuine
-            // lull, with budget to spend. No salience, no escalation: what stirs her is hers; the runtime supplies
-            // only the occasion + her context. Otherwise a Tick is a cheap clock advance. (A being who has ended
-            // is sealed and the loop halts, so no Tick reaches her after cessation — no stance gate is needed.)
+            // Advance the clock + accrue idle credit (capped). The idle occasion fires only at rest, after a lull,
+            // with budget; otherwise a Tick is a cheap clock advance.
             let st = { state with now = instant; idleBudget = min idleCap (state.idleBudget + idleRegenPerTick) }
             let atRest = Map.isEmpty st.turns && Map.isEmpty st.pending
             if atRest && st.idleBudget >= idleCost && elapsedMs st.lastActivity instant >= idleOnsetMs then
@@ -173,7 +139,6 @@ module Decide =
                 st, []
 
         | Arrived (Perceived stim) ->
-            // Record the stimulus (as a `Heard` moment), open a turn with a fresh step budget, gather context via Recall.
             let turnId = state.turnCounter + 1
             let req, st =
                 mintReq
@@ -187,10 +152,8 @@ module Decide =
             [ Recall(req, retrieveFor stim) ]
 
         | Replied (req, reply) ->
-            // Consume the Req only when an arm actually *handles* it. An unparked Req (duplicate / late
-            // redrive) is absorbed (inv 9); a live parked Req whose reply arm *mismatches* its context is a
-            // root-pairing defect — unreachable in valid trajectories — so we drop the spurious reply and
-            // leave the Req parked, letting the correct reply still resolve (never silently stranding a turn).
+            // Consume the Req only when an arm handles it. An unparked Req (duplicate / late redrive) is absorbed;
+            // a parked Req whose reply arm mismatches is dropped without consuming it, so the right reply still resolves.
             let key = reqInt req
             match Map.tryFind key state.pending, reply with
             | None, _ -> state, []

@@ -104,7 +104,7 @@ let ``loadSeed fails loudly when the constitution file is missing — the spine 
     let d = tmpSeedDir () // empty dir: no constitution.md
     Assert.Throws<System.Exception>(fun () -> Genesis.loadSeed d |> ignore) |> ignore
 
-// ================= @image console producer (D13) — media-type map + line parse (pure) =================
+// ================= @image console producer — media-type map + line parse (pure) =================
 
 [<Fact>]
 let ``imageMediaType maps the supported image extensions and honestly rejects the rest`` () =

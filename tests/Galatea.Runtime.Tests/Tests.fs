@@ -63,7 +63,7 @@ let ``an Effect with a structured Prompt round-trips`` () =
     Assert.Equal(eff, Json.deserialize<Effect>(Json.serialize eff))
 
 [<Fact>]
-let ``a Perceived carrying an image Blob round-trips through the ledger JSON (D11/D13)`` () =
+let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` () =
     // the durability invariant the feature leans on: a multipart Perceived with a Blob ref is journaled and
     // re-folded on recovery, so it must survive the F#-DU ledger path — pin the Image/Blob union case, not only Text.
     let ev =
@@ -103,7 +103,7 @@ let ``outbox insert is idempotent — never resets an existing entry's status`` 
     Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
 
 [<Fact>]
-let ``readOutbox returns entries in (seq, index) emission order, not filesystem order (ARCH inv 9)`` () =
+let ``readOutbox returns entries in (seq, index) emission order, not filesystem order`` () =
     let dir = tmpDir ()
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
     for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
@@ -213,7 +213,7 @@ let ``recover preserves a Started outbox entry (suspect on redrive, not reset)``
 
 [<Fact>]
 let ``a non-finite float in State journals and round-trips without throwing`` () =
-    let s = { s0 with idleBudget = infinity } // a float the core could carry (D15 idle budget)
+    let s = { s0 with idleBudget = infinity } // a float the core could carry
     let back = Json.deserialize<State>(Json.serialize s) // must not throw
     Assert.True(Double.IsInfinity back.idleBudget)
     let dir = tmpDir ()
@@ -305,7 +305,7 @@ let ``a tool-call round-trips through the loop: think -> Invoke -> Invoked -> re
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
 
 [<Fact>]
-let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded (C1)`` () =
+let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =
     let dir = tmpDir ()
     let said, faces = recordingFaces ()
     let mind = mindReturning [ { express = [ Says { text = "back" } ]; calls = []; writes = [] } ]
@@ -357,7 +357,7 @@ let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat 
     Assert.Empty(Store.readLedgerAfter dir 0)
 
 [<Fact>]
-let ``an idle Tick past the onset drives a full open turn to rest — and is journaled (D15)`` () =
+let ``an idle Tick past the onset drives a full open turn to rest — and is journaled`` () =
     let dir = tmpDir ()
     let said, faces = recordingFaces ()
     // her open occasion produces a reflective write; the loop must carry the whole cascade (Recall → Think → Remember) to rest
@@ -369,7 +369,7 @@ let ``an idle Tick past the onset drives a full open turn to rest — and is jou
     Assert.True(wm > 0, "an effect-producing idle Tick is journaled (unlike a pure clock-advance)")
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
 
-// ================= cessation: she can end, and a sealed being is not resurrected (D1/D2) =================
+// ================= cessation: she can end, and a sealed being is not resurrected =================
 
 [<Fact>]
 let ``Store seal / isSealed / readSeal round-trip; an unsealed store reads None`` () =
@@ -396,7 +396,7 @@ let ``she can end: an Ending drives a Cease that seals her, after she speaks her
     | None -> failwith "expected a seal"
 
 [<Fact>]
-let ``her goodbye is dispatched before the seal — she is not yet sealed at the moment she speaks (ARCH inv 13)`` () =
+let ``her goodbye is dispatched before the seal — she is not yet sealed at the moment she speaks`` () =
     let dir = tmpDir ()
     let sealedWhenSpoke = ref (Some true) // pessimistic: only flips to false if she truly speaks before the seal
     let faces: Faces =
@@ -448,7 +448,7 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
 
 [<Fact>]
-let ``Config.parseEmbedder reads the optional embedder block; None when absent (D9/D12)`` () =
+let ``Config.parseEmbedder reads the optional embedder block; None when absent`` () =
     let withEmb =
         """{"mind":{"active":"x","providers":{}},"embedder":{"model":"text-embedding-3-small","baseUrl":"http://localhost:11434/v1","keyEnv":"EMB_KEY"}}"""
     match Config.parseEmbedder withEmb with
@@ -469,7 +469,7 @@ let ``EmbedderAdapter.parseEmbedding reads an OpenAI-compatible body and degrade
     Assert.Equal(None, EmbedderAdapter.parseEmbedding "not json at all") // malformed → None, never a crash
 
 [<Fact>]
-let ``FileMemory relevance recall ranks the semantically-matching memory first (D9/D12)`` () =
+let ``FileMemory relevance recall ranks the semantically-matching memory first`` () =
     let dir = tmpDir ()
     let fake: Embedder =
         fun text ->
@@ -483,7 +483,7 @@ let ``FileMemory relevance recall ranks the semantically-matching memory first (
     Assert.Equal(None, items.[0].embedding) // embeddings stay in the sidecar — never in the recollection (or the ledger)
 
 [<Fact>]
-let ``FileMemory backfill re-embeds a memory whose embedding is missing — never permanently invisible (D11)`` () =
+let ``FileMemory backfill re-embeds a memory whose embedding is missing — never permanently invisible`` () =
     let dir = tmpDir ()
     let calls = ResizeArray<string>()
     let fake: Embedder = fun text -> calls.Add text; Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
@@ -500,7 +500,7 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
     Assert.Equal("on topic", items.[0].content)
 
 [<Fact>]
-let ``FileMemory recall without an embedder degrades to recency + importance (D9)`` () =
+let ``FileMemory recall without an embedder degrades to recency + importance`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock // no embedder configured
     (mem.remember "1:0" { scope = Self; kind = Observation; content = "a passing detail" }).Wait()
@@ -528,13 +528,13 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = "ada likes cats" } ], r.writes)
 
 [<Fact>]
-let ``parseIntent maps "end": true to Ending — her cessation signal (D1)`` () =
+let ``parseIntent maps "end": true to Ending — her cessation signal`` () =
     let r = MindAdapter.parseIntent """{"say":"goodbye","end":true,"tools":[],"remember":[]}"""
     Assert.Contains(Says { text = "goodbye" }, r.express)
     Assert.Contains(Ending, r.express)
 
 [<Fact>]
-let ``parseIntent is conservative about ending — only an explicit true ceases her, never a string or garbage (D1)`` () =
+let ``parseIntent is conservative about ending — only an explicit true ceases her, never a string or garbage`` () =
     // an irreversible act must not be triggered by a malformed/ambiguous reply
     Assert.DoesNotContain(Ending, (MindAdapter.parseIntent """{"say":"hi","end":"true","tools":[],"remember":[]}""").express) // string, not bool
     Assert.DoesNotContain(Ending, (MindAdapter.parseIntent """{"say":"hi","end":null,"tools":[],"remember":[]}""").express)
@@ -574,7 +574,7 @@ let ``renderSystem holds the frame + JSON instruction; renderUser carries the tr
     Assert.Equal("ada: hi", MindAdapter.renderUser p |> Format.partsText)
 
 [<Fact>]
-let ``renderUser makes the Occasion framing the live turn on an open idle prompt (D15)`` () =
+let ``renderUser makes the Occasion framing the live turn on an open idle prompt`` () =
     // an open turn has history (Recent) but no fresh message — the framing must reach the model as the "now".
     let p: Prompt =
         { sections =
@@ -635,7 +635,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     Assert.Contains("anthropic-version", official)
     Assert.Contains("anthropic-version", gateway)
 
-// ================= multimodal perception (D13): blobs + native rendering =================
+// ================= multimodal perception: blobs + native rendering =================
 
 [<Fact>]
 let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing → None`` () =
@@ -652,7 +652,7 @@ let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips,
     Assert.Equal(None, (blobs.get "deadbeefnotpresent").Result) // absent → None → honest degrade, never a crash
 
 [<Fact>]
-let ``anthropicBlock renders an image as a base64 source block; a missing blob degrades honestly (D13)`` () =
+let ``anthropicBlock renders an image as a base64 source block; a missing blob degrades honestly`` () =
     let dir = tmpDir ()
     let blobs = FileBlobs.create dir
     let bytes = [| 9uy; 8uy; 7uy |]
@@ -667,7 +667,7 @@ let ``anthropicBlock renders an image as a base64 source block; a missing blob d
     Assert.Contains("\"type\":\"text\"", Json.serialize (MindAdapter.anthropicBlock blobs (Text "hi")).Result)
 
 [<Fact>]
-let ``openAiBlock renders an image as a data: image_url block; a missing blob degrades honestly (D13)`` () =
+let ``openAiBlock renders an image as a data: image_url block; a missing blob degrades honestly`` () =
     let dir = tmpDir ()
     let blobs = FileBlobs.create dir
     let bytes = [| 1uy; 2uy |]
@@ -679,7 +679,7 @@ let ``openAiBlock renders an image as a data: image_url block; a missing blob de
     Assert.Contains("[image unavailable]", missing)
 
 [<Fact>]
-let ``renderUser carries a native image part through, dropping empty text and merging adjacent text (D13)`` () =
+let ``renderUser carries a native image part through, dropping empty text and merging adjacent text`` () =
     let b = { hash = "abc"; mediaType = "image/png" }
     let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: "; Image b; Text ""; Text "what is this?" ] } ] }
     let parts = MindAdapter.renderUser p
@@ -727,7 +727,7 @@ let ``FileMemory replay under the same write-id overwrites (no duplicate) and pr
     (((FileMemory.create dir (at 100L)).remember "5:0" memo)).Wait()
     (((FileMemory.create dir (at 999L)).remember "5:0" memo)).Wait() // same id → overwrite, not a second file
     let items = ((FileMemory.create dir clock).recall Introspect).Result.items
-    Assert.Equal(1, List.length items) // exactly one — replay never duplicates (D11)
+    Assert.Equal(1, List.length items) // exactly one — replay never duplicates
     let (Instant created) = items.[0].createdAt
     let (Instant accessed) = items.[0].lastAccessed
     Assert.Equal(100L, created) // birth time preserved across the rewrite
@@ -744,7 +744,7 @@ let ``FileMemory recall returns all items, oldest first`` () =
     Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
 
 [<Fact>]
-let ``FileMemory forgets low-importance items to stay bounded, never the spine (D9)`` () =
+let ``FileMemory forgets low-importance items to stay bounded, never the spine`` () =
     let dir = tmpDir ()
     let mem = FileMemory.createWith 6 4 dir clock // a small cap so the test needn't write thousands of files
     let remember id memo = (mem.remember id memo).Wait()

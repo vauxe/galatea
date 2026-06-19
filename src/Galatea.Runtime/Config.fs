@@ -4,8 +4,8 @@ open System
 open System.IO
 open System.Text.Json
 
-/// One cognition provider's settings. The key is NEVER stored here — only the *name* of the environment
-/// variable to read it from at runtime (`keyEnv`), so no secret lives in any tracked or watched file.
+/// One cognition provider's settings. The key is NEVER stored here — only the name of the env var to read it
+/// from at runtime (`keyEnv`), so no secret lives in any tracked file.
 type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
@@ -41,9 +41,8 @@ module Config =
 
     let load (path: string) : MindConfig = parse (File.ReadAllText path)
 
-    /// The optional embedder profile (D9/D12) — same shape as a mind provider (an OpenAI-compatible
-    /// `/embeddings` endpoint). `None` when no `embedder` block is present: recall then degrades to recency +
-    /// importance. The key is read at runtime from `keyEnv` (and may be absent for a keyless local model).
+    /// The optional embedder profile — same shape as a mind provider. `None` when no `embedder` block is present
+    /// (recall then degrades to recency + importance). The key may be absent for a keyless local model.
     let parseEmbedder (json: string) : ProviderConfig option =
         use doc = JsonDocument.Parse json
         match doc.RootElement.TryGetProperty "embedder" with
@@ -63,8 +62,7 @@ module Config =
     /// The active provider profile (None if `active` names no configured provider).
     let activeProvider (cfg: MindConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
 
-    /// Resolve a provider's key from its environment variable (None if unset/blank) — the only place the
-    /// secret is read, and only at runtime.
+    /// Resolve a provider's key from its env var (None if unset/blank) — the only place the secret is read.
     let resolveKey (p: ProviderConfig) : string option =
         match Environment.GetEnvironmentVariable p.keyEnv with
         | null -> None

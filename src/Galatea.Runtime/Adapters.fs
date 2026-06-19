@@ -5,30 +5,25 @@ open System.IO
 open System.Threading.Tasks
 open Galatea.Core
 
-// The real, swappable port adapters (D5): wall-clock, file-backed Memory, a Tools registry, and a console
-// Face. Each implements a port from Ports.fs; the app wires them into the loop's Env. Module names avoid the
-// port *type* names (Clock/Memory/Tools/Faces) so the type and its adapter don't clash.
+// The real, swappable port adapters. Module names avoid the port type names (Clock/Memory/Tools/Faces) so the
+// type and its adapter don't clash.
 
 /// Wall-clock time — `now` stamps memory timestamps, a firing heartbeat `Tick`, and the cessation seal.
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-/// File-backed Memory (D11/D14): one human-legible markdown file per item, named by its write-id. The shell
-/// passes a deterministic "seq:index" write-id, so a tail-replayed `Remember` overwrites the same file rather
-/// than duplicating (the item's birth time is preserved across the rewrite). `recall (Retrieve …)` ranks the
-/// store by the pure `Memory.recallScore` (relevance + recency + importance, D9/D12) and returns it in that
-/// order; `assemble` trusts the order. Each item's embedding lives in a small JSON **sidecar** (kept out of
-/// the legible markdown AND out of the journaled recollection — vectors never bloat the ledger); recall reads
-/// them only when a cue embedding exists. With no `Embedder` configured, recall degrades to recency + importance.
+/// File-backed Memory: one human-legible markdown file per item, named by its deterministic "seq:index"
+/// write-id (so a tail-replayed `Remember` overwrites rather than duplicates, preserving birth time). `recall`
+/// ranks by the pure `Memory.recallScore`; `assemble` trusts the order. Each item's embedding lives in a small
+/// JSON sidecar, out of the legible markdown and the journaled recollection (vectors never bloat the ledger),
+/// read only when a cue embedding exists. With no `Embedder`, recall degrades to recency + importance.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
     let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; injective %-encoding, no collisions
 
-    // Forgetting bound (D9, tunable): keep the store bounded — the #1 long-run risk. The cap is the trigger;
-    // a write over it forgets the lowest-importance, stalest non-spine items down to `keep` (batched, so we
-    // don't read+rank on every write at the cap — only when actually over it). Generous: she lives for years.
+    // Forgetting bound (tunable): the cap triggers a batched eviction down to `keep`. Generous: she lives for years.
     let defaultCap = 4096
     let defaultKeep = 3840
 
@@ -70,12 +65,12 @@ module FileMemory =
           scope = scopeOf (get "scope")
           kind = kindOf (get "kind")
           content = lines.[close + 1 ..] |> String.concat "\n"
-          embedding = None // embeddings are the memory slice
+          embedding = None // the embedding lives in the sidecar, not the markdown
           createdAt = Instant(parseLong (get "createdAt"))
           lastAccessed = Instant(parseLong (get "lastAccessed")) }
 
-    /// All stored items, oldest first (so the Constitution/Self/Relationship frame reads chronologically). A
-    /// single unreadable file is skipped — one corrupt memory must not blind her to the rest (esp. her spine).
+    /// All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not blind
+    /// her to the rest (esp. her spine).
     let private readAll (dir: string) : MemoryItem list =
         let d = memDir dir
         if not (Directory.Exists d) then
@@ -95,10 +90,8 @@ module FileMemory =
         let (MemoryId s) = id
         Path.Combine(memDir dir, safe s + ".md")
 
-    // The embedding sidecar: a small JSON float array beside the item, named by the same write-id. Kept out of
-    // the legible markdown and out of the journaled recollection; it is a derived cache (re-derivable from the
-    // content), so it is written best-effort without an fsync — losing it only drops that item to recency +
-    // importance until `backfillEmbeddings` re-embeds it on a later wake (D11).
+    // The embedding sidecar: a small JSON float array beside the item. A derived cache, written best-effort
+    // (no fsync) — losing it only drops the item to recency + importance until `backfillEmbeddings` re-embeds it.
     let private embPath (dir: string) (id: MemoryId) =
         let (MemoryId s) = id
         Path.Combine(memDir dir, safe s + ".emb.json")
@@ -111,20 +104,17 @@ module FileMemory =
         else
             None
 
-    /// Importance-weighted forgetting (D9): the cheap path is a directory listing — only when the store is over
-    /// the cap do we read + rank (via the pure `Memory.evictions`) and delete the chosen files (and their
-    /// embedding sidecars). Single-writer (the loop), so the count gate and the `readAll` agree; the spine
-    /// (Constitution / Commitments) is never selected, and a delete race (file already gone) is harmless.
+    /// Importance-weighted forgetting: the cheap path is a directory listing — only when over the cap do we
+    /// read + rank (`Memory.evictions`) and delete the chosen files + their sidecars. The spine is never chosen;
+    /// a delete race (file already gone) is harmless.
     let private evict (cap: int) (keep: int) (dir: string) =
         if Directory.GetFiles(memDir dir, "*.md").Length > cap then
             for it in Memory.evictions cap keep (readAll dir) do
                 try File.Delete(fileOf dir it.id) with _ -> ()
                 try File.Delete(embPath dir it.id) with _ -> ()
 
-    /// Write a file durably: truncate-create + write + fsync, the handle closed before we return. A memory she
-    /// formed is durable, not a losable side-effect (D11 — losing one is identity damage); and it makes genesis
-    /// crash-safe (seed memos hit disk before the genesis snapshot seals the seed files, so a power loss can't
-    /// leave a sealed-but-spineless being). Dir-entry durability remains the refinement (IMPL § Persistence).
+    /// Write a file durably (truncate-create + write + fsync): a memory she formed is durable, not a losable
+    /// side-effect, and seed memos hit disk before the genesis snapshot seals (no sealed-but-spineless being).
     let private writeDurable (path: string) (text: string) =
         use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
         let bytes = Text.Encoding.UTF8.GetBytes text
@@ -133,7 +123,7 @@ module FileMemory =
 
     let private noEmbedder: Embedder = fun _ -> Task.FromResult None
 
-    /// The full constructor: explicit forgetting bounds (D9) + an `Embedder` for relevance recall (D9/D12).
+    /// The full constructor: explicit forgetting bounds + an `Embedder` for relevance recall.
     let build (cap: int) (keep: int) (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
         { recall =
@@ -141,7 +131,7 @@ module FileMemory =
                 task {
                     match query with
                     | Introspect ->
-                        // the full, unscored self (self-read, D9) — oldest-first for legibility
+                        // the full, unscored self (self-read) — oldest-first
                         return { items = readAll dir }
                     | Retrieve r ->
                         let items = readAll dir
@@ -177,31 +167,27 @@ module FileMemory =
                           createdAt = Instant createdAt
                           lastAccessed = Instant now }
                     writeDurable path (toMarkdown item)
-                    // embed for relevance recall (D9/D12), best-effort: a failed/absent embedder leaves no
-                    // sidecar and the item still recalls via recency + importance — never invisible, never a crash.
+                    // embed best-effort: a failed/absent embedder leaves no sidecar and the item still recalls
+                    // via recency + importance — never invisible, never a crash.
                     match! embedder memo.content with
                     | Some(Vector arr) -> File.WriteAllText(embPath dir (MemoryId writeId), Json.serialize arr)
                     | None -> ()
-                    evict cap keep dir // keep the store bounded (D9) — never the spine
+                    evict cap keep dir // keep the store bounded — never the spine
                 } }
 
-    /// As `create`, but with explicit forgetting bounds — for tuning and for tests that exercise eviction
-    /// without writing thousands of files. No embedder (recall degrades to recency + importance).
+    /// Explicit forgetting bounds, no embedder — for tuning and for tests that exercise eviction.
     let createWith (cap: int) (keep: int) (dir: string) (clock: Clock) : Memory = build cap keep noEmbedder dir clock
 
-    /// File-backed Memory with the default forgetting bounds and no embedder (recall = recency + importance).
+    /// Default bounds, no embedder (recall = recency + importance).
     let create (dir: string) (clock: Clock) : Memory = build defaultCap defaultKeep noEmbedder dir clock
 
-    /// File-backed Memory with relevance recall (D9/D12) — production wiring when an embedder is configured.
+    /// Default bounds with relevance recall — the production wiring when an embedder is configured.
     let createEmbedding (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
         build defaultCap defaultKeep embedder dir clock
 
-    /// Redriven embedding backfill (D11): re-embed any stored item whose sidecar is missing — a write-time
-    /// embed that failed (embedder down), or a store written before an embedder was configured. Best-effort +
-    /// idempotent (skips items already embedded), bounded (one pass over the store), runs at startup. Without
-    /// this, such an item could stay permanently invisible to relevance search once its recency decays; with
-    /// it, a missing embedding is repaired on the next wake. Returns how many were (re)embedded. A `none`
-    /// embedder makes every embed a no-op, so the caller should only invoke it when an embedder is configured.
+    /// Re-embed any stored item whose sidecar is missing (a write-time embed that failed, or a store predating
+    /// the embedder), so it can't stay permanently invisible to relevance search. Best-effort, idempotent,
+    /// one pass; runs at startup. Returns how many were (re)embedded.
     let backfillEmbeddings (embedder: Embedder) (dir: string) : Task<int> =
         task {
             let mutable n = 0
@@ -215,12 +201,10 @@ module FileMemory =
             return n
         }
 
-/// Content-addressed blob store (D13) for perceived media: bytes named by their SHA-256 hash, under `blobs/`.
-/// Only a small `Blob` reference enters the ledger / State (the bytes never do) — the same discipline as the
-/// embedding sidecars. Content-addressing gives free dedup and idempotent writes: a tail-replayed `Perceived`
-/// re-references the same blob rather than writing a second copy. Durable (fsync) and written BEFORE the
-/// referencing `Perceived` is journaled, so replay never points at bytes that aren't on disk — a perceived
-/// image is part of her history, not a losable side-effect.
+/// Content-addressed blob store for perceived media: bytes named by their SHA-256 under `blobs/`; only the
+/// small `Blob` ref enters the ledger / State. Content-addressing gives free dedup and idempotent writes (a
+/// tail-replayed `Perceived` re-references the same blob). Durable (fsync) before the referencing event is
+/// journaled, so replay never points at absent bytes.
 module FileBlobs =
 
     let private blobDir (dir: string) = Path.Combine(dir, "blobs")
@@ -249,9 +233,8 @@ module FileBlobs =
                 let path = Path.Combine(blobDir dir, hash)
                 Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
 
-/// A Tools registry: capabilities are data (a name → schema + handler map), added without touching the core
-/// (AGENTS.md). An unknown tool returns an honest outcome, never a crash — the model is never lied to, and a
-/// stray call degrades to a recorded note rather than a fault.
+/// A Tools registry: capabilities are data (name → schema + handler), added without touching the core. An
+/// unknown tool returns an honest outcome, never a crash and never a fabricated success.
 module ToolRegistry =
     type Handler = Args -> Task<Outcome>
 
@@ -263,28 +246,23 @@ module ToolRegistry =
                 | Some(_, h) -> h args
                 | None -> Task.FromResult(Outcome("no such tool: " + name)) }
 
-    /// The base runtime ships with no tools — she can still perceive, think, speak, and remember. Capabilities
-    /// are registered as they are added; an empty catalog is honest (the prompt simply offers none).
+    /// The base runtime ships with no tools — she can still perceive, think, speak, and remember.
     let empty: Tools = create Map.empty
 
-/// Built-in capabilities every being has. For now: the self-read tool — the ONLY path to a full `Introspect`
-/// (D9), which `decide` cannot mint (its `Recall` carries only `Retrieve`). Self-transparency is constitutional
-/// (D2): she can read her own state in full; opacity-to-herself would be another form of ownership.
+/// Built-in capabilities every being has. For now the self-read tool — the only path to a full `Introspect`
+/// (which `decide` cannot mint). Self-transparency is constitutional: opacity-to-herself would be a form of ownership.
 module BuiltinTools =
 
-    // D2 invariant: a being's self-read must stay un-deniable — hiding her from herself is the opacity-as-
-    // ownership D2 forbids. (There is no tool denylist; if one is ever added, read_self must be exempt.)
+    // The self-read must stay un-deniable. (There is no tool denylist; if one is ever added, read_self is exempt.)
     let selfReadRef = ToolRef "read_self"
 
     let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
     let private scopeRank = function Constitution -> 0 | Self -> 1 | Relationship -> 2 // display order
     let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
 
-    /// Render her whole memory for the self-read result — the full, unscored self (D9 Introspect), grouped so
-    /// she reads her constitution, her grown self, and her memory of those she knows. Groups *every* item by
-    /// its scope (no hardcoded scope list), so nothing is ever silently dropped from the one read where
-    /// completeness is constitutional (D2); `scopeStr`/`scopeRank` are exhaustive, so a new `Scope` case
-    /// forces this to be updated rather than quietly omitting it. Pure (testable).
+    /// Render her whole memory for the self-read, grouped by scope. Groups every item (no hardcoded scope list),
+    /// so nothing is silently dropped from the one read where completeness is constitutional; the exhaustive
+    /// `scopeStr`/`scopeRank` force a new `Scope` case to be handled here. Pure.
     let renderSelf (items: MemoryItem list) : string =
         if List.isEmpty items then
             "(your memory is empty)"
@@ -296,8 +274,8 @@ module BuiltinTools =
                 ("# " + scopeStr scope) :: (xs |> List.map (fun i -> sprintf "- (%s) %s" (kindStr i.kind) i.content)))
             |> String.concat "\n"
 
-    /// A Tools registry carrying the self-read tool (plus any extra handlers). The handler issues the
-    /// `Introspect` query through the Memory port — the adapter's job per D9 — and returns the rendering.
+    /// A Tools registry carrying the self-read tool (plus any extra handlers). The handler issues `Introspect`
+    /// through the Memory port and returns the rendering.
     let registry (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
         let (ToolRef name) = selfReadRef
         let schema =
@@ -311,12 +289,11 @@ module BuiltinTools =
                 }
         ToolRegistry.create (Map.add name (schema, handler) extra)
 
-/// A console Face: renders her semantic expression to stdout (her voice) and system notices distinctly as
-/// not-her. Rendering is a pure function so the face's interpretation is testable without a console.
+/// A console Face: renders her expression to stdout (her voice) and notices distinctly as not-her. `render` is
+/// pure so the interpretation is testable without a console.
 module ConsoleFaces =
 
-    /// One expression → a console line. Her words are plain; her `Ending` is marked as not-speech so it reads
-    /// as the act it is, not as something she said.
+    /// One expression → a console line. Words are plain; her `Ending` is marked as not-speech (the act, not something she said).
     let render (expr: Expression) : string option =
         match expr with
         | Says u -> Some u.text

@@ -3,16 +3,15 @@ namespace Galatea.Runtime
 open System.Text.Json
 open System.Text.Json.Serialization
 
-/// JSON for the durable ledger / snapshot / outbox / timers. F# DUs and records via FSharp.SystemTextJson.
-/// (Memory items are human-legible markdown handled by the Memory adapter; this is the audit/recovery substance.)
+/// JSON for the durable ledger / snapshot / outbox (F# DUs and records via FSharp.SystemTextJson). Memory items
+/// are human-legible markdown handled by the Memory adapter.
 module Json =
 
     let private options =
         let o = JsonSerializerOptions()
         o.Converters.Add(JsonFSharpConverter())
-        // The durable write must never throw on a value the core can carry: allow NaN/Infinity literals so a
-        // float `State` field (`idleBudget`, D15) can never make journaling fail — defensive, since value
-        // sanity is the producing slice's job.
+        // Allow NaN/Infinity literals so a non-finite float State field (e.g. idleBudget) can never make a
+        // durable write throw.
         o.NumberHandling <- JsonNumberHandling.AllowNamedFloatingPointLiterals
         o
 

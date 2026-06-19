@@ -7,10 +7,9 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-/// Cognition adapters behind the `Mind` port (`Prompt -> Task<Intent>`). Raw HTTP (provider-neutral,
-/// works with any base_url incl. OpenAI/Anthropic-compatible gateways). The model produces a small,
-/// model-friendly JSON ("wire") object which is mapped to the internal `Intent`; plain text falls back
-/// to a single `Says`, so a non-conforming reply still becomes honest speech, never a crash.
+/// Cognition adapters behind the `Mind` port. Provider-neutral raw HTTP (any OpenAI/Anthropic-compatible
+/// base_url, incl. gateways). The model returns a small "wire" JSON mapped to `Intent`; plain text falls back
+/// to a single `Says`, so a non-conforming reply becomes honest speech, never a crash.
 module MindAdapter =
 
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
@@ -26,8 +25,7 @@ module MindAdapter =
 
     // ---- wire → Intent ----
 
-    // Tolerant property access: `TryGetProperty` THROWS on a non-object element, so every read goes through
-    // this — a well-formed-but-wrong-shape reply (e.g. an off-spec gateway sending `{"choices":["oops"]}`)
+    // TryGetProperty THROWS on a non-object element, so every read goes through this — a wrong-shape reply
     // yields a default and degrades to honest fallback, never an exception.
     let private tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then None
@@ -46,8 +44,8 @@ module MindAdapter =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
-    // Cessation is conservative: only an explicit JSON `true` triggers her (irreversible) ending. A null,
-    // missing, string, or any other value is NOT ending — a malformed reply can never accidentally cease her.
+    // Conservative: only an explicit JSON `true` is ending — null/missing/string/other is not, so a malformed
+    // reply can never accidentally cease her.
     let private isEnding (el: JsonElement) =
         match tryProp el "end" with
         | Some v -> v.ValueKind = JsonValueKind.True
@@ -56,7 +54,7 @@ module MindAdapter =
     let private parseScope =
         function
         | "relationship" -> Relationship
-        | _ -> Self // never Constitution — the model can't write the immutable spine via a reply (D9)
+        | _ -> Self // never Constitution — the model can't write the immutable spine via a reply
 
     let private parseKind =
         function
@@ -64,9 +62,8 @@ module MindAdapter =
         | "commitment" -> Commitment
         | _ -> Observation
 
-    /// Map the model's reply to an `Intent`. Tolerant at every level: null/empty → nothing to express;
-    /// a non-wire (plain-text) reply → honest speech; malformed elements are skipped, never fatal — so a
-    /// non-conforming reply is never fabricated into action and never crashes the being.
+    /// Map the model's reply to an `Intent`, tolerant at every level: null/empty → nothing; plain text → honest
+    /// speech; malformed elements skipped — never fabricated into action, never a crash.
     let parseIntent (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let empty = { express = []; calls = []; writes = [] }
@@ -105,7 +102,7 @@ module MindAdapter =
             with _ ->
                 fallback ()
 
-    // ---- prompt rendering (D10/D13) ----
+    // ---- prompt rendering ----
 
     let private sectionParts (p: Prompt) (label: string) =
         p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts) |> Option.defaultValue []
@@ -129,9 +126,8 @@ module MindAdapter =
             |> String.concat "\n\n"
         (if frame = "" then "" else frame + "\n\n") + instruction
 
-    /// The turn she answers, as multipart content (D13): the recent transcript (carrying native media within the
-    /// window), plus — on an idle open turn (D15) — the open framing as the live "now" (an open turn has history
-    /// but no fresh message, so the framing is what she responds to). Empty text dropped, adjacent text merged.
+    /// The turn she answers, as multipart content: the recent transcript (carrying native media), plus — on an
+    /// idle open turn — the open framing as the live "now". Empty text dropped, adjacent text merged.
     let renderUser (p: Prompt) : Part list =
         let blocks =
             [ sectionParts p "Recent"; sectionParts p "Occasion" ]
@@ -145,9 +141,9 @@ module MindAdapter =
         | [] -> [ Text "(the conversation is just beginning — greet them)" ]
         | ps -> ps
 
-    // ---- multimodal content blocks (D13): resolve an image ref to the provider's native block ----
-    // A text block and an image block differ in shape, so each block is boxed and serialized by its runtime type.
-    // A blob that can't be fetched degrades to an honest text marker — never a fabricated image, never a silent drop.
+    // ---- multimodal content blocks: resolve an image ref to the provider's native block ----
+    // Text and image blocks differ in shape, so each is boxed and serialized by runtime type. A blob that can't
+    // be fetched degrades to a text marker — never a fabricated or silently-dropped image.
 
     /// One part → an OpenAI chat content block (`{type:text}` or `{type:image_url, image_url:{url:"data:…"}}`).
     let openAiBlock (blobs: Blobs) (p: Part) : Task<obj> =
@@ -188,10 +184,9 @@ module MindAdapter =
             return txt
         }
 
-    // ---- provider response decoding (pure, so the "missing content → honest fallback" path is testable) ----
-    // Well-formed-but-absent content → "" (→ parseIntent's empty/fallback); malformed JSON throws here and
-    // surfaces to the loop as Faulted → the turn closes without a fabricated reply (the shell says so as a
-    // not-her notice) — never a fabricated reply, never a hang.
+    // ---- provider response decoding ----
+    // Absent content → "" (→ honest fallback); malformed JSON throws → Faulted → the turn closes without a
+    // fabricated reply (the shell says so as a not-her notice).
 
     /// Pull the assistant text out of an OpenAI chat-completions body.
     let extractOpenAi (txt: string) : string =
@@ -208,9 +203,8 @@ module MindAdapter =
         |> List.map (fun b -> strProp b "text" "")
         |> String.concat ""
 
-    /// Anthropic auth headers, chosen by host: the official API authenticates with `x-api-key`; gateways that
-    /// re-serve the messages API (e.g. Volcano Ark) authenticate with a Bearer token. Selecting per-endpoint
-    /// means we never send two credentials at once, which the official API rejects (a 401).
+    /// Anthropic auth headers, chosen by host: the official API uses `x-api-key`, gateways use a Bearer token.
+    /// Per-endpoint selection means we never send both at once (the official API rejects that with a 401).
     let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
         let isOfficial =
             match Uri.TryCreate(baseUrl, UriKind.Absolute) with
@@ -252,8 +246,8 @@ module MindAdapter =
                 return parseIntent (extractAnthropic txt)
             }
 
-    /// A deterministic, no-network mind for when no key is configured — so `dotnet run` still wakes her.
-    /// She honestly flags she's the stub and echoes what she heard; never pretends to think.
+    /// A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes
+    /// what she heard; never pretends to think.
     let stub: Mind =
         fun prompt ->
             let last =
@@ -272,8 +266,8 @@ module MindAdapter =
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
-    /// Build the Mind for the active provider; fall back to the stub if no key is set in the environment. `blobs`
-    /// is threaded to the live providers so perceived images render natively (D13); the stub ignores it.
+    /// Build the Mind for the active provider; fall back to the stub if no key is set. `blobs` is threaded to the
+    /// live providers so perceived images render natively; the stub ignores it.
     let fromConfig (blobs: Blobs) (cfg: MindConfig) : Mind =
         match Config.activeProvider cfg with
         | None -> stub
@@ -287,17 +281,16 @@ module MindAdapter =
                 | "anthropic" -> anthropic p.model baseUrl key blobs
                 | _ -> stub
 
-/// The `Embedder` port (D9/D12): an OpenAI-compatible `/embeddings` endpoint — a local model (e.g. Ollama,
-/// keyless) or a hosted one. Best-effort throughout: any failure yields `None`, so a missing/unreachable
-/// embedder degrades recall to recency + importance and never crashes a write or a recall (memory stays local).
+/// The `Embedder` port: an OpenAI-compatible `/embeddings` endpoint (a local keyless model or a hosted one).
+/// Best-effort: any failure yields `None`, so recall degrades to recency + importance, never crashing a write
+/// or recall.
 module EmbedderAdapter =
 
-    // A tight timeout: the embed runs inside the single-writer commit (memory write), so a slow/hung endpoint
-    // must not stall the loop for long — it times out → None → recall degrades to recency + importance.
+    // Tight timeout: the embed runs inside the single-writer commit, so a hung endpoint must not stall the loop
+    // — it times out → None → recall degrades.
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 15.0)
 
-    /// Parse an OpenAI-compatible embeddings body: `{ "data": [ { "embedding": [floats] } ] }`. Tolerant — an
-    /// off-spec or empty body yields `None`, never a crash.
+    /// Parse an OpenAI-compatible embeddings body `{ "data": [ { "embedding": [floats] } ] }`; off-spec/empty → `None`.
     let parseEmbedding (txt: string) : Vector option =
         try
             use doc = JsonDocument.Parse txt
@@ -312,8 +305,7 @@ module EmbedderAdapter =
         with _ ->
             None
 
-    /// An embedder against `baseUrl`/embeddings. `key` is optional — sent as a Bearer token when present,
-    /// omitted for a keyless local model.
+    /// An embedder against `baseUrl`/embeddings. `key` is optional (Bearer when present, omitted for keyless local).
     let openAi (model: string) (baseUrl: string) (key: string option) : Embedder =
         fun text ->
             task {
@@ -333,9 +325,8 @@ module EmbedderAdapter =
     /// No embedder configured → recall degrades to recency + importance (writes store no vector).
     let none: Embedder = fun _ -> Task.FromResult None
 
-    /// Build the embedder from the optional config profile (same shape as a mind provider). The key is
-    /// optional (keyless local models are supported); an unset configured key env still yields a live embedder
-    /// only if the model is keyless — otherwise the endpoint will 401 and recall degrades, honestly.
+    /// Build the embedder from the optional config profile. The key is optional (keyless local models work);
+    /// a configured endpoint that requires a key but has none will 401 and recall degrades honestly.
     let fromConfig (cfg: ProviderConfig option) : Embedder =
         match cfg with
         | None -> none
