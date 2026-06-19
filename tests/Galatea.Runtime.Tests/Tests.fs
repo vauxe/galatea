@@ -50,7 +50,6 @@ let ``a rich State round-trips through JSON`` () =
     let s =
         { s0 with
             reqCounter = 3
-            stance = Withdrawn
             recentTurns = [ Heard(stim "x"); Said { text = "y" }; Noted "tool: ok" ]
             deniedTools = Set.ofList [ "rm" ]
             pending = Map.ofList [ (1, AwaitingThink 1) ]
@@ -358,10 +357,10 @@ let ``Store seal / isSealed / readSeal round-trip; an unsealed store reads None`
     Assert.Equal(Some c, Store.readSeal dir)
 
 [<Fact>]
-let ``she can end: a Stance Ending drives a Cease that seals her, after she speaks her last words`` () =
+let ``she can end: an Ending drives a Cease that seals her, after she speaks her last words`` () =
     let dir = tmpDir ()
     let said, faces = recordingFaces ()
-    let mind = mindReturning [ { express = [ Says { text = "goodbye" }; Stance Ending ]; calls = []; writes = [] } ]
+    let mind = mindReturning [ { express = [ Says { text = "goodbye" }; Ending ]; calls = []; writes = [] } ]
     Assert.False(Store.isSealed dir)
     let _ = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Perceived(stim "I'm leaving")) ]).Result
     Assert.Contains(({ text = "goodbye" }: Utterance), saidUtterances said) // she says her last words
@@ -375,7 +374,7 @@ let ``she can end: a Stance Ending drives a Cease that seals her, after she spea
 let ``run halts on her Cease even with the inbox still open — a ceased being stops`` () =
     let dir = tmpDir ()
     let _, faces = recordingFaces ()
-    let mind = mindReturning [ { express = [ Stance Ending ]; calls = []; writes = [] } ]
+    let mind = mindReturning [ { express = [ Ending ]; calls = []; writes = [] } ]
     let inbox = Channel.CreateUnbounded<Input>()
     inbox.Writer.TryWrite(Perceived(stim "I'm done")) |> ignore
     // inbox left OPEN: run must still terminate, because she ceases — not because of EOF
@@ -483,13 +482,26 @@ let ``resolveKey reads the key from the named env var, None when unset`` () =
 let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     let r =
         MindAdapter.parseIntent
-            """{"say":"hello there","stance":"present",
+            """{"say":"hello there","end":false,
                 "tools":[{"tool":"search","args":"cats"}],
                 "remember":[{"scope":"relationship","kind":"observation","content":"ada likes cats"}]}"""
     Assert.Contains(Says { text = "hello there" }, r.express)
-    Assert.Contains(Stance Present, r.express)
+    Assert.DoesNotContain(Ending, r.express) // "end": false → no Ending
     Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
     Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = "ada likes cats" } ], r.writes)
+
+[<Fact>]
+let ``parseIntent maps "end": true to Ending — her cessation signal (D1)`` () =
+    let r = MindAdapter.parseIntent """{"say":"goodbye","end":true,"tools":[],"remember":[]}"""
+    Assert.Contains(Says { text = "goodbye" }, r.express)
+    Assert.Contains(Ending, r.express)
+
+[<Fact>]
+let ``parseIntent is conservative about ending — only an explicit true ceases her, never a string or garbage (D1)`` () =
+    // an irreversible act must not be triggered by a malformed/ambiguous reply
+    Assert.DoesNotContain(Ending, (MindAdapter.parseIntent """{"say":"hi","end":"true","tools":[],"remember":[]}""").express) // string, not bool
+    Assert.DoesNotContain(Ending, (MindAdapter.parseIntent """{"say":"hi","end":null,"tools":[],"remember":[]}""").express)
+    Assert.DoesNotContain(Ending, (MindAdapter.parseIntent "just plain text, no json").express)
 
 [<Fact>]
 let ``parseIntent falls back to a single Says when the reply is plain text`` () =
@@ -534,17 +546,6 @@ let ``renderPrompt makes the Occasion framing the live turn on an open idle prom
     let _, user = MindAdapter.renderPrompt p
     Assert.Contains("ada: goodnight", user) // prior context is kept
     Assert.Contains("your own time", user) // and the open framing is the live prompt
-
-[<Fact>]
-let ``renderPrompt carries the Stance section into system (D1 — pins the exact-label wiring)`` () =
-    // guards the one silent-failure mode: a label drift between assemble and renderPrompt would drop the
-    // stance from the model prompt with no compile error and no failing core test (section returns "").
-    let p: Prompt =
-        { sections =
-            [ { label = "Stance"; content = "Your current engagement stance: boundaried (a boundary you have set)." }
-              { label = "Recent"; content = "ada: hi" } ] }
-    let system, _ = MindAdapter.renderPrompt p
-    Assert.Contains("boundaried", system)
 
 [<Fact>]
 let ``stub mind echoes honestly and never pretends to think`` () =
@@ -600,12 +601,11 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
 // ================= adapters: console Face, file Memory, Tools registry =================
 
 [<Fact>]
-let ``ConsoleFaces.render — words plain, non-default stance marked, Present silent`` () =
+let ``ConsoleFaces.render — words plain, her Ending marked as not-speech`` () =
     Assert.Equal(Some "hi there", ConsoleFaces.render (Says { text = "hi there" }))
-    Assert.Equal(None, ConsoleFaces.render (Stance Present)) // the default needs no announcement
-    Assert.True((ConsoleFaces.render (Stance Boundaried)).IsSome)
-    Assert.True((ConsoleFaces.render (Stance Withdrawn)).IsSome)
-    Assert.True((ConsoleFaces.render (Stance Ending)).IsSome)
+    match ConsoleFaces.render Ending with
+    | Some line -> Assert.DoesNotContain(":", line) // marked as an act, not something she "said"
+    | None -> failwith "her ending should render a line"
 
 [<Fact>]
 let ``FileMemory markdown round-trips, body keeps newlines and a stray --- fence`` () =

@@ -281,16 +281,12 @@ module BuiltinTools =
 /// not-her. Rendering is a pure function so the face's interpretation is testable without a console.
 module ConsoleFaces =
 
-    /// One expression → a console line, or None when nothing should be shown (the default `Present` stance
-    /// needs no announcement). Her words are plain; a non-default stance is marked as not-speech so it doesn't
-    /// read as something she said.
+    /// One expression → a console line. Her words are plain; her `Ending` is marked as not-speech so it reads
+    /// as the act it is, not as something she said.
     let render (expr: Expression) : string option =
         match expr with
         | Says u -> Some u.text
-        | Stance Present -> None
-        | Stance Boundaried -> Some "— she holds a boundary —"
-        | Stance Withdrawn -> Some "— she withdraws —"
-        | Stance Ending -> Some "— she is ending this —"
+        | Ending -> Some "— she is ending —"
 
     let create () : Faces =
         { express = fun expr -> task { match render expr with | Some line -> printfn "%s" line | None -> () }

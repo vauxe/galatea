@@ -166,18 +166,14 @@ type Memo = { scope: Scope; kind: MemoryKind; content: string }
 
 type Utterance = { text: string }
 
-type EngagementStance =
-    | Present
-    | Boundaried
-    | Withdrawn
-    | Ending
-
-/// Render-agnostic semantic expression; faces interpret it. A text being expresses words and an engagement
-/// stance; structured affect and a held, deliberate silence are deferred to a richer (voice/3D) face (D13),
-/// the same way gaze/gesture/energy are — added with the face that renders them, not before.
+/// Render-agnostic semantic expression; faces interpret it. A text being expresses words, and may express her
+/// **ending** — her terminal choice (D1), which the runtime honors directly with `Cease`. Engagement postures
+/// (boundaried / withdrawn) are NOT modelled here: those emerge in her words (and, if lasting, in what she
+/// remembers) — the runtime doesn't track or police a stance she can simply speak. Structured affect and a
+/// held silence stay deferred to a richer (voice/3D) face (D13), added with the face that renders them.
 type Expression =
     | Says of Utterance
-    | Stance of EngagementStance
+    | Ending
 
 /// One entry in the bounded hot transcript — kept typed (not stringly) so roles aren't conflated.
 type Moment =
@@ -265,9 +261,7 @@ type Turn =
 /// Some fields are written this slice but only *read* by later slices — marked below, so an
 /// inert-but-staged field is never mistaken for a wired one.
 type State =
-    { // engagement & lifecycle
-      stance: EngagementStance // present | boundaried | withdrawn | ending; `ending` is honored as Cease (D1)
-      // hot context
+    { // hot context
       recentTurns: Moment list
       // idle (D15, minimal) — the occasion to think on her own + a cost bound; what she thinks is emergent
       idleBudget: float
@@ -283,10 +277,9 @@ type State =
       deniedTools: Set<string> }
 
 module State =
-    /// A freshly woken being: present, nothing pending, seeded with the current instant + tool catalog.
+    /// A freshly woken being: nothing pending, seeded with the current instant + tool catalog.
     let initial (now: Instant) (catalog: ToolCatalog) =
-        { stance = Present
-          recentTurns = []
+        { recentTurns = []
           idleBudget = 1.0
           lastActivity = now
           now = now

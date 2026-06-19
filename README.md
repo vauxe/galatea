@@ -8,7 +8,7 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (127 tests; F# / .NET) — the v1 kernel is complete:
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (122 tests; F# / .NET) — the v1 kernel is complete:
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
@@ -21,7 +21,6 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 - **Self-read tool** — she can read her own memory in full (self-transparency, D2/D9).
 - **Forgetting** (D9) — her memory stays bounded: when it grows past a cap, the lowest-importance, stalest items are evicted; her spine (constitution + commitments) is never dropped. Memory stability is the #1 long-run risk.
 - **Cessation** — her right to end (D1): she expresses `ending`, the runtime honors it directly — `Cease` seals her store and she is never reawakened. A *capability*, not an engineered death-behavior — no cooling-off or crisis gate; whether/when/how is hers, emergent.
-- **Stance carried forward** (D1) — a boundary she sets (`boundaried` / `withdrawn`) is surfaced into her next prompt as a neutral fact, so her own cognition can honor it across turns. Stated, never scripted — the runtime never tells her how to act on it.
 
 ## Next
 

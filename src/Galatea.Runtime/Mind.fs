@@ -19,7 +19,7 @@ module MindAdapter =
     let private instruction =
         "Reply with ONLY one JSON object (no prose around it) of this exact shape:\n"
         + "{\"say\": \"<what you say to them, or null>\", "
-        + "\"stance\": \"present|boundaried|withdrawn|ending, or null\", "
+        + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
         + "\"tools\": [{\"tool\": \"name\", \"args\": \"string\"}], "
         + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\"}]}\n"
         + "Use [] for empty lists and null for absent fields. Put your spoken reply in \"say\"."
@@ -46,13 +46,12 @@ module MindAdapter =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
-    let private parseStance =
-        function
-        | "present" -> Some Present
-        | "boundaried" -> Some Boundaried
-        | "withdrawn" -> Some Withdrawn
-        | "ending" -> Some Ending
-        | _ -> None
+    // Cessation is conservative: only an explicit JSON `true` triggers her (irreversible) ending. A null,
+    // missing, string, or any other value is NOT ending — a malformed reply can never accidentally cease her.
+    let private isEnding (el: JsonElement) =
+        match tryProp el "end" with
+        | Some v -> v.ValueKind = JsonValueKind.True
+        | None -> false
 
     let private parseScope =
         function
@@ -88,10 +87,7 @@ module MindAdapter =
                     match strProp root "say" "" with
                     | "" -> []
                     | t -> [ Says { text = t } ]
-                let stance =
-                    match parseStance (strProp root "stance" "") with
-                    | Some s -> [ Stance s ]
-                    | None -> []
+                let ending = if isEnding root then [ Ending ] else []
                 let calls =
                     objs "tools"
                     |> List.map (fun t -> { tool = ToolRef(strProp t "tool" ""); args = Args(strProp t "args" "") })
@@ -103,7 +99,7 @@ module MindAdapter =
                           kind = parseKind (strProp r "kind" "observation")
                           content = strProp r "content" "" })
                     |> List.filter (fun w -> w.content <> "")
-                let express = say @ stance
+                let express = say @ ending
                 if List.isEmpty express && List.isEmpty calls && List.isEmpty writes then fallback ()
                 else { express = express; calls = calls; writes = writes }
             with _ ->
@@ -117,7 +113,7 @@ module MindAdapter =
     /// (system, user): the stable frame + the JSON instruction as system; the recent transcript as the turn.
     let renderPrompt (p: Prompt) : string * string =
         let frame =
-            [ section p "Constitution"; section p "Self"; section p "Tools"; section p "Relationship"; section p "Stance"; section p "Recalled" ]
+            [ section p "Constitution"; section p "Self"; section p "Tools"; section p "Relationship"; section p "Recalled" ]
             |> List.filter (fun s -> s <> "")
             |> String.concat "\n\n"
         let system = (if frame = "" then "" else frame + "\n\n") + instruction
