@@ -75,6 +75,9 @@ module Loop =
                     let! intent = awaited (env.mind prompt)
                     return Some(Replied(req, Thought intent))
                 with ex ->
+                    // her mind is unreachable: `decide` closes the turn without fabricating a reply (it never
+                    // speaks for her). The shell says so as a not-her `Notice`, so the person isn't left silent.
+                    do! env.faces.notify { text = "(her mind is unreachable right now — no reply this turn)" }
                     return Some(Replied(req, Faulted(faultOf ex)))
             | Recall(req, q) ->
                 setStatus Started

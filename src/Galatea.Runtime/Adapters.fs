@@ -238,8 +238,8 @@ module ToolRegistry =
 /// (D2): she can read her own state in full; opacity-to-herself would be another form of ownership.
 module BuiltinTools =
 
-    // D2 invariant (for the future policy slice): a being's self-read must stay un-deniable — a denylist that
-    // could hide her from herself is exactly the opacity-as-ownership D2 forbids. `deniedTools` is empty today.
+    // D2 invariant: a being's self-read must stay un-deniable — hiding her from herself is the opacity-as-
+    // ownership D2 forbids. (There is no tool denylist; if one is ever added, read_self must be exempt.)
     let selfReadRef = ToolRef "read_self"
 
     let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
