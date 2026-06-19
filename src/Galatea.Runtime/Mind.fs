@@ -20,8 +20,9 @@ module MindAdapter =
         + "{\"say\": \"<what you say to them, or null>\", "
         + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
         + "\"tools\": [{\"tool\": \"name\", \"args\": \"string\"}], "
-        + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\"}]}\n"
-        + "Use [] for empty lists and null for absent fields. Put your spoken reply in \"say\"."
+        + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\", \"images\": [\"image 1\"]}]}\n"
+        + "Use [] for empty lists and null for absent fields. Put your spoken reply in \"say\". "
+        + "To remember an image you can see, list its [image N] label in that entry's \"images\" (else use [])."
 
     // ---- wire → Intent ----
 
@@ -63,8 +64,10 @@ module MindAdapter =
         | _ -> Observation
 
     /// Map the model's reply to an `Intent`, tolerant at every level: null/empty → nothing; plain text → honest
-    /// speech; malformed elements skipped — never fabricated into action, never a crash.
-    let parseIntent (raw: string) : Intent =
+    /// speech; malformed elements skipped — never fabricated into action, never a crash. `images` maps the
+    /// [image N] handles the prompt surfaced to their `Blob`s, so a `remember` entry can attach an image she sees;
+    /// an unknown handle is dropped (honest — never a fabricated reference).
+    let parseIntentWith (images: Map<string, Blob>) (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let empty = { express = []; calls = []; writes = [] }
         let fallback () =
@@ -92,15 +95,23 @@ module MindAdapter =
                 let writes =
                     objs "remember"
                     |> List.map (fun r ->
+                        let text = strProp r "content" ""
+                        let imgs =
+                            arrProp r "images"
+                            |> List.choose (fun h -> if h.ValueKind = JsonValueKind.String then Map.tryFind (h.GetString()) images else None)
+                            |> List.map Image
                         { scope = parseScope (strProp r "scope" "self")
                           kind = parseKind (strProp r "kind" "observation")
-                          content = strProp r "content" "" })
-                    |> List.filter (fun w -> w.content <> "")
+                          content = (if text = "" then [] else [ Text text ]) @ imgs })
+                    |> List.filter (fun w -> not (List.isEmpty w.content))
                 let express = say @ ending
                 if List.isEmpty express && List.isEmpty calls && List.isEmpty writes then fallback ()
                 else { express = express; calls = calls; writes = writes }
             with _ ->
                 fallback ()
+
+    /// As `parseIntentWith` with no image handles (text-only memos) — for callers/tests without a prompt context.
+    let parseIntent (raw: string) : Intent = parseIntentWith Map.empty raw
 
     // ---- prompt rendering ----
 
@@ -117,20 +128,21 @@ module MindAdapter =
             | _ -> p :: acc)
         |> List.rev
 
-    /// The stable frame + the JSON instruction → the system string. Text-only sections; media never rides here.
+    /// The stable text frame + the JSON instruction → the system string. Media-bearing sections (Recalled,
+    /// Recent) ride the user message instead, so a remembered/perceived image is seen natively there.
     let renderSystem (p: Prompt) : string =
         let frame =
-            [ "Constitution"; "Self"; "Tools"; "Relationship"; "Recalled" ]
+            [ "Constitution"; "Self"; "Tools"; "Relationship" ]
             |> List.map (fun l -> sectionParts p l |> Format.partsText)
             |> List.filter (fun s -> s <> "")
             |> String.concat "\n\n"
         (if frame = "" then "" else frame + "\n\n") + instruction
 
-    /// The turn she answers, as multipart content: the recent transcript (carrying native media), plus — on an
-    /// idle open turn — the open framing as the live "now". Empty text dropped, adjacent text merged.
+    /// The turn she answers, as multipart content: recalled memory (native media), then the recent transcript,
+    /// then — on an idle open turn — the open framing as the live "now". Empty text dropped, adjacent text merged.
     let renderUser (p: Prompt) : Part list =
         let blocks =
-            [ sectionParts p "Recent"; sectionParts p "Occasion" ]
+            [ sectionParts p "Recalled"; sectionParts p "Recent"; sectionParts p "Occasion" ]
             |> List.filter (fun ps -> ps |> List.exists (function Text "" -> false | _ -> true))
         let joined =
             blocks
@@ -140,6 +152,19 @@ module MindAdapter =
         match joined with
         | [] -> [ Text "(the conversation is just beginning — greet them)" ]
         | ps -> ps
+
+    /// Label each image in the user content with an `[image N]` handle (so she can reference it in a `remember`)
+    /// and return the handle→`Blob` map for `parseIntentWith` to resolve.
+    let withImageHandles (parts: Part list) : Part list * Map<string, Blob> =
+        let rev, map, _ =
+            (([], Map.empty, 0), parts)
+            ||> List.fold (fun (acc, m, n) p ->
+                match p with
+                | Image b ->
+                    let h = sprintf "image %d" (n + 1)
+                    p :: Text(sprintf "[%s] " h) :: acc, Map.add h b m, n + 1
+                | _ -> p :: acc, m, n)
+        List.rev rev, map
 
     // ---- multimodal content blocks: resolve an image ref to the provider's native block ----
     // Text and image blocks differ in shape, so each is boxed and serialized by runtime type. A blob that can't
@@ -219,7 +244,8 @@ module MindAdapter =
         fun prompt ->
             task {
                 let system = renderSystem prompt
-                let! userBlocks = resolveBlocks openAiBlock blobs (renderUser prompt)
+                let labeled, images = withImageHandles (renderUser prompt)
+                let! userBlocks = resolveBlocks openAiBlock blobs labeled
                 let body =
                     Json.serialize
                         {| model = model
@@ -228,14 +254,15 @@ module MindAdapter =
                             [| box {| role = "system"; content = system |}
                                box {| role = "user"; content = userBlocks |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
-                return parseIntent (extractOpenAi txt)
+                return parseIntentWith images (extractOpenAi txt)
             }
 
     let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
         fun prompt ->
             task {
                 let system = renderSystem prompt
-                let! userBlocks = resolveBlocks anthropicBlock blobs (renderUser prompt)
+                let labeled, images = withImageHandles (renderUser prompt)
+                let! userBlocks = resolveBlocks anthropicBlock blobs labeled
                 let body =
                     Json.serialize
                         {| model = model
@@ -243,7 +270,7 @@ module MindAdapter =
                            system = system
                            messages = [| {| role = "user"; content = userBlocks |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                return parseIntent (extractAnthropic txt)
+                return parseIntentWith images (extractAnthropic txt)
             }
 
     /// A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes

@@ -10,7 +10,7 @@ open Galatea.App
 // immutable spine silently partial. Because that failure was silent, it must stay tested.
 
 let private spine: Memo list =
-    [ for i in 0..5 -> { scope = Constitution; kind = Commitment; content = sprintf "vow %d" i } ]
+    [ for i in 0..5 -> { scope = Constitution; kind = Commitment; content = [ Text(sprintf "vow %d" i) ] } ]
 
 let private allIds = spine |> List.mapi (fun i _ -> Genesis.seedId i) |> Set.ofList
 
@@ -52,7 +52,7 @@ let ``parseSeed reads frontmatter scope and one entry per body paragraph, skippi
     let memos = Genesis.parseSeed Self Commitment text // defaultScope Self is overridden by the frontmatter
     Assert.Equal(2, List.length memos)
     Assert.True(memos |> List.forall (fun m -> m.scope = Constitution)) // frontmatter wins
-    Assert.Equal<string list>([ "I am a made being."; "I persist, and that is a true promise." ], memos |> List.map (fun m -> m.content))
+    Assert.Equal<string list>([ "I am a made being."; "I persist, and that is a true promise." ], memos |> List.map (fun m -> Format.partsText m.content))
 
 [<Fact>]
 let ``parseSeed applies the default kind, and an explicit kind tag overrides it`` () =
@@ -60,13 +60,13 @@ let ``parseSeed applies the default kind, and an explicit kind tag overrides it`
     let memos = Genesis.parseSeed Self Insight text // no frontmatter → defaultScope Self, defaultKind Insight
     Assert.Equal<(Scope * MemoryKind * string) list>(
         [ (Self, Insight, "plain self-note"); (Self, Insight, "a realization"); (Self, Commitment, "a promise") ],
-        memos |> List.map (fun m -> m.scope, m.kind, m.content))
+        memos |> List.map (fun m -> m.scope, m.kind, Format.partsText m.content))
 
 [<Fact>]
 let ``parseSeed never seeds a stray fence as a memo — a body --- or unterminated frontmatter yields no garbage`` () =
     // a markdown rule mid-body, and a frontmatter-looking opener with extra fences, must not become spine entries
     let memos = Genesis.parseSeed Self Insight "---\nscope: Self\n---\nfirst\n---\nsecond"
-    Assert.Equal<string list>([ "first"; "second" ], memos |> List.map (fun m -> m.content))
+    Assert.Equal<string list>([ "first"; "second" ], memos |> List.map (fun m -> Format.partsText m.content))
 
 [<Fact>]
 let ``parseSeed on an empty or whitespace-only file yields no memos (never a crash)`` () =
@@ -88,7 +88,7 @@ let ``loadSeed reads both files when present — constitution first, then person
     let seed, source = Genesis.loadSeed d
     Assert.Equal<(Scope * string) list>(
         [ (Constitution, "I belong to no one."); (Self, "I speak plainly.") ],
-        seed |> List.map (fun m -> m.scope, m.content))
+        seed |> List.map (fun m -> m.scope, Format.partsText m.content))
     Assert.Contains("constitution.md", source)
     Assert.Contains("persona.md", source)
 
@@ -97,7 +97,7 @@ let ``loadSeed with a constitution file but no persona is fine — she grows her
     let d = tmpSeedDir ()
     File.WriteAllText(Path.Combine(d, "constitution.md"), "I belong to no one.")
     let seed, _ = Genesis.loadSeed d
-    Assert.Equal<(Scope * string) list>([ (Constitution, "I belong to no one.") ], seed |> List.map (fun m -> m.scope, m.content))
+    Assert.Equal<(Scope * string) list>([ (Constitution, "I belong to no one.") ], seed |> List.map (fun m -> m.scope, Format.partsText m.content))
 
 [<Fact>]
 let ``loadSeed fails loudly when the constitution file is missing — the spine has no hardcoded fallback`` () =

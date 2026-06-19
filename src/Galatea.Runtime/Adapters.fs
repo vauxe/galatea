@@ -33,23 +33,35 @@ module FileMemory =
     let private kindOf = function "insight" -> Insight | "commitment" -> Commitment | _ -> Observation
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
-    /// Serialize an item to markdown: a small scalar frontmatter block + the content as the body.
+    // Split multimodal content for storage: words go in the legible body, image refs in an `images:` frontmatter
+    // line (`<hash> <mediaType>`, comma-separated). The split is unambiguous because the hash is SHA-256 hex and
+    // the producer's media types (image/png|jpeg|gif|webp) are space/comma-free; a parameterized media type would
+    // fail the read's `[| h; mt |]` match and drop that image — fail-closed, never corrupt. Content is canonically
+    // `[Text]?` then `[Image]*` (how `parseIntentWith` and the seed build it), so body+refs round-trips exactly;
+    // an interleaved content would collapse its text into one block (no writer produces that — the round-trip test guards it).
+    let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
+    let private imagesOf (parts: Part list) = parts |> List.choose (function Image b -> Some b | _ -> None)
+
+    /// Serialize an item to markdown: a scalar frontmatter block (+ optional `images:`) + the words as the body.
     let toMarkdown (it: MemoryItem) : string =
         let (MemoryId id) = it.id
         let (Instant c) = it.createdAt
         let (Instant a) = it.lastAccessed
+        let images = imagesOf it.content
         String.concat "\n"
-            [ "---"
-              "id: " + id
-              "scope: " + scopeStr it.scope
-              "kind: " + kindStr it.kind
-              "createdAt: " + string c
-              "lastAccessed: " + string a
-              "---"
-              it.content ]
+            ([ "---"
+               "id: " + id
+               "scope: " + scopeStr it.scope
+               "kind: " + kindStr it.kind
+               "createdAt: " + string c
+               "lastAccessed: " + string a ]
+             @ (if List.isEmpty images then []
+                else [ "images: " + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
+             @ [ "---"; bodyOf it.content ])
 
     /// Parse a markdown item back. Frontmatter is the lines between the first two `---` fences; the body
     /// (which may itself contain `---`) is everything after the closing fence, so content is never mangled.
+    /// Content = the body words (one `Text`) followed by any `images:` refs, matching the write order.
     let ofMarkdown (text: string) : MemoryItem =
         let lines = text.Replace("\r\n", "\n").Split('\n')
         let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---")) // index of the closing fence
@@ -61,10 +73,21 @@ module FileMemory =
                 | _ -> None)
             |> Map.ofArray
         let get k = Map.tryFind k front |> Option.defaultValue ""
+        let body = lines.[close + 1 ..] |> String.concat "\n"
+        let images =
+            match Map.tryFind "images" front with
+            | Some s when s <> "" ->
+                s.Split(',')
+                |> Array.toList
+                |> List.choose (fun part ->
+                    match part.Trim().Split(' ') with
+                    | [| h; mt |] when h <> "" -> Some(Image { hash = h; mediaType = mt })
+                    | _ -> None)
+            | _ -> []
         { id = MemoryId(get "id")
           scope = scopeOf (get "scope")
           kind = kindOf (get "kind")
-          content = lines.[close + 1 ..] |> String.concat "\n"
+          content = (if body = "" then [] else [ Text body ]) @ images
           embedding = None // the embedding lives in the sidecar, not the markdown
           createdAt = Instant(parseLong (get "createdAt"))
           lastAccessed = Instant(parseLong (get "lastAccessed")) }
@@ -168,9 +191,9 @@ module FileMemory =
                           createdAt = Instant createdAt
                           lastAccessed = Instant now }
                     writeDurable path (toMarkdown item)
-                    // embed best-effort: a failed/absent embedder leaves no sidecar and the item still recalls
-                    // via recency + importance — never invisible, never a crash. (Memos are text today.)
-                    match! embedder [ Text memo.content ] with
+                    // embed the multimodal content best-effort: a failed/absent embedder leaves no sidecar and
+                    // the item still recalls via recency + importance — never invisible, never a crash.
+                    match! embedder memo.content with
                     | Some(Vector arr) -> File.WriteAllText(embPath dir (MemoryId writeId), Json.serialize arr)
                     | None -> ()
                     evict cap keep dir // keep the store bounded — never the spine
@@ -194,7 +217,7 @@ module FileMemory =
             let mutable n = 0
             for it in readAll dir do
                 if not (File.Exists(embPath dir it.id)) then
-                    match! embedder [ Text it.content ] with
+                    match! embedder it.content with
                     | Some(Vector arr) ->
                         File.WriteAllText(embPath dir it.id, Json.serialize arr)
                         n <- n + 1
@@ -272,7 +295,7 @@ module BuiltinTools =
             |> List.groupBy (fun i -> i.scope)
             |> List.sortBy (fun (scope, _) -> scopeRank scope)
             |> List.collect (fun (scope, xs) ->
-                ("# " + scopeStr scope) :: (xs |> List.map (fun i -> sprintf "- (%s) %s" (kindStr i.kind) i.content)))
+                ("# " + scopeStr scope) :: (xs |> List.map (fun i -> sprintf "- (%s) %s" (kindStr i.kind) (Format.partsText i.content))))
             |> String.concat "\n"
 
     /// A Tools registry carrying the self-read tool (plus any extra handlers). The handler issues `Introspect`

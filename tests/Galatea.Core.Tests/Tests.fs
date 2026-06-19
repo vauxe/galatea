@@ -19,7 +19,7 @@ let item scope kind content : MemoryItem =
     { id = MemoryId content
       scope = scope
       kind = kind
-      content = content
+      content = [ Text content ]
       embedding = None
       createdAt = now0
       lastAccessed = now0 }
@@ -214,7 +214,7 @@ let ``a final Intent with one Says routes to one Express, closing the turn`` () 
 let ``a mixed Intent emits writes before express (effect order is part of the contract, inv 9)`` () =
     let st, r1 = perceive s0 "note and reply"
     let st2, think = completeRecall st r1
-    let memo = { scope = Relationship; kind = Observation; content = "noted" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "noted" ] }
     let intent = { intent0 with writes = [ memo ]; express = [ Says { text = "done" } ] }
     let _, effs = decide st2 (Replied(think, Thought intent))
     let idxRemember = effs |> List.findIndex (function Remember _ -> true | _ -> false)
@@ -225,7 +225,7 @@ let ``a mixed Intent emits writes before express (effect order is part of the co
 let ``writes route to Remember`` () =
     let st, r1 = perceive s0 "remember this"
     let st2, think = completeRecall st r1
-    let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "ada likes tea" ] }
     let intent = { intent0 with writes = [ memo ] }
     let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.Contains(Remember memo, effs)
@@ -375,6 +375,15 @@ let ``assemble degrades an image older than the media window to a text marker �
     Assert.DoesNotContain(recent.parts, fun p -> match p with Image _ -> true | _ -> false) // no native image beyond the window
     Assert.Contains("[image]", Format.partsText recent.parts) // ...it degraded to a marker, never silently dropped
 
+[<Fact>]
+let ``assemble renders a recalled memory's image natively in the Recalled section — a remembered image is re-seen`` () =
+    let imgMemory: MemoryItem =
+        { id = MemoryId "m1"; scope = Self; kind = Observation
+          content = [ Text "the bicycle ada showed me"; Image(blob "bikehash") ]
+          embedding = None; createdAt = now0; lastAccessed = now0 }
+    let recalled = (Assemble.assemble s0 [ { items = [ imgMemory ] } ] cat0).sections |> List.find (fun s -> s.label = "Recalled")
+    Assert.Contains(recalled.parts, fun p -> match p with Image b -> b = blob "bikehash" | _ -> false)
+
 // ================= forgetting =================
 
 [<Fact>]
@@ -402,7 +411,7 @@ let ``evictions forgets low-importance first — Observations before an Insight,
           item Self Observation "a passing detail"               // 0.25
           item Relationship Observation "they mentioned a dog" ] // 0.25
     // cap 3, keep 2, total 4 → drop 2: the two lowest are the Observations (Insight & Commitment survive)
-    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> i.content) |> List.sort
+    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> Format.partsText i.content) |> List.sort
     Assert.Equal<string list>([ "a passing detail"; "they mentioned a dog" ], dropped)
 
 [<Fact>]
@@ -410,7 +419,7 @@ let ``evictions breaks importance ties by staleness — the oldest-accessed go f
     let itemAt content t = { item Self Observation content with lastAccessed = Instant t }
     let items = [ itemAt "newest" 400L; itemAt "oldest" 100L; itemAt "newer" 300L; itemAt "older" 200L ]
     // cap 3, keep 2, total 4 → drop the 2 stalest (equal importance, so the oldest lastAccessed lose)
-    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> i.content) |> List.sort
+    let dropped = Memory.evictions 3 2 items |> List.map (fun i -> Format.partsText i.content) |> List.sort
     Assert.Equal<string list>([ "older"; "oldest" ], dropped)
 
 [<Fact>]
@@ -423,7 +432,7 @@ let ``evictions makes progress even when mis-tuned — keep >= cap never silentl
 [<Fact>]
 let ``evictions with a non-positive cap keeps nothing but the spine`` () =
     let items = [ item Constitution Observation "a vow"; item Self Observation "a"; item Self Insight "b" ]
-    let dropped = Memory.evictions 0 0 items |> List.map (fun i -> i.content) |> List.sort
+    let dropped = Memory.evictions 0 0 items |> List.map (fun i -> Format.partsText i.content) |> List.sort
     Assert.Equal<string list>([ "a"; "b" ], dropped) // both non-spine forgotten; the vow stays
 
 // ================= recall scoring =================
@@ -575,7 +584,7 @@ let ``Ending is honored even when the same Intent also calls a tool`` () =
 let ``every Intent channel is honored in one fold`` () =
     let st, r1 = perceive s0 "do everything"
     let st2, think = completeRecall st r1
-    let memo = { scope = Relationship; kind = Observation; content = "noted" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "noted" ] }
     let intent =
         { express = [ Says { text = "on it" } ]
           calls = [ { tool = ToolRef "search"; args = Args "q" } ]

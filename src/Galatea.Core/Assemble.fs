@@ -15,8 +15,10 @@ module Assemble =
         "(No one is here right now — this is your own time. What, if anything, do you want to think about, "
         + "revisit, or do? You are free to act, to reflect, or simply to rest.)"
 
+    // Text rendering of memory items (media → marker) — for the text frame sections (Constitution/Self/
+    // Relationship). The Recalled section renders items' parts natively instead (so a remembered image is re-seen).
     let private join (items: MemoryItem list) =
-        items |> List.map (fun i -> i.content) |> String.concat "\n"
+        items |> List.map (fun i -> Format.partsText i.content) |> String.concat "\n"
 
     let private bySection (items: MemoryItem list) (scope: Scope) =
         items |> List.filter (fun i -> i.scope = scope)
@@ -98,11 +100,18 @@ module Assemble =
             |> List.mapi (fun i m -> (if i > 0 then [ Text "\n" ] else []) @ momentParts (i >= n - mediaWindow) m)
             |> List.concat
 
+        // Recalled renders the items' parts natively (a remembered image is re-seen, not a marker); the recalled
+        // set is small (recalledBudget), so no media window is needed here.
+        let recalledParts =
+            recalled
+            |> List.mapi (fun i it -> (if i > 0 then [ Text "\n" ] else []) @ it.content)
+            |> List.concat
+
         [ textSection "Constitution" (join (bySection items Constitution))
           textSection "Self" (join (bySection items Self))
           textSection "Tools" (catalog.tools |> List.map toolLine |> String.concat "\n")
           textSection "Relationship" (join (bySection items Relationship))
-          textSection "Recalled" (join recalled)
+          { label = "Recalled"; parts = recalledParts } // native memory (may carry images)
           { label = "Recent"; parts = recentParts } ] // may carry media
         @ (if openMode then [ textSection "Occasion" openFraming ] else [])
         |> fitBudget

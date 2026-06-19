@@ -51,7 +51,7 @@ module Genesis =
                 [ tagged "(vow)" Commitment l; tagged "(knows)" Insight l; tagged "(note)" Observation l ]
                 |> List.tryPick id
                 |> Option.defaultValue (defaultKind, l)
-            { scope = scope; kind = kind; content = content })
+            { scope = scope; kind = kind; content = [ Text content ] }) // seed memos are text
         |> Array.toList
 
     /// Load the seed: `constitution.md` → the Constitution spine (required — a missing file fails loudly rather

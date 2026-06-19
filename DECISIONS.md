@@ -79,7 +79,7 @@ Memory item:
 { id
   scope        : Constitution | Self | Relationship          // three layers (D7): fixed soul / her grown self / her memory of those she knows
   kind         : Observation | Insight | Commitment           // importance + pinned are derived from scope/kind, not stored
-  content      : string
+  content      : Part list                                   // multimodal (D13): the words + image refs she keeps
   embedding    : Vector option                                // relevance retrieval (None until backfilled, D11)
   createdAt    : Instant
   lastAccessed : Instant }                                    // recency decay
@@ -93,6 +93,7 @@ Memory item:
 - **Forgetting (the necessary floor):** when memory grows past a bound, evict low-importance, stale `Observation`s — the spine is never dropped. (Summarizing clusters into an `Insight` is a later refinement, not the floor.) Bounded memory is the #1 long-run risk.
 - **Privacy:** each being's `Memory` is hers alone; what she *shares* is her own discretion (D6). `scope` is organization, not a privacy boundary.
 - **`Memo` = write-intent.** `Remember` carries `{ scope; kind; content }`; the adapter mints `id` / `embedding` / timestamps on write — so pure `decide` never fabricates a clock or embedding value (invariant 1).
+- **Memory is multimodal (D13).** An item's `content` is a `Part list` (words + image refs), embedded by the multimodal `Embedder` so an image memory ranks across modalities, and re-rendered natively on recall (a remembered image is re-seen, not a marker). She attaches an image she can currently see by referencing its `[image N]` handle in a `remember` write; the shell resolves the handle to the `Blob` (an unknown handle is dropped — never a fabricated reference). Storage keeps the words in the legible markdown body and the image refs in an `images:` frontmatter line; the bytes stay in `blobs/`, never the item.
 
 ## D10 — `assemble` logic
 
@@ -215,4 +216,4 @@ Kept in one place so the spec stays clean and a rejected option isn't quietly re
 
 ## Status
 
-Complete (D1–D15); the v1 kernel is built and runs (136 tests green), now perceiving images natively and recalling across modalities (D13/D9). Beyond v1: her own multimodal output via the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+Complete (D1–D15); the v1 kernel is built and runs (140 tests green) — the whole chain is multimodal: she perceives images, recalls across modalities, and her memory itself holds and re-sees images (D13/D9). Beyond v1: her own multimodal output via the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).
