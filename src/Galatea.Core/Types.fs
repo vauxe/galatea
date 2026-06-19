@@ -84,12 +84,13 @@ module Vector =
                 nb <- nb + b.[i] * b.[i]
             if na = 0.0 || nb = 0.0 then 0.0 else dot / (sqrt na * sqrt nb)
 
-/// A stored memory item. `importance` and `pinned` are derived from `scope`/`kind`, never stored.
+/// A stored memory item. `content` is multimodal (text + image refs); `importance` and `pinned` are derived
+/// from `scope`/`kind`, never stored.
 type MemoryItem =
     { id: MemoryId
       scope: Scope
       kind: MemoryKind
-      content: string
+      content: Part list
       embedding: Vector option
       createdAt: Instant
       lastAccessed: Instant }
@@ -161,8 +162,9 @@ type Query =
 
 type Recollection = { items: MemoryItem list }
 
-/// A write-intent (not the stored item): the adapter mints id / embedding / timestamps.
-type Memo = { scope: Scope; kind: MemoryKind; content: string }
+/// A write-intent (not the stored item): the adapter mints id / embedding / timestamps. `content` is multimodal
+/// (text + image refs she references from her context).
+type Memo = { scope: Scope; kind: MemoryKind; content: Part list }
 
 // ---- expression ----
 

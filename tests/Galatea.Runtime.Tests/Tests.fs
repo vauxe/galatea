@@ -136,7 +136,7 @@ let ``commit appends the event, snapshots state', and enqueues result-bearing ef
 let ``commit applies a Remember to Memory with the fold (not via the outbox)`` () =
     let dir = tmpDir ()
     let store, mem = memStore ()
-    let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "ada likes tea" ] }
     commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ Remember memo ] |> ignore
     Assert.Equal(1, store.Count) // written to Memory
     Assert.Empty(Store.readOutbox dir) // Remember is not an outbox effect
@@ -170,7 +170,7 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
 let ``distinct Remember folds get distinct seq-derived ids — not collapsed by content`` () =
     let dir = tmpDir ()
     let store, mem = memStore ()
-    let memo = { scope = Relationship; kind = Observation; content = "noted" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "noted" ] }
     commit dir mem 0 (Arrived(Tick(Instant 1L))) s0 [ Remember memo ] |> ignore // id 1:0
     commit dir mem 1 (Arrived(Tick(Instant 2L))) s0 [ Remember memo ] |> ignore // id 2:0
     Assert.Equal(2, store.Count) // two distinct writes kept distinct
@@ -188,7 +188,7 @@ let ``recovery re-applies a tail Remember under the same seq-derived id — no d
     let s2, e2 = Decide.decide s1 ev2
     commit dir mem 1 ev2 s2 e2 |> ignore
     let thinkReq = e2 |> List.choose (function Think(rq, _) -> Some rq | _ -> None) |> List.head
-    let memo = { scope = Relationship; kind = Observation; content = "ada likes tea" }
+    let memo = { scope = Relationship; kind = Observation; content = [ Text "ada likes tea" ] }
     let ev3 = Replied(thinkReq, Thought { express = []; calls = []; writes = [ memo ] })
     let s3, e3 = Decide.decide s2 ev3
     commit dir mem 2 ev3 s3 e3 |> ignore // memory now holds the Remember (id 3:0)
@@ -361,7 +361,7 @@ let ``an idle Tick past the onset drives a full open turn to rest — and is jou
     let dir = tmpDir ()
     let said, faces = recordingFaces ()
     // her open occasion produces a reflective write; the loop must carry the whole cascade (Recall → Think → Remember) to rest
-    let mind = mindReturning [ { express = []; calls = []; writes = [ { scope = Self; kind = Insight; content = "I noticed something about myself" } ] } ]
+    let mind = mindReturning [ { express = []; calls = []; writes = [ { scope = Self; kind = Insight; content = [ Text "I noticed something about myself" ] } ] } ]
     let st, wm = (Loop.drive (env dir mind faces (loopTools "ok")) s0 0 [ Arrived(Tick(Instant 700_000L)) ]).Result
     Assert.Empty st.turns // the open turn completed
     Assert.Empty st.pending
@@ -477,10 +477,10 @@ let ``FileMemory relevance recall ranks the semantically-matching memory first``
             let v = if text.Contains "cat" then [| 1.0; 0.0 |] elif text.Contains "dog" then [| 0.0; 1.0 |] else [| 0.0; 0.0 |]
             Task.FromResult(Some(Vector v))
     let mem = FileMemory.createEmbedding fake dir clock
-    (mem.remember "1:0" { scope = Self; kind = Observation; content = "I have a cat" }).Wait()
-    (mem.remember "2:0" { scope = Self; kind = Observation; content = "I have a dog" }).Wait()
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = [ Text "I have a cat" ] }).Wait()
+    (mem.remember "2:0" { scope = Self; kind = Observation; content = [ Text "I have a dog" ] }).Wait()
     let items = (mem.recall (Retrieve { cue = [ Text "tell me about the cat" ]; k = 8 })).Result.items
-    Assert.Equal("I have a cat", items.[0].content) // the cat memory outranks the dog memory for a cat cue
+    Assert.Equal("I have a cat", Format.partsText items.[0].content) // the cat memory outranks the dog memory for a cat cue
     Assert.Equal(None, items.[0].embedding) // embeddings stay in the sidecar — never in the recollection (or the ledger)
 
 [<Fact>]
@@ -490,7 +490,7 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
     let fake: Embedder = fun parts -> calls.Add(Format.partsText parts); Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
     // write with NO embedder (simulating a write-time embed failure / a store predating the embedder)
     let plain = FileMemory.create dir clock
-    (plain.remember "1:0" { scope = Self; kind = Observation; content = "on topic" }).Wait()
+    (plain.remember "1:0" { scope = Self; kind = Observation; content = [ Text "on topic" ] }).Wait()
     Assert.Equal(0, calls.Count) // nothing embedded yet
     // a later wake with an embedder backfills the missing sidecar (idempotent: a second pass re-embeds nothing)
     Assert.Equal(1, (FileMemory.backfillEmbeddings fake dir).Result)
@@ -498,16 +498,16 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
     // and now it's relevance-rankable: a matching cue surfaces it (proof the embedding took effect)
     let mem = FileMemory.createEmbedding fake dir clock
     let items = (mem.recall (Retrieve { cue = [ Text "on topic" ]; k = 8 })).Result.items
-    Assert.Equal("on topic", items.[0].content)
+    Assert.Equal("on topic", Format.partsText items.[0].content)
 
 [<Fact>]
 let ``FileMemory recall without an embedder degrades to recency + importance`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock // no embedder configured
-    (mem.remember "1:0" { scope = Self; kind = Observation; content = "a passing detail" }).Wait()
-    (mem.remember "2:0" { scope = Relationship; kind = Commitment; content = "I promised to call back" }).Wait()
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = [ Text "a passing detail" ] }).Wait()
+    (mem.remember "2:0" { scope = Relationship; kind = Commitment; content = [ Text "I promised to call back" ] }).Wait()
     let items = (mem.recall (Retrieve { cue = [ Text "anything" ]; k = 8 })).Result.items
-    Assert.Equal("I promised to call back", items.[0].content) // Commitment (importance 1.0) outranks the Observation
+    Assert.Equal("I promised to call back", Format.partsText items.[0].content) // Commitment (importance 1.0) outranks the Observation
 
 [<Fact>]
 let ``resolveKey reads the key from the named env var, None when unset`` () =
@@ -526,7 +526,7 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     Assert.Contains(Says { text = "hello there" }, r.express)
     Assert.DoesNotContain(Ending, r.express) // "end": false → no Ending
     Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
-    Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = "ada likes cats" } ], r.writes)
+    Assert.Equal<Memo list>([ { scope = Relationship; kind = Observation; content = [ Text "ada likes cats" ] } ], r.writes)
 
 [<Fact>]
 let ``parseIntent maps "end": true to Ending — her cessation signal`` () =
@@ -710,10 +710,45 @@ let ``recall embeds the full multipart cue — an image in the cue reaches the e
             if parts |> List.exists (function Image _ -> true | _ -> false) then sawImage.Value <- true
             Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
     let mem = FileMemory.createEmbedding fake dir clock
-    (mem.remember "1:0" { scope = Self; kind = Observation; content = "a photo of a bicycle" }).Wait()
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = [ Text "a photo of a bicycle" ] }).Wait()
     // an image-bearing cue (what she's looking at) must be embedded, not dropped to recency + importance
     (mem.recall (Retrieve { cue = [ Image { hash = "h"; mediaType = "image/png" }; Text "what is this?" ]; k = 8 })).Result |> ignore
     Assert.True(sawImage.Value)
+
+[<Fact>]
+let ``withImageHandles labels each image [image N] and maps the handle to its Blob`` () =
+    let b1 = { hash = "h1"; mediaType = "image/png" }
+    let b2 = { hash = "h2"; mediaType = "image/jpeg" }
+    let labeled, map = MindAdapter.withImageHandles [ Text "ada: "; Image b1; Text " and "; Image b2 ]
+    Assert.Contains(Text "[image 1] ", labeled) // each image gets a referenceable handle...
+    Assert.Contains(Text "[image 2] ", labeled)
+    Assert.Equal(Some b1, Map.tryFind "image 1" map) // ...resolving to its Blob
+    Assert.Equal(Some b2, Map.tryFind "image 2" map)
+
+[<Fact>]
+let ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped`` () =
+    let b = { hash = "abc"; mediaType = "image/png" }
+    let map = Map.ofList [ "image 1", b ]
+    let r =
+        MindAdapter.parseIntentWith map
+            """{"say":null,"remember":[{"scope":"self","kind":"observation","content":"the red bicycle","images":["image 1"]}]}"""
+    Assert.Equal<Memo list>([ { scope = Self; kind = Observation; content = [ Text "the red bicycle"; Image b ] } ], r.writes)
+    // a hallucinated handle resolves to nothing — never a fabricated reference
+    let r2 = MindAdapter.parseIntentWith map """{"remember":[{"scope":"self","kind":"observation","content":"x","images":["image 9"]}]}"""
+    Assert.Equal<Memo list>([ { scope = Self; kind = Observation; content = [ Text "x" ] } ], r2.writes)
+
+[<Fact>]
+let ``FileMemory round-trips a multimodal memory — words in the body, image refs in frontmatter`` () =
+    let item: MemoryItem =
+        { id = MemoryId "7:2"
+          scope = Relationship
+          kind = Insight
+          content = [ Text "the photo ada showed me"; Image { hash = "deadbeef"; mediaType = "image/png" } ]
+          embedding = None
+          createdAt = Instant 111L
+          lastAccessed = Instant 222L }
+    let back = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
+    Assert.Equal(item, back) // text body + image ref survive the round-trip (write order: text then images)
 
 // ================= adapters: console Face, file Memory, Tools registry =================
 
@@ -730,7 +765,7 @@ let ``FileMemory markdown round-trips, body keeps newlines and a stray --- fence
         { id = MemoryId "7:2"
           scope = Relationship
           kind = Insight
-          content = "line one\n--- not a fence ---\nline three — with em dash"
+          content = [ Text "line one\n--- not a fence ---\nline three — with em dash" ]
           embedding = None
           createdAt = Instant 111L
           lastAccessed = Instant 222L }
@@ -741,10 +776,10 @@ let ``FileMemory markdown round-trips, body keeps newlines and a stray --- fence
 let ``FileMemory remember then recall returns the written item`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember "5:0" { scope = Self; kind = Observation; content = "I noticed the rain." }).Wait()
+    (mem.remember "5:0" { scope = Self; kind = Observation; content = [ Text "I noticed the rain." ] }).Wait()
     let items = (mem.recall (Retrieve { cue = [ Text "rain" ]; k = 8 })).Result.items
     Assert.Equal(1, List.length items)
-    Assert.Equal("I noticed the rain.", items.[0].content)
+    Assert.Equal("I noticed the rain.", Format.partsText items.[0].content)
     Assert.Equal(Self, items.[0].scope)
 
 [<Fact>]
@@ -752,7 +787,7 @@ let ``FileMemory replay under the same write-id overwrites (no duplicate) and pr
     let dir = tmpDir ()
     // two clocks: first write at t=100, the idempotent replay at t=999
     let at t : Clock = { now = (fun () -> Instant t) }
-    let memo = { scope = Self; kind = Insight; content = "an insight" }
+    let memo = { scope = Self; kind = Insight; content = [ Text "an insight" ] }
     (((FileMemory.create dir (at 100L)).remember "5:0" memo)).Wait()
     (((FileMemory.create dir (at 999L)).remember "5:0" memo)).Wait() // same id → overwrite, not a second file
     let items = ((FileMemory.create dir clock).recall Introspect).Result.items
@@ -766,10 +801,10 @@ let ``FileMemory replay under the same write-id overwrites (no duplicate) and pr
 let ``FileMemory recall returns all items, oldest first`` () =
     let dir = tmpDir ()
     let at t : Clock = { now = (fun () -> Instant t) }
-    (((FileMemory.create dir (at 300L)).remember "3:0" { scope = Self; kind = Observation; content = "third" })).Wait()
-    (((FileMemory.create dir (at 100L)).remember "1:0" { scope = Self; kind = Observation; content = "first" })).Wait()
-    (((FileMemory.create dir (at 200L)).remember "2:0" { scope = Self; kind = Observation; content = "second" })).Wait()
-    let contents = ((FileMemory.create dir clock).recall Introspect).Result.items |> List.map (fun i -> i.content)
+    (((FileMemory.create dir (at 300L)).remember "3:0" { scope = Self; kind = Observation; content = [ Text "third" ] })).Wait()
+    (((FileMemory.create dir (at 100L)).remember "1:0" { scope = Self; kind = Observation; content = [ Text "first" ] })).Wait()
+    (((FileMemory.create dir (at 200L)).remember "2:0" { scope = Self; kind = Observation; content = [ Text "second" ] })).Wait()
+    let contents = ((FileMemory.create dir clock).recall Introspect).Result.items |> List.map (fun i -> Format.partsText i.content)
     Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
 
 [<Fact>]
@@ -777,11 +812,11 @@ let ``FileMemory forgets low-importance items to stay bounded, never the spine``
     let dir = tmpDir ()
     let mem = FileMemory.createWith 6 4 dir clock // a small cap so the test needn't write thousands of files
     let remember id memo = (mem.remember id memo).Wait()
-    remember "1:0" { scope = Constitution; kind = Observation; content = "I tell the truth" } // spine (Constitution)
-    remember "2:0" { scope = Relationship; kind = Commitment; content = "I promised to call back" } // spine (Commitment)
+    remember "1:0" { scope = Constitution; kind = Observation; content = [ Text "I tell the truth" ] } // spine (Constitution)
+    remember "2:0" { scope = Relationship; kind = Commitment; content = [ Text "I promised to call back" ] } // spine (Commitment)
     for i in 1..6 do
-        remember (sprintf "%d:0" (i + 2)) { scope = Self; kind = Observation; content = sprintf "passing detail %d" i }
-    let contents = (mem.recall Introspect).Result.items |> List.map (fun i -> i.content)
+        remember (sprintf "%d:0" (i + 2)) { scope = Self; kind = Observation; content = [ Text(sprintf "passing detail %d" i) ] }
+    let contents = (mem.recall Introspect).Result.items |> List.map (fun i -> Format.partsText i.content)
     Assert.True(List.length contents <= 6, sprintf "store not bounded: %d items" (List.length contents)) // stayed under the cap
     Assert.Contains("I tell the truth", contents) // the spine survives, both pieces...
     Assert.Contains("I promised to call back", contents) // ...regardless of how many observations were forgotten
@@ -792,12 +827,12 @@ let ``FileMemory forgets low-importance items to stay bounded, never the spine``
 let ``FileMemory recall skips a corrupt file — one bad memory never blinds her to the rest`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember "1:0" { scope = Constitution; kind = Commitment; content = "her spine" }).Wait()
+    (mem.remember "1:0" { scope = Constitution; kind = Commitment; content = [ Text "her spine" ] }).Wait()
     // a junk file with no frontmatter fence lands in the memory dir (corruption / a stray edit)
     File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
     let items = (mem.recall Introspect).Result.items
     Assert.Equal(1, List.length items) // the good item survives; the corrupt one is skipped, not fatal
-    Assert.Equal("her spine", items.[0].content)
+    Assert.Equal("her spine", Format.partsText items.[0].content)
 
 [<Fact>]
 let ``ToolRegistry invokes a known tool, lists it, and answers an unknown one honestly`` () =
@@ -818,7 +853,7 @@ let ``ToolRegistry.empty offers nothing (an honest empty catalog)`` () =
 let ``BuiltinTools.renderSelf groups her whole memory by scope; empty memory says so`` () =
     Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
     let item id scope kind content : MemoryItem =
-        { id = MemoryId id; scope = scope; kind = kind; content = content
+        { id = MemoryId id; scope = scope; kind = kind; content = [ Text content ]
           embedding = None; createdAt = Instant 0L; lastAccessed = Instant 0L }
     let r = BuiltinTools.renderSelf [ item "1" Constitution Commitment "I am honest."; item "2" Self Insight "I like dawn." ]
     Assert.Contains("# constitution", r)
@@ -830,7 +865,7 @@ let ``BuiltinTools.renderSelf groups her whole memory by scope; empty memory say
 let ``the self-read tool lists in the catalog and returns her whole memory (Introspect; D9/D2)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember "g:0" { scope = Constitution; kind = Commitment; content = "I belong to no one." }).Wait()
+    (mem.remember "g:0" { scope = Constitution; kind = Commitment; content = [ Text "I belong to no one." ] }).Wait()
     let tools = BuiltinTools.registry mem Map.empty
     Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
     let (Outcome out) = (tools.invoke BuiltinTools.selfReadRef (Args "")).Result
@@ -842,7 +877,7 @@ let ``she can read herself: a read_self call round-trips through the loop into h
     let memDir = tmpDir ()
     let said, faces = recordingFaces ()
     let selfMem = FileMemory.create memDir clock
-    (selfMem.remember "g:0" { scope = Constitution; kind = Commitment; content = "I am free." }).Wait()
+    (selfMem.remember "g:0" { scope = Constitution; kind = Commitment; content = [ Text "I am free." ] }).Wait()
     let mind =
         mindReturning
             [ { express = []; calls = [ { tool = BuiltinTools.selfReadRef; args = Args "" } ]; writes = [] }
