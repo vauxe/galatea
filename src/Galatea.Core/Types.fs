@@ -30,22 +30,44 @@ type Source =
     | Person of PersonId
     | Being of BeingId // a peer being (D6 society); no producer until the society layer
 
-/// What a `Stimulus` carries (text now; image / audio / structured later).
-type Content =
-    | Text of string
+/// A content-addressed handle to perceived binary media (D13) — a REFERENCE, never the bytes. The bytes live
+/// behind the `Blobs` port (a content-addressed store); only this small ref enters the ledger / snapshot /
+/// State / outbox — the same discipline that keeps embedding vectors in sidecars, applied to all big binary.
+type Blob = { hash: string; mediaType: string }
 
-/// A structured perception: a source + content.
-type Stimulus = { source: Source; content: Content }
+/// One atom of a perception. A real message is often mixed (a photo + a question), so a `Stimulus` carries a
+/// SEQUENCE of these — mirroring a multimodal model's message (a list of content blocks); `Text` is the
+/// degenerate single-part case. Closed: adding `Audio`/`Video` later is a compiler-checked exhaustive update,
+/// not a stringly-typed escape hatch. (First cut: text + image.)
+type Part =
+    | Text of string
+    | Image of Blob
+
+/// A structured perception: a source + an ordered list of parts (a plain text message is `[Text s]`).
+type Stimulus = { source: Source; content: Part list }
 
 module Format =
-    /// A one-line transcript rendering of a stimulus (shared by `assemble` and `decide`'s history-keeping).
-    let stimulusLine (s: Stimulus) =
-        let who =
-            match s.source with
-            | Person (PersonId p) -> p
-            | Being (BeingId b) -> b
-        match s.content with
-        | Text t -> who + ": " + t
+    /// The speaker's name, for a transcript line.
+    let whoOf =
+        function
+        | Person (PersonId p) -> p
+        | Being (BeingId b) -> b
+
+    /// Only the words of a parts list (media dropped) — the recall cue is text, so an image-only message yields
+    /// an empty cue and recall degrades to recency + importance, never a fabricated relevance.
+    let textOf (parts: Part list) =
+        parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat " "
+
+    /// A part as a transcript marker: words verbatim, media as a typed `[image]` placeholder. This is the text
+    /// rendering path (used beyond the native-media window and for text-only minds); native rendering keeps the
+    /// `Image` part itself, resolved to bytes at the Mind boundary.
+    let partMarker =
+        function
+        | Text t -> t
+        | Image _ -> "[image]"
+
+    /// Flatten a parts list to a transcript string (media → marker).
+    let partsText (parts: Part list) = parts |> List.map partMarker |> String.concat ""
 
 // ---- memory (D9) ----
 
@@ -198,7 +220,9 @@ type ToolCatalog = { tools: ToolSchema list }
 // ---- cognition turn (the model proposes; `decide` disposes) ----
 
 /// A structured, layered prompt (D10). The `Mind` adapter renders it to the wire.
-type PromptSection = { label: string; content: string }
+/// A media-capable prompt section (D13): text-only sections are `[Text s]`; the transcript may carry native
+/// `Image` parts within the media window. The Mind adapter resolves image refs to provider blocks at the boundary.
+type PromptSection = { label: string; parts: Part list }
 type Prompt = { sections: PromptSection list }
 
 /// The model's structured output for one turn — her proposed **intent, not action** (hence the name).

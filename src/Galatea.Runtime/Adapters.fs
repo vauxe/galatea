@@ -215,6 +215,40 @@ module FileMemory =
             return n
         }
 
+/// Content-addressed blob store (D13) for perceived media: bytes named by their SHA-256 hash, under `blobs/`.
+/// Only a small `Blob` reference enters the ledger / State (the bytes never do) — the same discipline as the
+/// embedding sidecars. Content-addressing gives free dedup and idempotent writes: a tail-replayed `Perceived`
+/// re-references the same blob rather than writing a second copy. Durable (fsync) and written BEFORE the
+/// referencing `Perceived` is journaled, so replay never points at bytes that aren't on disk — a perceived
+/// image is part of her history, not a losable side-effect.
+module FileBlobs =
+
+    let private blobDir (dir: string) = Path.Combine(dir, "blobs")
+
+    let private hashOf (bytes: byte[]) =
+        System.Security.Cryptography.SHA256.HashData bytes
+        |> Array.map (fun b -> b.ToString("x2"))
+        |> String.concat ""
+
+    let create (dir: string) : Blobs =
+        Directory.CreateDirectory(blobDir dir) |> ignore
+        { put =
+            fun mediaType bytes ->
+                task {
+                    let hash = hashOf bytes
+                    let path = Path.Combine(blobDir dir, hash)
+                    // content-addressed: identical bytes already on disk → keep the existing file (idempotent).
+                    if not (File.Exists path) then
+                        use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
+                        fs.Write(bytes, 0, bytes.Length)
+                        fs.Flush true // durable before the referencing Perceived event is committed
+                    return { hash = hash; mediaType = mediaType }
+                }
+          get =
+            fun hash ->
+                let path = Path.Combine(blobDir dir, hash)
+                Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
+
 /// A Tools registry: capabilities are data (a name → schema + handler map), added without touching the core
 /// (AGENTS.md). An unknown tool returns an honest outcome, never a crash — the model is never lied to, and a
 /// stray call degrades to a recorded note rather than a fault.

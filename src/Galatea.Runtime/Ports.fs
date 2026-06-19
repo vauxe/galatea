@@ -21,6 +21,15 @@ type Memory =
     { recall: Query -> Task<Recollection>
       remember: string -> Memo -> Task<unit> } // the shell passes a deterministic seq-derived write-id; the adapter stores under it (minting embedding/timestamps), so a tail-replayed Remember overwrites rather than duplicates (D11)
 
+/// Content-addressed store for perceived media (D13). The bytes live here, never in the ledger / snapshot /
+/// State / outbox — only a small `Blob` reference does (the same discipline as embedding sidecars). `put`
+/// returns the reference (its hash is the key, so identical bytes dedup and a tail-replayed `Perceived` re-
+/// references the same blob); `get` fetches the bytes for the Mind adapter to render natively at the boundary,
+/// `None` when absent → an honest `[image unavailable]`, never a fabricated image.
+type Blobs =
+    { put: string -> byte[] -> Task<Blob> // mediaType -> bytes -> reference
+      get: string -> Task<byte[] option> } // hash -> bytes
+
 type Tools =
     { invoke: ToolRef -> Args -> Task<Outcome>
       catalog: unit -> ToolCatalog }

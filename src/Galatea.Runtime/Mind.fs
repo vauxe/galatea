@@ -105,27 +105,74 @@ module MindAdapter =
             with _ ->
                 fallback ()
 
-    // ---- prompt rendering ----
+    // ---- prompt rendering (D10/D13) ----
 
-    let private section (p: Prompt) (label: string) =
-        p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.content) |> Option.defaultValue ""
+    let private sectionParts (p: Prompt) (label: string) =
+        p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts) |> Option.defaultValue []
 
-    /// (system, user): the stable frame + the JSON instruction as system; the recent transcript as the turn.
-    let renderPrompt (p: Prompt) : string * string =
+    /// Drop empty text parts (Anthropic rejects an empty text block) and merge adjacent text into one block.
+    let private mergeParts (parts: Part list) : Part list =
+        ([], parts)
+        ||> List.fold (fun acc p ->
+            match acc, p with
+            | _, Text "" -> acc
+            | Text a :: rest, Text b -> Text(a + b) :: rest
+            | _ -> p :: acc)
+        |> List.rev
+
+    /// The stable frame + the JSON instruction → the system string. Text-only sections; media never rides here.
+    let renderSystem (p: Prompt) : string =
         let frame =
-            [ section p "Constitution"; section p "Self"; section p "Tools"; section p "Relationship"; section p "Recalled" ]
+            [ "Constitution"; "Self"; "Tools"; "Relationship"; "Recalled" ]
+            |> List.map (fun l -> sectionParts p l |> Format.partsText)
             |> List.filter (fun s -> s <> "")
             |> String.concat "\n\n"
-        let system = (if frame = "" then "" else frame + "\n\n") + instruction
-        // The turn she answers: the recent transcript, plus — on an idle open turn (D15) — the open framing as
-        // the live "now" (an open turn has history but no fresh message, so the framing is what she responds to).
-        let user =
-            [ section p "Recent"; section p "Occasion" ]
-            |> List.filter (fun s -> s <> "")
-            |> function
-                | [] -> "(the conversation is just beginning — greet them)"
-                | parts -> String.concat "\n\n" parts
-        system, user
+        (if frame = "" then "" else frame + "\n\n") + instruction
+
+    /// The turn she answers, as multipart content (D13): the recent transcript (carrying native media within the
+    /// window), plus — on an idle open turn (D15) — the open framing as the live "now" (an open turn has history
+    /// but no fresh message, so the framing is what she responds to). Empty text dropped, adjacent text merged.
+    let renderUser (p: Prompt) : Part list =
+        let blocks =
+            [ sectionParts p "Recent"; sectionParts p "Occasion" ]
+            |> List.filter (fun ps -> ps |> List.exists (function Text "" -> false | _ -> true))
+        let joined =
+            blocks
+            |> List.mapi (fun i ps -> if i > 0 then Text "\n\n" :: ps else ps)
+            |> List.concat
+            |> mergeParts
+        match joined with
+        | [] -> [ Text "(the conversation is just beginning — greet them)" ]
+        | ps -> ps
+
+    // ---- multimodal content blocks (D13): resolve an image ref to the provider's native block ----
+    // A text block and an image block differ in shape, so each block is boxed and serialized by its runtime type.
+    // A blob that can't be fetched degrades to an honest text marker — never a fabricated image, never a silent drop.
+
+    /// One part → an OpenAI chat content block (`{type:text}` or `{type:image_url, image_url:{url:"data:…"}}`).
+    let openAiBlock (blobs: Blobs) (p: Part) : Task<obj> =
+        task {
+            match p with
+            | Text t -> return box {| ``type`` = "text"; text = t |}
+            | Image b ->
+                match! blobs.get b.hash with
+                | Some bytes -> return box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
+                | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
+        }
+
+    /// One part → an Anthropic messages content block (`{type:text}` or `{type:image, source:{type:base64,…}}`).
+    let anthropicBlock (blobs: Blobs) (p: Part) : Task<obj> =
+        task {
+            match p with
+            | Text t -> return box {| ``type`` = "text"; text = t |}
+            | Image b ->
+                match! blobs.get b.hash with
+                | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
+                | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
+        }
+
+    let private resolveBlocks (block: Blobs -> Part -> Task<obj>) (blobs: Blobs) (parts: Part list) : Task<obj[]> =
+        parts |> List.map (block blobs) |> List.toArray |> Task.WhenAll
 
     // ---- HTTP ----
 
@@ -143,7 +190,8 @@ module MindAdapter =
 
     // ---- provider response decoding (pure, so the "missing content → honest fallback" path is testable) ----
     // Well-formed-but-absent content → "" (→ parseIntent's empty/fallback); malformed JSON throws here and
-    // surfaces to the loop as Faulted → honest inability — never a fabricated reply, never a hang.
+    // surfaces to the loop as Faulted → the turn closes without a fabricated reply (the shell says so as a
+    // not-her notice) — never a fabricated reply, never a hang.
 
     /// Pull the assistant text out of an OpenAI chat-completions body.
     let extractOpenAi (txt: string) : string =
@@ -173,29 +221,33 @@ module MindAdapter =
 
     // ---- providers (each implements the Mind port) ----
 
-    let openAi (model: string) (baseUrl: string) (key: string) : Mind =
+    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
         fun prompt ->
             task {
-                let system, user = renderPrompt prompt
+                let system = renderSystem prompt
+                let! userBlocks = resolveBlocks openAiBlock blobs (renderUser prompt)
                 let body =
                     Json.serialize
                         {| model = model
                            max_tokens = maxTokens
-                           messages = [| {| role = "system"; content = system |}; {| role = "user"; content = user |} |] |}
+                           messages =
+                            [| box {| role = "system"; content = system |}
+                               box {| role = "user"; content = userBlocks |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
                 return parseIntent (extractOpenAi txt)
             }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
         fun prompt ->
             task {
-                let system, user = renderPrompt prompt
+                let system = renderSystem prompt
+                let! userBlocks = resolveBlocks anthropicBlock blobs (renderUser prompt)
                 let body =
                     Json.serialize
                         {| model = model
                            max_tokens = maxTokens
                            system = system
-                           messages = [| {| role = "user"; content = user |} |] |}
+                           messages = [| {| role = "user"; content = userBlocks |} |] |}
                 let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                 return parseIntent (extractAnthropic txt)
             }
@@ -205,7 +257,7 @@ module MindAdapter =
     let stub: Mind =
         fun prompt ->
             let last =
-                (section prompt "Recent").Split('\n')
+                (sectionParts prompt "Recent" |> Format.partsText).Split('\n')
                 |> Array.filter (fun l -> l <> "")
                 |> Array.tryLast
                 |> Option.defaultValue ""
@@ -220,8 +272,9 @@ module MindAdapter =
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
-    /// Build the Mind for the active provider; fall back to the stub if no key is set in the environment.
-    let fromConfig (cfg: MindConfig) : Mind =
+    /// Build the Mind for the active provider; fall back to the stub if no key is set in the environment. `blobs`
+    /// is threaded to the live providers so perceived images render natively (D13); the stub ignores it.
+    let fromConfig (blobs: Blobs) (cfg: MindConfig) : Mind =
         match Config.activeProvider cfg with
         | None -> stub
         | Some p ->
@@ -230,8 +283,8 @@ module MindAdapter =
             | Some key ->
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
-                | "openai" -> openAi p.model baseUrl key
-                | "anthropic" -> anthropic p.model baseUrl key
+                | "openai" -> openAi p.model baseUrl key blobs
+                | "anthropic" -> anthropic p.model baseUrl key blobs
                 | _ -> stub
 
 /// The `Embedder` port (D9/D12): an OpenAI-compatible `/embeddings` endpoint — a local model (e.g. Ollama,

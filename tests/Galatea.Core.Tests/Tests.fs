@@ -9,7 +9,9 @@ open Galatea.Core.Decide
 let now0 = Instant 0L
 let cat0: ToolCatalog = { tools = [] }
 let s0 = State.initial now0 cat0
-let stim text = { source = Person(PersonId "ada"); content = Text text }
+let stim text = { source = Person(PersonId "ada"); content = [ Text text ] }
+let blob hash = { hash = hash; mediaType = "image/png" }
+let imageStim cap = { source = Person(PersonId "ada"); content = [ Image(blob "deadbeef"); Text cap ] }
 let emptyRec: Recollection = { items = [] }
 let intent0 = { express = []; calls = []; writes = [] }
 
@@ -128,7 +130,7 @@ let ``the idle open turn thinks in open mode — the prompt carries the open fra
     let req = match e1 with [ Recall(r, _) ] -> r | _ -> failwithf "expected Recall, got %A" e1
     match decide st1 (Replied(req, Recalled emptyRec)) with
     | _, [ Think(_, prompt) ] ->
-        Assert.Contains(prompt.sections, fun s -> s.label = "Occasion" && s.content <> "")
+        Assert.Contains(prompt.sections, fun s -> s.label = "Occasion" && Format.partsText s.parts <> "")
     | _, effs -> failwithf "expected an open-mode Think, got %A" effs
 
 [<Fact>]
@@ -316,29 +318,63 @@ let ``assemble's Recalled preserves recall's ranking — ordering is the adapter
                 item Relationship Observation "ranked second by recall" ] } ]
     let prompt = Assemble.assemble s0 recs cat0
     let recalled = prompt.sections |> List.find (fun s -> s.label = "Recalled")
-    Assert.StartsWith("ranked first by recall", recalled.content)
+    Assert.StartsWith("ranked first by recall", Format.partsText recalled.parts)
 
 [<Fact>]
 let ``assemble's Recalled keeps a high-importance Commitment (not Insights-only)`` () =
     let recs = [ { items = [ item Relationship Commitment "I promised to call ada back" ] } ]
     let prompt = Assemble.assemble s0 recs cat0
     let recalled = prompt.sections |> List.find (fun s -> s.label = "Recalled")
-    Assert.StartsWith("I promised", recalled.content) // a Commitment is the spine — must not be dropped
+    Assert.StartsWith("I promised", Format.partsText recalled.parts) // a Commitment is the spine — must not be dropped
 
 [<Fact>]
 let ``assemble caps the Recalled item count`` () =
     let items = [ for i in 1..20 -> item Relationship Insight (sprintf "insight %d" i) ]
     let prompt = Assemble.assemble s0 [ { items = items } ] cat0
     let recalled = prompt.sections |> List.find (fun s -> s.label = "Recalled")
-    Assert.True(recalled.content.Split('\n').Length <= 8)
+    Assert.True((Format.partsText recalled.parts).Split('\n').Length <= 8)
 
 [<Fact>]
 let ``assemble bounds the volatile tail — oversized volatile sections are truncated (fixed frame guaranteed)`` () =
     let huge = String.replicate 10000 "x"
     let st = { s0 with recentTurns = [ Noted huge ] }
     let prompt = Assemble.assemble st [] cat0
-    let total = prompt.sections |> List.sumBy (fun s -> s.content.Length)
+    let total = prompt.sections |> List.sumBy (fun s -> (Format.partsText s.parts).Length)
     Assert.True(total <= 4000, sprintf "volatile tail not bounded: %d chars" total) // maxChars; frame excluded by design
+
+// ================= multimodal perception (D13) =================
+
+[<Fact>]
+let ``a stimulus's recall cue is its words only — an image-only message yields an empty cue (degrades, D13)`` () =
+    Assert.Equal("what is this?", Format.textOf [ Image(blob "x"); Text "what is this?" ])
+    Assert.Equal("", Format.textOf [ Image(blob "x") ]) // image-only → empty cue → recency + importance, no fake relevance
+    // and the transcript text shows media as a typed marker, never silently dropped
+    Assert.Contains("[image]", Format.partsText (imageStim "look").content)
+
+[<Fact>]
+let ``perceiving an image-only stimulus opens a Recall with an empty cue — no fabricated relevance (D13)`` () =
+    match decide s0 (Arrived(Perceived(imageStim ""))) with
+    | _, [ Recall(_, r) ] -> Assert.Equal("", r.cue)
+    | _, effs -> failwithf "expected one Recall, got %A" effs
+    // with a caption, the words become the cue
+    match decide s0 (Arrived(Perceived(imageStim "a red bicycle"))) with
+    | _, [ Recall(_, r) ] -> Assert.Equal("a red bicycle", r.cue)
+    | _, effs -> failwithf "expected one Recall, got %A" effs
+
+[<Fact>]
+let ``assemble renders a recent image as a native Image part — the model sees it, not a text marker (D13)`` () =
+    let st = { s0 with recentTurns = [ Heard(imageStim "what is this?") ] }
+    let recent = (Assemble.assemble st [] cat0).sections |> List.find (fun s -> s.label = "Recent")
+    Assert.Contains(recent.parts, fun p -> match p with Image b -> b = blob "deadbeef" | _ -> false)
+
+[<Fact>]
+let ``assemble degrades an image older than the media window to a text marker — bounds re-sent media (D13)`` () =
+    // the image is the OLDEST moment (recentTurns is newest-first), past the media window of fresher moments
+    let fillers = [ for i in 1..8 -> Said { text = sprintf "m%d" i } ]
+    let st = { s0 with recentTurns = fillers @ [ Heard(imageStim "old photo") ] }
+    let recent = (Assemble.assemble st [] cat0).sections |> List.find (fun s -> s.label = "Recent")
+    Assert.DoesNotContain(recent.parts, fun p -> match p with Image _ -> true | _ -> false) // no native image beyond the window
+    Assert.Contains("[image]", Format.partsText recent.parts) // ...it degraded to a marker, never silently dropped
 
 // ================= forgetting (D9 — memory stays bounded) =================
 
