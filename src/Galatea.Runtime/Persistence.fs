@@ -18,7 +18,7 @@ module Persistence =
                 let id = sprintf "%d:%d" seq i
                 match eff with
                 | Remember m -> do! memory.remember id m // seq-derived write-id → replay overwrites, never duplicates
-                | eff -> Store.putOutboxIfAbsent dir { id = id; effect = eff; status = OutboxStatus.Pending; result = None; attempts = 0 }
+                | eff -> Store.putOutboxIfAbsent dir { id = id; effect = eff; status = OutboxStatus.Pending }
         }
 
     /// Commit one fold. The ledger append is the commit point; caches follow; the snapshot (watermark)

@@ -51,7 +51,7 @@ module Loop =
     /// (Express/Cease) run and are marked Done immediately (no `Replied` to journal).
     let private dispatchOne (env: Env) (e: OutboxEntry) : Task<Event option> =
         task {
-            let setStatus s = Store.updateOutbox env.dir { e with status = s; attempts = e.attempts + 1 }
+            let setStatus s = Store.updateOutbox env.dir { e with status = s }
             // bound every result-bearing port by the deadline — a stall raises TimeoutException → Faulted "timeout"
             let inline awaited (t: Task<'a>) = t.WaitAsync(env.timeout)
 
