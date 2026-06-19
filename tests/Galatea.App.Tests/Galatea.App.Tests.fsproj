@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Galatea.App\Galatea.App.fsproj" />
+    <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
     <ProjectReference Include="..\..\src\Galatea.Core\Galatea.Core.fsproj" />
   </ItemGroup>
 
