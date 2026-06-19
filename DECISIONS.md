@@ -115,10 +115,10 @@ The fixed frame (1, 2) is guaranteed; the rest share the remaining char budget, 
 - **In-flight effects via a write-ahead outbox** (`pending → started → done`), committed in the same atomic commit as the fold. **Honest guarantee: at-least-once; exactly-once only once the result is journaled** — the execute→journal window re-executes on a crash (§ IMPLEMENTATION). Correlation = the core's `Req`.
 - **Recovery:** load snapshot → re-fold the tail → re-embed missing embeddings → redrive un-acked outbox effects (idempotent) → resume.
 
-## D12 — Models: frontier cognition + one local embedding model; toward open
+## D12 — Models: frontier cognition + one local multimodal embedding model; toward open
 
 - **Cognition (`Think`):** a frontier model behind the swappable `Mind` port (D5), zero-retention. No separate critic or classifier model — honesty (D3), care (D4), and importance (D9) are all emergent or pure, never a second model.
-- **Local embedding model:** the one local model — turns memory content into vectors for recall (D9), keeping the memory substance on the machine.
+- **Multimodal embedding model:** the one local model — embeds text *and* images into a single vector space (the memory substance stays local), so recall matches across modalities: a text query surfaces a related image, and an image she perceives surfaces related memories. The project assumes a multimodal embedder; a text-only one is not a target.
 - **Direction:** self-hostable open weights (most faithful to D2/D6) as the committed endpoint; the build starts hybrid for quality (interim: the frontier provider sees each prompt — the live dialogue *and* the memory recalled into it → § Rationale).
 
 ## D13 — Perception & Expression: render-agnostic, multimodal semantic streams
@@ -134,7 +134,8 @@ type Stimulus = { source: Source; content: Part list }
 ```
 
 - **Media is a content-addressed `Blob` ref behind the `Blobs` port (D5), never bytes-in-core** — the same discipline that keeps embedding vectors in sidecars: only the small ref enters the ledger / snapshot / `State` / outbox. Content-addressing gives free dedup and idempotent writes (a tail-replayed `Perceived` re-references the same blob); the bytes are fsync-durable, written *before* the referencing event is journaled (a perceived image is history, not a losable side-effect).
-- **The model sees images natively (D12).** `assemble` keeps `Image` parts in the prompt; the `Mind` adapter resolves the ref to bytes at the boundary and renders the provider's native block (OpenAI `image_url` data-URL / Anthropic base64 `image` block). Recall stays text: the cue is the message's words, so an image-only message degrades to recency + importance — never a fabricated relevance.
+- **The model sees images natively (D12).** `assemble` keeps `Image` parts in the prompt; the `Mind` adapter resolves the ref to bytes at the boundary and renders the provider's native block (OpenAI `image_url` data-URL / Anthropic base64 `image` block).
+- **Recall is multimodal (D9/D12).** The recall cue is the message's *full* content — text and images — and the multimodal `Embedder` embeds it (resolving image refs via `Blobs` at the boundary, like `Mind`) into the one vector space, so an image she's looking at retrieves related memories by meaning (and a text query a related image). Only an empty cue (an open idle turn, or all media unfetchable) degrades to recency + importance — never a fabricated relevance.
 - **Cost bound:** only the recent media window renders natively (the current message always inside it); older images degrade to a `[image]` transcript marker. Honest degrade throughout: a missing blob or a non-multimodal provider yields a `[image unavailable]` / `[an image was shared]` text marker — never a fabricated or silently-dropped image. A new `Part` arm is additive + compiler-forced.
 
 ```fsharp
@@ -152,7 +153,7 @@ A text being expresses **words, and may express her ending** — the whole v1 *o
 Concrete picks per module, all behind ports, so swappable (D5).
 
 - **Cognition (`Think`):** a frontier model (Claude Opus-class) via the `Mind` port — provider-neutral raw HTTP (OpenAI- and Anthropic-compatible, including gateways), config-driven, zero-retention; the key is read only at runtime from an env var, never stored.
-- **Embedding (recall, D9/D12):** a local model (e.g. via Ollama); memory content stays local.
+- **Embedding (recall, D9/D12):** a local multimodal model (e.g. via Ollama) embedding text + images into one vector space via a multimodal `/embeddings` endpoint (an `input` array of content blocks); the substance stays local.
 - **Persistence (D9/D11):** plain files, no database — a directory per being. Append-only **JSONL ledger** (the single commit point); `State` **snapshot** as JSON (atomic write-then-rename); `Memory` as human-legible **markdown** items, each item's `embedding` in a small per-item JSON sidecar (a derived cache, out of the legible markdown and out of the journaled recollection); perceived **media** as content-addressed bytes under `blobs/` (named by SHA-256, fsync-durable; only the `Blob` ref is journaled, D13); small JSON outbox entries. No DB transaction is needed: because `decide` is pure, snapshot / Memory / outbox are deterministic re-derivations of the folded event, redriven from the tail on recovery (idempotent via `seq`-derived ids). Vector recall = in-process cosine. A DB could slot in behind the ports later only if memory ever outgrows in-process scan. (Why files over SQLite → § Rationale.)
 - **Loop:** a single-writer loop over `System.Threading.Channels` — an inbox feeding a work queue that drains a turn's results before the next input (the priority discipline, not a second channel). (Why not `MailboxProcessor` → § Rationale.)
 - **Tools:** open registry behind the `Tools` port (built-in + MCP + plugins), schema-validated at the boundary, with a hard allowlist; risky tools (code-exec / shell) are intended to run out-of-process sandboxed — the boundary is the seam (today only a read-only self-read tool ships).
@@ -214,4 +215,4 @@ Kept in one place so the spec stays clean and a rejected option isn't quietly re
 
 ## Status
 
-Complete (D1–D15); the v1 kernel is built and runs (134 tests green), now perceiving images natively (D13). Beyond v1: her own multimodal output via the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+Complete (D1–D15); the v1 kernel is built and runs (136 tests green), now perceiving images natively and recalling across modalities (D13/D9). Beyond v1: her own multimodal output via the web / 3D faces (D13) and the society of beings (D6). As code lands, keep these decisions reconciled with the mechanisms in [IMPLEMENTATION.md](IMPLEMENTATION.md).

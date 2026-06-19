@@ -14,7 +14,7 @@ module Decide =
     let private idleCap = 1.0
     let private idleCost = 1.0
     let private idleRegenPerTick = 0.05
-    let private openRetrieval = { cue = ""; k = recallK } // open turn: an empty cue ranks by importance, imposes no topic
+    let private openRetrieval = { cue = []; k = recallK } // open turn: an empty cue ranks by importance, imposes no topic
 
     // ---- helpers ----
 
@@ -28,8 +28,8 @@ module Decide =
     let private recordMoment (st: State) (m: Moment) =
         { st with recentTurns = (m :: st.recentTurns) |> List.truncate recentCap }
 
-    // cue = the stimulus's words (media dropped); an image-only message → empty cue → recency + importance.
-    let private retrieveFor (s: Stimulus) = { cue = Format.textOf s.content; k = recallK }
+    // cue = the stimulus's full content (text + images), embedded multimodally by the Memory adapter's embedder.
+    let private retrieveFor (s: Stimulus) = { cue = s.content; k = recallK }
 
     let private elapsedMs (Instant a) (Instant b) = b - a // may be negative on a backward clock skew; the idle gate then just won't fire
 

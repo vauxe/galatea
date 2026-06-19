@@ -281,16 +281,16 @@ module MindAdapter =
                 | "anthropic" -> anthropic p.model baseUrl key blobs
                 | _ -> stub
 
-/// The `Embedder` port: an OpenAI-compatible `/embeddings` endpoint (a local keyless model or a hosted one).
-/// Best-effort: any failure yields `None`, so recall degrades to recency + importance, never crashing a write
-/// or recall.
+/// The `Embedder` port: a MULTIMODAL embeddings endpoint that accepts an `input` array of content blocks
+/// (text + image data-URLs) and embeds them into one vector space. Best-effort: any failure yields `None`, so
+/// recall degrades to recency + importance, never crashing a write or recall.
 module EmbedderAdapter =
 
     // Tight timeout: the embed runs inside the single-writer commit, so a hung endpoint must not stall the loop
     // — it times out → None → recall degrades.
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 15.0)
 
-    /// Parse an OpenAI-compatible embeddings body `{ "data": [ { "embedding": [floats] } ] }`; off-spec/empty → `None`.
+    /// Parse an embeddings body `{ "data": [ { "embedding": [floats] } ] }`; off-spec/empty → `None`.
     let parseEmbedding (txt: string) : Vector option =
         try
             use doc = JsonDocument.Parse txt
@@ -305,19 +305,44 @@ module EmbedderAdapter =
         with _ ->
             None
 
-    /// An embedder against `baseUrl`/embeddings. `key` is optional (Bearer when present, omitted for keyless local).
-    let openAi (model: string) (baseUrl: string) (key: string option) : Embedder =
-        fun text ->
+    /// One part → an embeddings content block (boxed, serialized by runtime type). Empty text and an unfetchable
+    /// image are DROPPED (`None`) — unlike the Mind blocks' `[image unavailable]` marker, here a placeholder
+    /// would pollute the embedding vector with spurious "unavailable" semantics.
+    let embedBlock (blobs: Blobs) (p: Part) : Task<obj option> =
+        task {
+            match p with
+            | Text "" -> return None
+            | Text t -> return Some(box {| ``type`` = "text"; text = t |})
+            | Image b ->
+                match! blobs.get b.hash with
+                | Some bytes -> return Some(box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |})
+                | None -> return None
+        }
+
+    let private resolveInput (blobs: Blobs) (parts: Part list) : Task<obj[]> =
+        task {
+            let! blocks = parts |> List.map (embedBlock blobs) |> List.toArray |> Task.WhenAll
+            return blocks |> Array.choose id
+        }
+
+    /// An embedder against `baseUrl`/embeddings. `key` is optional (Bearer when present, omitted for keyless
+    /// local). Empty content (an open idle cue, or all parts dropped) → `None` without a call.
+    let openAi (model: string) (baseUrl: string) (key: string option) (blobs: Blobs) : Embedder =
+        fun parts ->
             task {
                 try
-                    use req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + "/embeddings")
-                    match key with
-                    | Some k -> req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + k) |> ignore
-                    | None -> ()
-                    req.Content <- new StringContent(Json.serialize {| model = model; input = text |}, Encoding.UTF8, "application/json")
-                    let! resp = http.SendAsync req
-                    let! body = resp.Content.ReadAsStringAsync()
-                    return if resp.IsSuccessStatusCode then parseEmbedding body else None
+                    let! input = resolveInput blobs parts
+                    if input.Length = 0 then
+                        return None
+                    else
+                        use req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + "/embeddings")
+                        match key with
+                        | Some k -> req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + k) |> ignore
+                        | None -> ()
+                        req.Content <- new StringContent(Json.serialize {| model = model; input = input |}, Encoding.UTF8, "application/json")
+                        let! resp = http.SendAsync req
+                        let! body = resp.Content.ReadAsStringAsync()
+                        return if resp.IsSuccessStatusCode then parseEmbedding body else None
                 with _ ->
                     return None // unreachable / timeout / malformed → degrade, never crash the write or recall
             }
@@ -327,7 +352,7 @@ module EmbedderAdapter =
 
     /// Build the embedder from the optional config profile. The key is optional (keyless local models work);
     /// a configured endpoint that requires a key but has none will 401 and recall degrades honestly.
-    let fromConfig (cfg: ProviderConfig option) : Embedder =
+    let fromConfig (blobs: Blobs) (cfg: ProviderConfig option) : Embedder =
         match cfg with
         | None -> none
-        | Some p -> openAi p.model (p.baseUrl |> Option.defaultValue "https://api.openai.com/v1") (Config.resolveKey p)
+        | Some p -> openAi p.model (p.baseUrl |> Option.defaultValue "https://api.openai.com/v1") (Config.resolveKey p) blobs

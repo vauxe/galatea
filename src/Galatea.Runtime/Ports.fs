@@ -11,9 +11,10 @@ type Notice = { text: string }
 
 type Mind = Prompt -> Task<Intent>
 
-/// Text → a vector for relevance recall. `None` on any failure (unconfigured / unreachable / off-spec): recall
-/// then degrades to recency + importance, never crashes, never fabricates relevance.
-type Embedder = string -> Task<Vector option>
+/// Multimodal content → a vector for relevance recall: a `Part` list (text + image refs) embedded into one
+/// vector space, so a text query and an image match by meaning. `None` on any failure (unconfigured /
+/// unreachable / off-spec / empty): recall then degrades to recency + importance, never crashes.
+type Embedder = Part list -> Task<Vector option>
 
 type Memory =
     { recall: Query -> Task<Recollection>

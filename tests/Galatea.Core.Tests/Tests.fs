@@ -113,7 +113,7 @@ let ``a Tick before the onset only advances the clock — most Ticks are a cheap
 let ``an idle Tick past the onset opens an open turn — a Recall for her own context, no topic imposed`` () =
     let st', effs = decide s0 (Arrived(Tick pastOnset))
     match effs with
-    | [ Recall(_, r) ] -> Assert.Equal("", r.cue) // empty cue = no topic; her own importance-ranked context
+    | [ Recall(_, r) ] -> Assert.Empty r.cue // empty cue = no topic; her own importance-ranked context
     | _ -> failwithf "expected one Recall (the open occasion), got %A" effs
     Assert.True(st'.idleBudget < 1.0, "an open turn must spend idle budget")
     Assert.Equal(pastOnset, st'.now)
@@ -345,20 +345,19 @@ let ``assemble bounds the volatile tail — oversized volatile sections are trun
 // ================= multimodal perception =================
 
 [<Fact>]
-let ``a stimulus's recall cue is its words only — an image-only message yields an empty cue (degrades, D13)`` () =
-    Assert.Equal("what is this?", Format.textOf [ Image(blob "x"); Text "what is this?" ])
-    Assert.Equal("", Format.textOf [ Image(blob "x") ]) // image-only → empty cue → recency + importance, no fake relevance
-    // and the transcript text shows media as a typed marker, never silently dropped
-    Assert.Contains("[image]", Format.partsText (imageStim "look").content)
+let ``a stimulus carries text and media together; the transcript renders media as a typed marker`` () =
+    Assert.Equal<Part list>([ Image(blob "deadbeef"); Text "look" ], (imageStim "look").content)
+    Assert.Contains("[image]", Format.partsText (imageStim "look").content) // never silently dropped
 
 [<Fact>]
-let ``perceiving an image-only stimulus opens a Recall with an empty cue — no fabricated relevance`` () =
+let ``perceiving an image carries it into the recall cue — embedded multimodally, not dropped`` () =
+    // the whole point of the multimodal embedder: an image is part of the recall query, not discarded
     match decide s0 (Arrived(Perceived(imageStim ""))) with
-    | _, [ Recall(_, r) ] -> Assert.Equal("", r.cue)
+    | _, [ Recall(_, r) ] -> Assert.Equal<Part list>([ Image(blob "deadbeef"); Text "" ], r.cue)
     | _, effs -> failwithf "expected one Recall, got %A" effs
-    // with a caption, the words become the cue
+    // with a caption, both the image and the words ride the cue
     match decide s0 (Arrived(Perceived(imageStim "a red bicycle"))) with
-    | _, [ Recall(_, r) ] -> Assert.Equal("a red bicycle", r.cue)
+    | _, [ Recall(_, r) ] -> Assert.Equal<Part list>([ Image(blob "deadbeef"); Text "a red bicycle" ], r.cue)
     | _, effs -> failwithf "expected one Recall, got %A" effs
 
 [<Fact>]

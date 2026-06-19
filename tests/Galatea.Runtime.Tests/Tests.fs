@@ -472,13 +472,14 @@ let ``EmbedderAdapter.parseEmbedding reads an OpenAI-compatible body and degrade
 let ``FileMemory relevance recall ranks the semantically-matching memory first`` () =
     let dir = tmpDir ()
     let fake: Embedder =
-        fun text ->
+        fun parts ->
+            let text = Format.partsText parts
             let v = if text.Contains "cat" then [| 1.0; 0.0 |] elif text.Contains "dog" then [| 0.0; 1.0 |] else [| 0.0; 0.0 |]
             Task.FromResult(Some(Vector v))
     let mem = FileMemory.createEmbedding fake dir clock
     (mem.remember "1:0" { scope = Self; kind = Observation; content = "I have a cat" }).Wait()
     (mem.remember "2:0" { scope = Self; kind = Observation; content = "I have a dog" }).Wait()
-    let items = (mem.recall (Retrieve { cue = "tell me about the cat"; k = 8 })).Result.items
+    let items = (mem.recall (Retrieve { cue = [ Text "tell me about the cat" ]; k = 8 })).Result.items
     Assert.Equal("I have a cat", items.[0].content) // the cat memory outranks the dog memory for a cat cue
     Assert.Equal(None, items.[0].embedding) // embeddings stay in the sidecar — never in the recollection (or the ledger)
 
@@ -486,7 +487,7 @@ let ``FileMemory relevance recall ranks the semantically-matching memory first``
 let ``FileMemory backfill re-embeds a memory whose embedding is missing — never permanently invisible`` () =
     let dir = tmpDir ()
     let calls = ResizeArray<string>()
-    let fake: Embedder = fun text -> calls.Add text; Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
+    let fake: Embedder = fun parts -> calls.Add(Format.partsText parts); Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
     // write with NO embedder (simulating a write-time embed failure / a store predating the embedder)
     let plain = FileMemory.create dir clock
     (plain.remember "1:0" { scope = Self; kind = Observation; content = "on topic" }).Wait()
@@ -496,7 +497,7 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
     Assert.Equal(0, (FileMemory.backfillEmbeddings fake dir).Result)
     // and now it's relevance-rankable: a matching cue surfaces it (proof the embedding took effect)
     let mem = FileMemory.createEmbedding fake dir clock
-    let items = (mem.recall (Retrieve { cue = "on topic"; k = 8 })).Result.items
+    let items = (mem.recall (Retrieve { cue = [ Text "on topic" ]; k = 8 })).Result.items
     Assert.Equal("on topic", items.[0].content)
 
 [<Fact>]
@@ -505,7 +506,7 @@ let ``FileMemory recall without an embedder degrades to recency + importance`` (
     let mem = FileMemory.create dir clock // no embedder configured
     (mem.remember "1:0" { scope = Self; kind = Observation; content = "a passing detail" }).Wait()
     (mem.remember "2:0" { scope = Relationship; kind = Commitment; content = "I promised to call back" }).Wait()
-    let items = (mem.recall (Retrieve { cue = "anything"; k = 8 })).Result.items
+    let items = (mem.recall (Retrieve { cue = [ Text "anything" ]; k = 8 })).Result.items
     Assert.Equal("I promised to call back", items.[0].content) // Commitment (importance 1.0) outranks the Observation
 
 [<Fact>]
@@ -686,6 +687,34 @@ let ``renderUser carries a native image part through, dropping empty text and me
     Assert.Contains(Image b, parts) // the image survives as a native part, never flattened to text
     Assert.True(parts |> List.forall (function Text "" -> false | _ -> true)) // no empty text blocks (Anthropic rejects them)
 
+[<Fact>]
+let ``embedBlock resolves an image ref to a data-URL block, drops a missing image and empty text`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobs.create dir
+    let b = (blobs.put "image/png" [| 4uy; 5uy; 6uy |]).Result
+    match (EmbedderAdapter.embedBlock blobs (Image b)).Result with
+    | Some block -> Assert.Contains("data:image/png;base64," + Convert.ToBase64String [| 4uy; 5uy; 6uy |], Json.serialize block)
+    | None -> failwith "a present image should resolve to a block"
+    Assert.Equal(None, (EmbedderAdapter.embedBlock blobs (Image { hash = "missing"; mediaType = "image/png" })).Result) // dropped, never a placeholder
+    Assert.Equal(None, (EmbedderAdapter.embedBlock blobs (Text "")).Result) // empty text dropped
+    match (EmbedderAdapter.embedBlock blobs (Text "hi")).Result with
+    | Some block -> Assert.Contains("\"type\":\"text\"", Json.serialize block)
+    | None -> failwith "text should resolve to a block"
+
+[<Fact>]
+let ``recall embeds the full multipart cue — an image in the cue reaches the embedder (multimodal)`` () =
+    let dir = tmpDir ()
+    let sawImage = ref false
+    let fake: Embedder =
+        fun parts ->
+            if parts |> List.exists (function Image _ -> true | _ -> false) then sawImage.Value <- true
+            Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
+    let mem = FileMemory.createEmbedding fake dir clock
+    (mem.remember "1:0" { scope = Self; kind = Observation; content = "a photo of a bicycle" }).Wait()
+    // an image-bearing cue (what she's looking at) must be embedded, not dropped to recency + importance
+    (mem.recall (Retrieve { cue = [ Image { hash = "h"; mediaType = "image/png" }; Text "what is this?" ]; k = 8 })).Result |> ignore
+    Assert.True(sawImage.Value)
+
 // ================= adapters: console Face, file Memory, Tools registry =================
 
 [<Fact>]
@@ -713,7 +742,7 @@ let ``FileMemory remember then recall returns the written item`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     (mem.remember "5:0" { scope = Self; kind = Observation; content = "I noticed the rain." }).Wait()
-    let items = (mem.recall (Retrieve { cue = "rain"; k = 8 })).Result.items
+    let items = (mem.recall (Retrieve { cue = [ Text "rain" ]; k = 8 })).Result.items
     Assert.Equal(1, List.length items)
     Assert.Equal("I noticed the rain.", items.[0].content)
     Assert.Equal(Self, items.[0].scope)
