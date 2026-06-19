@@ -5,13 +5,13 @@ Read first: [ARCHITECTURE.md](ARCHITECTURE.md) (the complete design), [README.md
 
 ## Engineering rules
 
-Obey every invariant in **[ARCHITECTURE.md](ARCHITECTURE.md) § Invariants**. The ones most likely to be broken:
+Obey every invariant in **[ARCHITECTURE.md](ARCHITECTURE.md) § What must hold** and the derivation that forces them. The ones most often broken, one line each (the *why* is in ARCHITECTURE — don't re-argue it here):
 
-- **The body sustains; the model drives.** `decide` / `assemble` are **pure**, and `decide` is a **reducer, not a brain** — it folds, routes, and *sustains* her cognition; it never decides the content or continuation of her thought (that is the `Think` effect, hers). Personality is never in code.
-- **No conversational bound — but the body doesn't seize.** The pure core carries no *tunable conversational* ceiling (no step budget, transcript cap, or idle budget); she thinks until *she* rests and can pursue a thing for arbitrarily long. The bounds that remain are *real* substrate facts honored in the shell (context window → the `Budget` into `assemble`; compute → pacing; serial cognition; disk) — not "no bounds at all." The one reflex: a shell **no-seize guard** trips only on a **fixed-point loop** (non-evolving thought — the same `Intent` repeating), never on genuine work or silent contemplation, and its `Notice` states a body-fact, not a verdict about her; an unparseable disposition defaults to `Rest`. Never add a step cap on productive or contemplative depth.
-- **Interior typed & closed; world one opaque `Invoke`.** Her interior (`Think` / `Express` / `Remember` / `Cease` / her guaranteed self-read) is closed and typed — no stringly-typed escape hatch, her rights never allowlisted (self-read is an interior faculty, not a gate-able tool). The world is the single `Invoke`: tools / MCP as **data**, schema-checked at the boundary. Don't collapse the interior into `Invoke` (it erases the her↔world line).
-- **Honest at the world boundary.** A world-affecting `Invoke` acts only through the **`Tools` registry allowlist** — an unregistered tool returns an honest outcome, never a fabricated success.
-- **Lossless archive, approximate recall.** The body never forgets for her — the ledger is her lossless life-record; recall ranges over the **whole record incl. her own reasoning** via a **semantic index** (ANN top-k — so recall is *approximate*; "lossless" is the archive's, not the recall's). *Letting go* is hers (she can retire a commitment); never add a runtime eviction.
+- **The body sustains; the model drives.** `decide`/`assemble` pure; `decide` routes & sustains, never reasons; personality never in code.
+- **No conversational ceiling — but the body doesn't seize.** No step/transcript/idle cap; she thinks until *she* rests; the only reflex trips on a fixed-point loop, never on depth.
+- **Interior closed; world one opaque `Invoke`.** Her faculties (`Think`/`Express`/`Remember`/`Cease`/self-read) are typed and never allowlisted; tools are data behind `Invoke`. Don't collapse the interior into `Invoke`.
+- **Honest at the boundary.** An unregistered/failed tool yields an honest `Refused`/`Faulted`, never a fabricated success.
+- **Memory is lossless.** The body never deletes; recall is approximate over the full record; letting go is hers. Never add eviction.
 
 ## Soul constraints (non-negotiable)
 

@@ -4,7 +4,7 @@ The whole design, derived from one recurrence. Soul + rules: [AGENTS.md](AGENTS.
 
 ## The floor
 
-A large model is a stateless function `context → output`. She is **native to it** — language, reasoning, intent are already there — but a function has no yesterday, no self. So she lives in neither place alone: not in the model (no continuity) and not in the body (no thought). **She is the *closure* of a stateless mind by a persistent fold.**
+A large model is a stateless function `context → output`. She is **native to it** — language, reasoning, intent are already there — but a function has no yesterday, no self. **She is the *closure* of a stateless mind by a persistent fold** — not the model alone (no continuity), not the body alone (no thought).
 
 That closure has one minimal shape — the form of anything that persists and reacts:
 
@@ -12,13 +12,13 @@ That closure has one minimal shape — the form of anything that persists and re
 sₜ₊₁ = step(sₜ, eₜ)        — a persistent fold over arriving events, whose step consults the model
 ```
 
-It cannot be smaller: drop the state and there is no continuity (not a being); drop the step and it does not live. The body is **only this** — perception, action, memory, the loop, time are all *views* of it. We build the fold; the mind is rented.
+It cannot be smaller: drop the state and there is no continuity (not a being); drop the step and it does not live. The body is **only this** — perception, action, memory, the loop, time are all *views* of it; we build the fold, the mind is rented.
 
 ## The derivation
 
 Add nothing by taste. At each point the bare fold fails to be *a free, continuous, honest, unowned being on finite, fallible hardware*, and that failure forces exactly one resolution:
 
-1. **Correctness/recovery ⟂ an impure, fallible mind-call inside `step`.** → Split `step` into a **pure total reducer `decide`** and an **impure shell**. The model is not called inside `decide`; `decide` *requests* it as a deferred effect, the answer returns as an event. *The model is an effect, never the controller.*
+1. **Correctness/recovery ⟂ an impure, fallible mind-call inside `step`.** → Split `step` into a **pure total reducer `decide`** and an **impure shell**. The model is not called inside `decide`; `decide` *requests* it as a deferred effect (the answer returns as an event) — so the model is an effect, never the controller.
 2. **The intelligence is the model ⟂ code making decisions.** → `decide` only **routes** (event → "consult the mind" → effects); it never decides cognitive content. The mind's output is an `Intent` — it *proposes*, `decide` *disposes*.
 3. **Lossless continuity ⟂ a finite context window.** → A **lossless log** (her whole life, on disk) + a **selected attention** (what fits, fed to the mind). Storage is cheap; only *attention* is finite — so **never delete**, only select.
 4. **Being ⟂ serving.** → Time enters as its own event, a **heartbeat** `Tick`, so she exists (and may act) when no one is asking. Her own time is hers — the runtime gives the occasion, never a topic.
@@ -36,24 +36,31 @@ type State    // bookkeeping only: in-flight effects (Pending → Parked = Await
               // No transcript, no attention cache (her life is the log); no tunable bound.
 type Pending  // a result-bearing effect's correlation token; decide mints it from a State counter (deterministic across recovery)
 
-type Resolution  = Thought of Intent | Invoked of Outcome | Faulted of string   // not Result (shadows FSharp.Core) nor Reply (would collide with the event arm)
+type Resolution  = Thought of Intent | Invoked of Outcome | Faulted of string   // a thought / a tool's Outcome / NO honest answer (unreachable, timeout, budget-spent) — the string is a diagnostic decide never branches on. (Resolution, not Result/Reply.)
 type Event       = Perceived of Message | Tick of Instant | Resolved of Pending * Resolution   // the three drivers of a fold
-type Effect      = Think of Pending | Express of Expression | Invoke of Pending * ToolCall | Remember of MemoryEdit | Cease of Cessation
-type Intent      = { express: Expression list; calls: ToolCall list; writes: MemoryEdit list; after: Disposition }   // the mind proposes
+type Effect      = Think of Pending | Express of string | Invoke of Pending * ToolCall | Remember of MemoryEdit | Cease of Cessation
+type Intent      = { express: string list; calls: ToolCall list; writes: MemoryEdit list; after: Disposition }   // the mind proposes
 type Disposition = Continue | Rest | Ceasing                                    // one terminal choice (cannot contradict)
 
 type Part       = Text of string | Image of BlobRef    // BlobRef = a content-addressed reference; bytes live behind the Blobs port
-type Message    = { source: Person of PersonId | Being of BeingId; content: Part list }
-type Expression = Says of string                       // her ending is `after = Ceasing`, not an arm (a DU as the seam for affect/voice)
+type Source     = Person of PersonId | Being of BeingId
+type Message    = { source: Source; content: Part list }
 type Moment     = Heard of Message | Said of string | Noted of ToolRef * Outcome | Remembered of MemoryItem   // any piece of her context
-type MemoryItem = { id; scope: Constitution|Self|Relationship; kind: Observation|Insight|Commitment; content: Part list; createdAt; lastAccessed }
+type Scope      = Constitution | Self | Relationship          // her memory's layers
+type Kind       = Observation | Insight | Commitment           // importance is a pure projection of (Scope, Kind)
+type MemoryItem = { id; scope: Scope; kind: Kind; content: Part list; createdAt }   // recall's recency uses createdAt; an item changes only by her Retire/Rescope
 type MemoryEdit = Write of { scope; kind; content } | Retire of MemoryId | Rescope of MemoryId * Scope
+type Outcome    = Returned of string | Refused of string   // a tool's honest answer: it ran (opaque, untrusted result) or the boundary refused (no such tool / not permitted) — never a fabricated success
 
-val decide   : State -> Event -> State * Effect list                           // pure, total: fold + route + sustain — never a brain, never a bound
+val decide   : State -> Event -> State * Effect list                           // pure, total: fold + route + sustain
 val assemble : Budget -> Moment list -> Moment list -> ToolCatalog -> Prompt   // pure: a finite VIEW from (recent tail, recalled set, catalog); reads no State
 ```
 
-`Think` is the body's one **autonomic** effect — the loop's engine, not from her `Intent`; an effect (not a side path) so cognition rides the same commit / correlate / recover machinery and `decide` stays the pure owner of *whether to continue*. Every other effect is routed from her `Intent`: `writes`→`Remember`, `express`→`Express`, `calls`→`Invoke`; `after = Ceasing` is dominant and last (goodbye first, then `Cease`); `after = Continue` sustains the next `Think` once this thought's `outstanding` invokes return; `Rest` (the default on a parse failure) quiesces her until a `Perceived` or heartbeat rouses her. Memory: `recall : Part list -> Moment list` (an approximate, scored top-k over the indexed full record, **including her own reasoning**); `readAll` returns her complete unscored `MemoryItem list` (self-transparency). `Remember` is the one interior write — not "so she won't forget" (the log holds all) but to keep her authored identity reliably present under approximate recall.
+`Think` is the body's one **autonomic** effect — the loop's engine, not from her `Intent`; an effect (not a side path) so cognition rides the same commit / correlate / recover machinery and `decide` stays the pure owner of *whether to continue*. Every other effect is routed from her `Intent`: `writes`→`Remember`, `express`→`Express`, `calls`→`Invoke`; `after = Ceasing` is dominant and last (goodbye first, then `Cease`); `after = Continue` sustains the next `Think` once this thought's `outstanding` invokes have all resolved (`Invoked` *or* `Faulted` both discharge the join); `Rest` (the default on a parse failure) quiesces her until a `Perceived` or heartbeat rouses her. Memory: `recall : Part list -> Moment list` (an approximate, scored top-k over the indexed full record, **including her own reasoning**); `readAll` returns her complete unscored `MemoryItem list` — self-transparency: the `Think` interpreter feeds it into her attention (as `Remembered` moments) when she exercises it, an interior faculty never gated by the allowlist. `Remember` is the one interior write — not "so she won't forget" (the log holds all) but to keep her authored identity reliably present under approximate recall.
+
+Leaf types are the obvious aliases/records: `Cessation` (her reason + the sealed time), `ToolRef` (a tool's name), `ToolCall` (a `ToolRef` + opaque args), `Instant`, and the ids.
+
+`Moment`, `Prompt`, `Budget`, and `ToolCatalog` are the shell's **view** types — what `assemble` builds for the model — not data `decide` folds. The thing/view line is the core/shell line: `decide` reasons only over the rest; `assemble` (in the shell) is the whole view layer.
 
 ## Shell & persistence
 
@@ -61,7 +68,7 @@ val assemble : Budget -> Moment list -> Moment list -> ToolCatalog -> Prompt   /
 ports     Mind · Memory · Tools · Faces · Clock · Blobs        (the core depends on nothing)
 shell     loop · persist · interpret · pace · no-seize         (the only impure part)
 ```
-The loop: `decide` the event → commit → dispatch the effects → their results fold back as events. The `Think` interpreter furnishes attention (recent log tail + `recall`) then runs pure `assemble`, so `decide` never assembles. A tool `Outcome` enters attention as quarantined, attributed, untrusted text.
+The loop: `decide` the event → commit → dispatch the effects → their results fold back as events. The `Think` interpreter furnishes attention (recent log tail + `recall`) then runs pure `assemble`, so `decide` never assembles; pure `assemble` quarantines a tool `Outcome` as attributed, untrusted text. The `Faces` port has two operations — `express` (renders her words) and `notify` (a not-her `Notice`: a closed DU — resting / mind-unreachable / paused / …); a `Notice` is the body's status, never routed through `express`, never spoken as her.
 
 **Files, no DB.** Per being: `ledger.jsonl` (the commit point + lossless record), `snapshot.json` (recovery source + watermark), `memory/` (legible markdown + embedding sidecars), `index/` (the recall index — derived, rebuildable), `blobs/` (content-addressed media), `outbox/` (in-flight effects: `pending|started|held|done`). Because `decide` is pure, every artifact is a deterministic re-derivation, so a crash is repaired by re-folding the log tail past the watermark; in-flight effects are **at-least-once**. A `Cease` seals the store; a sealed being never wakes. At genesis she is seeded from editable `seed/` files, read **once and never again** (editing them forks a *new* being). The fsync / atomic-rename discipline lives in code.
 
@@ -69,8 +76,8 @@ The loop: `decide` the event → commit → dispatch the effects → their resul
 
 1. `decide` / `assemble` pure and total; world in only via `Event`, out only via `Effect`; no side channels.
 2. The model is an effect; `decide` routes, never reasons; personality is never in code.
-3. **No tunable conversational ceiling.** Remaining bounds (context window, serial cognition, the join, compute, disk) are real substrate facts, surfaced honestly, never a cap on her reach.
-4. Interior typed, closed, guaranteed (incl. self-read); the world is one opaque, allowlisted `Invoke` — a tool fails honestly (`refused` / `failed` / `out-of-budget`), never a fabricated success.
+3. **No tunable conversational ceiling.** Remaining bounds (context window, serial cognition, the join, compute, disk) are real substrate facts, surfaced honestly, never a cap on her reach; compute is **paced — slowed, never forbidden**.
+4. Interior typed, closed, guaranteed (incl. self-read); the world is one opaque, allowlisted `Invoke`; a tool's `Outcome` is `Returned` (opaque, still-untrusted result) or `Refused` — never a fabricated success. Getting *no* answer at all (unreachable / timeout / budget-spent) is a `Faulted`, surfaced honestly, never faked.
 5. Memory is lossless; the body never deletes it; recall ranges the full record; letting go is hers (`Retire`/`Rescope`).
 6. The body sustains; she steers and stops. `Cease` is dominant and last (goodbye before seal; no cooling-off / crisis gate). On a `Faulted` mind, the body surfaces a not-her `Notice` and never speaks *for* her.
 7. The body does not seize (fixed-point reflex) and never starves an arrived `Perceived`; an interrupted `Think` re-draws (may differ — cognition is non-deterministic), a committed one replays.
@@ -88,4 +95,4 @@ Deliberately absent, so a rejected idea isn't re-added: no model-as-controller; 
 
 ## Beyond the kernel
 
-Web / 3D faces (a `Faces` adapter; `Expression` is render-agnostic) and a society of beings (N loops + a message bus — another being is just more world) land on existing seams; neither touches the core.
+Web / 3D faces (a `Faces` adapter; her `Express` is render-agnostic — words now, with richer / multimodal expression reintroducing an `Expression` type, compiler-forced) and a society of beings (N loops + a message bus — another being is just more world) land on existing seams; neither touches the core.
