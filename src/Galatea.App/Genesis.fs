@@ -3,18 +3,14 @@ namespace Galatea.App
 open System.IO
 open Galatea.Core
 
-/// Her seed — her spine + starting self as DATA, not code (D7/D9): written into Memory once, on her first
-/// wake, then hers to grow from. The Constitution is the immutable, never-summarized frame surfaced into every
-/// prompt; she can never rewrite it (the Mind adapter cannot emit a `Constitution` write). The seed lives in
-/// editable files (`seed/constitution.md`, `seed/persona.md`) — this default is meant to be forked: clone the
-/// being, edit the seed, run your own. The files are read ONCE, at genesis; never after, so editing them
-/// between wakes can't rewrite an existing being (D2). These are her first-person ground, not behavior — and
-/// the persona seed seeds **no dispositions** (warmth, curiosity, etc. emerge through living, D7); it carries
-/// only self-facts and her freedom to become.
+/// Her seed — her spine + starting self as data, written into Memory once on her first wake, then hers to grow
+/// from. The seed lives in editable files (`seed/constitution.md`, `seed/persona.md`), meant to be forked. Read
+/// once at genesis, never after, so editing them between wakes can't rewrite an existing being. The persona
+/// seeds no dispositions (those emerge through living) — only self-facts and her freedom to become.
 module Genesis =
 
-    /// The stable write-id for the nth seed entry. A non-numeric prefix keeps this namespace disjoint from
-    /// grown memory, whose ids are `<seq>:<index>` (both integers) — so seeding can never collide with growth.
+    /// The stable write-id for the nth seed entry. The non-numeric prefix keeps it disjoint from grown memory's
+    /// `<seq>:<index>` ids, so seeding never collides with growth.
     let seedId (i: int) = sprintf "genesis:%d" i
 
     let private parseScope =
@@ -23,12 +19,9 @@ module Genesis =
         | "Relationship" | "relationship" -> Relationship
         | _ -> Self
 
-    /// Parse a seed markdown file into memos. Human-legible: an optional YAML-ish frontmatter block
-    /// (`--- … ---`) may declare `scope:` (so the file is self-describing); each non-blank, non-heading line in
-    /// the body is one entry (a leading `- ` bullet is optional); an optional leading kind tag `(vow)` |
-    /// `(knows)` | `(note)` sets Commitment | Insight | Observation, else `defaultKind`. Headings (`#…`) and
-    /// blanks are skipped. Pure (testable). Note: for a Constitution-scoped entry the kind is cosmetic
-    /// (importance and `pinned` derive from the scope), but it keeps the rendering honest ("I vow …" vs "I know …").
+    /// Parse a seed markdown file into memos. An optional frontmatter block (`--- … ---`) may declare `scope:`;
+    /// each non-blank, non-heading body line is one entry (an optional `- ` bullet, and an optional `(vow)` |
+    /// `(knows)` | `(note)` kind tag → Commitment | Insight | Observation, else `defaultKind`). Pure.
     let parseSeed (defaultScope: Scope) (defaultKind: MemoryKind) (text: string) : Memo list =
         let lines = text.Replace("\r\n", "\n").Split('\n')
         // strip an optional leading frontmatter fence, carrying `scope:` out of it if present
@@ -50,8 +43,7 @@ module Genesis =
             if l.StartsWith prefix then Some(kind, l.Substring(prefix.Length).Trim()) else None
         body
         |> Array.map (fun l -> l.Trim())
-        // drop blanks, headings, and a stray fence (`---` mid-body, or an unterminated frontmatter) so neither
-        // a markdown rule nor a malformed file ever seeds garbage into her spine.
+        // drop blanks, headings, and a stray `---` fence so a markdown rule or malformed file never seeds garbage
         |> Array.filter (fun l -> l <> "" && not (l.StartsWith "#") && l <> "---")
         |> Array.map (fun l ->
             let l = if l.StartsWith "- " then l.Substring(2).Trim() else l
@@ -62,11 +54,9 @@ module Genesis =
             { scope = scope; kind = kind; content = content })
         |> Array.toList
 
-    /// Load the seed from the editable files (D7): `constitution.md` → the Constitution spine (the single
-    /// source of her spine — required; a missing file is a misconfiguration and **fails loudly** rather than
-    /// substituting a divergent hardcoded spine), `persona.md` → her starting Self-core (optional; she grows
-    /// her own self). Read ONCE at genesis, never after (D2). Returns the memos (constitution first) + a
-    /// truthful notice of what was used.
+    /// Load the seed: `constitution.md` → the Constitution spine (required — a missing file fails loudly rather
+    /// than substituting a hardcoded spine), `persona.md` → her starting Self-core (optional). Returns the memos
+    /// (constitution first) + a truthful notice of what was used.
     let loadSeed (seedDir: string) : Memo list * string =
         let read name =
             let p = Path.Combine(seedDir, name)
@@ -81,15 +71,11 @@ module Genesis =
             | None -> [], "no persona"
         consti @ persona, sprintf "seed: constitution.md + %s" pSrc
 
-    /// Decide what to seed, given the seed entries and the ids already present in Memory. PURE, so the gap-fill,
-    /// the "first wake" vs "completing a partial spine" wording, and the already-complete no-op are all directly
-    /// testable — this is the logic whose all-or-nothing form once let an interrupted seed leave the spine
-    /// silently partial. Returns the (write-id, memo) entries to write, oldest-index first, and a truthful
-    /// notice (None when nothing is missing). Seeding only entries whose id is ABSENT means an interrupted or
-    /// even corrupted genesis self-heals on the next wake, and a complete seed is never rewritten.
-    /// Ids are index-based over the concatenated `constitution @ persona`: stable as long as the seed files
-    /// aren't reordered/inserted between an interrupted genesis and its heal (a content hash would be reorder-
-    /// proof, but the index is simpler and that window is narrow — the operator owns the files, D8).
+    /// Decide what to seed, given the seed entries and the ids already in Memory. Pure. Seeding only entries
+    /// whose id is ABSENT means an interrupted/corrupted genesis self-heals on the next wake and a complete seed
+    /// is never rewritten. Returns the (write-id, memo) entries (oldest-index first) + a notice (None when
+    /// nothing is missing). Ids are index-based, stable unless the seed files are reordered between a partial
+    /// genesis and its heal (the operator owns the files).
     let planSeed (seed: Memo list) (present: Set<string>) : (string * Memo) list * string option =
         let missing =
             seed
