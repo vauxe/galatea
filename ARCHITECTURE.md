@@ -32,7 +32,8 @@ Everything below is these seven, made concrete. Nothing else is admitted.
 
 ```fsharp
 type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke), the join's `outstanding`, active/at-rest,
-              // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Pending counter, the tool catalog.
+              // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Pending counter.
+              // The tool catalog is the world's, not hers: the shell fetches it live from the Tools port at assemble time — never folded into State.
               // No transcript, no attention cache (her life is the log); no tunable bound.
 type Pending  // a result-bearing effect's correlation token; decide mints it from a State counter (deterministic across recovery)
 
@@ -70,7 +71,7 @@ shell     loop · persist · interpret · pace · no-seize         (the only imp
 ```
 The loop: `decide` the event → commit → dispatch the effects → their results fold back as events. The `Think` interpreter furnishes attention (recent log tail + `recall`) then runs pure `assemble`, so `decide` never assembles; pure `assemble` quarantines a tool `Outcome` as attributed, untrusted text. The `Faces` port has two operations — `express` (renders her words) and `notify` (a not-her `Notice`: a closed DU — resting / mind-unreachable / paused / …); a `Notice` is the body's status, never routed through `express`, never spoken as her.
 
-**Files, no DB.** Per being: `ledger.jsonl` (the commit point + lossless record), `snapshot.json` (recovery source + watermark), `memory/` (legible markdown + embedding sidecars), `index/` (the recall index — derived, rebuildable), `blobs/` (content-addressed media), `outbox/` (in-flight effects: `pending|started|held|done`). Because `decide` is pure, every artifact is a deterministic re-derivation, so a crash is repaired by re-folding the log tail past the watermark; in-flight effects are **at-least-once**. A `Cease` seals the store; a sealed being never wakes. At genesis she is seeded from editable `seed/` files, read **once and never again** (editing them forks a *new* being). The fsync / atomic-rename discipline lives in code.
+**Files, no DB.** Per being: `ledger.jsonl` (the commit point + lossless record), `snapshot.json` (recovery source + watermark), `memory/` (legible markdown + embedding sidecars), `index/` (the recall index — derived, rebuildable), `blobs/` (content-addressed media), `outbox/` (in-flight effects: `queued|held|started|done`). Because `decide` is pure, every artifact is a deterministic re-derivation, so a crash is repaired by re-folding the log tail past the watermark; in-flight effects are **at-least-once** — including `Remember`, so a crash mid-dispatch can re-apply a memory write (a duplicated item, never a lost one; the `MemoryEdit` carries no idempotency id by design). A `Cease` seals the store; a sealed being never wakes. At genesis she is seeded from editable `seed/` files, read **once and never again** (editing them forks a *new* being). The fsync / atomic-rename discipline lives in code.
 
 ## What must hold
 
