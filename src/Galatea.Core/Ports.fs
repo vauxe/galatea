@@ -24,5 +24,5 @@ type Faces =
 type Clock = { now: unit -> Instant }
 
 type Blobs =
-    { put: byte[] -> Task<BlobRef>
+    { put: string -> byte[] -> Task<BlobRef>   // (mediaType, bytes) → a content-addressed ref; the put sets the ref's mediaType
       get: string -> Task<byte[] option> }

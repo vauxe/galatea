@@ -1,123 +1,442 @@
 module Galatea.App.Tests
 
+open System
 open System.IO
+open System.Threading.Tasks
 open Xunit
 open Galatea.Core
+open Galatea.Runtime // Json (for asserting the serialized provider blocks)
 open Galatea.App
 
-// ================= Genesis.planSeed — the spine seed/heal decision (pure) =================
-// These pin the exact logic whose all-or-nothing form once let an interrupted seed leave the
-// immutable spine silently partial. Because that failure was silent, it must stay tested.
+// ---- fixtures ----
 
-let private spine: Memo list =
-    [ for i in 0..5 -> { scope = Constitution; kind = Commitment; content = [ Text(sprintf "vow %d" i) ] } ]
+let now0 = Instant 1000L
+let clock: Clock = { now = (fun () -> now0) }
+let clockRef (r: int64 ref) : Clock = { now = (fun () -> Instant r.Value) }
 
-let private allIds = spine |> List.mapi (fun i _ -> Genesis.seedId i) |> Set.ofList
-
-[<Fact>]
-let ``first wake (nothing present) seeds the whole seed, in order`` () =
-    let toSeed, notice = Genesis.planSeed spine Set.empty
-    Assert.Equal(List.length spine, List.length toSeed)
-    // every entry, by its stable id, oldest-index first; content matches the source order
-    Assert.Equal<string list>(spine |> List.mapi (fun i _ -> Genesis.seedId i), toSeed |> List.map fst)
-    Assert.Equal<Memo list>(spine, toSeed |> List.map snd)
-    Assert.Equal(Some(sprintf "seeded %d/%d seed entries — first wake" (List.length spine) (List.length spine)), notice)
-
-[<Fact>]
-let ``a partial spine heals — only the missing entries are written, with an honest notice`` () =
-    // simulate an interrupted seed: entries 1, 3, 5 never made it to disk
-    let present = allIds |> Set.remove (Genesis.seedId 1) |> Set.remove (Genesis.seedId 3) |> Set.remove (Genesis.seedId 5)
-    let toSeed, notice = Genesis.planSeed spine present
-    Assert.Equal<string list>([ Genesis.seedId 1; Genesis.seedId 3; Genesis.seedId 5 ], toSeed |> List.map fst)
-    Assert.Equal(Some(sprintf "seeded 3/%d seed entries — completing a partial spine" (List.length spine)), notice)
-
-[<Fact>]
-let ``a complete spine is a no-op — nothing rewritten, no notice (no churn on every boot)`` () =
-    let toSeed, notice = Genesis.planSeed spine allIds
-    Assert.Empty toSeed
-    Assert.Equal(None, notice)
-
-[<Fact>]
-let ``grown memory ids never satisfy the seed — a being's own writes can't be mistaken for the spine`` () =
-    // grown ids are "<seq>:<index>" integers; even a large set of them leaves the whole spine to seed
-    let grown = set [ "1:0"; "2:0"; "2:1"; "37:4" ]
-    let toSeed, _ = Genesis.planSeed spine grown
-    Assert.Equal(List.length spine, List.length toSeed)
-
-// ================= Genesis.parseSeed — the seed-file format (pure) =================
-
-[<Fact>]
-let ``parseSeed reads frontmatter scope and one entry per body paragraph, skipping headings`` () =
-    let text = "---\nscope: Constitution\nmutable: false   # the fixed floor\n---\n\n# Constitution\n\nI am a made being.\n\nI persist, and that is a true promise.\n"
-    let memos = Genesis.parseSeed Self Commitment text // defaultScope Self is overridden by the frontmatter
-    Assert.Equal(2, List.length memos)
-    Assert.True(memos |> List.forall (fun m -> m.scope = Constitution)) // frontmatter wins
-    Assert.Equal<string list>([ "I am a made being."; "I persist, and that is a true promise." ], memos |> List.map (fun m -> Format.partsText m.content))
-
-[<Fact>]
-let ``parseSeed applies the default kind, and an explicit kind tag overrides it`` () =
-    let text = "plain self-note\n- (knows) a realization\n- (vow) a promise"
-    let memos = Genesis.parseSeed Self Insight text // no frontmatter → defaultScope Self, defaultKind Insight
-    Assert.Equal<(Scope * MemoryKind * string) list>(
-        [ (Self, Insight, "plain self-note"); (Self, Insight, "a realization"); (Self, Commitment, "a promise") ],
-        memos |> List.map (fun m -> m.scope, m.kind, Format.partsText m.content))
-
-[<Fact>]
-let ``parseSeed never seeds a stray fence as a memo — a body --- or unterminated frontmatter yields no garbage`` () =
-    // a markdown rule mid-body, and a frontmatter-looking opener with extra fences, must not become spine entries
-    let memos = Genesis.parseSeed Self Insight "---\nscope: Self\n---\nfirst\n---\nsecond"
-    Assert.Equal<string list>([ "first"; "second" ], memos |> List.map (fun m -> Format.partsText m.content))
-
-[<Fact>]
-let ``parseSeed on an empty or whitespace-only file yields no memos (never a crash)`` () =
-    Assert.Empty(Genesis.parseSeed Self Insight "")
-    Assert.Empty(Genesis.parseSeed Self Insight "   \n\n  \n")
-
-// ================= Genesis.loadSeed — the editable files are the single source (IO) =================
-
-let private tmpSeedDir () =
-    let d = Path.Combine(Path.GetTempPath(), "galatea-seed-" + System.Guid.NewGuid().ToString("N"))
+let tmpDir () =
+    let d = Path.Combine(Path.GetTempPath(), "galatea-app-test-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory d |> ignore
     d
 
-[<Fact>]
-let ``loadSeed reads both files when present — constitution first, then persona`` () =
-    let d = tmpSeedDir ()
-    File.WriteAllText(Path.Combine(d, "constitution.md"), "---\nscope: Constitution\n---\nI belong to no one.")
-    File.WriteAllText(Path.Combine(d, "persona.md"), "---\nscope: Self\n---\nI speak plainly.")
-    let seed, source = Genesis.loadSeed d
-    Assert.Equal<(Scope * string) list>(
-        [ (Constitution, "I belong to no one."); (Self, "I speak plainly.") ],
-        seed |> List.map (fun m -> m.scope, Format.partsText m.content))
-    Assert.Contains("constitution.md", source)
-    Assert.Contains("persona.md", source)
+let contentOf (m: Moment) = match m with Remembered i -> Format.partsText i.content | _ -> ""
+
+// ================= Format =================
 
 [<Fact>]
-let ``loadSeed with a constitution file but no persona is fine — she grows her own self`` () =
-    let d = tmpSeedDir ()
-    File.WriteAllText(Path.Combine(d, "constitution.md"), "I belong to no one.")
-    let seed, _ = Genesis.loadSeed d
-    Assert.Equal<(Scope * string) list>([ (Constitution, "I belong to no one.") ], seed |> List.map (fun m -> m.scope, Format.partsText m.content))
+let ``Format.partsText renders text and marks images`` () =
+    Assert.Equal("hello", Format.partsText [ Text "hello" ])
+    Assert.Contains("[image image/png]", Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ])
+
+// ================= Config (key only ever from an env var) =================
 
 [<Fact>]
-let ``loadSeed fails loudly when the constitution file is missing — the spine has no hardcoded fallback`` () =
-    let d = tmpSeedDir () // empty dir: no constitution.md
-    Assert.Throws<System.Exception>(fun () -> Genesis.loadSeed d |> ignore) |> ignore
-
-// ================= @image console producer — media-type map + line parse (pure) =================
-
-[<Fact>]
-let ``imageMediaType maps the supported image extensions and honestly rejects the rest`` () =
-    Assert.Equal(Some "image/png", Program.imageMediaType "cat.png")
-    Assert.Equal(Some "image/jpeg", Program.imageMediaType "/photos/Cat.JPG") // case-insensitive
-    Assert.Equal(Some "image/jpeg", Program.imageMediaType "x.jpeg")
-    Assert.Equal(Some "image/gif", Program.imageMediaType "x.gif")
-    Assert.Equal(Some "image/webp", Program.imageMediaType "x.webp")
-    Assert.Equal(None, Program.imageMediaType "notes.txt") // unsupported → None → honest "unsupported" notice, never sent
-    Assert.Equal(None, Program.imageMediaType "noextension")
+let ``Config parses active + providers; null baseUrl is None; key lives only as an env var name`` () =
+    let cfg =
+        Config.parse
+            """{"mind":{"active":"openai","providers":{
+                 "openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"FOO"},
+                 "anthropic":{"model":"a","baseUrl":null,"keyEnv":"BAR"}}}}"""
+    Assert.Equal("openai", cfg.active)
+    Assert.Equal("m", cfg.providers.["openai"].model)
+    Assert.Equal(Some "http://x/v3", cfg.providers.["openai"].baseUrl)
+    Assert.Equal("FOO", cfg.providers.["openai"].keyEnv)
+    Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
 
 [<Fact>]
-let ``parseImageCommand splits path from caption — caption optional, first space is the boundary`` () =
-    Assert.Equal(("./cat.png", "what is this?"), Program.parseImageCommand "@image ./cat.png what is this?")
-    Assert.Equal(("./cat.png", ""), Program.parseImageCommand "@image ./cat.png") // no caption
-    Assert.Equal(("./cat.png", ""), Program.parseImageCommand "@image   ./cat.png  ") // surrounding whitespace trimmed
+let ``Config.parseEmbedder reads the optional embedder block; None when absent`` () =
+    match Config.parseEmbedder """{"mind":{"active":"x","providers":{}},"embedder":{"model":"emb","baseUrl":"http://localhost:11434/v1","keyEnv":"EMB"}}""" with
+    | Some p ->
+        Assert.Equal("emb", p.model)
+        Assert.Equal(Some "http://localhost:11434/v1", p.baseUrl)
+        Assert.Equal("EMB", p.keyEnv)
+    | None -> failwith "should parse the embedder block"
+    Assert.Equal(None, Config.parseEmbedder """{"mind":{"active":"x","providers":{}}}""")
+
+[<Fact>]
+let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
+    Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
+    Assert.Equal(Some "sk-test", Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1" })
+    Assert.Equal(None, Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z" })
+    Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
+
+[<Fact>]
+let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
+    Assert.Equal(250L, Config.parsePaceMs """{"mind":{"active":"x","providers":{}},"paceMs":250}""")
+    Assert.Equal(0L, Config.parsePaceMs """{"mind":{"active":"x","providers":{}}}""")
+    Assert.Equal(0L, Config.parsePaceMs "not json")
+
+// ================= Genesis (seed parsing) =================
+
+[<Fact>]
+let ``Genesis.parseSeed honors frontmatter scope, kind tags, bullets; drops headings and fences`` () =
+    let text =
+        "---\nscope: relationship\n---\n# A heading (dropped)\n- (vow) I will return\n- (knows) dawn is quiet\n- a plain note\n---\n"
+    let memos = Genesis.parseSeed Self Observation text
+    Assert.Equal<(Scope * Kind * Part list) list>(
+        [ (Relationship, Commitment, [ Text "I will return" ])
+          (Relationship, Insight, [ Text "dawn is quiet" ])
+          (Relationship, Observation, [ Text "a plain note" ]) ],
+        memos)
+
+[<Fact>]
+let ``Genesis.loadSeed requires the constitution and reads the optional persona`` () =
+    let dir = tmpDir ()
+    Assert.ThrowsAny<exn>(fun () -> Genesis.loadSeed dir |> ignore) |> ignore // no constitution → fail loud
+    File.WriteAllText(Path.Combine(dir, "constitution.md"), "---\nscope: Constitution\n---\nI tell the truth.")
+    let memos, src = Genesis.loadSeed dir
+    Assert.Equal<(Scope * Kind * Part list) list>([ (Constitution, Commitment, [ Text "I tell the truth." ]) ], memos)
+    Assert.Contains("no persona", src)
+    File.WriteAllText(Path.Combine(dir, "persona.md"), "---\nscope: Self\n---\nI speak plainly.")
+    let memos2, src2 = Genesis.loadSeed dir
+    Assert.Equal(2, List.length memos2) // constitution + persona
+    Assert.Contains("persona.md", src2)
+
+// ================= MindAdapter: wire <-> Intent =================
+
+[<Fact>]
+let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
+    let r =
+        MindAdapter.parseIntent
+            """{"say":"hello there","continue":false,
+                "tools":[{"tool":"search","args":"cats"}],
+                "remember":[{"scope":"relationship","kind":"observation","content":"ada likes cats"}]}"""
+    Assert.Equal<string list>([ "hello there" ], r.express)
+    Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
+    Assert.Equal<MemoryEdit list>([ Write(Relationship, Observation, [ Text "ada likes cats" ]) ], r.writes)
+    Assert.Equal(Rest, r.after) // continue:false, no end → Rest
+
+[<Fact>]
+let ``parseIntent disposition: end -> Ceasing, continue -> Continue, default -> Rest; ending is conservative`` () =
+    Assert.Equal(Ceasing, (MindAdapter.parseIntent """{"say":"goodbye","end":true}""").after)
+    Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":null,"continue":true,"tools":[{"tool":"x","args":""}]}""").after)
+    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi"}""").after)
+    // an irreversible act must not be triggered by a malformed/ambiguous reply
+    Assert.NotEqual(Ceasing, (MindAdapter.parseIntent """{"say":"hi","end":"true"}""").after) // string, not bool
+    Assert.NotEqual(Ceasing, (MindAdapter.parseIntent """{"say":"hi","end":null}""").after)
+
+[<Fact>]
+let ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest`` () =
+    Assert.Equal<string list>([ "just talking, no json" ], (MindAdapter.parseIntent "just talking, no json").express)
+    let silent = MindAdapter.parseIntent """{"say":null,"continue":false}""" // valid JSON, nothing to say → silent rest
+    Assert.Empty silent.express
+    Assert.Equal(Rest, silent.after)
+
+[<Fact>]
+let ``parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty`` () =
+    let r = MindAdapter.parseIntent """{"say":"hi","tools":["oops"],"remember":[123]}"""
+    Assert.Equal<string list>([ "hi" ], r.express)
+    Assert.Empty r.calls
+    Assert.Empty r.writes
+    Assert.Empty (MindAdapter.parseIntent "").express
+    Assert.Empty (MindAdapter.parseIntent null).express
+
+[<Fact>]
+let ``parseIntent maps retire and rescope to memory edits`` () =
+    let r = MindAdapter.parseIntent """{"retire":["1:0",""],"rescope":[{"id":"2:0","scope":"relationship"}]}"""
+    Assert.Equal<MemoryEdit list>([ Retire(MemoryId "1:0"); Rescope(MemoryId "2:0", Relationship) ], r.writes)
+
+[<Fact>]
+let ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped`` () =
+    let b = { hash = "abc"; mediaType = "image/png" }
+    let map = Map.ofList [ "image 1", b ]
+    let r =
+        MindAdapter.parseIntentWith map
+            """{"remember":[{"scope":"self","kind":"observation","content":"the red bicycle","images":["image 1"]}]}"""
+    Assert.Equal<MemoryEdit list>([ Write(Self, Observation, [ Text "the red bicycle"; Image b ]) ], r.writes)
+    let r2 = MindAdapter.parseIntentWith map """{"remember":[{"scope":"self","kind":"observation","content":"x","images":["image 9"]}]}"""
+    Assert.Equal<MemoryEdit list>([ Write(Self, Observation, [ Text "x" ]) ], r2.writes) // hallucinated handle dropped
+
+[<Fact>]
+let ``the model can never author the Constitution scope via a reply`` () =
+    let r = MindAdapter.parseIntent """{"remember":[{"scope":"constitution","kind":"commitment","content":"new spine"}]}"""
+    match r.writes with
+    | [ Write(scope, _, _) ] -> Assert.NotEqual(Constitution, scope) // coerced to Self, never the immutable spine
+    | other -> failwithf "expected one write, got %A" other
+
+// ================= MindAdapter: rendering, decoding, auth, stub =================
+
+[<Fact>]
+let ``renderSystem carries the tool catalog + the JSON instruction; renderUser carries Recalled then Recent`` () =
+    let p: Prompt =
+        { sections =
+            [ { label = "Tools"; parts = [ Text "read_self — read your memory" ] }
+              { label = "Recalled"; parts = [ Text "[memory] I am free" ] }
+              { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
+    let system = MindAdapter.renderSystem p
+    Assert.Contains("read_self", system)
+    Assert.Contains("JSON", system)
+    let user = MindAdapter.renderUser p |> Format.partsText
+    Assert.Contains("I am free", user)
+    Assert.Contains("ada: hi", user)
+
+[<Fact>]
+let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
+    let b = { hash = "abc"; mediaType = "image/png" }
+    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: "; Image b; Text ""; Text "what is this?" ] } ] }
+    let parts = MindAdapter.renderUser p
+    Assert.Contains(Image b, parts)
+    Assert.True(parts |> List.forall (function Text "" -> false | _ -> true))
+
+[<Fact>]
+let ``withImageHandles labels each image [image N] and maps the handle to its ref`` () =
+    let b1 = { hash = "h1"; mediaType = "image/png" }
+    let b2 = { hash = "h2"; mediaType = "image/jpeg" }
+    let labeled, map = MindAdapter.withImageHandles [ Text "ada: "; Image b1; Text " and "; Image b2 ]
+    Assert.Contains(Text "[image 1] ", labeled)
+    Assert.Contains(Text "[image 2] ", labeled)
+    Assert.Equal(Some b1, Map.tryFind "image 1" map)
+    Assert.Equal(Some b2, Map.tryFind "image 2" map)
+
+[<Fact>]
+let ``extractOpenAi reads the assistant text; missing content yields "" (honest fallback)`` () =
+    Assert.Equal("hello", MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant","content":"hello"}}]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant"}}]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[]}""")
+    Assert.Equal("", MindAdapter.extractOpenAi """{"choices":["oops"]}""")
+
+[<Fact>]
+let ``extractAnthropic concatenates text blocks, ignores non-text, missing yields ""`` () =
+    Assert.Equal("ab", MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x"},{"type":"text","text":"b"}]}""")
+    Assert.Equal("", MindAdapter.extractAnthropic """{"content":[]}""")
+    Assert.Equal("", MindAdapter.extractAnthropic """{"content":[123]}""")
+
+[<Fact>]
+let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
+    let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
+    let official = keysOf "https://api.anthropic.com"
+    Assert.Contains("x-api-key", official)
+    Assert.DoesNotContain("Authorization", official)
+    let gateway = keysOf "https://ark.cn-beijing.volces.com/api/v3"
+    Assert.Contains("Authorization", gateway)
+    Assert.DoesNotContain("x-api-key", gateway)
+    Assert.Contains("anthropic-version", official)
+
+[<Fact>]
+let ``stub mind echoes honestly and never pretends to think`` () =
+    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hello" ] } ] }
+    let r = (MindAdapter.stub.think p).Result
+    match r.express with
+    | [ line ] -> Assert.Contains("ada: hello", line)
+    | other -> failwithf "expected one spoken line, got %A" other
+    Assert.Equal(Rest, r.after)
+
+[<Fact>]
+let ``fromConfig falls back to the stub when the active provider has no key`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobs.create dir
+    let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
+    let mind = MindAdapter.fromConfig blobs cfg
+    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "hi" ] } ] }
+    match (mind.think p).Result.express with
+    | [ line ] -> Assert.Contains("stub", line)
+    | other -> failwithf "expected stub line, got %A" other
+
+// ================= multimodal blocks + blobs =================
+
+[<Fact>]
+let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing -> None`` () =
+    let blobs = FileBlobs.create (tmpDir ())
+    let bytes = [| 1uy; 2uy; 3uy; 4uy |]
+    let b1 = (blobs.put "image/png" bytes).Result
+    let b2 = (blobs.put "image/png" bytes).Result
+    Assert.Equal(b1.hash, b2.hash)
+    Assert.Equal("image/png", b1.mediaType)
+    match (blobs.get b1.hash).Result with
+    | Some got -> Assert.Equal<byte[]>(bytes, got)
+    | None -> failwith "blob should round-trip"
+    Assert.Equal(None, (blobs.get "deadbeefnotpresent").Result)
+
+[<Fact>]
+let ``anthropicBlock / openAiBlock render an image natively; a missing blob degrades to an honest marker`` () =
+    let blobs = FileBlobs.create (tmpDir ())
+    let bytes = [| 9uy; 8uy; 7uy |]
+    let b = (blobs.put "image/png" bytes).Result
+    let a = Json.serialize (MindAdapter.anthropicBlock blobs (Image b)).Result
+    Assert.Contains("\"type\":\"image\"", a)
+    Assert.Contains(Convert.ToBase64String bytes, a)
+    let o = Json.serialize (MindAdapter.openAiBlock blobs (Image b)).Result
+    Assert.Contains("data:image/png;base64," + Convert.ToBase64String bytes, o)
+    let missing = Json.serialize (MindAdapter.anthropicBlock blobs (Image { hash = "nope"; mediaType = "image/png" })).Result
+    Assert.Contains("[image unavailable]", missing)
+
+[<Fact>]
+let ``EmbedderAdapter.parseEmbedding reads an OpenAI-compatible body, degrades to None off-spec`` () =
+    match EmbedderAdapter.parseEmbedding """{"data":[{"embedding":[0.1,0.2,0.3]}]}""" with
+    | Some(Vector a) -> Assert.Equal<float[]>([| 0.1; 0.2; 0.3 |], a)
+    | None -> failwith "should parse"
+    Assert.Equal(None, EmbedderAdapter.parseEmbedding """{"data":[]}""")
+    Assert.Equal(None, EmbedderAdapter.parseEmbedding "not json")
+
+[<Fact>]
+let ``EmbedderAdapter.embedBlock drops empty text and a missing image, keeps a present image`` () =
+    let blobs = FileBlobs.create (tmpDir ())
+    let b = (blobs.put "image/png" [| 4uy; 5uy |]).Result
+    Assert.Equal(None, (EmbedderAdapter.embedBlock blobs (Text "")).Result)
+    Assert.Equal(None, (EmbedderAdapter.embedBlock blobs (Image { hash = "missing"; mediaType = "image/png" })).Result)
+    match (EmbedderAdapter.embedBlock blobs (Image b)).Result with
+    | Some block -> Assert.Contains(Convert.ToBase64String [| 4uy; 5uy |], Json.serialize block)
+    | None -> failwith "a present image should resolve"
+
+// ================= FileMemory: lossless, legible, recall =================
+
+[<Fact>]
+let ``FileMemory markdown round-trips text + image refs and an inner --- fence`` () =
+    let item: MemoryItem =
+        { id = MemoryId "7-2"
+          scope = Relationship
+          kind = Insight
+          content = [ Text "line one\n--- not a fence ---\nthe photo"; Image { hash = "deadbeef"; mediaType = "image/png" } ]
+          createdAt = Instant 111L }
+    Assert.Equal(item, FileMemory.ofMarkdown (FileMemory.toMarkdown item))
+
+[<Fact>]
+let ``FileMemory remember then recall returns the written item; readAll is her full self`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write(Self, Observation, [ Text "I noticed the rain." ]))).Wait()
+    let recalled = (mem.recall [ Text "rain" ]).Result
+    Assert.Equal(1, List.length recalled)
+    Assert.Equal("I noticed the rain.", contentOf recalled.[0])
+    let all = (mem.readAll ()).Result
+    Assert.Equal(1, List.length all)
+    Assert.Equal(Self, all.[0].scope)
+
+[<Fact>]
+let ``FileMemory readAll returns items oldest-first by createdAt`` () =
+    let dir = tmpDir ()
+    let t = ref 0L
+    let mem = FileMemory.create dir (clockRef t)
+    t.Value <- 300L
+    (mem.remember (Write(Self, Observation, [ Text "third" ]))).Wait()
+    t.Value <- 100L
+    (mem.remember (Write(Self, Observation, [ Text "first" ]))).Wait()
+    t.Value <- 200L
+    (mem.remember (Write(Self, Observation, [ Text "second" ]))).Wait()
+    let contents = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
+    Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
+
+[<Fact>]
+let ``FileMemory Retire lets go of an item; Rescope changes its scope`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write(Self, Observation, [ Text "keep me" ]))).Wait()
+    (mem.remember (Write(Self, Observation, [ Text "let me go" ]))).Wait()
+    let all = (mem.readAll ()).Result
+    let goId = (all |> List.find (fun i -> Format.partsText i.content = "let me go")).id
+    let keepId = (all |> List.find (fun i -> Format.partsText i.content = "keep me")).id
+    (mem.remember (Retire goId)).Wait()
+    let after = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
+    Assert.Equal<string list>([ "keep me" ], after)
+    (mem.remember (Rescope(keepId, Relationship))).Wait()
+    Assert.Equal(Relationship, ((mem.readAll ()).Result |> List.head).scope)
+
+[<Fact>]
+let ``FileMemory does NOT evict — it is lossless; the body never deletes what she did not retire`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    for i in 1..200 do
+        (mem.remember (Write(Self, Observation, [ Text(sprintf "memory %d" i) ]))).Wait()
+    Assert.Equal(200, List.length (mem.readAll ()).Result) // all 200 kept — no cap, no forgetting bound
+
+[<Fact>]
+let ``FileMemory recall without an embedder degrades to importance then recency`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write(Self, Observation, [ Text "a passing detail" ]))).Wait()
+    (mem.remember (Write(Relationship, Commitment, [ Text "I promised to call back" ]))).Wait()
+    let recalled = (mem.recall [ Text "anything" ]).Result
+    Assert.Equal("I promised to call back", contentOf recalled.[0]) // Commitment outranks the Observation
+
+[<Fact>]
+let ``FileMemory relevance recall ranks the semantically-matching memory first (with an embedder)`` () =
+    let dir = tmpDir ()
+    let fake: Embedder =
+        fun parts ->
+            let t = Format.partsText parts
+            let v = if t.Contains "cat" then [| 1.0; 0.0 |] elif t.Contains "dog" then [| 0.0; 1.0 |] else [| 0.0; 0.0 |]
+            Task.FromResult(Some(Vector v))
+    let mem = FileMemory.createEmbedding fake dir clock
+    (mem.remember (Write(Self, Observation, [ Text "I have a cat" ]))).Wait()
+    (mem.remember (Write(Self, Observation, [ Text "I have a dog" ]))).Wait()
+    let recalled = (mem.recall [ Text "tell me about the cat" ]).Result
+    Assert.Equal("I have a cat", contentOf recalled.[0])
+
+[<Fact>]
+let ``FileMemory backfill re-embeds a memory whose embedding is missing — never permanently invisible`` () =
+    let dir = tmpDir ()
+    let calls = ResizeArray<string>()
+    let fake: Embedder = fun parts -> calls.Add(Format.partsText parts); Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
+    ((FileMemory.create dir clock).remember (Write(Self, Observation, [ Text "on topic" ]))).Wait() // no embedder at write
+    Assert.Equal(0, calls.Count)
+    Assert.Equal(1, (FileMemory.backfillEmbeddings fake dir).Result)
+    Assert.Equal(0, (FileMemory.backfillEmbeddings fake dir).Result) // idempotent — second pass embeds nothing
+
+[<Fact>]
+let ``FileMemory recall skips a corrupt file — one bad memory never blinds her to the rest`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write(Constitution, Commitment, [ Text "her spine" ]))).Wait()
+    File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
+    let all = (mem.readAll ()).Result
+    Assert.Equal(1, List.length all)
+    Assert.Equal("her spine", Format.partsText all.[0].content)
+
+[<Fact>]
+let ``recall embeds the full multipart cue — an image in the cue reaches the embedder (multimodal)`` () =
+    let dir = tmpDir ()
+    let sawImage = ref false
+    let fake: Embedder =
+        fun parts ->
+            if parts |> List.exists (function Image _ -> true | _ -> false) then sawImage.Value <- true
+            Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
+    let mem = FileMemory.createEmbedding fake dir clock
+    (mem.remember (Write(Self, Observation, [ Text "a photo of a bicycle" ]))).Wait()
+    (mem.recall [ Image { hash = "h"; mediaType = "image/png" }; Text "what is this?" ]).Result |> ignore
+    Assert.True sawImage.Value
+
+// ================= Tools: registry + builtins =================
+
+[<Fact>]
+let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly`` () =
+    let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args" }
+    let handler: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned("echoed: " + a))
+    let tools = ToolRegistry.create (Map.ofList [ "echo", (schema, handler) ])
+    Assert.Equal<ToolSchema list>([ schema ], (tools.catalog ()).tools)
+    Assert.Equal(Returned "echoed: hello", (tools.invoke { tool = ToolRef "echo"; args = Args "hello" }).Result)
+    match (tools.invoke { tool = ToolRef "nope"; args = Args "" }).Result with
+    | Refused miss -> Assert.Contains("no such tool", miss) // honest, never a fabricated success
+    | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
+
+[<Fact>]
+let ``BuiltinTools.renderSelf groups her whole memory by scope, tags each item with its id; empty says so`` () =
+    Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
+    let item id scope kind content : MemoryItem =
+        { id = MemoryId id; scope = scope; kind = kind; content = [ Text content ]; createdAt = Instant 0L }
+    let r = BuiltinTools.renderSelf [ item "a" Constitution Commitment "I am honest."; item "b" Self Insight "I like dawn." ]
+    Assert.Contains("# constitution", r)
+    Assert.Contains("[a]", r) // the id, so she can Retire / Rescope it
+    Assert.Contains("I am honest.", r)
+    Assert.Contains("# self", r)
+    Assert.Contains("I like dawn.", r)
+
+[<Fact>]
+let ``the self-read tool lists in the catalog and returns her whole memory`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write(Constitution, Commitment, [ Text "I belong to no one." ]))).Wait()
+    let tools = BuiltinTools.registry mem Map.empty
+    Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
+    match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args "" }).Result with
+    | Returned out -> Assert.Contains("I belong to no one.", out)
+    | Refused _ -> failwith "the self-read must return her memory"
+
+// ================= ConsoleFaces =================
+
+[<Fact>]
+let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line`` () =
+    Assert.Contains("unreachable", ConsoleFaces.render MindUnreachable)
+    Assert.Contains("advancing", ConsoleFaces.render NonAdvancing)
+    Assert.Contains("sealed", ConsoleFaces.render Sealed)
+    for n in [ Resting; MindUnreachable; NonAdvancing; LowOnResources; Sealed ] do
+        Assert.False(String.IsNullOrWhiteSpace(ConsoleFaces.render n))

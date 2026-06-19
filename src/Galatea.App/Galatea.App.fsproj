@@ -6,11 +6,15 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="Config.fs" />
+    <Compile Include="Adapters.fs" />
+    <Compile Include="Mind.fs" />
     <Compile Include="Genesis.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Galatea.Core\Galatea.Core.fsproj" />
     <ProjectReference Include="..\Galatea.Runtime\Galatea.Runtime.fsproj" />
   </ItemGroup>
 
