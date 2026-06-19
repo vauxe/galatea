@@ -104,6 +104,28 @@ let ``identical thoughts increment the repeat count`` () =
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
     Assert.Equal(1, s3.repeats)
 
+[<Fact>]
+let ``a rest resets the fixed-point streak`` () =
+    let same = intent [] [] [] Continue
+    let s1, e1 = Decide.decide s0 (Perceived msg)
+    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
+    Assert.Equal(0, s2.repeats)
+    // she rests; the streak (and its fingerprint) clears, so the next waking is a fresh occasion
+    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] Rest)))
+    Assert.Equal(0, s3.repeats)
+    Assert.Equal(None, s3.lastIntent)
+
+[<Fact>]
+let ``a perceived resets the fixed-point streak — new world is never starved`` () =
+    let same = intent [] [] [] Continue
+    let s1, e1 = Decide.decide s0 (Perceived msg)
+    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
+    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
+    Assert.Equal(1, s3.repeats)
+    let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival breaks the streak
+    Assert.Equal(0, s4.repeats)
+    Assert.Equal(None, s4.lastIntent)
+
 // --- time is her own ---
 
 [<Fact>]
