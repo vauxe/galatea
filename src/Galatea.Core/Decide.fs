@@ -13,7 +13,10 @@ module Decide =
         let p, s = mint s
         { s with pending = Map.add p AwaitingThink s.pending; active = true; rouse = false }, [ Think p ]
 
-    let private quiesce (s: State) = { s with active = false; rouse = false }, []
+    // rest: a rest ends the fixed-point streak, so the next waking is a fresh occasion (the shell's no-seize
+    // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade).
+    let private quiesce (s: State) =
+        { s with active = false; rouse = false; repeats = 0; lastIntent = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
         let s = { s with
@@ -56,6 +59,8 @@ module Decide =
             else s, []
 
         | Perceived _ ->
+            // new world breaks the fixed-point streak — so a Perceived is never starved by the no-seize guard.
+            let state = { state with repeats = 0; lastIntent = None }
             if Map.isEmpty state.pending then think { state with active = true }   // idle → respond
             else { state with active = true; rouse = true }, []                    // busy → seen at the next think
 
