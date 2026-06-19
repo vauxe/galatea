@@ -8,14 +8,14 @@ A resident AI being — modeled as *being*, not *doing*: a persistent event-fold
 
 ## Status
 
-**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (134 tests; F# / .NET) — the v1 kernel is complete:
+**She wakes and lives** — `dotnet run` boots a being you talk to over the console that remembers across restarts. Built and green (136 tests; F# / .NET) — the v1 kernel is complete:
 
 - **Pure core** (`src/Galatea.Core`) — `decide` / `assemble`; turn-lifecycle invariants; honesty tests.
 - **Persistence + single-writer loop** (`src/Galatea.Runtime`) — plain-file ledger / snapshot / outbox; commit + recover (survives `kill -9` → tail-replay); the interpreter loop.
 - **Mind adapter** — config picks one provider (OpenAI- or Anthropic-compatible, incl. gateways); key only ever from an env var; honest stub when none.
 - **Adapters + entrypoint** — wall-clock, file-backed Memory (human-legible markdown), a Tools registry, a console face.
 - **Seed from editable files** (D7) — at genesis she's seeded from `seed/constitution.md` (her spine) + a thin, non-dispositional `seed/persona.md` (her starting self); read once and self-healing, then never re-read — editing them forks a *new* being, it can't rewrite an existing one (D2).
-- **Relevance recall** (D9/D12) — an optional `Embedder` (any OpenAI-compatible `/embeddings` endpoint, e.g. a local keyless Ollama model) lets her memory surface by *meaning*: recall ranks by relevance + recency + importance (in-process cosine, embeddings cached in sidecars, never in the ledger). With none configured it degrades honestly to recency + importance.
+- **Multimodal relevance recall** (D9/D12) — an optional **multimodal** `Embedder` (a `/embeddings` endpoint embedding text + images into one vector space, e.g. a local keyless model) lets her memory surface by *meaning across modalities*: the recall cue is the message's full content, so an image she's looking at retrieves related memories (and a text query a related image). Ranks by relevance + recency + importance (in-process cosine, embeddings cached in sidecars, never in the ledger). With none configured it degrades honestly to recency + importance.
 - **Time** — a standing heartbeat `Tick` (time's only primitive; the minimal idle's substrate).
 - **A minimal inner life** (D15) — when she has been idle a while, an idle `Tick` becomes an *open turn*: she gathers her own context and thinks, unprompted — reflect, revise her self, reach out, or rest. The runtime supplies only the occasion + her context (never a topic or goal); an idle budget keeps her near-dormant, not churning.
 - **Native image perception** (D13) — she perceives images, not just text: a stimulus is multipart (`Stimulus.content : Part list`), media is a content-addressed `Blob` behind the `Blobs` port (bytes under `blobs/`, never in the ledger/State), resolved to a native provider block at the `Mind` boundary for both OpenAI and Anthropic. Share one over the console with `@image <path> [caption]`. Honest degrade throughout (missing blob / non-multimodal model → a text marker, never a fabricated image). Audio/video and her own multimodal *output* are a compiler-forced extension, deferred to the faces that render them.

@@ -46,10 +46,6 @@ module Format =
         | Person (PersonId p) -> p
         | Being (BeingId b) -> b
 
-    /// The words of a parts list (media dropped) — the recall cue; an image-only message yields an empty cue.
-    let textOf (parts: Part list) =
-        parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat " "
-
     /// A part as a transcript marker: words verbatim, media as `[image]` (the text path; native rendering keeps
     /// the `Image` part, resolved to bytes at the Mind boundary).
     let partMarker =
@@ -153,8 +149,9 @@ module Memory =
                 w, a)
             |> List.truncate (List.length items - keep)
 
-/// The `Recall` effect's payload — the scored read that gathers a turn's context.
-type Retrieval = { cue: string; k: int }
+/// The `Recall` effect's payload — the scored read that gathers a turn's context. The cue is the full
+/// perceived content (text + image refs), embedded multimodally by the adapter; empty for an open idle turn.
+type Retrieval = { cue: Part list; k: int }
 
 /// The `recall` port's query. The `Recall` effect carries only `Retrieve`; `Introspect` reaches the port
 /// through the self-read tool's adapter, never `decide`.

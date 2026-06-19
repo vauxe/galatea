@@ -70,9 +70,9 @@ let main argv =
     // importance. The key (if any) is read only at runtime.
     let cfgPath = Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
     let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
-    let embedder = EmbedderAdapter.fromConfig embedderCfg
-    let memory = FileMemory.createEmbedding embedder dir clock
     let blobs = FileBlobs.create dir // content-addressed store for perceived media
+    let embedder = EmbedderAdapter.fromConfig blobs embedderCfg // multimodal: it resolves image refs via blobs
+    let memory = FileMemory.createEmbedding embedder dir clock
     let tools = BuiltinTools.registry memory Map.empty // the self-read tool; more capabilities register here
     Store.init dir
 

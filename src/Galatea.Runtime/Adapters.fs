@@ -135,8 +135,9 @@ module FileMemory =
                         return { items = readAll dir }
                     | Retrieve r ->
                         let items = readAll dir
-                        // embed the cue (best-effort); an empty cue (the open idle turn) imposes no topic
-                        let! cue = if r.cue = "" then Task.FromResult None else embedder r.cue
+                        // embed the multipart cue (best-effort); an empty cue (the open idle turn) imposes no topic
+                        let hasContent = r.cue |> List.exists (function Text t -> t <> "" | Image _ -> true)
+                        let! cue = if hasContent then embedder r.cue else Task.FromResult None
                         let now = clock.now ()
                         // read each item's embedding only when there is a cue to compare against (else relevance
                         // is 0 regardless, and the O(n) sidecar reads are pure waste)
@@ -168,8 +169,8 @@ module FileMemory =
                           lastAccessed = Instant now }
                     writeDurable path (toMarkdown item)
                     // embed best-effort: a failed/absent embedder leaves no sidecar and the item still recalls
-                    // via recency + importance — never invisible, never a crash.
-                    match! embedder memo.content with
+                    // via recency + importance — never invisible, never a crash. (Memos are text today.)
+                    match! embedder [ Text memo.content ] with
                     | Some(Vector arr) -> File.WriteAllText(embPath dir (MemoryId writeId), Json.serialize arr)
                     | None -> ()
                     evict cap keep dir // keep the store bounded — never the spine
@@ -193,7 +194,7 @@ module FileMemory =
             let mutable n = 0
             for it in readAll dir do
                 if not (File.Exists(embPath dir it.id)) then
-                    match! embedder it.content with
+                    match! embedder [ Text it.content ] with
                     | Some(Vector arr) ->
                         File.WriteAllText(embPath dir it.id, Json.serialize arr)
                         n <- n + 1
