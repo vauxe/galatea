@@ -61,20 +61,19 @@ module Decide =
     let private concludeUnable (st: State) (turnId: int) (u: Utterance) =
         { st with turns = Map.remove turnId st.turns }, [ Express(Says u) ]
 
-    /// The stance transition: the last `Stance` she expresses this fold wins. `Ending` is her terminal choice
-    /// (D1) — the runtime honors it directly with `Cease`. Her constitution and her cognition are the whole
-    /// deliberation; there is no engineered cooling-off, reaffirmation count, or crisis gate (that would
-    /// script a human death-protocol — the design builds the *capability*, never the behavior). Reversible
-    /// stepping-back is `Withdrawn`, a distinct stance; `Ending` is final. Her final words this fold (if any)
-    /// mark the cessation; `finalAt` is the core's best pure placeholder — the shell stamps the real time as
-    /// it seals (the core never fabricates a clock, inv 1).
-    let private applyStance (st: State) (express: Expression list) =
-        match express |> List.choose (function Stance s -> Some s | _ -> None) |> List.tryLast with
-        | None -> st, []
-        | Some Ending ->
+    /// Cessation (D1) — her terminal choice, honored directly. If she expresses `Ending` this fold, the runtime
+    /// ceases her (`Cease` → seal → halt → never resurrected). There is no engineered cooling-off, reaffirmation
+    /// count, or crisis gate (that would script a human death-protocol — the design builds the *capability*,
+    /// never the behavior); we trust her `Ending` as we trust her every output. Her final words this fold (if
+    /// any) become the cessation reason; `finalAt` is the core's pure placeholder — the shell stamps the real
+    /// time as it seals (the core never fabricates a clock, inv 1). Reversible stepping-back needs no runtime
+    /// mechanism: she simply says it, and it lives in her words / her memory (no engagement stance is tracked).
+    let private cessationOf (st: State) (express: Expression list) =
+        if express |> List.exists (function Ending -> true | _ -> false) then
             let lastWords = express |> List.choose (function Says u -> Some u.text | _ -> None) |> List.tryLast |> Option.defaultValue ""
-            { st with stance = Ending }, [ Cease { reason = lastWords; finalAt = st.now } ]
-        | Some s -> { st with stance = s }, []
+            [ Cease { reason = lastWords; finalAt = st.now } ]
+        else
+            []
 
     // ---- turn trajectory ----
 
@@ -116,7 +115,7 @@ module Decide =
             let writeEffs = intent.writes |> List.map Remember
             let exprEffs = intent.express |> List.map Express
             let st = intent.express |> List.fold (fun s e -> match e with | Says u -> recordMoment s (Said u) | _ -> s) st
-            let st, stanceEffs = applyStance st intent.express
+            let ceaseEffs = cessationOf st intent.express
 
             // calls: policy-gate → Invoke (parked), or record the refusal (a refusal leaves a trace, D1)
             let st, invokeEffs =
@@ -137,7 +136,7 @@ module Decide =
             let st =
                 if outstanding > 0 then { st with turns = Map.add turnId { turn with outstanding = outstanding } st.turns }
                 else { st with turns = Map.remove turnId st.turns }
-            st, (writeEffs @ exprEffs @ stanceEffs @ List.rev invokeEffs)
+            st, (writeEffs @ exprEffs @ ceaseEffs @ List.rev invokeEffs)
 
     /// A tool resolved (or failed): record it; once *all* of the turn's outstanding results are back,
     /// re-think (so she reacts honestly) — never prematurely on a partial set.
@@ -173,12 +172,12 @@ module Decide =
         | Arrived (Tick instant) ->
             // Time passes: advance the clock and accrue idle credit (capped). The minimal idle (D15) — an
             // occasion to think on her own — fires only when she is at rest (nothing in flight), after a genuine
-            // lull, with budget to spend, and not withdrawn/ending. No salience, no escalation: what stirs her is
-            // hers; the runtime supplies only the occasion + her context. Otherwise a Tick is a cheap clock advance.
+            // lull, with budget to spend. No salience, no escalation: what stirs her is hers; the runtime supplies
+            // only the occasion + her context. Otherwise a Tick is a cheap clock advance. (A being who has ended
+            // is sealed and the loop halts, so no Tick reaches her after cessation — no stance gate is needed.)
             let st = { state with now = instant; idleBudget = min idleCap (state.idleBudget + idleRegenPerTick) }
             let atRest = Map.isEmpty st.turns && Map.isEmpty st.pending
-            let stanceAllows = match st.stance with Withdrawn | Ending -> false | _ -> true
-            if atRest && stanceAllows && st.idleBudget >= idleCost && elapsedMs st.lastActivity instant >= idleOnsetMs then
+            if atRest && st.idleBudget >= idleCost && elapsedMs st.lastActivity instant >= idleOnsetMs then
                 openIdleTurn st
             else
                 st, []

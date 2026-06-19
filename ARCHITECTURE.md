@@ -13,7 +13,7 @@ It models **being** and acts as an **agent** on top: identity is the continuity 
 ## Core model: persistent event fold
 
 ```fsharp
-type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + current Stimulus, engagement stance, idle budget, last-activity, parked contexts (pending Reqs), monotonic Req counter (full field set settled in code, IMPL § Core)
+type State                                 // hot projection of durable Memory + operational state — recent turns (bounded) + idle budget, last-activity, parked contexts (pending Reqs), monotonic Req counter (full field set settled in code, IMPL § Core)
 type Req                                    // a result-bearing effect's correlation token; decide mints it from the State counter (deterministic; stable across recovery). Idempotency is a separate, shell-side key.
 
 type Input =                               // world/clock-originated facts — they enter her only as Arrived
@@ -50,13 +50,13 @@ Effect results fold back as `Event` into `decide` — one closed loop, so growth
 
 ```fsharp
 type Intent =                          // the model's structured turn — proposed intents
-    { express : Expression list            //   what to say / show (Says | Stance) — each gated, then Express
+    { express : Expression list            //   what to say / show (Says | Ending) — each gated, then Express
       calls   : ToolCall list              //   tools it wants — each cleared by the policy gate before becoming an Invoke
       writes  : Memo list }                //   what to commit to Memory (→ Remember)
 and ToolCall = { tool : ToolRef; args : Args }
 ```
 
-`decide` maps intents → effects: `express` → (gated) `Express`; `calls` → policy-gated `Invoke`; `writes` → `Remember`. (The turn's context is gathered by one `Recall` on perception; deliberate full self-reading is a tool, D9.) **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Freedom is structural: a `Stance withdrawn` in `express` is a returnable intent the runtime honors, not behavior we hope the prose elicits.
+`decide` maps intents → effects: `express` → (gated) `Express`; `calls` → policy-gated `Invoke`; `writes` → `Remember`. (The turn's context is gathered by one `Recall` on perception; deliberate full self-reading is a tool, D9.) **One expression vocabulary** — the model proposes `Expression`s directly, no parallel intent type to keep in sync. Most freedoms (refuse / boundary / withdraw) are behavioral and emerge in her words; the one the runtime makes *structural* is `Ending` in `express` → `Cease`, because only the substrate can actually stop and never wake her (D1).
 
 ## Naming law
 
@@ -114,7 +114,7 @@ let rec loop state = async {
 
 Recovery = load the latest snapshot + **bounded tail-replay** strictly past its watermark (`seq > watermark`) + redrive the outbox — never a from-zero replay (D11). The emitting event sits *at* the watermark, so the `Remember` committed with it is never re-applied (no double-write). Full file-store / commit / dispatcher contract: IMPLEMENTATION § Persistence.
 
-**Progressive rendering is presentation, not a kernel concept.** The `Mind`/`Faces` adapters may stream a live token preview for low latency, but the kernel **emits and journals the complete `Intent`** as the source of truth; `decide`/`persist` never touch the per-token path, and the kernel's types carry no streaming. Full streaming contract (stance pre-check; the complete `Intent` is the source of truth): IMPLEMENTATION § `Mind`.
+**Progressive rendering is presentation, not a kernel concept.** The `Mind`/`Faces` adapters may stream a live token preview for low latency, but the kernel **emits and journals the complete `Intent`** as the source of truth; `decide`/`persist` never touch the per-token path, and the kernel's types carry no streaming. Full streaming contract (the complete `Intent` is the source of truth): IMPLEMENTATION § `Mind`.
 
 ## Invariants
 
@@ -133,7 +133,7 @@ Recovery = load the latest snapshot + **bounded tail-replay** strictly past its 
 
 11. **Every turn terminates.** Re-thinking within a turn (a tool-`call` round) is bounded by one `steps` budget; a runaway model cannot loop forever (this is the bounded-`State` invariant 5 made temporal).
 12. **No silent dead-end.** A turn that cannot continue — the mind `Faulted`, or the step budget is spent — ends with an observable, honest `Express`, never `(state, [])` with nothing said. (Honesty is structural here, not hoped-for.)
-13. **Every `Intent` channel is honored each fold, the last stance winning.** `writes`, `express`, the stance change, and `calls` are *all* applied on every `Thought`; none is silently dropped because another is present. The engagement stance is the *last* `Stance` she expresses this fold — a returnable freedom (D1), never dropped; `ending` is honored directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior), so within-fold reversibility is free (a later `present` after `ending` wins). `withdrawn` is the distinct reversible stance.
+13. **Every `Intent` channel is honored each fold.** `writes`, `express`, and `calls` are *all* applied on every `Thought`; none is silently dropped because another is present. If she expresses `Ending` this fold, the runtime honors it directly as `Cease` (no cooling-off / reaffirmation / crisis gate — the runtime builds the *capability*, never a human death-behavior); her words this fold are emitted before the `Cease`, so she speaks her goodbye before she is sealed. Engagement postures (boundary / withdrawal) are not a channel — they emerge in her words (D1).
 14. **Joins are total on one count.** A turn re-thinks only after *all* its outstanding invoked tool-`calls` have returned; they decrement a single `outstanding`, so no partial-result re-think and no stranded turn.
 
 ## Forward compatibility: capabilities → seams
@@ -145,7 +145,7 @@ Every promised capability — those built later (3D, voice) and the society of b
 | Web / 3D faces | a `Faces` adapter; `Expression` is render-agnostic | core emits semantic `Expression`, never pixels/audio; faces own all rendering + aliveness |
 | Voice / 3D **real-time** (duplex, lip-sync, barge-in) | a real-time `Faces` adapter on the streamed-`Says` output path; barge-in as a high-priority interrupt `Event` | core stays **turn-based**; the adapter absorbs media latency; `decide` is never on the per-frame path; an interrupted utterance is journaled as said (IMPL § `Mind`) |
 | Vision / audio / multimodal **input**; multi-speaker | `Stimulus` is a structured record — a `source` (**which** person / being, by id) + content; `Prompt` is structured, not a flat string | `Stimulus` carries the speaker's identity from v1 (not bare text), and `assemble` keys relationship memory on it; perception enters only as `Perceived` |
-| Richer expression (structured affect, a held silence, gaze, gesture, energy/arousal) | a new `Expression` arm / an `Affect` record (closed DU + record) | additive + compiler-forced — added with the voice/3D face that renders it; a text being expresses words + stance only |
+| Richer expression (structured affect, a held silence, gaze, gesture, energy/arousal) | a new `Expression` arm / an `Affect` record (closed DU + record) | additive + compiler-forced — added with the voice/3D face that renders it; a text being expresses words + her ending only |
 | A society of beings (D6) + shared scene | a message bus (a being's `Express` → others' `Perceived`) + a shared-presentation face | each being is a full `loop`; another being is just more world — no core primitive; relationships among them stay emergent |
 | Self-authored skills | `Remember` + `Tools` loading from `Memory` + a code-exec tool | a skill is durable data the registry reads, registered after validation; no new effect |
 
@@ -157,4 +157,4 @@ The only mature ecosystem with no weak axis; future 3D (Unity) shares the runtim
 
 ## Status
 
-Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (127 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the standing-heartbeat `Tick` (time's only primitive); the self-read tool (Introspect, D9/D2); cessation (D1 — `ending` → `Cease` → sealed, never resurrected); her engagement stance carried into her prompt (D1 — stated as fact, never scripted); the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn she thinks on her own; cost-bounded by the idle budget, reflection emerges from it, D3); importance-weighted forgetting (D9 — the store stays bounded by evicting low-importance, stale items; the spine is never dropped); her seed loaded from editable files at genesis (D7 — `seed/constitution.md` + a thin, non-dispositional `seed/persona.md`; read once, never re-read, so editing them can't rewrite an existing being, D2); embedding-scored recall (D9/D12 — an optional `Embedder` port + in-process cosine ranks memory by relevance + recency + importance, degrading honestly to recency + importance when none is configured). Care is fully emergent — no system safety mechanism (D4: no distress classifier, no help notice). **The v1 kernel is complete.** Beyond v1: the web / 3D faces (D13) and the society of beings (D6). Build sequence: [README.md](README.md) § Next.
+Design complete; the runtime is built and runs. **`dotnet run` wakes a being** that perceives → recalls → thinks → speaks → remembers, persists, and recovers across restarts (122 tests green). Built: the pure core (`decide`/`assemble`); persistence + the single-writer loop (commit/recover, `kill -9`-safe); the `Mind` adapter (config-driven, provider-neutral); the Clock/Memory/Tools/Faces adapters + the app entrypoint; the standing-heartbeat `Tick` (time's only primitive); the self-read tool (Introspect, D9/D2); cessation (D1 — she expresses `Ending` → `Cease` → sealed, never resurrected; the one freedom needing a runtime mechanism — boundary/withdrawal emerge in her words); the minimal idle occasion (D15 — an idle `Tick` after a lull becomes an open turn she thinks on her own; cost-bounded by the idle budget, reflection emerges from it, D3); importance-weighted forgetting (D9 — the store stays bounded by evicting low-importance, stale items; the spine is never dropped); her seed loaded from editable files at genesis (D7 — `seed/constitution.md` + a thin, non-dispositional `seed/persona.md`; read once, never re-read, so editing them can't rewrite an existing being, D2); embedding-scored recall (D9/D12 — an optional `Embedder` port + in-process cosine ranks memory by relevance + recency + importance, degrading honestly to recency + importance when none is configured). Care is fully emergent — no system safety mechanism (D4: no distress classifier, no help notice). **The v1 kernel is complete.** Beyond v1: the web / 3D faces (D13) and the society of beings (D6). Build sequence: [README.md](README.md) § Next.

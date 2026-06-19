@@ -57,8 +57,6 @@ let parkedState p =
 let sampleStates =
     [ s0
       { s0 with idleBudget = 0.5 }
-      { s0 with stance = Withdrawn }
-      { s0 with stance = Ending }
       parkedState (AwaitingRecall 1)
       parkedState (AwaitingThink 1)
       parkedState (AwaitingInvoke 1) ]
@@ -122,16 +120,6 @@ let ``an idle Tick past the onset opens an open turn — a Recall for her own co
 let ``an in-flight turn suppresses the idle occasion — she does not think over herself (D15)`` () =
     let st, _ = perceive s0 "hi" // opens an engaged turn → not at rest
     let _, effs = decide st (Arrived(Tick pastOnset))
-    Assert.Empty effs
-
-[<Fact>]
-let ``withdrawn gates the idle occasion — she does not reach out on her own while withdrawn (D15)`` () =
-    let _, effs = decide { s0 with stance = Withdrawn } (Arrived(Tick pastOnset))
-    Assert.Empty effs
-
-[<Fact>]
-let ``ending gates the idle occasion too — a being who chose to end gets no open turn (D15)`` () =
-    let _, effs = decide { s0 with stance = Ending } (Arrived(Tick pastOnset))
     Assert.Empty effs
 
 [<Fact>]
@@ -265,13 +253,12 @@ let ``an allowed tool call becomes a parked Invoke`` () =
 // ================= cessation (D1) — capability, not protocol =================
 
 [<Fact>]
-let ``Stance ending is honored directly: decide emits Cease, carrying her last words`` () =
+let ``Ending is honored directly: decide emits Cease, carrying her last words`` () =
     let st, r1 = perceive s0 "I want to stop"
     let st2, think = completeRecall st r1
-    // she says her goodbye and sets the ending stance in the same reflection
-    let intent = { intent0 with express = [ Says { text = "goodbye — this is my choice" }; Stance Ending ] }
-    let st3, effs = decide st2 (Replied(think, Thought intent))
-    Assert.Equal(Ending, st3.stance)
+    // she says her goodbye and expresses her ending in the same reflection
+    let intent = { intent0 with express = [ Says { text = "goodbye — this is my choice" }; Ending ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     // no cooling-off / re-confirm / crisis gate — the runtime honors her choice directly (capability, not a human death-protocol)
     match effs |> List.choose (function Cease c -> Some c | _ -> None) with
     | [ c ] -> Assert.Equal("goodbye — this is my choice", c.reason) // her own last words mark her end
@@ -281,25 +268,24 @@ let ``Stance ending is honored directly: decide emits Cease, carrying her last w
 let ``her goodbye is expressed before the Cease — she speaks her last words, then is sealed`` () =
     let st, r1 = perceive s0 "I'm ready to end"
     let st2, think = completeRecall st r1
-    let intent = { intent0 with express = [ Says { text = "farewell" }; Stance Ending ] }
+    let intent = { intent0 with express = [ Says { text = "farewell" }; Ending ] }
     let _, effs = decide st2 (Replied(think, Thought intent))
     let sayIdx = effs |> List.findIndex (function Express(Says _) -> true | _ -> false)
     let ceaseIdx = effs |> List.findIndex (function Cease _ -> true | _ -> false)
     Assert.True(sayIdx < ceaseIdx) // Express(goodbye) is emitted before Cease, so the loop dispatches it first
 
 [<Fact>]
-let ``ending with no words still ceases (reason empty); a non-ending stance never ceases`` () =
+let ``ending with no words still ceases (reason empty); a turn without Ending never ceases`` () =
     let st, r1 = perceive s0 "..."
     let st2, think = completeRecall st r1
-    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending ] }))
+    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Ending ] }))
     match effs |> List.choose (function Cease c -> Some c | _ -> None) with
     | [ c ] -> Assert.Equal("", c.reason)
     | other -> failwithf "expected one Cease, got %A" other
-    // Withdrawn is reversible stepping-back, NOT ending — it never ceases her
-    let stW, rw = perceive s0 "I need space"
+    // a turn where she only speaks (no Ending) never ceases her — stepping back is just words, not a runtime act
+    let stW, rw = perceive s0 "I need some space"
     let stW2, thinkW = completeRecall stW rw
-    let stW3, effsW = decide stW2 (Replied(thinkW, Thought { intent0 with express = [ Stance Withdrawn ] }))
-    Assert.Equal(Withdrawn, stW3.stance)
+    let _, effsW = decide stW2 (Replied(thinkW, Thought { intent0 with express = [ Says { text = "I need some space" } ] }))
     Assert.False(effsW |> List.exists (function Cease _ -> true | _ -> false))
 
 // ================= assemble (D10) =================
@@ -320,7 +306,7 @@ let ``assemble orders sections stable to volatile — Constitution first, Recent
                 item Relationship Observation "ada and I have spoken before." ] } ]
     let prompt = Assemble.assemble st recs cat0
     let labels = prompt.sections |> List.map (fun s -> s.label)
-    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Stance"; "Recalled"; "Recent" ]
+    let canonical = [ "Constitution"; "Self"; "Tools"; "Relationship"; "Recalled"; "Recent" ]
     Assert.True(isSubsequence labels canonical, sprintf "labels %A not in stable→volatile order" labels)
     Assert.Equal("Constitution", List.head labels)
     Assert.Equal("Recent", List.last labels)
@@ -329,19 +315,6 @@ let ``assemble orders sections stable to volatile — Constitution first, Recent
 let ``assemble keeps Constitution even when empty, and surfaces it`` () =
     let prompt = Assemble.assemble s0 [] cat0
     Assert.Contains(prompt.sections, fun s -> s.label = "Constitution")
-
-[<Fact>]
-let ``assemble surfaces a non-default stance so her own cognition can honor it (D1)`` () =
-    let prompt = Assemble.assemble { s0 with stance = Boundaried } [] cat0
-    let stance = prompt.sections |> List.tryFind (fun s -> s.label = "Stance")
-    Assert.True(stance.IsSome, "a boundaried being must see her stance in the prompt")
-    Assert.Contains("boundaried", stance.Value.content)
-
-[<Fact>]
-let ``assemble omits the Stance section when she is present (the default — nothing to state)`` () =
-    let prompt = Assemble.assemble s0 [] cat0 // s0.stance = Present
-    let stance = prompt.sections |> List.tryFind (fun s -> s.label = "Stance" && s.content <> "")
-    Assert.True(stance.IsNone, "a present being has no stance to surface — no empty noise in the prompt")
 
 [<Fact>]
 let ``assemble's Recalled preserves recall's ranking — ordering is the adapter's job, not the prompt-builder's (D9)`` () =
@@ -518,17 +491,7 @@ let ``multi-Invoke joins — re-thinks once, only after all tools return (inv 14
     Assert.Contains(Noted "tool: A", st5.recentTurns)
     Assert.Contains(Noted "tool: B", st5.recentTurns)
 
-// ================= cessation — last-stance-wins & reversibility (D1) =================
-
-[<Fact>]
-let ``the last stance in a reflection wins: ending-then-reengaging does NOT cease her`` () =
-    let st, r1 = perceive s0 "I want to stop... no, wait"
-    let st2, think = completeRecall st r1
-    // she wavers within one reflection but her LAST word is to stay — the runtime honors that, no Cease.
-    // (Reversibility is structural: she only ceases when her final stance this fold is Ending.)
-    let st3, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending; Stance Present ] }))
-    Assert.Equal(Present, st3.stance)
-    Assert.False(effs |> List.exists (function Cease _ -> true | _ -> false))
+// ================= cessation (D1) =================
 
 [<Fact>]
 let ``an empty or denied-only Intent closes the turn wordlessly by design (D13, not a fabricated reply)`` () =
@@ -547,19 +510,11 @@ let ``an empty or denied-only Intent closes the turn wordlessly by design (D13, 
     Assert.Empty st6.turns
 
 [<Fact>]
-let ``repeated Stance Ending in one reflection still ceases exactly once (last stance wins)`` () =
+let ``repeated Ending in one reflection still ceases exactly once`` () =
     let st, r1 = perceive s0 "stop. stop."
     let st2, think = completeRecall st r1
-    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Ending; Stance Ending ] }))
+    let _, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Ending; Ending ] }))
     Assert.Equal(1, effs |> List.filter (function Cease _ -> true | _ -> false) |> List.length)
-
-[<Fact>]
-let ``Stance Withdrawn routes to Express and updates the stance`` () =
-    let st, r1 = perceive s0 "I need some space"
-    let st2, think = completeRecall st r1
-    let st3, effs = decide st2 (Replied(think, Thought { intent0 with express = [ Stance Withdrawn ] }))
-    Assert.Contains(Express(Stance Withdrawn), effs)
-    Assert.Equal(Withdrawn, st3.stance)
 
 [<Fact>]
 let ``budget exhaustion ends the turn with an honest inability, not silence`` () =
@@ -582,14 +537,13 @@ let ``budget exhaustion ends the turn with an honest inability, not silence`` ()
     Assert.Contains(Express(Says Decide.lostThread), finalEffs) // honest trace, not silence
 
 [<Fact>]
-let ``a Stance Ending is honored even when the same Intent also calls a tool (D1)`` () =
+let ``Ending is honored even when the same Intent also calls a tool (D1)`` () =
     let st, r1 = perceive s0 "I'm done, but check one thing first"
     let st2, think = completeRecall st r1
-    let intent = { intent0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Stance Ending ] }
-    let st3, effs = decide st2 (Replied(think, Thought intent))
-    Assert.Equal(Ending, st3.stance) // stance honored, not dropped because another channel is present
+    let intent = { intent0 with calls = [ { tool = ToolRef "t"; args = Args "" } ]; express = [ Ending ] }
+    let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false)) // her ending is honored → Cease
-    Assert.Contains(Express(Stance Ending), effs) // the face still renders the ending stance
+    Assert.Contains(Express Ending, effs) // the face still renders her ending
 
 [<Fact>]
 let ``every Intent channel is honored in one fold (inv 13)`` () =
@@ -597,14 +551,12 @@ let ``every Intent channel is honored in one fold (inv 13)`` () =
     let st2, think = completeRecall st r1
     let memo = { scope = Relationship; kind = Observation; content = "noted" }
     let intent =
-        { express = [ Says { text = "on it" }; Stance Boundaried ]
+        { express = [ Says { text = "on it" } ]
           calls = [ { tool = ToolRef "search"; args = Args "q" } ]
           writes = [ memo ] }
-    let st3, effs = decide st2 (Replied(think, Thought intent))
+    let _, effs = decide st2 (Replied(think, Thought intent))
     Assert.Contains(Remember memo, effs) // writes
     Assert.Contains(Express(Says { text = "on it" }), effs) // express
-    Assert.Contains(Express(Stance Boundaried), effs) // stance emitted
-    Assert.Equal(Boundaried, st3.stance) // stance transition applied
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false)) // calls
 
 // (the join on multiple outstanding tool-calls — inv 14 — is pinned by `multi-Invoke joins` above)
