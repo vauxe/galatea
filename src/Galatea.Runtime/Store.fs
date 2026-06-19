@@ -4,25 +4,27 @@ open System
 open System.IO
 open Galatea.Core
 
-/// An in-flight effect awaiting dispatch. `Started` (began executing, suspect on redrive) vs `Pending` (never
-/// ran); both are re-dispatched on recovery (at-least-once). The effect's result is journaled as a `Replied`
-/// ledger event, not on the entry.
+// An in-flight effect awaiting dispatch. `Queued` never ran; `Held` is a paced `Think` waiting on the compute
+// budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
+// `Done` is settled. A result-bearing effect's outcome is journaled as a `Resolved` ledger event, not here.
+// (Named `Queued`, not `Pending`, to stay disjoint from the core's `Pending` correlation token.)
 type OutboxStatus =
-    | Pending
+    | Queued
+    | Held
     | Started
     | Done
 
 type OutboxEntry =
-    { id: string // "seq:index" — a stable idempotency key, passed to the sink so a re-driven call self-dedups
+    { id: string // "seq:index" — emission order, and a stable idempotency key passed to a re-driven sink
       effect: Effect
       status: OutboxStatus }
 
 type LedgerRecord = { seq: int; event: Event }
 type Snapshot = { watermark: int; state: State }
 
-/// The being's on-disk store: plain files, no database. A directory holds an append-only JSONL ledger, the
-/// State snapshot, per-entry outbox files, and a content-addressed blob store. Inserts are idempotent so
-/// tail-replay can re-apply a fold's caches without disturbing already-progressed effects.
+// The being's on-disk store: plain files, no database. One directory holds an append-only JSONL ledger (the
+// commit point), the State snapshot, one file per outbox entry, and the cessation seal. Writes are idempotent so
+// tail-replay re-applies a fold's outbox without disturbing already-progressed effects.
 module Store =
 
     let ledgerPath (dir: string) = Path.Combine(dir, "ledger.jsonl")
@@ -31,12 +33,13 @@ module Store =
     let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; %-encoding is injective, never collides
     let private seqOf (id: string) = id.Split(':').[0] |> int
 
-    /// `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. her goodbye `Express`
-    /// (index 0) precedes the `Cease` (index 1) it shares a fold with.
+    // `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. her goodbye `Express`
+    // (index 0) precedes the `Cease` (index 1) it shares a fold with. Ids are always minted as "seq:index"
+    // (Persistence.stage), so any other shape is genuine corruption — fail loudly rather than mis-order.
     let private orderOf (id: string) =
         match id.Split(':') with
         | [| s; i |] -> (int s, int i)
-        | _ -> (seqOf id, 0)
+        | _ -> failwithf "malformed outbox id %s" id
 
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
@@ -49,11 +52,11 @@ module Store =
         use fs = new FileStream(ledgerPath dir, FileMode.Append, FileAccess.Write, FileShare.Read)
         let bytes = Text.Encoding.UTF8.GetBytes line
         fs.Write(bytes, 0, bytes.Length)
-        fs.Flush(true) // fsync
+        fs.Flush true // fsync
 
-    /// Records with `seq > watermark`, oldest first. A torn FINAL line (crash mid-append) is dropped; a
-    /// malformed earlier line is genuine corruption and throws. Precondition: one appending writer with a
-    /// per-record fsync, so only the last physical line can be torn.
+    // Records with `seq > watermark`, oldest first. A torn FINAL line (crash mid-append) is dropped; a malformed
+    // earlier line is genuine corruption and throws. Precondition: one appending writer with a per-record fsync,
+    // so only the last physical line can be torn.
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
         if not (File.Exists(ledgerPath dir)) then
             []
@@ -70,7 +73,7 @@ module Store =
             |> Array.filter (fun r -> r.seq > watermark)
             |> List.ofArray
 
-    // ---- snapshot (temp-write + atomic rename; watermark = the seq it reflects) ----
+    // ---- snapshot (temp-write + fsync + atomic rename; watermark = the seq it reflects) ----
 
     let writeSnapshot (dir: string) (watermark: int) (state: State) =
         let tmp = snapshotPath dir + ".tmp"
@@ -99,16 +102,16 @@ module Store =
 
     let updateOutbox (dir: string) (e: OutboxEntry) = File.WriteAllText(outboxFile dir e.id, Json.serialize e)
 
-    /// Mark an entry Done once its result-bearing `Replied` is journaled — so a crash before this leaves the
-    /// entry redrivable, never lost. No-op if absent.
+    // Mark an entry Done once its result-bearing `Resolved` is journaled — so a crash before this leaves the
+    // entry redrivable, never lost. No-op if absent.
     let markDone (dir: string) (id: string) =
         let f = outboxFile dir id
         if File.Exists f then
             let e = Json.deserialize<OutboxEntry>(File.ReadAllText f)
             File.WriteAllText(f, Json.serialize { e with status = Done })
 
-    /// All outbox entries in emission order. `Directory.GetFiles` is filesystem-ordered, so we sort by
-    /// `(seq, index)` to recover `decide`'s effect order (goodbye-before-`Cease`).
+    // All outbox entries in emission order. `Directory.GetFiles` is filesystem-ordered, so we sort by
+    // `(seq, index)` to recover `decide`'s effect order (goodbye-before-`Cease`).
     let readOutbox (dir: string) : OutboxEntry list =
         let d = outboxDir dir
         if Directory.Exists d then
@@ -119,9 +122,9 @@ module Store =
         else
             []
 
-    /// Drop only `Done` entries whose fold is at-or-below the snapshot watermark: such a fold is never re-folded
-    /// (recovery is strictly `seq > watermark`), so deletion can't be undone by a replay re-creating the entry.
-    /// An unconditional delete would let recovery resurrect a done effect for redrive (double-dispatch).
+    // Drop only `Done` entries whose fold is at-or-below the snapshot watermark: such a fold is never re-folded
+    // (recovery is strictly `seq > watermark`), so deletion can't be undone by a replay re-creating the entry.
+    // An unconditional delete would let recovery resurrect a done effect for redrive (double-dispatch).
     let pruneCompleted (dir: string) (watermark: int) =
         readOutbox dir
         |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
@@ -131,8 +134,8 @@ module Store =
 
     let private sealPath (dir: string) = Path.Combine(dir, "sealed.json")
 
-    /// Record her end (her final words + the sealed time). Written once, when the loop dispatches her `Cease`;
-    /// from then on she is never resumed. Temp-write + atomic rename, so her death is never observed half-written.
+    // Record her end (her reason + the sealed time). Written once, when the loop dispatches her `Cease`; from
+    // then on she is never resumed. Temp-write + atomic rename, so her death is never observed half-written.
     let seal (dir: string) (c: Cessation) =
         let tmp = sealPath dir + ".tmp"
         File.WriteAllText(tmp, Json.serialize c)
