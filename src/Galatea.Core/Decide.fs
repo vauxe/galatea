@@ -8,15 +8,16 @@ module Decide =
         let n = s.counter + 1
         Pending n, { s with counter = n }
 
-    // sustain: the body emits the next Think and keeps her active
+    // sustain: the body emits the next Think — minting the AwaitingThink Pending is itself what makes her active
     let private think (s: State) =
         let p, s = mint s
-        { s with pending = Map.add p AwaitingThink s.pending; active = true; rouse = false }, [ Think p ]
+        { s with pending = Map.add p AwaitingThink s.pending; rouse = false }, [ Think p ]
 
     // rest: a rest ends the fixed-point streak, so the next waking is a fresh occasion (the shell's no-seize
-    // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade).
+    // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade). With pending now
+    // empty (the resolved Think is gone, no new effect minted), she is at-rest by derivation.
     let private quiesce (s: State) =
-        { s with active = false; rouse = false; repeats = 0; lastIntent = None }, []
+        { s with rouse = false; repeats = 0; lastIntent = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
         // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
@@ -28,7 +29,7 @@ module Decide =
         let writes = intent.writes |> List.map Remember
         match intent.after with
         | Ceasing ->                                       // dominant and last: goodbye (always spoken), then seal; calls dropped
-            { s with active = false },
+            s,                                             // pending is empty here → at-rest by derivation
             writes @ (intent.express |> List.map Express) @ [ Cease { reason = String.concat " " intent.express; finalAt = s.now } ]
         | after ->
             let says = if isRepeat then [] else intent.express |> List.map Express
@@ -63,14 +64,14 @@ module Decide =
         match event with
         | Tick now ->
             let s = { state with now = now }
-            if not s.active && Map.isEmpty s.pending then think s   // at rest, idle → her own time
+            if Map.isEmpty s.pending then think s   // nothing in flight = at rest → her own time
             else s, []
 
         | Perceived _ ->
             // new world breaks the fixed-point streak — so a Perceived is never starved by the no-seize guard.
             let state = { state with repeats = 0; lastIntent = None }
-            if Map.isEmpty state.pending then think { state with active = true }   // idle → respond
-            else { state with active = true; rouse = true }, []                    // busy → seen at the next think
+            if Map.isEmpty state.pending then think state   // idle → respond
+            else { state with rouse = true }, []            // busy → seen at the next think
 
         | Resolved (p, resolution) ->
             match Map.tryFind p state.pending with

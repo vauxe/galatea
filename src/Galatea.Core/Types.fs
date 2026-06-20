@@ -71,17 +71,17 @@ type Parked = AwaitingThink | AwaitingInvoke
 
 type State =
     { now: Instant
-      active: bool                       // active vs. at-rest
       pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
       lastIntent: Intent option          // fixed-point detection (the no-seize guard, in the shell, reads the count)
       repeats: int
       counter: int }                     // monotonic Pending source
+    // at-rest ⟺ nothing in flight — derived, never stored (one truth, so the two can't drift out of sync).
+    member this.active = not (Map.isEmpty this.pending)
 
 module State =
     let initial (now: Instant) =
         { now = now
-          active = false
           pending = Map.empty
           rouse = false
           lastIntent = None
