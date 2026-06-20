@@ -3,7 +3,7 @@ namespace Galatea.Core
 open System.Threading.Tasks
 
 // A not-her system status a face renders distinctly; never spoken as her.
-type Notice = Resting | MindUnreachable | NonAdvancing | LowOnResources | Sealed
+type Notice = MindUnreachable | NonAdvancing | Sealed
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
 type Mind = { think: Prompt -> Task<Intent> }

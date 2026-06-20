@@ -15,15 +15,13 @@ type Part = Text of string | Image of BlobRef
 type Source = Person of PersonId | Being of BeingId
 type Message = { source: Source; content: Part list }
 
-type Scope = Constitution | Self | Relationship
-type Kind = Observation | Insight | Commitment
+type Scope = Constitution | Self        // her spine (seeded, immutable, always present) vs everything she authors
 type MemoryItem =
-    { id: MemoryId; scope: Scope; kind: Kind; content: Part list; createdAt: Instant }
+    { id: MemoryId; scope: Scope; content: Part list; createdAt: Instant }
 
 type MemoryEdit =
-    | Write of Scope * Kind * Part list
+    | Write of Scope * Part list
     | Retire of MemoryId
-    | Rescope of MemoryId * Scope
 
 type ToolCall = { tool: ToolRef; args: Args }
 type ToolSchema = { tool: ToolRef; description: string }

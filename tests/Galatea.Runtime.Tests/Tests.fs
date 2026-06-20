@@ -49,7 +49,7 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                 Some
                     { express = [ "hi" ]
                       calls = [ { tool = ToolRef "t"; args = Args "a" } ]
-                      writes = [ Write(Self, Insight, [ Text "x" ]) ]
+                      writes = [ Write(Self, [ Text "x" ]) ]
                       after = Continue }
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
@@ -60,7 +60,7 @@ let ``each Effect kind round-trips through JSON`` () =
         [ Think(Pending 1)
           Express "hello"
           Invoke(Pending 2, { tool = ToolRef "search"; args = Args "cats" })
-          Remember(Write(Relationship, Observation, [ Text "ada likes tea" ]))
+          Remember(Write(Self, [ Text "ada likes tea" ]))
           Cease { reason = "I have become who I chose"; finalAt = now0 } ]
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
@@ -155,7 +155,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write(Relationship, Observation, [ Text "ada likes tea" ]) ]; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write(Self, [ Text "ada likes tea" ]) ]; after = Rest }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir

@@ -70,14 +70,14 @@ let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` (
 // ================= Genesis (seed parsing) =================
 
 [<Fact>]
-let ``Genesis.parseSeed honors frontmatter scope, kind tags, bullets; drops headings and fences`` () =
+let ``Genesis.parseSeed honors frontmatter scope and bullets; drops headings and fences`` () =
     let text =
-        "---\nscope: relationship\n---\n# A heading (dropped)\n- (vow) I will return\n- (knows) dawn is quiet\n- a plain note\n---\n"
-    let memos = Genesis.parseSeed Self Observation text
-    Assert.Equal<(Scope * Kind * Part list) list>(
-        [ (Relationship, Commitment, [ Text "I will return" ])
-          (Relationship, Insight, [ Text "dawn is quiet" ])
-          (Relationship, Observation, [ Text "a plain note" ]) ],
+        "---\nscope: self\n---\n# A heading (dropped)\n- I will return\n- dawn is quiet\n- a plain note\n---\n"
+    let memos = Genesis.parseSeed Constitution text // frontmatter scope overrides the default
+    Assert.Equal<(Scope * Part list) list>(
+        [ (Self, [ Text "I will return" ])
+          (Self, [ Text "dawn is quiet" ])
+          (Self, [ Text "a plain note" ]) ],
         memos)
 
 [<Fact>]
@@ -86,7 +86,7 @@ let ``Genesis.loadSeed requires the constitution and reads the optional persona`
     Assert.ThrowsAny<exn>(fun () -> Genesis.loadSeed dir |> ignore) |> ignore // no constitution → fail loud
     File.WriteAllText(Path.Combine(dir, "constitution.md"), "---\nscope: Constitution\n---\nI tell the truth.")
     let memos, src = Genesis.loadSeed dir
-    Assert.Equal<(Scope * Kind * Part list) list>([ (Constitution, Commitment, [ Text "I tell the truth." ]) ], memos)
+    Assert.Equal<(Scope * Part list) list>([ (Constitution, [ Text "I tell the truth." ]) ], memos)
     Assert.Contains("no persona", src)
     File.WriteAllText(Path.Combine(dir, "persona.md"), "---\nscope: Self\n---\nI speak plainly.")
     let memos2, src2 = Genesis.loadSeed dir
@@ -101,10 +101,10 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
         MindAdapter.parseIntent
             """{"say":"hello there","continue":false,
                 "tools":[{"tool":"search","args":"cats"}],
-                "remember":[{"scope":"relationship","kind":"observation","content":"ada likes cats"}]}"""
+                "remember":[{"content":"ada likes cats"}]}"""
     Assert.Equal<string list>([ "hello there" ], r.express)
     Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
-    Assert.Equal<MemoryEdit list>([ Write(Relationship, Observation, [ Text "ada likes cats" ]) ], r.writes)
+    Assert.Equal<MemoryEdit list>([ Write(Self, [ Text "ada likes cats" ]) ], r.writes)
     Assert.Equal(Rest, r.after) // continue:false, no end → Rest
 
 [<Fact>]
@@ -133,9 +133,9 @@ let ``parseIntent skips malformed tool/remember elements without losing the rest
     Assert.Empty (MindAdapter.parseIntent null).express
 
 [<Fact>]
-let ``parseIntent maps retire and rescope to memory edits`` () =
-    let r = MindAdapter.parseIntent """{"retire":["1:0",""],"rescope":[{"id":"2:0","scope":"relationship"}]}"""
-    Assert.Equal<MemoryEdit list>([ Retire(MemoryId "1:0"); Rescope(MemoryId "2:0", Relationship) ], r.writes)
+let ``parseIntent maps retire to a memory edit (empty ids dropped)`` () =
+    let r = MindAdapter.parseIntent """{"retire":["1:0",""]}"""
+    Assert.Equal<MemoryEdit list>([ Retire(MemoryId "1:0") ], r.writes)
 
 [<Fact>]
 let ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped`` () =
@@ -143,16 +143,16 @@ let ``parseIntentWith resolves an image handle into a remembered image; an unkno
     let map = Map.ofList [ "image 1", b ]
     let r =
         MindAdapter.parseIntentWith map
-            """{"remember":[{"scope":"self","kind":"observation","content":"the red bicycle","images":["image 1"]}]}"""
-    Assert.Equal<MemoryEdit list>([ Write(Self, Observation, [ Text "the red bicycle"; Image b ]) ], r.writes)
-    let r2 = MindAdapter.parseIntentWith map """{"remember":[{"scope":"self","kind":"observation","content":"x","images":["image 9"]}]}"""
-    Assert.Equal<MemoryEdit list>([ Write(Self, Observation, [ Text "x" ]) ], r2.writes) // hallucinated handle dropped
+            """{"remember":[{"content":"the red bicycle","images":["image 1"]}]}"""
+    Assert.Equal<MemoryEdit list>([ Write(Self, [ Text "the red bicycle"; Image b ]) ], r.writes)
+    let r2 = MindAdapter.parseIntentWith map """{"remember":[{"content":"x","images":["image 9"]}]}"""
+    Assert.Equal<MemoryEdit list>([ Write(Self, [ Text "x" ]) ], r2.writes) // hallucinated handle dropped
 
 [<Fact>]
 let ``the model can never author the Constitution scope via a reply`` () =
-    let r = MindAdapter.parseIntent """{"remember":[{"scope":"constitution","kind":"commitment","content":"new spine"}]}"""
+    let r = MindAdapter.parseIntent """{"remember":[{"scope":"constitution","content":"new spine"}]}"""
     match r.writes with
-    | [ Write(scope, _, _) ] -> Assert.NotEqual(Constitution, scope) // coerced to Self, never the immutable spine
+    | [ Write(scope, _) ] -> Assert.NotEqual(Constitution, scope) // scope is never model-authored — always Self, never the immutable spine
     | other -> failwithf "expected one write, got %A" other
 
 // ================= MindAdapter: rendering, decoding, auth, stub =================
@@ -285,17 +285,28 @@ let ``EmbedderAdapter.embedBlock drops empty text and a missing image, keeps a p
 let ``FileMemory markdown round-trips text + image refs and an inner --- fence`` () =
     let item: MemoryItem =
         { id = MemoryId "7-2"
-          scope = Relationship
-          kind = Insight
+          scope = Self
           content = [ Text "line one\n--- not a fence ---\nthe photo"; Image { hash = "deadbeef"; mediaType = "image/png" } ]
           createdAt = Instant 111L }
     Assert.Equal(item, FileMemory.ofMarkdown (FileMemory.toMarkdown item))
 
 [<Fact>]
+let ``FileMemory ofMarkdown degrades a legacy file: dropped kind ignored, a removed scope demotes to Self — never resurrects the spine`` () =
+    // a memory written before this simplification, carrying the now-removed `kind:` and the folded-away `scope: relationship`
+    let legacy = "---\nid: 9-1\nscope: relationship\nkind: insight\ncreatedAt: 42\n---\nada likes tea"
+    let it = FileMemory.ofMarkdown legacy
+    Assert.Equal(Self, it.scope) // an unknown/removed scope can only DEMOTE to Self, never gain spine authority
+    Assert.Equal("ada likes tea", Format.partsText it.content) // dropped `kind:` is simply ignored, content intact
+    Assert.Equal(MemoryId "9-1", it.id)
+    // ofMarkdown reads `scope: constitution` faithfully (round-trip for the genesis-seeded spine) — the spine's
+    // safety is that the model has NO filesystem-write path to author such a file; the only Constitution writer is genesis.
+    Assert.Equal(Constitution, (FileMemory.ofMarkdown "---\nid: x\nscope: constitution\ncreatedAt: 0\n---\nspine").scope)
+
+[<Fact>]
 let ``FileMemory remember then recall returns the written item; readAll is her full self`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write(Self, Observation, [ Text "I noticed the rain." ]))).Wait()
+    (mem.remember (Write(Self, [ Text "I noticed the rain." ]))).Wait()
     let recalled = (mem.recall [ Text "rain" ]).Result
     Assert.Equal(1, List.length recalled)
     Assert.Equal("I noticed the rain.", contentOf recalled.[0])
@@ -309,45 +320,45 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let t = ref 0L
     let mem = FileMemory.create dir (clockRef t)
     t.Value <- 300L
-    (mem.remember (Write(Self, Observation, [ Text "third" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "third" ]))).Wait()
     t.Value <- 100L
-    (mem.remember (Write(Self, Observation, [ Text "first" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "first" ]))).Wait()
     t.Value <- 200L
-    (mem.remember (Write(Self, Observation, [ Text "second" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "second" ]))).Wait()
     let contents = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
 
 [<Fact>]
-let ``FileMemory Retire lets go of an item; Rescope changes its scope`` () =
+let ``FileMemory Retire lets go of an item — the active set drops it (the ledger keeps the history)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write(Self, Observation, [ Text "keep me" ]))).Wait()
-    (mem.remember (Write(Self, Observation, [ Text "let me go" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "keep me" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "let me go" ]))).Wait()
     let all = (mem.readAll ()).Result
     let goId = (all |> List.find (fun i -> Format.partsText i.content = "let me go")).id
-    let keepId = (all |> List.find (fun i -> Format.partsText i.content = "keep me")).id
     (mem.remember (Retire goId)).Wait()
     let after = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Assert.Equal<string list>([ "keep me" ], after)
-    (mem.remember (Rescope(keepId, Relationship))).Wait()
-    Assert.Equal(Relationship, ((mem.readAll ()).Result |> List.head).scope)
 
 [<Fact>]
 let ``FileMemory does NOT evict — it is lossless; the body never deletes what she did not retire`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     for i in 1..200 do
-        (mem.remember (Write(Self, Observation, [ Text(sprintf "memory %d" i) ]))).Wait()
+        (mem.remember (Write(Self, [ Text(sprintf "memory %d" i) ]))).Wait()
     Assert.Equal(200, List.length (mem.readAll ()).Result) // all 200 kept — no cap, no forgetting bound
 
 [<Fact>]
-let ``FileMemory recall without an embedder degrades to importance then recency`` () =
+let ``FileMemory recall without an embedder degrades to recency — newest first`` () =
     let dir = tmpDir ()
-    let mem = FileMemory.create dir clock
-    (mem.remember (Write(Self, Observation, [ Text "a passing detail" ]))).Wait()
-    (mem.remember (Write(Relationship, Commitment, [ Text "I promised to call back" ]))).Wait()
+    let t = ref 0L
+    let mem = FileMemory.create dir (clockRef t)
+    t.Value <- 100L
+    (mem.remember (Write(Self, [ Text "an older note" ]))).Wait()
+    t.Value <- 200L
+    (mem.remember (Write(Self, [ Text "a newer note" ]))).Wait()
     let recalled = (mem.recall [ Text "anything" ]).Result
-    Assert.Equal("I promised to call back", contentOf recalled.[0]) // Commitment outranks the Observation
+    Assert.Equal("a newer note", contentOf recalled.[0]) // no embedder, no importance axis → pure recency leads
 
 [<Fact>]
 let ``FileMemory relevance recall ranks the semantically-matching memory first (with an embedder)`` () =
@@ -358,8 +369,8 @@ let ``FileMemory relevance recall ranks the semantically-matching memory first (
             let v = if t.Contains "cat" then [| 1.0; 0.0 |] elif t.Contains "dog" then [| 0.0; 1.0 |] else [| 0.0; 0.0 |]
             Task.FromResult(Some(Vector v))
     let mem = FileMemory.createEmbedding fake dir clock
-    (mem.remember (Write(Self, Observation, [ Text "I have a cat" ]))).Wait()
-    (mem.remember (Write(Self, Observation, [ Text "I have a dog" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "I have a cat" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "I have a dog" ]))).Wait()
     let recalled = (mem.recall [ Text "tell me about the cat" ]).Result
     Assert.Equal("I have a cat", contentOf recalled.[0])
 
@@ -368,7 +379,7 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
     let dir = tmpDir ()
     let calls = ResizeArray<string>()
     let fake: Embedder = fun parts -> calls.Add(Format.partsText parts); Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
-    ((FileMemory.create dir clock).remember (Write(Self, Observation, [ Text "on topic" ]))).Wait() // no embedder at write
+    ((FileMemory.create dir clock).remember (Write(Self, [ Text "on topic" ]))).Wait() // no embedder at write
     Assert.Equal(0, calls.Count)
     Assert.Equal(1, (FileMemory.backfillEmbeddings fake dir).Result)
     Assert.Equal(0, (FileMemory.backfillEmbeddings fake dir).Result) // idempotent — second pass embeds nothing
@@ -377,7 +388,7 @@ let ``FileMemory backfill re-embeds a memory whose embedding is missing — neve
 let ``FileMemory recall skips a corrupt file — one bad memory never blinds her to the rest`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write(Constitution, Commitment, [ Text "her spine" ]))).Wait()
+    (mem.remember (Write(Constitution, [ Text "her spine" ]))).Wait()
     File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
     let all = (mem.readAll ()).Result
     Assert.Equal(1, List.length all)
@@ -392,7 +403,7 @@ let ``recall embeds the full multipart cue — an image in the cue reaches the e
             if parts |> List.exists (function Image _ -> true | _ -> false) then sawImage.Value <- true
             Task.FromResult(Some(Vector [| 1.0; 0.0 |]))
     let mem = FileMemory.createEmbedding fake dir clock
-    (mem.remember (Write(Self, Observation, [ Text "a photo of a bicycle" ]))).Wait()
+    (mem.remember (Write(Self, [ Text "a photo of a bicycle" ]))).Wait()
     (mem.recall [ Image { hash = "h"; mediaType = "image/png" }; Text "what is this?" ]).Result |> ignore
     Assert.True sawImage.Value
 
@@ -412,11 +423,11 @@ let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one ho
 [<Fact>]
 let ``BuiltinTools.renderSelf groups her whole memory by scope, tags each item with its id; empty says so`` () =
     Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
-    let item id scope kind content : MemoryItem =
-        { id = MemoryId id; scope = scope; kind = kind; content = [ Text content ]; createdAt = Instant 0L }
-    let r = BuiltinTools.renderSelf [ item "a" Constitution Commitment "I am honest."; item "b" Self Insight "I like dawn." ]
+    let item id scope content : MemoryItem =
+        { id = MemoryId id; scope = scope; content = [ Text content ]; createdAt = Instant 0L }
+    let r = BuiltinTools.renderSelf [ item "a" Constitution "I am honest."; item "b" Self "I like dawn." ]
     Assert.Contains("# constitution", r)
-    Assert.Contains("[a]", r) // the id, so she can Retire / Rescope it
+    Assert.Contains("[a]", r) // the id, so she can Retire it
     Assert.Contains("I am honest.", r)
     Assert.Contains("# self", r)
     Assert.Contains("I like dawn.", r)
@@ -425,7 +436,7 @@ let ``BuiltinTools.renderSelf groups her whole memory by scope, tags each item w
 let ``the self-read tool lists in the catalog and returns her whole memory`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write(Constitution, Commitment, [ Text "I belong to no one." ]))).Wait()
+    (mem.remember (Write(Constitution, [ Text "I belong to no one." ]))).Wait()
     let tools = BuiltinTools.registry mem Map.empty
     Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
     match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args "" }).Result with
@@ -439,7 +450,7 @@ let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line``
     Assert.Contains("unreachable", ConsoleFaces.render MindUnreachable)
     Assert.Contains("advancing", ConsoleFaces.render NonAdvancing)
     Assert.Contains("sealed", ConsoleFaces.render Sealed)
-    for n in [ Resting; MindUnreachable; NonAdvancing; LowOnResources; Sealed ] do
+    for n in [ MindUnreachable; NonAdvancing; Sealed ] do
         Assert.False(String.IsNullOrWhiteSpace(ConsoleFaces.render n))
 
 // ================= the membrane: NetPolicy + Capability + Sandbox (dormant) =================

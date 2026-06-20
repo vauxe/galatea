@@ -146,7 +146,7 @@ let ``a tick while busy only advances the clock`` () =
 [<Fact>]
 let ``assemble keeps the recalled set and trims the recent tail to budget`` () =
     let recent = [ Heard { source = Person(PersonId "p"); content = [ Text(String.replicate 100 "x") ] } ]
-    let recalled = [ Remembered { id = MemoryId "m"; scope = Self; kind = Insight; content = [ Text "core" ]; createdAt = t0 } ]
+    let recalled = [ Remembered { id = MemoryId "m"; scope = Self; content = [ Text "core" ]; createdAt = t0 } ]
     let p = Assemble.assemble { chars = 10 } recent recalled { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     let recentLen = recentSec.parts |> List.sumBy (function Text t -> t.Length | _ -> 0)

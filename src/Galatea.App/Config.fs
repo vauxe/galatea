@@ -55,7 +55,7 @@ module Config =
     let load (path: string) : MindConfig = parse (File.ReadAllText path)
 
     // The optional embedder profile — same shape as a mind provider. None when no `embedder` block is present
-    // (recall then degrades to recency + importance). The key may be absent for a keyless local model.
+    // (recall then degrades to recency). The key may be absent for a keyless local model.
     let parseEmbedder (json: string) : ProviderConfig option =
         use doc = JsonDocument.Parse json
         match doc.RootElement.TryGetProperty "embedder" with

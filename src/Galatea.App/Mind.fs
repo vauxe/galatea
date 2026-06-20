@@ -24,9 +24,8 @@ module MindAdapter =
         + "\"continue\": <true to keep thinking now — e.g. to use a tool's result — else false to rest>, "
         + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
         + "\"tools\": [{\"tool\": \"name\", \"args\": <a string or a JSON object, as the tool's description says>}], "
-        + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\", \"images\": [\"image 1\"]}], "
-        + "\"retire\": [\"<memory id to let go of>\"], "
-        + "\"rescope\": [{\"id\": \"<memory id>\", \"scope\": \"self|relationship\"}]}\n"
+        + "\"remember\": [{\"content\": \"...\", \"images\": [\"image 1\"]}], "
+        + "\"retire\": [\"<memory id to let go of>\"]}\n"
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
         + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self."
 
@@ -61,9 +60,6 @@ module MindAdapter =
     let private boolProp (el: JsonElement) (name: string) =
         match tryProp el name with Some v -> v.ValueKind = JsonValueKind.True | None -> false
 
-    let private parseScope = function "relationship" -> Relationship | _ -> Self // never Constitution — the model can't author the spine
-    let private parseKind = function "insight" -> Insight | "commitment" -> Commitment | _ -> Observation
-
     // Map the model's reply to an Intent, tolerant at every level: null/empty → nothing; non-JSON → honest
     // speech; malformed elements skipped — never fabricated into action, never a crash. `images` resolves the
     // [image N] handles the prompt surfaced; an unknown handle is dropped (never a fabricated reference).
@@ -96,18 +92,12 @@ module MindAdapter =
                             |> List.choose (fun h -> if h.ValueKind = JsonValueKind.String then Map.tryFind (h.GetString()) images else None)
                             |> List.map Image
                         let content = (if text = "" then [] else [ Text text ]) @ imgs
-                        if List.isEmpty content then None
-                        else Some(Write(parseScope (strProp r "scope" "self"), parseKind (strProp r "kind" "observation"), content)))
+                        // every memory she forms is her own (Self); Constitution is the seeded spine she can't author.
+                        if List.isEmpty content then None else Some(Write(Self, content)))
                 let retires =
                     arrProp root "retire"
                     |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String && e.GetString() <> "" then Some(Retire(MemoryId(e.GetString()))) else None)
-                let rescopes =
-                    objs "rescope"
-                    |> List.choose (fun r ->
-                        match strProp r "id" "" with
-                        | "" -> None
-                        | id -> Some(Rescope(MemoryId id, parseScope (strProp r "scope" "self"))))
-                { express = express; calls = calls; writes = writes @ retires @ rescopes; after = after }
+                { express = express; calls = calls; writes = writes @ retires; after = after }
             with _ ->
                 fallback ()
 
@@ -303,7 +293,7 @@ module MindAdapter =
 
 // The embedder: a MULTIMODAL embeddings endpoint. The whole multipart cue is sent as ONE input so the model
 // returns ONE combined vector — text and images in the same space, comparable by cosine. Best-effort: any
-// failure yields None, so recall degrades to recency + importance, never crashing.
+// failure yields None, so recall degrades to recency, never crashing.
 module EmbedderAdapter =
 
     // Tight timeout: a hung endpoint must not stall recall — it times out → None → degrade.

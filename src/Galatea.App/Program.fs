@@ -132,7 +132,7 @@ let main argv =
             log ("recall — relevance via " + p.model)
             let! reembedded = FileMemory.backfillEmbeddings embedder dir
             if reembedded > 0 then log (sprintf "recall — re-embedded %d memories" reembedded)
-        | None -> log "recall — recency + importance (no embedder configured)"
+        | None -> log "recall — recency (no embedder configured)"
 
         // Genesis (first wake only = no snapshot yet): if Memory is empty, seed her spine + starting self from the
         // editable seed files (constitution required — loadSeed fails loud if absent), then anchor a genesis
@@ -142,8 +142,8 @@ let main argv =
             let! existing = memory.readAll ()
             if List.isEmpty existing then
                 let seed, source = Genesis.loadSeed seedDir
-                for (scope, kind, content) in seed do
-                    do! memory.remember (Write(scope, kind, content))
+                for (scope, content) in seed do
+                    do! memory.remember (Write(scope, content))
                 log (sprintf "%s — seeded %d entries" source (List.length seed))
             Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now sealed off
 
