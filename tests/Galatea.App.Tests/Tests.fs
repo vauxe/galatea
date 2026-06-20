@@ -440,3 +440,66 @@ let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line``
     Assert.Contains("sealed", ConsoleFaces.render Sealed)
     for n in [ Resting; MindUnreachable; NonAdvancing; LowOnResources; Sealed ] do
         Assert.False(String.IsNullOrWhiteSpace(ConsoleFaces.render n))
+
+// ================= the membrane: NetPolicy + Capability + Sandbox (dormant) =================
+
+[<Fact>]
+let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
+    for blocked in [ "127.0.0.1"; "10.0.0.1"; "172.16.0.1"; "192.168.1.1"; "169.254.169.254"; "100.64.0.1"; "100.100.100.200"; "198.18.0.1"
+                     "::1"; "fe80::1"; "fc00::1"; "::ffff:127.0.0.1"
+                     "64:ff9b::7f00:1"; "2002:7f00:1::"; "2001::1"   // NAT64 / 6to4 / Teredo tunneling 127.0.0.1
+                     "not-an-ip" ] do
+        Assert.True(NetPolicy.isBlockedIp blocked, blocked)
+    for ok in [ "8.8.8.8"; "1.1.1.1"; "2606:4700:4700::1111"; "100.128.0.1"; "198.20.0.1" ] do // CGNAT/benchmark upper bounds are public
+        Assert.False(NetPolicy.isBlockedIp ok, ok)
+
+[<Fact>]
+let ``NetPolicy.check: allowlist + scheme + literal-IP block, fail-closed`` () =
+    let allow = [ "api.anthropic.com"; "*.openai.com" ]
+    Assert.Equal(NetPolicy.Allowed, NetPolicy.check allow (Uri "https://api.anthropic.com/v1/messages"))
+    Assert.Equal(NetPolicy.Allowed, NetPolicy.check allow (Uri "https://api.openai.com/v1/chat")) // *.openai.com
+    match NetPolicy.check allow (Uri "https://evil.example.com/") with NetPolicy.Denied _ -> () | _ -> failwith "unknown host must be denied"
+    match NetPolicy.check allow (Uri "http://169.254.169.254/") with NetPolicy.Denied _ -> () | _ -> failwith "metadata IP must be denied"
+    match NetPolicy.check allow (Uri "file:///etc/passwd") with NetPolicy.Denied _ -> () | _ -> failwith "non-http scheme must be denied"
+    match NetPolicy.check allow (Uri "https://evil-openai.com/") with NetPolicy.Denied _ -> () | _ -> failwith "suffix bypass must be denied" // not *.openai.com
+    match NetPolicy.check allow (Uri "http://[::1]/") with NetPolicy.Denied _ -> () | _ -> failwith "bracketed IPv6 loopback must be denied"
+    match NetPolicy.check allow (Uri "http://2130706433/") with NetPolicy.Denied _ -> () | _ -> failwith "numeric IPv4 (127.0.0.1) must be denied"
+
+[<Fact>]
+let ``NetPolicy.checkResolved catches a host resolving into a blocked range (DNS rebind)`` () =
+    match NetPolicy.checkResolved [ "1.2.3.4"; "127.0.0.1" ] with NetPolicy.Denied _ -> () | _ -> failwith "must deny a blocked resolved address"
+    match NetPolicy.checkResolved [ "fd00:ec2::254" ] with NetPolicy.Denied _ -> () | _ -> failwith "must deny a blocked resolved v6 address"
+    Assert.Equal(NetPolicy.Allowed, NetPolicy.checkResolved [ "8.8.8.8" ])
+
+[<Fact>]
+let ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable`` () =
+    let dir = tmpDir ()
+    let store = Path.Combine(dir, "being")
+    Directory.CreateDirectory store |> ignore
+    let scratch = Path.Combine(dir, "scratch")
+    match Capability.validate store (Capability.scratchOnly scratch) with Ok _ -> () | Error e -> failwith ("scratch should be fine: " + e)
+    match Capability.validate store { Capability.scratchOnly scratch with writes = [ store ] } with Error _ -> () | Ok _ -> failwith "the store must be rejected"
+    match Capability.validate store { Capability.scratchOnly scratch with reads = [ dir ] } with Error _ -> () | Ok _ -> failwith "an ancestor of the store must be rejected"
+    let link = Path.Combine(dir, "into-store")
+    Directory.CreateSymbolicLink(link, store) |> ignore
+    match Capability.validate store { Capability.scratchOnly scratch with writes = [ link ] } with Error _ -> () | Ok _ -> failwith "a symlink into the store must be rejected"
+
+[<Fact>]
+let ``Sandbox.exec Required honestly Refuses while dormant (no backend) — never runs unfenced`` () =
+    match (Sandbox.exec Required (Capability.scratchOnly (tmpDir ())) "/bin/echo" [ "hi" ]).Result with
+    | Refused msg -> Assert.Contains("no sandbox", msg)
+    | Returned _ -> failwith "Required must Refuse when no sandbox is available, never run"
+
+[<Fact>]
+let ``Sandbox.exec AllowUnsandboxed runs the program and returns its output (the reusable run path)`` () =
+    let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
+    match (Sandbox.exec AllowUnsandboxed cap "/bin/echo" [ "hello-world" ]).Result with
+    | Returned out -> Assert.Contains("hello-world", out)
+    | Refused e -> failwith ("expected output, got Refused: " + e)
+
+[<Fact>]
+let ``Sandbox.exec times out into an honest Refused, never hangs`` () =
+    let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromMilliseconds 200.0 }
+    match (Sandbox.exec AllowUnsandboxed cap "/bin/sleep" [ "5" ]).Result with
+    | Refused msg -> Assert.Contains("timed out", msg)
+    | Returned _ -> failwith "a hung program must time out into Refused"
