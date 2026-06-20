@@ -20,5 +20,28 @@
     "model": "nomic-embed-text",
     "baseUrl": "http://localhost:11434/v1",
     "keyEnv": "GALATEA_EMBED_KEY"
-  }
+  },
+
+  "tools": [
+    {
+      "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup).",
+      "kind": "fs",
+      "reads": ["/srv/galatea-workspace"],
+      "writes": ["/srv/galatea-workspace"]
+    },
+    {
+      "kind": "net.fetch",
+      "egress": ["*.wikipedia.org", "api.example.com"],
+      "timeout": 30
+    },
+    {
+      "_comment": "run executes a program in the OS sandbox. posture 'required' (default) honestly refuses while the OS-sandbox backend is dormant; 'unsandboxed' runs UNCONFINED (the capability fs/egress are then inert) and surfaces a not-her notice — opt in only on a machine you accept that on.",
+      "kind": "run",
+      "reads": ["/srv/galatea-workspace"],
+      "writes": ["/srv/galatea-workspace"],
+      "egress": [],
+      "timeout": 120,
+      "posture": "required"
+    }
+  ]
 }

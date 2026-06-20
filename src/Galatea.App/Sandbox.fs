@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Net
+open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -26,32 +27,62 @@ module Capability =
     let scratchOnly (scratch: string) : Capability =
         { reads = [ scratch ]; writes = [ scratch ]; egress = NoNetwork; timeout = TimeSpan.FromSeconds 30.0 }
 
-    // Canonicalize, resolving symlinks on the longest existing prefix (the path may not exist yet).
-    // Path.GetFullPath resolves `..` but NOT symlinks, so a grant that symlinks into the store would slip the
-    // guard below. The OS sandbox backend is the load-bearing fence (it canonicalizes at exec time); this is
-    // defense-in-depth so "the store is never grantable" also holds at registration.
+    // A real path: resolve EVERY component's symlinks (not just the leaf), so a path through a symlinked
+    // intermediate directory (e.g. work/peek → store) canonicalizes to its true target. Path.GetFullPath resolves
+    // `..` but no symlinks; resolving only the leaf (the old bug) misses an intermediate-dir link that escapes a
+    // grant into the store. Resolve the parent first (recursively), then the leaf's own link chain. A path that
+    // doesn't exist yet (a file about to be written) keeps its real, resolved parent.
     let rec private canon (p: string) : string =
-        let p = Path.GetFullPath p
-        if Directory.Exists p || File.Exists p then
-            try
-                match Directory.ResolveLinkTarget(p, true) with
-                | null -> p
-                | target -> target.FullName
-            with _ -> p
-        else
-            let parent = Path.GetDirectoryName p
-            if String.IsNullOrEmpty parent || parent = p then p
-            else Path.Combine(canon parent, Path.GetFileName p)
+        let full = Path.GetFullPath p
+        match Path.GetDirectoryName full with
+        | null | "" -> full // a root (e.g. "/")
+        | parent ->
+            let realParent = canon parent
+            let combined = Path.Combine(realParent, Path.GetFileName full)
+            // resolve the leaf's whole link chain (returnFinalTarget = true) whether it's a dir or a file link.
+            let resolved =
+                try
+                    let di = DirectoryInfo combined
+                    if di.Exists then (match di.ResolveLinkTarget true with null -> None | t -> Some t.FullName)
+                    else
+                        let fi = FileInfo combined
+                        if fi.Exists then (match fi.ResolveLinkTarget true with null -> None | t -> Some t.FullName)
+                        else None
+                with _ -> None
+            match resolved with
+            | Some target -> canon target // re-normalize the resolved target (firmlinks, intermediate links) for a consistent realpath; a final target is never itself a link, so this terminates
+            | None -> combined
+
+    // Path comparison: case-insensitive on macOS/Windows (whose default filesystems are), case-sensitive on Linux.
+    // So the store guard never misses a case-variant of the store on a case-insensitive FS, and a grant never
+    // widens to a differently-cased sibling on a case-sensitive one. Both directions stay fail-closed.
+    let private pathCmp =
+        if RuntimeInformation.IsOSPlatform OSPlatform.Linux then StringComparison.Ordinal else StringComparison.OrdinalIgnoreCase
+
+    let private eq (a: string) (b: string) = String.Equals(a, b, pathCmp)
+
+    // `p` is strictly under `root` (root's subtree, not root itself). Don't double the separator when root is the
+    // filesystem root "/" (else the prefix "//" matches nothing and a "/" grant would be silently accepted-but-inert).
+    let private under (root: string) (p: string) =
+        let sep = string Path.DirectorySeparatorChar
+        let prefix = if root.EndsWith sep then root else root + sep
+        p.StartsWith(prefix, pathCmp)
+
+    // True if `path` canonicalizes to one of `roots` or somewhere under it (symlinks fully resolved). The fs
+    // primitives use this to keep a tool inside its granted reads/writes — the same canonicalization `validate`
+    // uses, so the store (already excluded from any grant) stays unreachable even through an intermediate link.
+    let within (roots: string list) (path: string) : bool =
+        let p = canon path
+        roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
 
     // Reject a capability that would let a tool reach the being's own store — her ledger/seed/seal are never
     // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
-    // any ancestor that would contain it — after resolving symlinks.
+    // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
-        let sep = string Path.DirectorySeparatorChar
         let store = canon storeDir
         let touchesStore (p: string) =
             let q = canon p
-            q = store || q.StartsWith(store + sep) || store.StartsWith(q + sep)
+            eq q store || under store q || under q store
         if (cap.reads @ cap.writes) |> List.exists touchesStore then
             Error "capability must not name the being's store"
         else
@@ -125,11 +156,9 @@ module NetPolicy =
             | true, _ when isBlockedIp host -> Denied("blocked address: " + host)
             | _ -> if hostAllowed allow host then Allowed else Denied("host not in allowlist: " + host)
 
-    // Post-DNS recheck (rebind defense): every resolved address must be global.
-    let checkResolved (resolved: string list) : Decision =
-        match resolved |> List.tryFind isBlockedIp with
-        | Some bad -> Denied("resolves to blocked address: " + bad)
-        | None -> Allowed
+    // The post-DNS rebind defense is not a separate list-check here — it lives in net.fetch's connect callback
+    // (WorldTools), which re-resolves the host and connects ONLY to a vetted global IP via `isBlockedIp`, pinning
+    // the connection so a host can't resolve public at check time and private at connect time.
 
 // The OS sandbox for a tool that runs external code. The owner's standing posture (not an in-path approval):
 // Required fails closed when no sandbox can be enforced; AllowUnsandboxed runs it unfenced (the caller must
@@ -182,15 +211,17 @@ module Sandbox =
                     killQuietly proc
                     let! _ = outT // draining the abandoned pipes also waits out the (killed) tree's death
                     let! _ = errT
-                    return Refused(sprintf "timed out after %gs" cap.timeout.TotalSeconds)
+                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to Faulted.
+                    return raise (TimeoutException(sprintf "timed out after %gs" cap.timeout.TotalSeconds))
                 else
                     let! out = outT
                     let! err = errT
-                    if proc.ExitCode = 0 then return Returned out
+                    if proc.ExitCode = 0 then return Returned [ Text out ]
                     elif looksDenied err then return Refused("not permitted: " + firstLine err)
-                    else return Returned(sprintf "exit %d: %s%s" proc.ExitCode out err) // the tool's own failure, opaque
-            with ex ->
-                return Refused("could not run: " + ex.Message)
+                    else return Returned [ Text(sprintf "exit %d: %s%s" proc.ExitCode out err) ] // the tool's own failure, opaque
+            with
+            | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
+            | ex -> return Refused("could not run: " + ex.Message)
         }
 
     // Run an external program bounded by `cap`. With a real backend it runs wrapped (deny-default, scratch-only,

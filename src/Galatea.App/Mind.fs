@@ -23,7 +23,7 @@ module MindAdapter =
         + "{\"say\": \"<what you say to them, or null>\", "
         + "\"continue\": <true to keep thinking now — e.g. to use a tool's result — else false to rest>, "
         + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
-        + "\"tools\": [{\"tool\": \"name\", \"args\": \"string\"}], "
+        + "\"tools\": [{\"tool\": \"name\", \"args\": <a string or a JSON object, as the tool's description says>}], "
         + "\"remember\": [{\"scope\": \"self|relationship\", \"kind\": \"observation|insight|commitment\", \"content\": \"...\", \"images\": [\"image 1\"]}], "
         + "\"retire\": [\"<memory id to let go of>\"], "
         + "\"rescope\": [{\"id\": \"<memory id>\", \"scope\": \"self|relationship\"}]}\n"
@@ -42,6 +42,14 @@ module MindAdapter =
         match tryProp el name with
         | Some v when v.ValueKind = JsonValueKind.String -> v.GetString()
         | _ -> dflt
+
+    // Tool args may be a bare string ("the url") OR a structured JSON object ({path, content}) — capture the raw
+    // JSON either way and hand it to the tool's handler to parse, so both forms are natural for the model.
+    let private rawProp (el: JsonElement) (name: string) : string =
+        match tryProp el name with
+        | Some v when v.ValueKind = JsonValueKind.String -> v.GetString()
+        | Some v -> v.GetRawText()
+        | None -> ""
 
     let private arrProp (el: JsonElement) (name: string) =
         match tryProp el name with
@@ -77,7 +85,7 @@ module MindAdapter =
                 let after = if boolProp root "end" then Ceasing elif boolProp root "continue" then Continue else Rest
                 let calls =
                     objs "tools"
-                    |> List.map (fun t -> { tool = ToolRef(strProp t "tool" ""); args = Args(strProp t "args" "") })
+                    |> List.map (fun t -> { tool = ToolRef(strProp t "tool" ""); args = Args(rawProp t "args") })
                     |> List.filter (fun c -> let (ToolRef n) = c.tool in n <> "")
                 let writes =
                     objs "remember"

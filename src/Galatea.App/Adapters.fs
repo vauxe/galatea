@@ -317,7 +317,7 @@ module BuiltinTools =
             fun _ ->
                 task {
                     let! all = memory.readAll ()
-                    return Returned(renderSelf all)
+                    return Returned [ Text(renderSelf all) ]
                 }
         ToolRegistry.create (Map.add name (schema, handler) extra)
 

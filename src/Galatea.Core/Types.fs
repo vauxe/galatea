@@ -29,7 +29,7 @@ type ToolCall = { tool: ToolRef; args: Args }
 type ToolSchema = { tool: ToolRef; description: string }
 type ToolCatalog = { tools: ToolSchema list }
 
-type Outcome = Returned of string | Refused of string   // a tool ran (opaque, untrusted) or the boundary refused; never fabricated
+type Outcome = Returned of Part list | Refused of string   // a tool ran (opaque, untrusted, possibly multimodal) or the boundary refused; never fabricated
 
 type Disposition = Continue | Rest | Ceasing
 type Intent =

@@ -2,6 +2,7 @@ module Galatea.App.Tests
 
 open System
 open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 open Xunit
 open Galatea.Core
@@ -400,10 +401,10 @@ let ``recall embeds the full multipart cue — an image in the cue reaches the e
 [<Fact>]
 let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly`` () =
     let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args" }
-    let handler: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned("echoed: " + a))
+    let handler: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned [ Text("echoed: " + a) ])
     let tools = ToolRegistry.create (Map.ofList [ "echo", (schema, handler) ])
     Assert.Equal<ToolSchema list>([ schema ], (tools.catalog ()).tools)
-    Assert.Equal(Returned "echoed: hello", (tools.invoke { tool = ToolRef "echo"; args = Args "hello" }).Result)
+    Assert.Equal(Returned [ Text "echoed: hello" ], (tools.invoke { tool = ToolRef "echo"; args = Args "hello" }).Result)
     match (tools.invoke { tool = ToolRef "nope"; args = Args "" }).Result with
     | Refused miss -> Assert.Contains("no such tool", miss) // honest, never a fabricated success
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
@@ -428,7 +429,7 @@ let ``the self-read tool lists in the catalog and returns her whole memory`` () 
     let tools = BuiltinTools.registry mem Map.empty
     Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
     match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args "" }).Result with
-    | Returned out -> Assert.Contains("I belong to no one.", out)
+    | Returned parts -> Assert.Contains("I belong to no one.", Format.partsText parts)
     | Refused _ -> failwith "the self-read must return her memory"
 
 // ================= ConsoleFaces =================
@@ -446,7 +447,7 @@ let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line``
 [<Fact>]
 let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
     for blocked in [ "127.0.0.1"; "10.0.0.1"; "172.16.0.1"; "192.168.1.1"; "169.254.169.254"; "100.64.0.1"; "100.100.100.200"; "198.18.0.1"
-                     "::1"; "fe80::1"; "fc00::1"; "::ffff:127.0.0.1"
+                     "::1"; "fe80::1"; "fc00::1"; "fd00:ec2::254"; "::ffff:127.0.0.1"   // fd00:ec2::254 = AWS v6 metadata (ULA)
                      "64:ff9b::7f00:1"; "2002:7f00:1::"; "2001::1"   // NAT64 / 6to4 / Teredo tunneling 127.0.0.1
                      "not-an-ip" ] do
         Assert.True(NetPolicy.isBlockedIp blocked, blocked)
@@ -466,12 +467,6 @@ let ``NetPolicy.check: allowlist + scheme + literal-IP block, fail-closed`` () =
     match NetPolicy.check allow (Uri "http://2130706433/") with NetPolicy.Denied _ -> () | _ -> failwith "numeric IPv4 (127.0.0.1) must be denied"
 
 [<Fact>]
-let ``NetPolicy.checkResolved catches a host resolving into a blocked range (DNS rebind)`` () =
-    match NetPolicy.checkResolved [ "1.2.3.4"; "127.0.0.1" ] with NetPolicy.Denied _ -> () | _ -> failwith "must deny a blocked resolved address"
-    match NetPolicy.checkResolved [ "fd00:ec2::254" ] with NetPolicy.Denied _ -> () | _ -> failwith "must deny a blocked resolved v6 address"
-    Assert.Equal(NetPolicy.Allowed, NetPolicy.checkResolved [ "8.8.8.8" ])
-
-[<Fact>]
 let ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable`` () =
     let dir = tmpDir ()
     let store = Path.Combine(dir, "being")
@@ -480,9 +475,33 @@ let ``Capability.validate rejects the being's store, its ancestors, and its chil
     match Capability.validate store (Capability.scratchOnly scratch) with Ok _ -> () | Error e -> failwith ("scratch should be fine: " + e)
     match Capability.validate store { Capability.scratchOnly scratch with writes = [ store ] } with Error _ -> () | Ok _ -> failwith "the store must be rejected"
     match Capability.validate store { Capability.scratchOnly scratch with reads = [ dir ] } with Error _ -> () | Ok _ -> failwith "an ancestor of the store must be rejected"
+    match Capability.validate store { Capability.scratchOnly scratch with reads = [ string Path.DirectorySeparatorChar ] } with Error _ -> () | Ok _ -> failwith "the filesystem root (an ancestor of the store) must be rejected"
     let link = Path.Combine(dir, "into-store")
     Directory.CreateSymbolicLink(link, store) |> ignore
     match Capability.validate store { Capability.scratchOnly scratch with writes = [ link ] } with Error _ -> () | Ok _ -> failwith "a symlink into the store must be rejected"
+
+[<Fact>]
+let ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant`` () =
+    let dir = tmpDir ()
+    let store = Path.Combine(dir, "being")
+    Directory.CreateDirectory store |> ignore
+    let work = Path.Combine(dir, "work")
+    Directory.CreateDirectory work |> ignore
+    let link = Path.Combine(work, "peek") // work/peek → store: a symlinked INTERMEDIATE dir inside the grant
+    Directory.CreateSymbolicLink(link, store) |> ignore
+    Assert.True(Capability.within [ work ] (Path.Combine(work, "ok.txt"))) // a real path in the grant is fine
+    Assert.False(Capability.within [ work ] (Path.Combine(link, "seal.json"))) // through the link into the store: outside
+
+[<Fact>]
+let ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem`` () =
+    if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux) then
+        let dir = tmpDir ()
+        let store = Path.Combine(dir, "being")
+        Directory.CreateDirectory store |> ignore
+        let scratch = Path.Combine(dir, "scratch")
+        match Capability.validate store { Capability.scratchOnly scratch with writes = [ store.ToUpperInvariant() ] } with
+        | Error _ -> () // same directory on macOS/Windows → must be rejected
+        | Ok _ -> failwith "a case-variant of the store must be rejected on a case-insensitive filesystem"
 
 [<Fact>]
 let ``Sandbox.exec Required honestly Refuses while dormant (no backend) — never runs unfenced`` () =
@@ -494,12 +513,94 @@ let ``Sandbox.exec Required honestly Refuses while dormant (no backend) — neve
 let ``Sandbox.exec AllowUnsandboxed runs the program and returns its output (the reusable run path)`` () =
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
     match (Sandbox.exec AllowUnsandboxed cap "/bin/echo" [ "hello-world" ]).Result with
-    | Returned out -> Assert.Contains("hello-world", out)
+    | Returned parts -> Assert.Contains("hello-world", Format.partsText parts)
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
 [<Fact>]
-let ``Sandbox.exec times out into an honest Refused, never hangs`` () =
+let ``Sandbox.exec times out into an honest fault (no answer), never hangs`` () =
+    // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a Faulted —
+    // never a fabricated Refused/Returned, never a hang.
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromMilliseconds 200.0 }
-    match (Sandbox.exec AllowUnsandboxed cap "/bin/sleep" [ "5" ]).Result with
-    | Refused msg -> Assert.Contains("timed out", msg)
-    | Returned _ -> failwith "a hung program must time out into Refused"
+    let t = Sandbox.exec AllowUnsandboxed cap "/bin/sleep" [ "5" ]
+    let ex = Assert.Throws<AggregateException>(fun () -> t.Result |> ignore)
+    Assert.IsType<TimeoutException>(ex.InnerException)
+
+// ================= WorldTools: the fs / net / run primitives + provisioning =================
+
+let private blobsIn () = FileBlobs.create (tmpDir ())
+
+// a fresh store dir (the substrate that is never grantable) for provisioning tests
+let private storeDir () =
+    let s = Path.Combine(tmpDir (), "being")
+    Directory.CreateDirectory s |> ignore
+    s
+
+[<Fact>]
+let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the store, warns on an unknown kind`` () =
+    let store = storeDir ()
+    let work = tmpDir ()
+    let grants: ToolGrant list =
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" }
+          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; posture = "required" }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" }
+          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; posture = "required" } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; posture = "required" } ] // unknown → warned
+    let tools, warnings = WorldTools.provision store (blobsIn ()) grants
+    for name in [ "fs_read"; "fs_write"; "fs_list"; "fetch"; "run" ] do
+        Assert.True(Map.containsKey name tools, name)
+    Assert.True(warnings |> List.exists (fun w -> w.Contains "store"), "the store grant must be rejected")
+    Assert.True(warnings |> List.exists (fun w -> w.Contains "frobnicate"), "an unknown kind must be warned")
+
+[<Fact>]
+let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
+    let work = tmpDir ()
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" } ]
+    let reg = ToolRegistry.create tools
+    let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
+    // write then read back, within the grant
+    let f = Path.Combine(work, "note.txt")
+    match invoke "fs_write" (sprintf "{\"path\": %s, \"content\": \"hi there\"}" (JsonSerializer.Serialize f)) with
+    | Returned _ -> () | Refused e -> failwith ("write should succeed: " + e)
+    match invoke "fs_read" f with
+    | Returned parts -> Assert.Contains("hi there", Format.partsText parts)
+    | Refused e -> failwith ("read should succeed: " + e)
+    // a path outside the grant is refused — never permitted
+    match invoke "fs_read" "/etc/hosts" with
+    | Refused msg -> Assert.Contains("not permitted", msg)
+    | Returned _ -> failwith "a path outside the granted reads must be refused"
+    // an image file reads back as a native Image part (the multimodal Outcome)
+    let img = Path.Combine(work, "p.png")
+    File.WriteAllBytes(img, [| 0x89uy; 0x50uy; 0x4Euy; 0x47uy |])
+    match invoke "fs_read" img with
+    | Returned [ Image _ ] -> ()
+    | _ -> failwith "an image file must read back as an Image part"
+
+[<Fact>]
+let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, and bad URLs — never a fabricated success`` () =
+    let store = storeDir ()
+    let blobs = blobsIn ()
+    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; posture = "required" } ]
+    let reg = ToolRegistry.create tools
+    let fetch (url: string) = (reg.invoke { tool = ToolRef "fetch"; args = Args url }).Result
+    let mustRefuse label o = match o with Refused _ -> () | Returned _ -> failwith (label + ": must refuse, never fabricate a success")
+    mustRefuse "off-allowlist" (fetch "https://evil.com/")
+    mustRefuse "metadata literal IP" (fetch "http://169.254.169.254/")
+    mustRefuse "non-http scheme" (fetch "file:///etc/passwd")
+    mustRefuse "unparseable" (fetch "not a url")
+    // a fetch tool granted no egress has no network at all
+    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; posture = "required" } ]
+    match ((ToolRegistry.create toolsNoNet).invoke { tool = ToolRef "fetch"; args = Args "https://anything.example.com/" }).Result with
+    | Refused msg -> Assert.Contains("no network", msg)
+    | Returned _ -> failwith "a fetch tool with empty egress must have no network"
+
+[<Fact>]
+let ``run honestly refuses while the sandbox backend is dormant, and refuses bad args`` () =
+    let work = tmpDir ()
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; posture = "required" } ]
+    let reg = ToolRegistry.create tools
+    match (reg.invoke { tool = ToolRef "run"; args = Args "{\"program\": \"/bin/echo\", \"argv\": [\"hi\"]}" }).Result with
+    | Refused msg -> Assert.Contains("sandbox", msg) // Required + no backend → honest refusal, never runs unfenced
+    | Returned _ -> failwith "Required run must refuse while no sandbox backend exists"
+    match (reg.invoke { tool = ToolRef "run"; args = Args "{}" }).Result with
+    | Refused msg -> Assert.Contains("bad args", msg)
+    | Returned _ -> failwith "run with no program must refuse"
