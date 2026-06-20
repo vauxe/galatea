@@ -10,9 +10,10 @@ module Assemble =
         match m with
         | Heard msg -> Text (whoOf msg.source + ": ") :: msg.content
         | Said s -> [ Text ("I: " + s) ]
-        | Noted (ToolRef t, outcome) ->                 // quarantined, attributed, untrusted
-            let body = match outcome with Returned r -> r | Refused r -> "refused — " + r
-            [ Text ("[tool " + t + "] " + body) ]
+        | Noted (ToolRef t, outcome) ->                 // quarantined, attributed, untrusted; images flow through
+            match outcome with
+            | Returned ps -> Text ("[tool " + t + "] ") :: ps
+            | Refused r -> [ Text ("[tool " + t + "] refused — " + r) ]
         | Remembered item -> Text "[memory] " :: item.content
 
     let private render moments = moments |> List.collect partsOf

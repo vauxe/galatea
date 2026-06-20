@@ -16,6 +16,17 @@ type MindConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
 
+// One owner-provisioned world tool, as plain config data. The Capability membrane is built from this in WorldTools
+// (which is compiled after Sandbox, where Capability lives). egress = [] means no network; the store is never
+// grantable (validated where the Capability is built). Default: no tools — she reaches nothing until provisioned.
+type ToolGrant =
+    { kind: string            // "fs" | "net.fetch" | "run"
+      reads: string list      // directories the tool may read
+      writes: string list     // directories the tool may write
+      egress: string list     // allowed hosts ("*.suffix" ok); [] = no network
+      timeoutSec: float
+      posture: string }       // "required" (default) | "unsandboxed" — only meaningful for "run"
+
 module Config =
 
     // Parse a mind config from JSON text (hand-parsed so null baseUrl → None cleanly).
@@ -80,3 +91,40 @@ module Config =
         with _ -> 0L
 
     let loadPaceMs (path: string) : int64 = parsePaceMs (File.ReadAllText path)
+
+    // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
+    // timeout?, posture? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
+    // wake, so a bad config line costs one tool, not her life.
+    let parseTools (json: string) : ToolGrant list =
+        try
+            use doc = JsonDocument.Parse json
+            match doc.RootElement.TryGetProperty "tools" with
+            | true, arr when arr.ValueKind = JsonValueKind.Array ->
+                [ for t in arr.EnumerateArray() do
+                    if t.ValueKind = JsonValueKind.Object then
+                        let strList (name: string) =
+                            match t.TryGetProperty name with
+                            | true, v when v.ValueKind = JsonValueKind.Array ->
+                                [ for e in v.EnumerateArray() do
+                                    if e.ValueKind = JsonValueKind.String then yield e.GetString() ]
+                            | _ -> []
+                        let str (name: string) dflt =
+                            match t.TryGetProperty name with
+                            | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+                            | _ -> dflt
+                        let num (name: string) dflt =
+                            match t.TryGetProperty name with
+                            | true, v when v.ValueKind = JsonValueKind.Number -> v.GetDouble()
+                            | _ -> dflt
+                        yield
+                            { kind = str "kind" ""
+                              reads = strList "reads"
+                              writes = strList "writes"
+                              egress = strList "egress"
+                              timeoutSec = num "timeout" 30.0
+                              posture = str "posture" "required" } ]
+                |> List.filter (fun g -> g.kind <> "")
+            | _ -> []
+        with _ -> []
+
+    let loadTools (path: string) : ToolGrant list = parseTools (File.ReadAllText path)

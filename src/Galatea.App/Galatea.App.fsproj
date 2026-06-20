@@ -9,6 +9,7 @@
     <Compile Include="Config.fs" />
     <Compile Include="Adapters.fs" />
     <Compile Include="Sandbox.fs" />
+    <Compile Include="Tools.fs" />
     <Compile Include="Mind.fs" />
     <Compile Include="Genesis.fs" />
     <Compile Include="Program.fs" />

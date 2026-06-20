@@ -228,7 +228,7 @@ let private mem: Memory =
       remember = (fun _ -> Task.FromResult ())
       readAll = (fun () -> Task.FromResult []) }
 let private tools (outcome: string) : Tools =
-    { invoke = (fun _ -> Task.FromResult(Returned outcome)); catalog = (fun () -> { tools = [] }) }
+    { invoke = (fun _ -> Task.FromResult(Returned [ Text outcome ])); catalog = (fun () -> { tools = [] }) }
 
 let recordingFaces () =
     let said = ResizeArray<string>()
@@ -284,7 +284,7 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     Assert.True(Map.isEmpty live.state.pending)
     // the tool outcome entered her recent tail as an attributed Noted moment
     let noted = live.recent |> List.choose (function Noted(ToolRef t, o) -> Some(t, o) | _ -> None)
-    Assert.Contains((("search"), Returned "a cat result"), noted)
+    Assert.Contains((("search"), Returned [ Text "a cat result" ]), noted)
 
 [<Fact>]
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =

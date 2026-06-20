@@ -52,7 +52,14 @@ let main argv =
     let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
     let embedder = EmbedderAdapter.fromConfig blobs embedderCfg
     let memory = FileMemory.createEmbedding embedder dir clock
-    let tools = BuiltinTools.registry memory Map.empty // the self-read tool; more capabilities register here
+    // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`.
+    // Default: none — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until granted.
+    let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
+    let provisioned, toolWarnings = WorldTools.provision dir blobs grants
+    for w in toolWarnings do log w
+    let tools = BuiltinTools.registry memory provisioned
+    if not (Map.isEmpty provisioned) then
+        log (sprintf "tools — provisioned %d (%s)" (Map.count provisioned) (provisioned |> Map.toList |> List.map fst |> String.concat ", "))
     let faces = ConsoleFaces.create ()
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
     Store.init dir

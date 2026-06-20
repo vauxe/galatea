@@ -58,7 +58,7 @@ let ``calls are invoked, then the completed join sustains`` () =
     Assert.False(hasThink e2)
     let invokes = e2 |> List.choose (function Invoke(p, _) -> Some p | _ -> None)
     Assert.Equal(2, List.length invokes)
-    let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(Returned "ok")))
+    let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(Returned [ Text "ok" ])))
     Assert.False(hasThink e3)
     let s4, e4 = Decide.decide s3 (Resolved(invokes.[1], Faulted "boom"))
     Assert.True(hasThink e4)
@@ -160,3 +160,12 @@ let ``assemble passes image parts through the trim`` () =
     let p = Assemble.assemble { chars = 0 } recent [] { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
+
+[<Fact>]
+let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
+    let img = Image { hash = "h"; mediaType = "image/png" }
+    let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
+    let p = Assemble.assemble { chars = 1000 } recent [] { tools = [] }
+    let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
+    Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
+    Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result

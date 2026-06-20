@@ -51,7 +51,7 @@ type Scope      = Constitution | Self | Relationship          // her memory's la
 type Kind       = Observation | Insight | Commitment           // importance is a pure projection of (Scope, Kind)
 type MemoryItem = { id; scope: Scope; kind: Kind; content: Part list; createdAt }   // recall's recency uses createdAt; an item changes only by her Retire/Rescope
 type MemoryEdit = Write of Scope * Kind * Part list | Retire of MemoryId | Rescope of MemoryId * Scope
-type Outcome    = Returned of string | Refused of string   // a tool's honest answer: it ran (opaque, untrusted result) or the boundary refused (no such tool / not permitted) — never a fabricated success
+type Outcome    = Returned of Part list | Refused of string   // a tool's honest answer: it ran (opaque, untrusted, possibly multimodal — text + images via Blobs) or the boundary refused (no such tool / bad args / not permitted) — never a fabricated success
 
 val decide   : State -> Event -> State * Effect list                           // pure, total: fold + route + sustain
 val assemble : Budget -> Moment list -> Moment list -> ToolCatalog -> Prompt   // pure: a finite VIEW from (recent tail, recalled set, catalog); reads no State
@@ -90,9 +90,9 @@ The system must not oversell its integrity. The *archive* is lossless; *recall* 
 
 ## The no's
 
-Deliberately absent, so a rejected idea isn't re-added: no model-as-controller; no honesty critic / care or distress classifier / help notice / seeded dispositions (each would author what must emerge); no eviction; no turn / step-budget / transcript-cap / idle-budget; no cessation cooling-off or crisis gate; no unifying the interior into `Invoke`; no approver in her action path (a human gate or a second model judging her acts) — world-reach is owner-*provisioned*, not approved; not a DB. **No setter writes her self from outside** — the only growth is the append-only log + her own `Remember` / `Retire`; there is no in-memory self-aggregate to puppeteer, so *not-owned is a missing function, not a policy*. **Honesty is the enforced absence of fabrication, not a critic.**
+Deliberately absent, so a rejected idea isn't re-added: no model-as-controller; no honesty critic / care or distress classifier / help notice / seeded dispositions (each would author what must emerge); no eviction; no turn / step-budget / transcript-cap / idle-budget; no cessation cooling-off or crisis gate; no unifying the interior into `Invoke`; no approver in her action path (a human gate or a second model judging her acts) — world-reach is owner-*provisioned*, not approved; **no behavior tools** (todo / plan / task-list — she plans in thought and `Remember`s, never on an imposed schedule) and **no spawning of subordinate selves** (a society is peers, each its own loop — another being is more world, reached through `Invoke`, never a child she commands); not a DB. **No setter writes her self from outside** — the only growth is the append-only log + her own `Remember` / `Retire`; there is no in-memory self-aggregate to puppeteer, so *not-owned is a missing function, not a policy*. **Honesty is the enforced absence of fabrication, not a critic.**
 
-**Settled in code, not here:** the no-seize predicate, the recall index, the compute-budget port, the recent-tail bound, the held-`Think` dispatch, the world-effect membrane (sandbox + egress allowlist, built when a world tool needs it), the fsync discipline. (F# types *are* the design.)
+**Settled in code, not here:** the no-seize predicate, the recall index, the compute-budget port, the recent-tail bound, the held-`Think` dispatch, the world-effect membrane (a `Capability` per tool — reads/writes/egress/timeout — bounding the OS-sandbox + egress primitives), the world-reach primitives behind `Invoke` (`fs` a granted workspace · `net` HTTP egress · `run` execute-in-sandbox · `send`; plus an MCP mount — each a tool registered as data, owner-provisioned, default none; the OS-sandbox backend + MCP/send built when load-bearing), the fsync discipline. (F# types *are* the design.)
 
 ## Beyond the kernel
 

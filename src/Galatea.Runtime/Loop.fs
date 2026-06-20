@@ -78,7 +78,7 @@ module Loop =
         |> List.collect (function
             | Heard m -> m.content
             | Said s -> [ Text s ]
-            | Noted(_, o) -> [ Text(match o with Returned r -> r | Refused r -> r) ]
+            | Noted(_, o) -> (match o with Returned ps -> ps | Refused r -> [ Text r ])
             | Remembered i -> i.content)
 
     // furnish her attention for one think: her authored identity (Constitution + Self, always present so approximate
