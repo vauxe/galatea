@@ -4,16 +4,14 @@ namespace Galatea.Core
 // this file is the types it specifies, nothing more.
 
 type Instant = Instant of int64          // epoch ms; the shell stamps it, the core only carries it
-type PersonId = PersonId of string
-type BeingId = BeingId of string
+type Sender = Sender of string           // who reached her: a person or a peer being — opaque; the body never branches on which
 type MemoryId = MemoryId of string
 type ToolRef = ToolRef of string
 type Args = Args of string               // opaque, schema-checked at the boundary
 
 type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the Blobs port
 type Part = Text of string | Image of BlobRef
-type Source = Person of PersonId | Being of BeingId
-type Message = { source: Source; content: Part list }
+type Message = { source: Sender; content: Part list }
 
 type Scope = Constitution | Self        // her spine (seeded, immutable, always present) vs everything she authors
 type MemoryItem =
@@ -74,8 +72,7 @@ type Parked = AwaitingThink | AwaitingInvoke
 type State =
     { now: Instant
       active: bool                       // active vs. at-rest
-      pending: Map<Pending, Parked>      // in-flight result-bearing effects
-      outstanding: int                   // this thought's invokes still in flight (the join)
+      pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
       lastIntent: Intent option          // fixed-point detection (the no-seize guard, in the shell, reads the count)
       repeats: int
@@ -86,7 +83,6 @@ module State =
         { now = now
           active = false
           pending = Map.empty
-          outstanding = 0
           rouse = false
           lastIntent = None
           repeats = 0

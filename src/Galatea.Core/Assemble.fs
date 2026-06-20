@@ -4,7 +4,7 @@ namespace Galatea.Core
 // trimmed to the real window. Reads no State; the shell supplies the inputs.
 module Assemble =
 
-    let private whoOf = function Person (PersonId p) -> p | Being (BeingId b) -> b
+    let private whoOf (Sender s) = s
 
     let private partsOf (m: Moment) : Part list =
         match m with

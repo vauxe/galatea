@@ -147,7 +147,7 @@ module Loop =
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once),
     // returning each result-bearing effect's `(id, Resolved)` and whether the no-seize reflex tripped.
     //
-    // A thought's several `Invoke`s are a parallel SET (joined by `outstanding`, which `decide` discharges
+    // A thought's several `Invoke`s are a parallel SET (joined by the AwaitingInvoke count in `pending`, which `decide` discharges
     // order-independently), so they dispatch CONCURRENTLY — her tool calls overlap in wall-clock instead of
     // serializing, while she stays one continuous self: only the slow IO overlaps; State and the ledger are
     // untouched here (the loop is still their single writer) and the results fold back one event at a time.
