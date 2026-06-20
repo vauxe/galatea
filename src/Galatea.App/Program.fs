@@ -135,11 +135,11 @@ let main argv =
                             match imageMediaType path with
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
-                                let blob = (blobs.put mt (File.ReadAllBytes path)).Result // durable before the event
+                                let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                 let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
                                 inbox.Writer.TryWrite { source = Person who; content = parts } |> ignore
                     | l -> inbox.Writer.TryWrite { source = Person who; content = [ Text l ] } |> ignore
-            with ex -> log ("input ended: " + ex.Message)
+            with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the null path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
         // a background thread, so a blocking read can never keep the process alive after she ceases.
