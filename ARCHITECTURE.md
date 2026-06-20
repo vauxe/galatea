@@ -31,7 +31,7 @@ Everything below is these seven, made concrete. Nothing else is admitted.
 ## The algebra
 
 ```fsharp
-type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke); the join is the AwaitingInvoke count there; active/at-rest, the rouse flag (think again once work settles),
+type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke); the join is the AwaitingInvoke count there; at-rest ⟺ no in-flight effect (derived, not stored), the rouse flag (think again once work settles),
               // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Pending counter.
               // The tool catalog is the world's, not hers: the shell fetches it live from the Tools port at assemble time — never folded into State.
               // No transcript, no attention cache (her life is the log); no tunable bound.

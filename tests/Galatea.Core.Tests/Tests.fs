@@ -70,7 +70,6 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
     // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
     let s =
         { s0 with
-            active = true
             rouse = true
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(Returned [ Text "ok" ])))

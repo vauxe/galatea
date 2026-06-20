@@ -41,7 +41,6 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
     let s =
         { s0 with
             counter = 3
-            active = true
             rouse = true
             repeats = 1
             lastIntent =
@@ -52,6 +51,18 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                       after = Continue }
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
+
+[<Fact>]
+let ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe`` () =
+    // `active` used to be a stored field; it is now derived from `pending`. A being already running across this
+    // change has snapshots on disk that still carry "active": recovery must tolerate the now-unmapped field, never
+    // break on it — and the derived value must win over the stale stored one. We inject a deliberately WRONG stored
+    // value (false) while pending is non-empty (derived true), so the assert proves derivation, not echo.
+    let s = { s0 with pending = Map.ofList [ (Pending 1, AwaitingInvoke) ] }
+    let legacy = "{\"active\":false," + (Json.serialize s).Substring(1)  // re-introduce the dropped field at the front
+    let recovered = Json.deserialize<State> legacy
+    Assert.Equal(s, recovered)        // the unmapped field is ignored; every stored field round-trips intact
+    Assert.True recovered.active      // ...and active recomputes from pending — not the stale false we wrote on disk
 
 [<Fact>]
 let ``each Effect kind round-trips through JSON`` () =
