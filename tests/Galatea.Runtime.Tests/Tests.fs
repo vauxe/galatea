@@ -13,7 +13,7 @@ open Galatea.Runtime
 
 let now0 = Instant 1000L
 let s0 = State.initial now0
-let msg text = { source = Person(PersonId "ada"); content = [ Text text ] }
+let msg text = { source = Sender "ada"; content = [ Text text ] }
 
 let tmpDir () =
     let d = Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
@@ -32,7 +32,7 @@ let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` (
     // a multipart Perceived with a Blob ref is journaled and re-folded on recovery, so pin the Image union case.
     let ev =
         Perceived
-            { source = Person(PersonId "ada")
+            { source = Sender "ada"
               content = [ Image { hash = "abc123"; mediaType = "image/png" }; Text "what is this?" ] }
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
@@ -42,7 +42,6 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
         { s0 with
             counter = 3
             active = true
-            outstanding = 2
             rouse = true
             repeats = 1
             lastIntent =

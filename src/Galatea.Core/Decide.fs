@@ -41,13 +41,18 @@ module Decide =
                             let p, st = mint st
                             { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke (p, c) :: acc)
                         (s, [])
-                { s with outstanding = List.length intent.calls; rouse = rouse },
+                { s with rouse = rouse },
                 writes @ says @ List.rev invokes
 
-    // an invoke resolved (Invoked or Faulted both discharge the join); sustain or quiesce when all are back
+    // the invoke-join: are any of this thought's invokes still parked? Only AwaitingInvoke counts — a co-resident
+    // AwaitingThink never inflates it; and onThought emits a Think XOR an invoke batch (never both), and the next
+    // Think is minted only once this hits empty, so exactly one join generation is ever resident.
+    let private joinOpen (s: State) = s.pending |> Map.exists (fun _ p -> p = AwaitingInvoke)
+
+    // an invoke resolved (Invoked or Faulted both discharge the join); its Pending is already removed from `pending`
+    // (the Resolved handler removes it before we run), so the join is complete exactly when none remain.
     let private onInvoked (s: State) : State * Effect list =
-        let s = { s with outstanding = s.outstanding - 1 }   // a Pending resolves at most once (the dedup choke-point); never < 0
-        if s.outstanding > 0 then s, []
+        if joinOpen s then s, []
         elif s.rouse then think s
         else quiesce s
 

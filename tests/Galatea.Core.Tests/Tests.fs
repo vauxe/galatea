@@ -5,12 +5,13 @@ open Xunit
 
 let private t0 = Instant 0L
 let private s0 = State.initial t0
-let private msg = { source = Person (PersonId "p"); content = [ Text "hi" ] }
+let private msg = { source = Sender "p"; content = [ Text "hi" ] }
 let private intent express calls writes after =
     { express = express; calls = calls; writes = writes; after = after }
 let private isThink = function Think _ -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
 let private pendingOf = function Think p -> p | Invoke (p, _) -> p | _ -> failwith "no pending"
+let private invokesInFlight (s: State) = s.pending |> Map.filter (fun _ p -> p = AwaitingInvoke) |> Map.count // the join
 
 // --- rousing ---
 
@@ -54,7 +55,7 @@ let ``calls are invoked, then the completed join sustains`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let call = { tool = ToolRef "x"; args = Args "" }
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [ call; call ] [] Continue)))
-    Assert.Equal(2, s2.outstanding)
+    Assert.Equal(2, invokesInFlight s2)
     Assert.False(hasThink e2)
     let invokes = e2 |> List.choose (function Invoke(p, _) -> Some p | _ -> None)
     Assert.Equal(2, List.length invokes)
@@ -62,7 +63,20 @@ let ``calls are invoked, then the completed join sustains`` () =
     Assert.False(hasThink e3)
     let s4, e4 = Decide.decide s3 (Resolved(invokes.[1], Faulted "boom"))
     Assert.True(hasThink e4)
-    Assert.Equal(0, s4.outstanding)
+    Assert.Equal(0, invokesInFlight s4) // join discharged — the last invoke (even Faulted) completed it
+
+[<Fact>]
+let ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it`` () =
+    // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
+    let s =
+        { s0 with
+            active = true
+            rouse = true
+            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
+    let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(Returned [ Text "ok" ])))
+    Assert.Equal(0, invokesInFlight s')                     // the lone invoke resolved → join empty (the Think did not count)
+    Assert.True(s'.pending |> Map.containsKey (Pending 1))  // ...and the parked Think is untouched, never dropped
+    Assert.True(hasThink e')                                // join discharged + rouse → sustains
 
 // --- cessation: dominant and last ---
 
@@ -145,7 +159,7 @@ let ``a tick while busy only advances the clock`` () =
 
 [<Fact>]
 let ``assemble keeps the recalled set and trims the recent tail to budget`` () =
-    let recent = [ Heard { source = Person(PersonId "p"); content = [ Text(String.replicate 100 "x") ] } ]
+    let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let recalled = [ Remembered { id = MemoryId "m"; scope = Self; content = [ Text "core" ]; createdAt = t0 } ]
     let p = Assemble.assemble { chars = 10 } recent recalled { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
@@ -156,7 +170,7 @@ let ``assemble keeps the recalled set and trims the recent tail to budget`` () =
 
 [<Fact>]
 let ``assemble passes image parts through the trim`` () =
-    let recent = [ Heard { source = Person(PersonId "p"); content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
+    let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
     let p = Assemble.assemble { chars = 0 } recent [] { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))

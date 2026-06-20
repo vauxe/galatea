@@ -158,7 +158,7 @@ let main argv =
         let inbox = Channel.CreateUnbounded<Message>()
         let who =
             let u = Environment.UserName
-            PersonId(if String.IsNullOrWhiteSpace u then "you" else u)
+            Sender(if String.IsNullOrWhiteSpace u then "you" else u)
 
         let readLoop () =
             try
@@ -177,8 +177,8 @@ let main argv =
                             | Some mt ->
                                 let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                 let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
-                                inbox.Writer.TryWrite { source = Person who; content = parts } |> ignore
-                    | l -> inbox.Writer.TryWrite { source = Person who; content = [ Text l ] } |> ignore
+                                inbox.Writer.TryWrite { source = who; content = parts } |> ignore
+                    | l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the null path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
