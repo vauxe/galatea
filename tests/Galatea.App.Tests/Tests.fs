@@ -600,56 +600,6 @@ let ``run executes a program (unconfined — sandbox set aside) and refuses bad 
     | Refused msg -> Assert.Contains("bad args", msg)
     | Returned _ -> failwith "run with no program must refuse"
 
-[<Fact>]
-let ``explore runs a focused strand: reasons with her tools and returns its conclusion, without writing her memory`` () =
-    // a strand that uses a tool once, then concludes — and tries to Remember (which a strand must NOT do).
-    let steps = ref 0
-    let fakeMind: Mind =
-        { think =
-            fun _ ->
-                incr steps
-                if steps.Value = 1 then
-                    Task.FromResult { express = []; calls = [ { tool = ToolRef "echo"; args = Args "hi" } ]; writes = [ Write(Self, Observation, [ Text "must NOT persist" ]) ]; after = Continue }
-                else
-                    Task.FromResult { express = [ "the bridge is safe" ]; calls = []; writes = []; after = Rest } }
-    let wrote = ref false
-    let fakeMemory: Memory =
-        { recall = (fun _ -> Task.FromResult [])
-          remember = (fun _ -> wrote.Value <- true; Task.FromResult ())
-          readAll = (fun () -> Task.FromResult []) }
-    let echo: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned [ Text("echo:" + a) ])
-    let baseTools = ToolRegistry.create (Map.ofList [ "echo", ({ tool = ToolRef "echo"; description = "echo" }, echo) ])
-    let handler = WorldTools.explore fakeMind fakeMemory baseTools { chars = 8000 } 6
-    match (handler (Args "is the bridge safe?")).Result with
-    | Returned parts -> Assert.Contains("the bridge is safe", Format.partsText parts)
-    | Refused e -> failwith ("explore should conclude: " + e)
-    Assert.False(wrote.Value, "a strand must not write her memory — she integrates and decides what to Remember")
-    Assert.Equal(2, steps.Value) // acted once, then concluded
-
-[<Fact>]
-let ``explore fires a Rest-with-calls thought's tool calls before stopping (mirrors decide)`` () =
-    // a single thought that both concludes AND asks for one last tool call, then rests — the call must still fire.
-    let acted = ref false
-    let mind: Mind =
-        { think = fun _ -> Task.FromResult { express = [ "final answer" ]; calls = [ { tool = ToolRef "note"; args = Args "x" } ]; writes = []; after = Rest } }
-    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
-    let note: ToolRegistry.Handler = fun _ -> acted.Value <- true; Task.FromResult(Returned [ Text "noted" ])
-    let baseTools = ToolRegistry.create (Map.ofList [ "note", ({ tool = ToolRef "note"; description = "" }, note) ])
-    (WorldTools.explore mind mem baseTools { chars = 8000 } 6 (Args "wrap it up")).Result |> ignore
-    Assert.True(acted.Value, "a Rest-with-calls thought must still fire its calls, as the main loop does")
-
-[<Fact>]
-let ``explore is bounded: a strand that never rests stops at maxSteps, never runs away`` () =
-    let calls = ref 0
-    let neverRests: Mind =
-        { think = fun _ -> incr calls; Task.FromResult { express = [ "thinking…" ]; calls = [ { tool = ToolRef "noop"; args = Args "" } ]; writes = []; after = Continue } }
-    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
-    let noop: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "ok" ])
-    let baseTools = ToolRegistry.create (Map.ofList [ "noop", ({ tool = ToolRef "noop"; description = "" }, noop) ])
-    let handler = WorldTools.explore neverRests mem baseTools { chars = 8000 } 4
-    (handler (Args "loop forever")).Result |> ignore
-    Assert.True(calls.Value <= 4, sprintf "a strand must stop at maxSteps; it thought %d times" calls.Value)
-
 // ================= Mcp: mounting an external MCP server over a fake in-memory transport =================
 
 // A minimal in-memory MCP server: handles initialize / tools/list / tools/call (echo + an image tool), so the
@@ -768,12 +718,3 @@ let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
             false
         with _ -> true
     Assert.True(faulted, "a call after the transport closed must fault, never hang")
-
-[<Fact>]
-let ``explore refuses an empty focus`` () =
-    let mind: Mind = { think = fun _ -> Task.FromResult { express = [ "x" ]; calls = []; writes = []; after = Rest } }
-    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
-    let handler = WorldTools.explore mind mem (ToolRegistry.create Map.empty) { chars = 8000 } 4
-    match (handler (Args "")).Result with
-    | Refused msg -> Assert.Contains("focus", msg)
-    | Returned _ -> failwith "an empty focus must be refused"

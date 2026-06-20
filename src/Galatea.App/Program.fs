@@ -57,7 +57,6 @@ let main argv =
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
     Store.init dir
 
-    // Her mind (built before tools so `explore` can give each parallel strand her model).
     let mind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
@@ -72,8 +71,7 @@ let main argv =
             MindAdapter.stub
 
     // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
-    // (default none — she reaches nothing in the world until granted) + `explore` (parallel strands of herself).
-    // explore is given the BASE tool set (without explore), so a strand can't spawn strands without bound.
+    // (default none — she reaches nothing in the world until granted).
     let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
@@ -98,7 +96,7 @@ let main argv =
                 [])
 
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
-    // built-ins (self-read) and `explore` are layered on top, so a world tool can never shadow them.
+    // the self-read built-in is layered on top, so a world tool can never shadow it.
     let worldEntries =
         (provisioned, mcpEntries)
         ||> List.fold (fun m (k, v) ->
@@ -107,10 +105,7 @@ let main argv =
                  m)
             else
                 Map.add k v m)
-    let baseMap = BuiltinTools.handlers memory worldEntries
-    let baseTools = ToolRegistry.create baseMap
-    let exploreHandler = WorldTools.explore mind memory baseTools budget 6 // ≤6 think-steps per strand bounds the cost
-    let tools = ToolRegistry.create (Map.add "explore" (WorldTools.exploreSchema, exploreHandler) baseMap)
+    let tools = BuiltinTools.registry memory worldEntries
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then
         log (sprintf "tools — %d world tools available" worldCount)
