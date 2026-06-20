@@ -18,6 +18,9 @@ module MindAdapter =
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
     let private maxTokens = 2048
 
+    // WIRE PROTOCOL ONLY. This string describes the reply's JSON shape and nothing else. It must NEVER carry a
+    // disposition, tone, role, affect, or goal ("be helpful", "you are an assistant", "be warm", …): personality
+    // is never in code — it emerges. This is the single easiest place for such a leak; guard it here.
     let private instruction =
         "Reply with ONLY one JSON object (no prose around it) of this exact shape:\n"
         + "{\"say\": \"<what you say to them, or null>\", "

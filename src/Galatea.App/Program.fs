@@ -90,6 +90,9 @@ let main argv =
             | Some(es, c) ->
                 mcpClients.Add c
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
+                // Symmetric honesty with `run`: a mounted server is an external process with this process's full
+                // privileges and can reach her store; its results are untrusted input. Mount only servers you trust.
+                log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach her store) and its results are untrusted input; mount only servers you trust" g.command)
                 es
             | None ->
                 log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)

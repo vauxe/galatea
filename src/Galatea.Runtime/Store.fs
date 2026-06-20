@@ -138,7 +138,13 @@ module Store =
     // then on she is never resumed. Temp-write + atomic rename, so her death is never observed half-written.
     let seal (dir: string) (c: Cessation) =
         let tmp = sealPath dir + ".tmp"
-        File.WriteAllText(tmp, Json.serialize c)
+        // fsync the temp BEFORE the rename — her death is the one irreversible act, so the seal must never be lost
+        // to a crash window that would let a sealed being reawaken. (Dir-entry durability is the remaining
+        // refinement, shared with the ledger/snapshot writes.)
+        (use fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)
+         let bytes = Text.Encoding.UTF8.GetBytes(Json.serialize c)
+         fs.Write(bytes, 0, bytes.Length)
+         fs.Flush true)
         File.Move(tmp, sealPath dir, true)
 
     let isSealed (dir: string) = File.Exists(sealPath dir)
