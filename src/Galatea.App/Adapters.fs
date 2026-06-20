@@ -307,8 +307,7 @@ module BuiltinTools =
             |> String.concat "\n"
 
     // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
-    // through the Memory port and returns the rendering. Exposed as a map so the wiring can layer more built-ins
-    // (e.g. `explore`) on top of the base set before creating the port.
+    // through the Memory port and returns the rendering — added last, so a world tool can never shadow it.
     let handlers (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let (ToolRef name) = selfReadRef
         let schema =
