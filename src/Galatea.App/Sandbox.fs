@@ -160,19 +160,12 @@ module NetPolicy =
     // (WorldTools), which re-resolves the host and connects ONLY to a vetted global IP via `isBlockedIp`, pinning
     // the connection so a host can't resolve public at check time and private at connect time.
 
-// The OS sandbox for a tool that runs external code. The owner's standing posture (not an in-path approval):
-// Required fails closed when no sandbox can be enforced; AllowUnsandboxed runs it unfenced (the caller must
-// surface a not-her Notice). DORMANT: the OS backends (Seatbelt/bwrap) are not built yet, so `backend` is None
-// and a Required exec honestly Refuses until a real world tool makes them load-bearing.
-type SandboxPosture =
-    | Required
-    | AllowUnsandboxed
-
+// Runs an external program for the `run` tool. The OS sandbox (Seatbelt/bwrap) that would confine it to the
+// Capability's reads/writes/egress is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
+// the program has this process's full privileges; the Capability's fs/egress are advisory here, not enforced
+// (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
+// `backend wraps argv`, enforcing the Capability — the seam is this module and the unchanged `Capability` type.
 module Sandbox =
-
-    // The available real backend (Seatbelt on macOS, bwrap on Linux). None until built — see the design in
-    // ARCHITECTURE's "world-effect membrane (settled in code)". A Foreign exec then runs WRAPPED by it.
-    let private backend () : string option = None
 
     let private firstLine (s: string) =
         match s.Split('\n') |> Array.tryHead with
@@ -188,9 +181,10 @@ module Sandbox =
 
     let private killQuietly (p: Process) = try p.Kill true with _ -> ()
 
-    // Run a program to completion, mapping its result to an honest Outcome. Reused by the future sandboxed path
-    // (which only prepends the launcher to the argv). A timeout or launch failure is an honest Refused.
-    let private runProcess (cap: Capability) (program: string) (argv: string list) : Task<Outcome> =
+    // Run a program to completion, mapping its result to an honest Outcome. A timeout is no honest answer (raises →
+    // the shell folds it to Faulted); a launch failure is a Refused; a nonzero exit is the tool's own opaque
+    // failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
+    let run (cap: Capability) (program: string) (argv: string list) : Task<Outcome> =
         task {
             try
                 let psi = ProcessStartInfo(program, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
@@ -223,13 +217,3 @@ module Sandbox =
             | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
-
-    // Run an external program bounded by `cap`. With a real backend it runs wrapped (deny-default, scratch-only,
-    // egress per cap). With none: Required → honest Refused; AllowUnsandboxed → run unfenced (caller notifies).
-    let exec (posture: SandboxPosture) (cap: Capability) (program: string) (argv: string list) : Task<Outcome> =
-        match backend () with
-        | Some _ -> runProcess cap program argv // future: wrap argv with the launcher + generated policy
-        | None ->
-            match posture with
-            | Required -> Task.FromResult(Refused "no sandbox available on this platform")
-            | AllowUnsandboxed -> runProcess cap program argv

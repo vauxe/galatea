@@ -24,8 +24,7 @@ type ToolGrant =
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
       egress: string list     // allowed hosts ("*.suffix" ok); [] = no network
-      timeoutSec: float
-      posture: string }       // "required" (default) | "unsandboxed" — only meaningful for "run"
+      timeoutSec: float }
 
 module Config =
 
@@ -93,7 +92,7 @@ module Config =
     let loadPaceMs (path: string) : int64 = parsePaceMs (File.ReadAllText path)
 
     // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
-    // timeout?, posture? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
+    // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
     // wake, so a bad config line costs one tool, not her life.
     let parseTools (json: string) : ToolGrant list =
         try
@@ -121,8 +120,7 @@ module Config =
                               reads = strList "reads"
                               writes = strList "writes"
                               egress = strList "egress"
-                              timeoutSec = num "timeout" 30.0
-                              posture = str "posture" "required" } ]
+                              timeoutSec = num "timeout" 30.0 } ]
                 |> List.filter (fun g -> g.kind <> "")
             | _ -> []
         with _ -> []

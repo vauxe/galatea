@@ -35,13 +35,12 @@
       "timeout": 30
     },
     {
-      "_comment": "run executes a program in the OS sandbox. posture 'required' (default) honestly refuses while the OS-sandbox backend is dormant; 'unsandboxed' runs UNCONFINED (the capability fs/egress are then inert) and surfaces a not-her notice — opt in only on a machine you accept that on.",
+      "_comment": "run executes a program. The OS sandbox is not built yet, so run is UNCONFINED — a program it runs has this process's full privileges and the reads/writes/egress below are advisory, not enforced. Provision it only on a machine you accept that on; you are warned at startup.",
       "kind": "run",
       "reads": ["/srv/galatea-workspace"],
       "writes": ["/srv/galatea-workspace"],
       "egress": [],
-      "timeout": 120,
-      "posture": "required"
+      "timeout": 120
     }
   ]
 }

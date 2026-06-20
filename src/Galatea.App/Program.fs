@@ -52,18 +52,12 @@ let main argv =
     let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
     let embedder = EmbedderAdapter.fromConfig blobs embedderCfg
     let memory = FileMemory.createEmbedding embedder dir clock
-    // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`.
-    // Default: none — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until granted.
-    let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
-    let provisioned, toolWarnings = WorldTools.provision dir blobs grants
-    for w in toolWarnings do log w
-    let tools = BuiltinTools.registry memory provisioned
-    if not (Map.isEmpty provisioned) then
-        log (sprintf "tools — provisioned %d (%s)" (Map.count provisioned) (provisioned |> Map.toList |> List.map fst |> String.concat ", "))
     let faces = ConsoleFaces.create ()
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
+    let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
     Store.init dir
 
+    // Her mind (built before tools so `explore` can give each parallel strand her model).
     let mind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
@@ -77,6 +71,19 @@ let main argv =
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let her think)"
             MindAdapter.stub
 
+    // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
+    // (default none — she reaches nothing in the world until granted) + `explore` (parallel strands of herself).
+    // explore is given the BASE tool set (without explore), so a strand can't spawn strands without bound.
+    let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
+    let provisioned, toolWarnings = WorldTools.provision dir blobs grants
+    for w in toolWarnings do log w
+    let baseMap = BuiltinTools.handlers memory provisioned
+    let baseTools = ToolRegistry.create baseMap
+    let exploreHandler = WorldTools.explore mind memory baseTools budget 6 // ≤6 think-steps per strand bounds the cost
+    let tools = ToolRegistry.create (Map.add "explore" (WorldTools.exploreSchema, exploreHandler) baseMap)
+    if not (Map.isEmpty provisioned) then
+        log (sprintf "tools — provisioned %d (%s)" (Map.count provisioned) (provisioned |> Map.toList |> List.map fst |> String.concat ", "))
+
     let env: Env =
         { dir = dir
           mind = mind
@@ -84,7 +91,7 @@ let main argv =
           tools = tools
           faces = faces
           clock = clock
-          budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
+          budget = budget
           recentBound = 64           // how many recent moments to carry as the volatile tail
           noSeize = 6                // rest only after this many byte-identical sustained thoughts (a fixed point)
           timeout = TimeSpan.FromSeconds 120.0
