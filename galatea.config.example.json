@@ -41,6 +41,13 @@
       "writes": ["/srv/galatea-workspace"],
       "egress": [],
       "timeout": 120
+    },
+    {
+      "_comment": "mcp mounts an external Model Context Protocol server (stdio): its tools join her catalog, namespaced '<prefix>.<tool>'. This is how she reaches the open universe of MCP tools — and other agents. The server is external code you trust; you spawn it, so confine/choose it accordingly.",
+      "kind": "mcp",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
+      "prefix": "files"
     }
   ]
 }
