@@ -287,6 +287,27 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     Assert.Contains((("search"), Returned [ Text "a cat result" ]), noted)
 
 [<Fact>]
+let ``a thought's several tool calls dispatch concurrently, not serially`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    let delayMs = 200
+    // each invoke sleeps; serial dispatch of 4 would take ~4×delay, concurrent ~1×delay.
+    let toolsDelaying: Tools =
+        { invoke = (fun _ -> task { do! Task.Delay delayMs
+                                    return Returned [ Text "ok" ] })
+          catalog = (fun () -> { tools = [] }) }
+    let calls = [ for i in 1..4 -> { tool = ToolRef(sprintf "t%d" i); args = Args "" } ]
+    let mind = mindReturning [ intent [] calls Continue; intent [ "done" ] [] Rest ]
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let live = (Loop.drive (env dir mind faces toolsDelaying) s0 0 [ Perceived(msg "go") ]).Result
+    sw.Stop()
+    Assert.Contains("done", said) // the parallel join discharged, the next thought ran, she replied
+    Assert.True(Map.isEmpty live.state.pending)
+    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) // every concurrent invoke settled
+    // 4 × 200ms serial = 800ms; concurrent ≈ 200ms. A generous 500ms threshold proves overlap, not serialization.
+    Assert.True(sw.ElapsedMilliseconds < 500L, sprintf "expected concurrent dispatch (~%dms), took %dms" delayMs sw.ElapsedMilliseconds)
+
+[<Fact>]
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()

@@ -145,6 +145,14 @@ module Loop =
 
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once),
     // returning each result-bearing effect's `(id, Resolved)` and whether the no-seize reflex tripped.
+    //
+    // A thought's several `Invoke`s are a parallel SET (joined by `outstanding`, which `decide` discharges
+    // order-independently), so they dispatch CONCURRENTLY — her tool calls overlap in wall-clock instead of
+    // serializing, while she stays one continuous self: only the slow IO overlaps; State and the ledger are
+    // untouched here (the loop is still their single writer) and the results fold back one event at a time.
+    // The other effects — Express / Remember / Cease (and a lone Think) — keep emission order, so a goodbye
+    // `Express` still precedes the `Cease` it shares a fold with. Concurrency is safe at the store, too: each
+    // outbox entry is its own file, so concurrent `Started` writes never collide.
     let private dispatchEligible (env: Env) (live: Live) (includeStarted: bool) : Task<(string * Event) list * bool> =
         task {
             let eligible (e: OutboxEntry) =
@@ -152,11 +160,17 @@ module Loop =
 
             let results = List<string * Event>()
             let mutable stalled = false
+            let invokeTasks = List<string * Task<Event option * bool>>()
             for e in Store.readOutbox env.dir |> List.filter eligible do
-                let! ev, st = dispatchOne env live e
-                match ev with
-                | Some r -> results.Add(e.id, r)
-                | None -> ()
+                match e.effect with
+                | Invoke _ -> invokeTasks.Add(e.id, dispatchOne env live e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited together below
+                | _ ->
+                    let! ev, st = dispatchOne env live e // ordered effects stay serial, in emission order
+                    match ev with Some r -> results.Add(e.id, r) | None -> ()
+                    if st then stalled <- true
+            for (id, t) in invokeTasks do
+                let! ev, st = t
+                match ev with Some r -> results.Add(id, r) | None -> ()
                 if st then stalled <- true
             return List.ofSeq results, stalled
         }
