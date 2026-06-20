@@ -27,7 +27,8 @@ type ToolGrant =
       timeoutSec: float
       command: string         // mcp: the server command to spawn
       commandArgs: string list // mcp: its arguments
-      prefix: string }        // mcp: the namespace for its tools ("<prefix>.<tool>")
+      prefix: string          // mcp: the namespace for its tools ("<prefix>.<tool>")
+      unconfined: bool }      // run only: explicit opt-in to UNCONFINED execution (no OS sandbox yet). Default false → run is NOT registered
 
 module Config =
 
@@ -118,6 +119,11 @@ module Config =
                             match t.TryGetProperty name with
                             | true, v when v.ValueKind = JsonValueKind.Number -> v.GetDouble()
                             | _ -> dflt
+                        let boolField (name: string) dflt =
+                            match t.TryGetProperty name with
+                            | true, v when v.ValueKind = JsonValueKind.True -> true
+                            | true, v when v.ValueKind = JsonValueKind.False -> false
+                            | _ -> dflt
                         yield
                             { kind = str "kind" ""
                               reads = strList "reads"
@@ -126,7 +132,8 @@ module Config =
                               timeoutSec = num "timeout" 30.0
                               command = str "command" ""
                               commandArgs = strList "args"
-                              prefix = str "prefix" "" } ]
+                              prefix = str "prefix" ""
+                              unconfined = boolField "unconfined" false } ]
                 |> List.filter (fun g -> g.kind <> "")
             | _ -> []
         with _ -> []

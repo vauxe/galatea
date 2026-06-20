@@ -372,6 +372,7 @@ let ``FileMemory relevance recall ranks the semantically-matching memory first (
     (mem.remember (Write(Self, [ Text "I have a cat" ]))).Wait()
     (mem.remember (Write(Self, [ Text "I have a dog" ]))).Wait()
     let recalled = (mem.recall [ Text "tell me about the cat" ]).Result
+    Assert.Equal(1, List.length recalled) // the orthogonal "dog" memory (cosine 0) is below the bar — filtered, not just out-ranked
     Assert.Equal("I have a cat", contentOf recalled.[0])
 
 [<Fact>]
@@ -406,6 +407,31 @@ let ``recall embeds the full multipart cue — an image in the cue reaches the e
     (mem.remember (Write(Self, [ Text "a photo of a bicycle" ]))).Wait()
     (mem.recall [ Image { hash = "h"; mediaType = "image/png" }; Text "what is this?" ]).Result |> ignore
     Assert.True sawImage.Value
+
+[<Fact>]
+let ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)`` () =
+    let dir = tmpDir ()
+    let t = ref 100L
+    let mem = FileMemory.create dir (clockRef t)
+    (mem.remember (Write(Self, [ Text "the same thought" ]))).Wait()
+    t.Value <- 200L
+    (mem.remember (Write(Self, [ Text "the same thought" ]))).Wait() // a redrive of the identical write, later
+    let all = (mem.readAll ()).Result
+    Assert.Equal(1, List.length all) // kept once — never duplicated by a redrive
+    Assert.Equal(Instant 100L, all.[0].createdAt) // the no-op truly skipped the rewrite — original timestamp preserved
+
+[<Fact>]
+let ``FileMemory recall is honestly empty when nothing clears the relevance bar (with an embedder)`` () =
+    let dir = tmpDir ()
+    let fake: Embedder =
+        fun parts ->
+            // the cue embeds orthogonally to every stored memory → cosine 0 → below the bar
+            let v = if (Format.partsText parts).Contains "cue" then [| 0.0; 1.0 |] else [| 1.0; 0.0 |]
+            Task.FromResult(Some(Vector v))
+    let mem = FileMemory.createEmbedding fake dir clock
+    (mem.remember (Write(Self, [ Text "an unrelated fact" ]))).Wait()
+    let recalled = (mem.recall [ Text "an orthogonal cue" ]).Result
+    Assert.Empty recalled // nothing relevant → honestly empty, not recency dressed as relevance
 
 // ================= Tools: registry + builtins =================
 
@@ -545,11 +571,11 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
     let store = storeDir ()
     let work = tmpDir ()
     let grants: ToolGrant list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
-          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
-          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } // touches the store → rejected
-          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } ] // unknown → warned
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
+          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = true }
+          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ] // unknown → warned
     let tools, warnings = WorldTools.provision store (blobsIn ()) grants
     for name in [ "fs_read"; "fs_write"; "fs_list"; "fetch"; "run" ] do
         Assert.True(Map.containsKey name tools, name)
@@ -559,7 +585,7 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
 [<Fact>]
 let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     // write then read back, within the grant
@@ -584,7 +610,7 @@ let ``fs tools round-trip within the granted workspace, refuse a path outside it
 let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, and bad URLs — never a fabricated success`` () =
     let store = storeDir ()
     let blobs = blobsIn ()
-    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
+    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     let reg = ToolRegistry.create tools
     let fetch (url: string) = (reg.invoke { tool = ToolRef "fetch"; args = Args url }).Result
     let mustRefuse label o = match o with Refused _ -> () | Returned _ -> failwith (label + ": must refuse, never fabricate a success")
@@ -593,7 +619,7 @@ let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, an
     mustRefuse "non-http scheme" (fetch "file:///etc/passwd")
     mustRefuse "unparseable" (fetch "not a url")
     // a fetch tool granted no egress has no network at all
-    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
+    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     match ((ToolRegistry.create toolsNoNet).invoke { tool = ToolRef "fetch"; args = Args "https://anything.example.com/" }).Result with
     | Refused msg -> Assert.Contains("no network", msg)
     | Returned _ -> failwith "a fetch tool with empty egress must have no network"
@@ -601,7 +627,7 @@ let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, an
 [<Fact>]
 let ``run executes a program (unconfined — sandbox set aside) and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
-    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
+    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = true } ]
     Assert.True(warnings |> List.exists (fun w -> w.Contains "UNCONFINED"), "the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
     match (reg.invoke { tool = ToolRef "run"; args = Args "{\"program\": \"/bin/echo\", \"argv\": [\"hi\"]}" }).Result with
