@@ -112,48 +112,44 @@ let main argv =
         let state = { recovered with now = clock.now () }
         log (sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm)
 
-        // stdin → inbox: each non-blank line is a perceived Message. The pump only writes to the channel (the
-        // loop is the single writer of State); EOF closes the inbox → clean stop.
+        // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
+        // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
+        // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
         let inbox = Channel.CreateUnbounded<Message>()
         let who =
             let u = Environment.UserName
             PersonId(if String.IsNullOrWhiteSpace u then "you" else u)
 
-        let pump =
-            task {
-                try
-                    let mutable go = true
-                    while go do
-                        let! line = Console.In.ReadLineAsync()
-                        match line with
-                        | null -> go <- false // EOF (Ctrl-D / end of piped input)
-                        | l when String.IsNullOrWhiteSpace l -> ()
-                        | l when l.StartsWith "@image " ->
-                            let path, caption = parseImageCommand l
-                            if not (File.Exists path) then
-                                log ("no such image file: " + path)
-                            else
-                                match imageMediaType path with
-                                | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
-                                | Some mt ->
-                                    let! blob = blobs.put mt (File.ReadAllBytes path) // durable before the event
-                                    let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
-                                    do! inbox.Writer.WriteAsync { source = Person who; content = parts }
-                        | l -> do! inbox.Writer.WriteAsync { source = Person who; content = [ Text l ] }
-                finally
-                    inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
-            }
+        let readLoop () =
+            try
+                let mutable go = true
+                while go do
+                    match Console.ReadLine() with
+                    | null -> go <- false // EOF (Ctrl-D / end of piped input)
+                    | l when String.IsNullOrWhiteSpace l -> ()
+                    | l when l.StartsWith "@image " ->
+                        let path, caption = parseImageCommand l
+                        if not (File.Exists path) then
+                            log ("no such image file: " + path)
+                        else
+                            match imageMediaType path with
+                            | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
+                            | Some mt ->
+                                let blob = (blobs.put mt (File.ReadAllBytes path)).Result // durable before the event
+                                let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
+                                inbox.Writer.TryWrite { source = Person who; content = parts } |> ignore
+                    | l -> inbox.Writer.TryWrite { source = Person who; content = [ Text l ] } |> ignore
+            with ex -> log ("input ended: " + ex.Message)
+            inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
-        // The loop is the lifecycle owner; it ends on a closed inbox (EOF) or on her own Cease. task{} hot-starts,
-        // so the loop runs concurrently with the pump.
+        // a background thread, so a blocking read can never keep the process alive after she ceases.
+        System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()
+
+        // The loop is the lifecycle owner; it ends on a closed inbox (EOF) or on her own Cease.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
-        if Store.isSealed dir then
-            // she ended this session: the pump is still blocked on a read; abandon it as the process exits.
-            log ("she has ended." + endingWords ())
-        else
-            do! pump // EOF: the pump already closed the inbox; observe it, surfacing any stdin fault
-            log "she rests."
+        if Store.isSealed dir then log ("she has ended." + endingWords ())
+        else log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()
         .GetResult()
