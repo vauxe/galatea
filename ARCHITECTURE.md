@@ -31,7 +31,7 @@ Everything below is these seven, made concrete. Nothing else is admitted.
 ## The algebra
 
 ```fsharp
-type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke), the join's `outstanding`, active/at-rest,
+type State    // bookkeeping only: in-flight effects (Pending → Parked = AwaitingThink | AwaitingInvoke), the join's `outstanding`, active/at-rest, the rouse flag (think again once work settles),
               // the last-Intent fingerprint + repeat count (fixed-point detection), the clock, the Pending counter.
               // The tool catalog is the world's, not hers: the shell fetches it live from the Tools port at assemble time — never folded into State.
               // No transcript, no attention cache (her life is the log); no tunable bound.
@@ -50,7 +50,7 @@ type Moment     = Heard of Message | Said of string | Noted of ToolRef * Outcome
 type Scope      = Constitution | Self | Relationship          // her memory's layers
 type Kind       = Observation | Insight | Commitment           // importance is a pure projection of (Scope, Kind)
 type MemoryItem = { id; scope: Scope; kind: Kind; content: Part list; createdAt }   // recall's recency uses createdAt; an item changes only by her Retire/Rescope
-type MemoryEdit = Write of { scope; kind; content } | Retire of MemoryId | Rescope of MemoryId * Scope
+type MemoryEdit = Write of Scope * Kind * Part list | Retire of MemoryId | Rescope of MemoryId * Scope
 type Outcome    = Returned of string | Refused of string   // a tool's honest answer: it ran (opaque, untrusted result) or the boundary refused (no such tool / not permitted) — never a fabricated success
 
 val decide   : State -> Event -> State * Effect list                           // pure, total: fold + route + sustain
