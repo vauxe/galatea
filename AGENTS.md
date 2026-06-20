@@ -11,7 +11,7 @@ Obey every invariant in **[ARCHITECTURE.md](ARCHITECTURE.md) § What must hold**
 - **No conversational ceiling — but the body doesn't seize.** No step/transcript/idle cap; she thinks until *she* rests; the only reflex trips on a fixed-point loop, never on depth.
 - **Interior closed; world one opaque `Invoke`.** Her faculties (`Think`/`Express`/`Remember`/`Cease`/self-read) are typed and never allowlisted; tools are data behind `Invoke`. Don't collapse the interior into `Invoke`.
 - **Honest at the boundary.** An unregistered/failed tool yields an honest `Refused`/`Faulted`, never a fabricated success.
-- **Memory is lossless.** The body never deletes; recall is approximate over the full record; letting go is hers. Never add eviction.
+- **Memory is lossless.** The body never deletes; recall is approximate over her record; letting go is hers. Never add eviction.
 
 ## Soul constraints (non-negotiable)
 
