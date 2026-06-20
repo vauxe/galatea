@@ -75,14 +75,45 @@ let main argv =
     // (default none — she reaches nothing in the world until granted) + `explore` (parallel strands of herself).
     // explore is given the BASE tool set (without explore), so a strand can't spawn strands without bound.
     let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
-    let provisioned, toolWarnings = WorldTools.provision dir blobs grants
+    let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
-    let baseMap = BuiltinTools.handlers memory provisioned
+
+    // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
+    // server can't hang her wake; a failed mount kills its process and costs only that server). Their tools join
+    // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
+    let mcpClients = ResizeArray<Mcp.Client>()
+    let mcpEntries =
+        grants
+        |> List.filter (fun g -> g.kind = "mcp" && g.command <> "")
+        |> List.collect (fun g ->
+            let prefix = if g.prefix <> "" then g.prefix else "mcp"
+            // mount owns its 30s deadline + cleanup; None on timeout/failure (process already killed, nothing leaked).
+            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) (Mcp.stdioTransport g.command g.commandArgs)).Result with
+            | Some(es, c) ->
+                mcpClients.Add c
+                log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
+                es
+            | None ->
+                log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
+                [])
+
+    // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
+    // built-ins (self-read) and `explore` are layered on top, so a world tool can never shadow them.
+    let worldEntries =
+        (provisioned, mcpEntries)
+        ||> List.fold (fun m (k, v) ->
+            if Map.containsKey k m then
+                (log (sprintf "tool '%s' already provisioned — keeping the first" k)
+                 m)
+            else
+                Map.add k v m)
+    let baseMap = BuiltinTools.handlers memory worldEntries
     let baseTools = ToolRegistry.create baseMap
     let exploreHandler = WorldTools.explore mind memory baseTools budget 6 // ≤6 think-steps per strand bounds the cost
     let tools = ToolRegistry.create (Map.add "explore" (WorldTools.exploreSchema, exploreHandler) baseMap)
-    if not (Map.isEmpty provisioned) then
-        log (sprintf "tools — provisioned %d (%s)" (Map.count provisioned) (provisioned |> Map.toList |> List.map fst |> String.concat ", "))
+    let worldCount = Map.count provisioned + List.length mcpEntries
+    if worldCount > 0 then
+        log (sprintf "tools — %d world tools available" worldCount)
 
     let env: Env =
         { dir = dir
@@ -162,6 +193,7 @@ let main argv =
         // The loop is the lifecycle owner; it ends on a closed inbox (EOF) or on her own Cease.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
+        for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive her
         if Store.isSealed dir then log ("she has ended." + endingWords ())
         else log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })

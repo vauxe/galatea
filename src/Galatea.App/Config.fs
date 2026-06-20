@@ -20,11 +20,14 @@ type MindConfig =
 // (which is compiled after Sandbox, where Capability lives). egress = [] means no network; the store is never
 // grantable (validated where the Capability is built). Default: no tools — she reaches nothing until provisioned.
 type ToolGrant =
-    { kind: string            // "fs" | "net.fetch" | "run"
+    { kind: string            // "fs" | "net.fetch" | "run" | "mcp"
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
       egress: string list     // allowed hosts ("*.suffix" ok); [] = no network
-      timeoutSec: float }
+      timeoutSec: float
+      command: string         // mcp: the server command to spawn
+      commandArgs: string list // mcp: its arguments
+      prefix: string }        // mcp: the namespace for its tools ("<prefix>.<tool>")
 
 module Config =
 
@@ -120,7 +123,10 @@ module Config =
                               reads = strList "reads"
                               writes = strList "writes"
                               egress = strList "egress"
-                              timeoutSec = num "timeout" 30.0 } ]
+                              timeoutSec = num "timeout" 30.0
+                              command = str "command" ""
+                              commandArgs = strList "args"
+                              prefix = str "prefix" "" } ]
                 |> List.filter (fun g -> g.kind <> "")
             | _ -> []
         with _ -> []

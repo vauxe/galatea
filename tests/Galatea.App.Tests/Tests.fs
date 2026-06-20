@@ -534,11 +534,11 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
     let store = storeDir ()
     let work = tmpDir ()
     let grants: ToolGrant list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 }
-          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0 }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 }
-          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0 } // touches the store → rejected
-          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0 } ] // unknown → warned
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
+          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" }
+          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } ] // unknown → warned
     let tools, warnings = WorldTools.provision store (blobsIn ()) grants
     for name in [ "fs_read"; "fs_write"; "fs_list"; "fetch"; "run" ] do
         Assert.True(Map.containsKey name tools, name)
@@ -548,7 +548,7 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
 [<Fact>]
 let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = "" } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     // write then read back, within the grant
@@ -573,7 +573,7 @@ let ``fs tools round-trip within the granted workspace, refuse a path outside it
 let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, and bad URLs — never a fabricated success`` () =
     let store = storeDir ()
     let blobs = blobsIn ()
-    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0 } ]
+    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
     let reg = ToolRegistry.create tools
     let fetch (url: string) = (reg.invoke { tool = ToolRef "fetch"; args = Args url }).Result
     let mustRefuse label o = match o with Refused _ -> () | Returned _ -> failwith (label + ": must refuse, never fabricate a success")
@@ -582,7 +582,7 @@ let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, an
     mustRefuse "non-http scheme" (fetch "file:///etc/passwd")
     mustRefuse "unparseable" (fetch "not a url")
     // a fetch tool granted no egress has no network at all
-    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0 } ]
+    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
     match ((ToolRegistry.create toolsNoNet).invoke { tool = ToolRef "fetch"; args = Args "https://anything.example.com/" }).Result with
     | Refused msg -> Assert.Contains("no network", msg)
     | Returned _ -> failwith "a fetch tool with empty egress must have no network"
@@ -590,7 +590,7 @@ let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, an
 [<Fact>]
 let ``run executes a program (unconfined — sandbox set aside) and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
-    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0 } ]
+    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = "" } ]
     Assert.True(warnings |> List.exists (fun w -> w.Contains "UNCONFINED"), "the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
     match (reg.invoke { tool = ToolRef "run"; args = Args "{\"program\": \"/bin/echo\", \"argv\": [\"hi\"]}" }).Result with
@@ -649,6 +649,125 @@ let ``explore is bounded: a strand that never rests stops at maxSteps, never run
     let handler = WorldTools.explore neverRests mem baseTools { chars = 8000 } 4
     (handler (Args "loop forever")).Result |> ignore
     Assert.True(calls.Value <= 4, sprintf "a strand must stop at maxSteps; it thought %d times" calls.Value)
+
+// ================= Mcp: mounting an external MCP server over a fake in-memory transport =================
+
+// A minimal in-memory MCP server: handles initialize / tools/list / tools/call (echo + an image tool), so the
+// client can be exercised without spawning a process.
+let private fakeMcpServer () : Mcp.Transport =
+    let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let serve () =
+        task {
+            let mutable go = true
+            while go do
+                let! ok = toServer.Reader.WaitToReadAsync().AsTask()
+                if not ok then
+                    go <- false
+                else
+                    let! line = toServer.Reader.ReadAsync().AsTask()
+                    use doc = JsonDocument.Parse line
+                    let root = doc.RootElement
+                    let idOpt = match root.TryGetProperty "id" with true, v when v.ValueKind = JsonValueKind.Number -> Some(v.GetInt32()) | _ -> None
+                    let method = match root.TryGetProperty "method" with true, m -> m.GetString() | _ -> ""
+                    let respond (resultJson: string) =
+                        match idOpt with
+                        | Some id -> toClient.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":%s}""" id resultJson) |> ignore
+                        | None -> ()
+                    match method with
+                    | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}"""
+                    | "notifications/initialized" -> () // no id, no response
+                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}]}"""
+                    | "tools/call" ->
+                        let p = root.GetProperty "params"
+                        let name = p.GetProperty("name").GetString()
+                        let argsRaw = (p.GetProperty "arguments").GetRawText()
+                        if name = "echo" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize("echoed: " + argsRaw)))
+                        elif name = "pic" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String [| 0x89uy; 0x50uy; 0x4euy; 0x47uy |]))
+                        else respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
+                    | _ -> ()
+        }
+    serve () |> ignore
+    { send = (fun line -> toServer.Writer.TryWrite line |> ignore; Task.FromResult())
+      receive =
+        (fun () ->
+            task {
+                let! ok = toClient.Reader.WaitToReadAsync().AsTask()
+                if not ok then return None
+                else
+                    let! l = toClient.Reader.ReadAsync().AsTask()
+                    return Some l
+            })
+      dispose = (fun () -> toServer.Writer.TryComplete() |> ignore; toClient.Writer.TryComplete() |> ignore) }
+
+let private mountFake prefix =
+    match (Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 10.0) (fakeMcpServer ())).Result with
+    | Some r -> r
+    | None -> failwith "mount should succeed against the fake server"
+
+[<Fact>]
+let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)`` () =
+    let entries, client = mountFake "test"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
+    Assert.Contains(ToolRef "test.echo", names) // namespaced "<prefix>.<tool>"
+    Assert.Contains(ToolRef "test.pic", names)
+    match (reg.invoke { tool = ToolRef "test.echo"; args = Args "{\"msg\":\"hi\"}" }).Result with
+    | Returned parts -> Assert.Contains("echoed", Format.partsText parts) // the result is quarantined as a Returned
+    | Refused e -> failwith ("echo should return: " + e)
+    match (reg.invoke { tool = ToolRef "test.pic"; args = Args "{}" }).Result with
+    | Returned [ Image _ ] -> () // an image block becomes a native Image part
+    | _ -> failwith "an image result must map to an Image part"
+    client.dispose ()
+
+[<Fact>]
+let ``Mcp client matches concurrent calls to their own responses by id`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    let a = reg.invoke { tool = ToolRef "t.echo"; args = Args "{\"n\":1}" }
+    let b = reg.invoke { tool = ToolRef "t.echo"; args = Args "{\"n\":2}" }
+    Task.WhenAll(a, b).Wait()
+    let txt = function Returned ps -> Format.partsText ps | Refused r -> r
+    Assert.Contains("\"n\":1", txt a.Result) // each call got ITS OWN args back — responses matched by id, not crossed
+    Assert.Contains("\"n\":2", txt b.Result)
+    client.dispose ()
+
+[<Fact>]
+let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
+    | Returned parts -> Assert.Contains("the tool failed", Format.partsText parts) // she sees the error, attributed/untrusted
+    | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
+    client.dispose ()
+
+[<Fact>]
+let ``Mcp.mount returns None (no hang) when the server never answers within the timeout`` () =
+    // a transport whose server never responds — mount must time out to None, dispose the transport, and not hang.
+    let silent: Mcp.Transport =
+        { send = (fun _ -> Task.FromResult())
+          receive =
+            (fun () ->
+                task {
+                    do! Task.Delay 60000
+                    return None
+                }) // never delivers a line in time
+          dispose = (fun () -> ()) }
+    let r = (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) silent).Result
+    Assert.True(Option.isNone r, "a silent server must time out to None, never hang or mount")
+
+[<Fact>]
+let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    client.dispose () // close the transport
+    System.Threading.Thread.Sleep 50 // let the reader observe the close and flip `closed`
+    let faulted =
+        try
+            (reg.invoke { tool = ToolRef "t.echo"; args = Args "{}" }).Result |> ignore
+            false
+        with _ -> true
+    Assert.True(faulted, "a call after the transport closed must fault, never hang")
 
 [<Fact>]
 let ``explore refuses an empty focus`` () =
