@@ -35,8 +35,9 @@
       "timeout": 30
     },
     {
-      "_comment": "run executes a program. The OS sandbox is not built yet, so run is UNCONFINED — a program it runs has this process's full privileges and the reads/writes/egress below are advisory, not enforced. Provision it only on a machine you accept that on; you are warned at startup.",
+      "_comment": "run executes a program. The OS sandbox is not built yet, so run CANNOT be confined in-process — a program it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
       "kind": "run",
+      "unconfined": false,
       "reads": ["/srv/galatea-workspace"],
       "writes": ["/srv/galatea-workspace"],
       "egress": [],

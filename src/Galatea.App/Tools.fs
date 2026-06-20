@@ -286,10 +286,16 @@ module WorldTools =
                 | "net.fetch" ->
                     [ entry "fetch" "Fetch a URL over HTTP(S) (only the allowed hosts). args: {\"url\": \"https://...\"} (or just the URL). Returns the page text, or the image." (netFetch blobs cap) ]
                 | "run" ->
-                    // Honest: the OS sandbox is set aside, so `run` executes UNCONFINED — the grant's
-                    // reads/writes/egress are advisory, not enforced. Say so loudly, so the owner isn't misled.
-                    warnings.Add "tool 'run' executes UNCONFINED — its reads/writes/egress are NOT enforced (the OS sandbox is not built yet); a program it runs has this process's full privileges"
-                    [ entry "run" "Run a program (UNCONFINED — no OS sandbox yet; only on a machine you accept that on). args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run cap) ]
+                    // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned program has
+                    // this process's full privileges and can reach her store, voiding the whole membrane. So it is
+                    // OFF by default and registers ONLY on an explicit `unconfined: true` opt-in (the owner, on
+                    // their own hardware, accepting arbitrary code execution). Default: skipped, never a silent gun.
+                    if not g.unconfined then
+                        warnings.Add "tool 'run' skipped — it cannot be confined in-process (no OS sandbox yet); set \"unconfined\": true to register it anyway, only on a machine where you accept arbitrary code execution that can reach her store"
+                        []
+                    else
+                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a program it runs has this process's full privileges and can reach her store"
+                        [ entry "run" "Run a program (UNCONFINED — no OS sandbox; the owner opted in). args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run cap) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []

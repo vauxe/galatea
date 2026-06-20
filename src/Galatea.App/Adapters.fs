@@ -80,6 +80,9 @@ module FileMemory =
     [<Literal>]
     let private topK = 16 // recall's top-k (settled in code) — bounds what enters one finite attention window
 
+    [<Literal>]
+    let private relevanceFloor = 0.2 // settled in code: an item below this cosine isn't "relevant" — recall is honestly empty rather than dressing recency as relevance
+
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
     let private scopeStr = function Constitution -> "constitution" | Self -> "self"
@@ -132,6 +135,13 @@ module FileMemory =
           content = (if body = "" then [] else [ Text body ]) @ images
           createdAt = Instant(parseLong (get "createdAt")) }
 
+    // A content-addressed id: identical (scope, content) → identical id, so an at-least-once redrive of the same
+    // Remember is an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at her scale.
+    let private idOf (scope: Scope) (content: Part list) : MemoryId =
+        let material = scopeStr scope + "\n" + bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
+        let hex = System.Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes material) |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
+        MemoryId(hex.Substring(0, 16))
+
     let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
     let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")
     let private embOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".emb.json")
@@ -182,7 +192,6 @@ module FileMemory =
     // The full constructor: an Embedder for relevance recall (noEmbedder → recency).
     let build (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
-        let counter = ref 0 // per-instance disambiguator for same-millisecond writes (single-writer: no race)
 
         { recall =
             fun cue ->
@@ -193,30 +202,37 @@ module FileMemory =
                         match cueVec, readEmbedding dir i.id with
                         | Some(Vector a), Some(Vector b) -> cosine a b
                         | _ -> 0.0
-                    // rank by (relevance, recency) — a comparable tuple, so relevance leads when an embedder is
-                    // configured and it degrades cleanly to pure recency when it is not.
-                    let key (i: MemoryItem) =
-                        let (Instant c) = i.createdAt
-                        relevance i, c
+                    let scored = all |> List.map (fun i -> i, relevance i)
+                    // With an embedder, surface only what clears the relevance bar — honestly empty when nothing
+                    // does, never noise dressed as relevance. With no embedder there is no relevance signal, so
+                    // recall degrades to pure recency (the whole set, ranked by createdAt) as before.
+                    let eligible =
+                        match cueVec with
+                        | Some _ -> scored |> List.filter (fun (_, r) -> r >= relevanceFloor)
+                        | None -> scored
                     return
-                        all
-                        |> List.sortByDescending key
+                        eligible
+                        |> List.sortByDescending (fun (i, r) -> r, (let (Instant c) = i.createdAt in c))
                         |> List.truncate topK
-                        |> List.map Remembered
+                        |> List.map (fun (i, _) -> Remembered i)
                 }
           remember =
             fun edit ->
                 task {
                     match edit with
                     | Write(scope, content) ->
-                        let (Instant ms) = clock.now ()
-                        counter.Value <- counter.Value + 1
-                        let id = MemoryId(sprintf "%013d-%04d" ms counter.Value)
-                        let item = { id = id; scope = scope; content = content; createdAt = Instant ms }
-                        writeDurable (fileOf dir id) (toMarkdown item)
-                        match! embedder content with
-                        | Some(Vector arr) -> File.WriteAllText(embOf dir id, JsonSerializer.Serialize arr)
-                        | None -> ()
+                        let id = idOf scope content
+                        let path = fileOf dir id
+                        // idempotent: this exact (scope, content) is already kept → a redrive is a no-op. The
+                        // lossless ledger still records every occurrence; the curated set holds the fact once.
+                        if File.Exists path then ()
+                        else
+                            let (Instant ms) = clock.now ()
+                            let item = { id = id; scope = scope; content = content; createdAt = Instant ms }
+                            writeDurable path (toMarkdown item)
+                            match! embedder content with
+                            | Some(Vector arr) -> File.WriteAllText(embOf dir id, JsonSerializer.Serialize arr)
+                            | None -> ()
                     | Retire id ->
                         // she lets go: drop the active item (and its sidecar). The ledger keeps the history.
                         try
