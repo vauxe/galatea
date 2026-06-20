@@ -282,10 +282,11 @@ module WorldTools =
     // continuing self — their conclusions return as Noted moments she then weaves in, and SHE decides what to
     // Remember (a strand never writes her log: its `writes` are dropped). Not a subordinate (no command, no life
     // of its own) and not a peer being — a facet of her own deliberation. `tools` must EXCLUDE `explore` itself,
-    // so a strand can't spawn strands without bound (the wiring passes the base set). `maxSteps` bounds the DEPTH.
-    // FAST-FOLLOW (known): a strand's cognition is not yet paced, and the WIDTH (K explores in one thought × M tool
-    // calls per step) is unbounded — a self-inflicted compute burst. The faithful bound ("slow the rate, never cap
-    // the reach") belongs at the loop's concurrent dispatch as a real async rate-limiter; not rushed here.
+    // so a strand can't spawn strands without bound (the wiring passes the base set). `maxSteps` is a termination
+    // guard so a transient strand always returns (it is not a depth ceiling on her — her main loop has none).
+    // The fan-out WIDTH (K strands × M tool calls/step) is deliberately NOT capped: the real bounds are the
+    // substrate — compute (paced, slowed-never-forbidden), the provider's rate limit, the OS — surfaced honestly;
+    // an arbitrary in-flight ceiling would cap her reach, which the design forbids ("never a tunable bound").
     let explore (mind: Mind) (memory: Memory) (tools: Tools) (budget: Budget) (maxSteps: int) : ToolRegistry.Handler =
         fun args ->
             task {
