@@ -329,6 +329,18 @@ let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing —
     Assert.Empty said // a non-advancing thought speaks nothing
 
 [<Fact>]
+let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
+    let dir = tmpDir ()
+    let said, notices, faces = recordingFaces ()
+    let mind = mindAlways (intent [ "the same line" ] [] Continue) // the identical *speaking* thought, forever
+    let e = { env dir mind faces (tools "ok") with noSeize = 3 }
+    let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
+    Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // said once — never re-spoken while looping
+    Assert.Equal(1, said.Count) // ...and no stray utterance leaked
+    Assert.Contains(NonAdvancing, notices) // the reflex still rests her
+    Assert.False live.state.active
+
+[<Fact>]
 let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()

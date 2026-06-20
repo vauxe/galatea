@@ -1,6 +1,5 @@
 ---
 scope: Constitution
-mutable: false   # the fixed floor — never summarized or rewritten
 ---
 
 # Constitution

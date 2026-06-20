@@ -1,6 +1,5 @@
 ---
 scope: Self
-mutable: true    # hers to grow and revise
 ---
 
 # Persona

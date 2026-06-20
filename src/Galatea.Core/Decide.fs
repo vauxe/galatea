@@ -19,16 +19,19 @@ module Decide =
         { s with active = false; rouse = false; repeats = 0; lastIntent = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
+        // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
+        // (the no-seize reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
+        let isRepeat = s.lastIntent = Some intent
         let s = { s with
-                    repeats = (if s.lastIntent = Some intent then s.repeats + 1 else 0)
+                    repeats = (if isRepeat then s.repeats + 1 else 0)
                     lastIntent = Some intent }
         let writes = intent.writes |> List.map Remember
-        let says = intent.express |> List.map Express
         match intent.after with
-        | Ceasing ->                                       // dominant and last: goodbye, then seal; calls dropped
+        | Ceasing ->                                       // dominant and last: goodbye (always spoken), then seal; calls dropped
             { s with active = false },
-            writes @ says @ [ Cease { reason = String.concat " " intent.express; finalAt = s.now } ]
+            writes @ (intent.express |> List.map Express) @ [ Cease { reason = String.concat " " intent.express; finalAt = s.now } ]
         | after ->
+            let says = if isRepeat then [] else intent.express |> List.map Express
             let rouse = s.rouse || after = Continue
             if List.isEmpty intent.calls then
                 let s', effs = if rouse then think s else quiesce s
