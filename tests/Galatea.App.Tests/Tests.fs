@@ -504,24 +504,18 @@ let ``Capability.validate rejects a case-variant of the store on a case-insensit
         | Ok _ -> failwith "a case-variant of the store must be rejected on a case-insensitive filesystem"
 
 [<Fact>]
-let ``Sandbox.exec Required honestly Refuses while dormant (no backend) — never runs unfenced`` () =
-    match (Sandbox.exec Required (Capability.scratchOnly (tmpDir ())) "/bin/echo" [ "hi" ]).Result with
-    | Refused msg -> Assert.Contains("no sandbox", msg)
-    | Returned _ -> failwith "Required must Refuse when no sandbox is available, never run"
-
-[<Fact>]
-let ``Sandbox.exec AllowUnsandboxed runs the program and returns its output (the reusable run path)`` () =
+let ``Sandbox.run runs the program and returns its output`` () =
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
-    match (Sandbox.exec AllowUnsandboxed cap "/bin/echo" [ "hello-world" ]).Result with
+    match (Sandbox.run cap "/bin/echo" [ "hello-world" ]).Result with
     | Returned parts -> Assert.Contains("hello-world", Format.partsText parts)
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
 [<Fact>]
-let ``Sandbox.exec times out into an honest fault (no answer), never hangs`` () =
+let ``Sandbox.run times out into an honest fault (no answer), never hangs`` () =
     // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a Faulted —
     // never a fabricated Refused/Returned, never a hang.
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromMilliseconds 200.0 }
-    let t = Sandbox.exec AllowUnsandboxed cap "/bin/sleep" [ "5" ]
+    let t = Sandbox.run cap "/bin/sleep" [ "5" ]
     let ex = Assert.Throws<AggregateException>(fun () -> t.Result |> ignore)
     Assert.IsType<TimeoutException>(ex.InnerException)
 
@@ -540,11 +534,11 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
     let store = storeDir ()
     let work = tmpDir ()
     let grants: ToolGrant list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" }
-          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; posture = "required" }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" }
-          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; posture = "required" } // touches the store → rejected
-          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; posture = "required" } ] // unknown → warned
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 }
+          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0 }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 }
+          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0 } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0 } ] // unknown → warned
     let tools, warnings = WorldTools.provision store (blobsIn ()) grants
     for name in [ "fs_read"; "fs_write"; "fs_list"; "fetch"; "run" ] do
         Assert.True(Map.containsKey name tools, name)
@@ -554,7 +548,7 @@ let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the
 [<Fact>]
 let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; posture = "required" } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0 } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     // write then read back, within the grant
@@ -579,7 +573,7 @@ let ``fs tools round-trip within the granted workspace, refuse a path outside it
 let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, and bad URLs — never a fabricated success`` () =
     let store = storeDir ()
     let blobs = blobsIn ()
-    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; posture = "required" } ]
+    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0 } ]
     let reg = ToolRegistry.create tools
     let fetch (url: string) = (reg.invoke { tool = ToolRef "fetch"; args = Args url }).Result
     let mustRefuse label o = match o with Refused _ -> () | Returned _ -> failwith (label + ": must refuse, never fabricate a success")
@@ -588,19 +582,79 @@ let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, an
     mustRefuse "non-http scheme" (fetch "file:///etc/passwd")
     mustRefuse "unparseable" (fetch "not a url")
     // a fetch tool granted no egress has no network at all
-    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; posture = "required" } ]
+    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0 } ]
     match ((ToolRegistry.create toolsNoNet).invoke { tool = ToolRef "fetch"; args = Args "https://anything.example.com/" }).Result with
     | Refused msg -> Assert.Contains("no network", msg)
     | Returned _ -> failwith "a fetch tool with empty egress must have no network"
 
 [<Fact>]
-let ``run honestly refuses while the sandbox backend is dormant, and refuses bad args`` () =
+let ``run executes a program (unconfined — sandbox set aside) and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; posture = "required" } ]
+    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0 } ]
+    Assert.True(warnings |> List.exists (fun w -> w.Contains "UNCONFINED"), "the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
     match (reg.invoke { tool = ToolRef "run"; args = Args "{\"program\": \"/bin/echo\", \"argv\": [\"hi\"]}" }).Result with
-    | Refused msg -> Assert.Contains("sandbox", msg) // Required + no backend → honest refusal, never runs unfenced
-    | Returned _ -> failwith "Required run must refuse while no sandbox backend exists"
+    | Returned parts -> Assert.Contains("hi", Format.partsText parts) // it actually runs now
+    | Refused e -> failwith ("run should execute, got Refused: " + e)
     match (reg.invoke { tool = ToolRef "run"; args = Args "{}" }).Result with
     | Refused msg -> Assert.Contains("bad args", msg)
     | Returned _ -> failwith "run with no program must refuse"
+
+[<Fact>]
+let ``explore runs a focused strand: reasons with her tools and returns its conclusion, without writing her memory`` () =
+    // a strand that uses a tool once, then concludes — and tries to Remember (which a strand must NOT do).
+    let steps = ref 0
+    let fakeMind: Mind =
+        { think =
+            fun _ ->
+                incr steps
+                if steps.Value = 1 then
+                    Task.FromResult { express = []; calls = [ { tool = ToolRef "echo"; args = Args "hi" } ]; writes = [ Write(Self, Observation, [ Text "must NOT persist" ]) ]; after = Continue }
+                else
+                    Task.FromResult { express = [ "the bridge is safe" ]; calls = []; writes = []; after = Rest } }
+    let wrote = ref false
+    let fakeMemory: Memory =
+        { recall = (fun _ -> Task.FromResult [])
+          remember = (fun _ -> wrote.Value <- true; Task.FromResult ())
+          readAll = (fun () -> Task.FromResult []) }
+    let echo: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned [ Text("echo:" + a) ])
+    let baseTools = ToolRegistry.create (Map.ofList [ "echo", ({ tool = ToolRef "echo"; description = "echo" }, echo) ])
+    let handler = WorldTools.explore fakeMind fakeMemory baseTools { chars = 8000 } 6
+    match (handler (Args "is the bridge safe?")).Result with
+    | Returned parts -> Assert.Contains("the bridge is safe", Format.partsText parts)
+    | Refused e -> failwith ("explore should conclude: " + e)
+    Assert.False(wrote.Value, "a strand must not write her memory — she integrates and decides what to Remember")
+    Assert.Equal(2, steps.Value) // acted once, then concluded
+
+[<Fact>]
+let ``explore fires a Rest-with-calls thought's tool calls before stopping (mirrors decide)`` () =
+    // a single thought that both concludes AND asks for one last tool call, then rests — the call must still fire.
+    let acted = ref false
+    let mind: Mind =
+        { think = fun _ -> Task.FromResult { express = [ "final answer" ]; calls = [ { tool = ToolRef "note"; args = Args "x" } ]; writes = []; after = Rest } }
+    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
+    let note: ToolRegistry.Handler = fun _ -> acted.Value <- true; Task.FromResult(Returned [ Text "noted" ])
+    let baseTools = ToolRegistry.create (Map.ofList [ "note", ({ tool = ToolRef "note"; description = "" }, note) ])
+    (WorldTools.explore mind mem baseTools { chars = 8000 } 6 (Args "wrap it up")).Result |> ignore
+    Assert.True(acted.Value, "a Rest-with-calls thought must still fire its calls, as the main loop does")
+
+[<Fact>]
+let ``explore is bounded: a strand that never rests stops at maxSteps, never runs away`` () =
+    let calls = ref 0
+    let neverRests: Mind =
+        { think = fun _ -> incr calls; Task.FromResult { express = [ "thinking…" ]; calls = [ { tool = ToolRef "noop"; args = Args "" } ]; writes = []; after = Continue } }
+    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
+    let noop: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "ok" ])
+    let baseTools = ToolRegistry.create (Map.ofList [ "noop", ({ tool = ToolRef "noop"; description = "" }, noop) ])
+    let handler = WorldTools.explore neverRests mem baseTools { chars = 8000 } 4
+    (handler (Args "loop forever")).Result |> ignore
+    Assert.True(calls.Value <= 4, sprintf "a strand must stop at maxSteps; it thought %d times" calls.Value)
+
+[<Fact>]
+let ``explore refuses an empty focus`` () =
+    let mind: Mind = { think = fun _ -> Task.FromResult { express = [ "x" ]; calls = []; writes = []; after = Rest } }
+    let mem: Memory = { recall = (fun _ -> Task.FromResult []); remember = (fun _ -> Task.FromResult ()); readAll = (fun () -> Task.FromResult []) }
+    let handler = WorldTools.explore mind mem (ToolRegistry.create Map.empty) { chars = 8000 } 4
+    match (handler (Args "")).Result with
+    | Refused msg -> Assert.Contains("focus", msg)
+    | Returned _ -> failwith "an empty focus must be refused"

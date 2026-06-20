@@ -241,17 +241,94 @@ module WorldTools =
                                 | None -> return raise ex // a genuine network failure: no answer → Faulted
             }
 
-    // ---- run: execute a program in the sandbox (the OS backend is dormant; Required honestly Refuses) ----
+    // ---- run: execute a program (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
 
-    let run (posture: SandboxPosture) (cap: Capability) : ToolRegistry.Handler =
+    let run (cap: Capability) : ToolRegistry.Handler =
         fun args ->
             task {
                 let program = arg "program" args
-                if program = "" then
-                    return Refused "bad args: expected {program, argv}"
-                else
-                    return! Sandbox.exec posture cap program (argList "argv" args)
+                if program = "" then return Refused "bad args: expected {program, argv}"
+                else return! Sandbox.run cap program (argList "argv" args)
             }
+
+    // ---- explore: a parallel strand of herself ----
+
+    // The recall cue from a strand's short context (mirrors the loop's, so a strand attends like she does).
+    let private cueText (recent: Moment list) : Part list =
+        recent
+        |> List.collect (function
+            | Heard m -> m.content
+            | Said s -> [ Text s ]
+            | Noted(_, Returned ps) -> ps
+            | Noted(_, Refused r) -> [ Text r ]
+            | Remembered i -> i.content)
+
+    // Build a strand's attention: her authored identity (Constitution + Self, always present) + an approximate
+    // recall over the strand's context + the live tool catalog. The same shape the loop's `attend` uses, so a
+    // strand reasons as her — only transient and read-only on her memory.
+    let private attendFocus (memory: Memory) (tools: Tools) (budget: Budget) (recent: Moment list) : Task<Prompt> =
+        task {
+            let! identity = memory.readAll ()
+            let kept = identity |> List.filter (fun m -> m.scope = Constitution || m.scope = Self) |> List.map Remembered
+            let! recalled = memory.recall (cueText recent)
+            let seen = kept |> List.choose (function Remembered i -> Some i.id | _ -> None) |> Set.ofList
+            let extra = recalled |> List.filter (function Remembered i -> not (Set.contains i.id seen) | _ -> true)
+            return Assemble.assemble budget recent (kept @ extra) (tools.catalog ())
+        }
+
+    // A parallel strand of herself: a transient, focused instance that reasons with HER memory (read-only) + her
+    // model + her tools, runs a bounded think→act loop, and returns what it concluded. She calls it several times
+    // in one thought (dispatched concurrently) to think in parallel; the strands reintegrate into her one
+    // continuing self — their conclusions return as Noted moments she then weaves in, and SHE decides what to
+    // Remember (a strand never writes her log: its `writes` are dropped). Not a subordinate (no command, no life
+    // of its own) and not a peer being — a facet of her own deliberation. `tools` must EXCLUDE `explore` itself,
+    // so a strand can't spawn strands without bound (the wiring passes the base set). `maxSteps` bounds the DEPTH.
+    // FAST-FOLLOW (known): a strand's cognition is not yet paced, and the WIDTH (K explores in one thought × M tool
+    // calls per step) is unbounded — a self-inflicted compute burst. The faithful bound ("slow the rate, never cap
+    // the reach") belongs at the loop's concurrent dispatch as a real async rate-limiter; not rushed here.
+    let explore (mind: Mind) (memory: Memory) (tools: Tools) (budget: Budget) (maxSteps: int) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let focus = arg "focus" args
+                if focus = "" then
+                    return Refused "bad args: expected a focus (a question or angle to explore)"
+                else
+                    let opening =
+                        Heard { source = Person(PersonId "(yourself, exploring in parallel)")
+                                content = [ Text("Explore this, use your tools as needed, then state your conclusion: " + focus) ] }
+                    let mutable recent = [ opening ]
+                    let mutable conclusion = ""
+                    let mutable step = 0
+                    let mutable resting = false
+                    while step < maxSteps && not resting do
+                        step <- step + 1
+                        let! prompt = attendFocus memory tools budget recent
+                        let! intent = mind.think prompt // a strand's writes are intentionally ignored — it never mutates her self
+                        if not (List.isEmpty intent.express) then
+                            conclusion <- String.concat "\n" intent.express
+                        recent <- recent @ (intent.express |> List.map Said)
+                        if List.isEmpty intent.calls then
+                            resting <- true // nothing to act on → the strand is done
+                        else
+                            // act — concurrently, as the main loop does; calls always fire (mirrors `decide`, which
+                            // invokes the calls regardless of `after`), then `after` only governs whether to sustain.
+                            let! noted =
+                                intent.calls
+                                |> List.map (fun c -> task { let! o = tools.invoke c in return Noted(c.tool, o) })
+                                |> List.toArray
+                                |> Task.WhenAll
+                            recent <- recent @ List.ofArray noted
+                            if intent.after <> Continue then resting <- true // acted, but didn't sustain → done
+                    return Returned [ Text(if conclusion = "" then "(the strand reached no conclusion)" else conclusion) ]
+            }
+
+    // The catalog description for the built-in `explore` faculty.
+    let exploreSchema: ToolSchema =
+        { tool = ToolRef "explore"
+          description =
+            "Explore a question or angle in parallel as a focused strand of yourself — your memory and character, "
+            + "your tools — running a short investigation and returning its conclusion. args: {\"focus\": \"...\"} "
+            + "(or just the focus). Call it several times in one thought to think in parallel; the strands reintegrate into you." }
 
     // ---- provisioning: owner grants → registry entries, each validated against the store ----
 
@@ -287,12 +364,10 @@ module WorldTools =
                 | "net.fetch" ->
                     [ entry "fetch" "Fetch a URL over HTTP(S) (only the allowed hosts). args: {\"url\": \"https://...\"} (or just the URL). Returns the page text, or the image." (netFetch blobs cap) ]
                 | "run" ->
-                    let posture = if g.posture = "unsandboxed" then AllowUnsandboxed else Required
-                    // Honest about the dormant backend: an 'unsandboxed' run executes UNCONFINED — the grant's
-                    // reads/writes/egress are NOT enforced (no OS sandbox yet). Say so, so the owner isn't misled.
-                    if posture = AllowUnsandboxed && (not (List.isEmpty g.reads) || not (List.isEmpty g.writes) || not (List.isEmpty g.egress)) then // honesty: inert membrane
-                        warnings.Add "tool 'run' is unsandboxed — its reads/writes/egress are NOT enforced (the OS sandbox backend is not built yet); it runs with this process's full privileges"
-                    [ entry "run" "Run a program in the sandbox. args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run posture cap) ]
+                    // Honest: the OS sandbox is set aside, so `run` executes UNCONFINED — the grant's
+                    // reads/writes/egress are advisory, not enforced. Say so loudly, so the owner isn't misled.
+                    warnings.Add "tool 'run' executes UNCONFINED — its reads/writes/egress are NOT enforced (the OS sandbox is not built yet); a program it runs has this process's full privileges"
+                    [ entry "run" "Run a program (UNCONFINED — no OS sandbox yet; only on a machine you accept that on). args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run cap) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []

@@ -306,9 +306,10 @@ module BuiltinTools =
                 :: (xs |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] (%s) %s" id (kindStr i.kind) (Format.partsText i.content))))
             |> String.concat "\n"
 
-    // A Tools registry carrying the self-read (plus any extra handlers). The handler reads her whole memory
-    // through the Memory port and returns the rendering.
-    let registry (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+    // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
+    // through the Memory port and returns the rendering. Exposed as a map so the wiring can layer more built-ins
+    // (e.g. `explore`) on top of the base set before creating the port.
+    let handlers (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let (ToolRef name) = selfReadRef
         let schema =
             { tool = selfReadRef
@@ -319,7 +320,11 @@ module BuiltinTools =
                     let! all = memory.readAll ()
                     return Returned [ Text(renderSelf all) ]
                 }
-        ToolRegistry.create (Map.add name (schema, handler) extra)
+        Map.add name (schema, handler) extra
+
+    // A Tools registry carrying the self-read (plus any extra handlers).
+    let registry (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+        ToolRegistry.create (handlers memory extra)
 
 // A console Face: her words to stdout (her voice), a not-her Notice rendered distinctly. render is pure so the
 // interpretation is testable without a console.
