@@ -15,7 +15,7 @@ module Format =
         |> String.concat ""
 
 // A fixed-dimension embedding and the multimodal embedder that produces one. App-internal (not a core port):
-// the recall index is "settled in code". A failure yields None and recall degrades to recency + importance.
+// the recall index is "settled in code". A failure yields None and recall degrades to recency.
 type Vector = Vector of float[]
 type Embedder = Part list -> Task<Vector option>
 
@@ -73,8 +73,8 @@ module FileBlobs =
 
 // File-backed Memory: one human-legible markdown file per item under memory/, each with an embedding sidecar.
 // Lossless — the body NEVER evicts; only she lets go, via Retire (delete the active item; the ledger keeps the
-// history) and Rescope. recall ranks by relevance (when an embedder is configured) then importance then recency;
-// readAll is her full, unscored self-transparency.
+// history). recall ranks by relevance (when an embedder is configured) then recency; readAll is her full,
+// unscored self-transparency.
 module FileMemory =
 
     [<Literal>]
@@ -82,18 +82,9 @@ module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
-    let private scopeOf = function "constitution" -> Constitution | "relationship" -> Relationship | _ -> Self
-    let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
-    let private kindOf = function "insight" -> Insight | "commitment" -> Commitment | _ -> Observation
+    let private scopeStr = function Constitution -> "constitution" | Self -> "self"
+    let private scopeOf = function "constitution" -> Constitution | _ -> Self
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
-
-    // importance is a pure projection of (scope, kind): the spine and her commitments outrank passing notes.
-    // Additive, so a weighty kind (a commitment) can outrank a more-core scope's passing observation.
-    let private importance (scope: Scope) (kind: Kind) : int =
-        let s = match scope with Constitution -> 2 | Self -> 1 | Relationship -> 0
-        let k = match kind with Commitment -> 2 | Insight -> 1 | Observation -> 0
-        s + k
 
     let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
     let private imagesOf (parts: Part list) = parts |> List.choose (function Image b -> Some b | _ -> None)
@@ -107,7 +98,6 @@ module FileMemory =
             ([ "---"
                "id: " + id
                "scope: " + scopeStr it.scope
-               "kind: " + kindStr it.kind
                "createdAt: " + string c ]
              @ (if List.isEmpty images then []
                 else [ "images: " + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
@@ -139,7 +129,6 @@ module FileMemory =
             | _ -> []
         { id = MemoryId(get "id")
           scope = scopeOf (get "scope")
-          kind = kindOf (get "kind")
           content = (if body = "" then [] else [ Text body ]) @ images
           createdAt = Instant(parseLong (get "createdAt")) }
 
@@ -190,7 +179,7 @@ module FileMemory =
 
     let private noEmbedder: Embedder = fun _ -> Task.FromResult None
 
-    // The full constructor: an Embedder for relevance recall (noEmbedder → recency + importance).
+    // The full constructor: an Embedder for relevance recall (noEmbedder → recency).
     let build (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
         let counter = ref 0 // per-instance disambiguator for same-millisecond writes (single-writer: no race)
@@ -204,11 +193,11 @@ module FileMemory =
                         match cueVec, readEmbedding dir i.id with
                         | Some(Vector a), Some(Vector b) -> cosine a b
                         | _ -> 0.0
-                    // rank by (relevance, importance, recency) — a comparable tuple, so relevance leads when an
-                    // embedder is configured and it degrades cleanly to importance + recency when it is not.
+                    // rank by (relevance, recency) — a comparable tuple, so relevance leads when an embedder is
+                    // configured and it degrades cleanly to pure recency when it is not.
                     let key (i: MemoryItem) =
                         let (Instant c) = i.createdAt
-                        relevance i, importance i.scope i.kind, c
+                        relevance i, c
                     return
                         all
                         |> List.sortByDescending key
@@ -219,11 +208,11 @@ module FileMemory =
             fun edit ->
                 task {
                     match edit with
-                    | Write(scope, kind, content) ->
+                    | Write(scope, content) ->
                         let (Instant ms) = clock.now ()
                         counter.Value <- counter.Value + 1
                         let id = MemoryId(sprintf "%013d-%04d" ms counter.Value)
-                        let item = { id = id; scope = scope; kind = kind; content = content; createdAt = Instant ms }
+                        let item = { id = id; scope = scope; content = content; createdAt = Instant ms }
                         writeDurable (fileOf dir id) (toMarkdown item)
                         match! embedder content with
                         | Some(Vector arr) -> File.WriteAllText(embOf dir id, JsonSerializer.Serialize arr)
@@ -234,17 +223,10 @@ module FileMemory =
                             File.Delete(fileOf dir id)
                             File.Delete(embOf dir id)
                         with _ -> ()
-                    | Rescope(id, scope) ->
-                        let p = fileOf dir id
-                        if File.Exists p then
-                            try
-                                let it = ofMarkdown (File.ReadAllText p)
-                                writeDurable p (toMarkdown { it with scope = scope })
-                            with _ -> ()
                 }
           readAll = fun () -> Task.FromResult(items dir) }
 
-    // No embedder (recall = recency + importance).
+    // No embedder (recall = recency).
     let create (dir: string) (clock: Clock) : Memory = build noEmbedder dir clock
 
     // Relevance recall — the production wiring when an embedder is configured.
@@ -288,12 +270,11 @@ module BuiltinTools =
 
     let selfReadRef = ToolRef "read_self"
 
-    let private scopeStr = function Constitution -> "constitution" | Self -> "self" | Relationship -> "relationship"
-    let private scopeRank = function Constitution -> 0 | Self -> 1 | Relationship -> 2 // display order
-    let private kindStr = function Observation -> "observation" | Insight -> "insight" | Commitment -> "commitment"
+    let private scopeStr = function Constitution -> "constitution" | Self -> "self"
+    let private scopeRank = function Constitution -> 0 | Self -> 1 // display order
 
     // Render her whole memory for the self-read, grouped by scope, each item tagged with its id so she can Retire
-    // or Rescope it. Groups every item (the exhaustive scopeStr/scopeRank force a new Scope case to be handled).
+    // it. Groups every item (the exhaustive scopeStr/scopeRank force a new Scope case to be handled).
     let renderSelf (items: MemoryItem list) : string =
         if List.isEmpty items then
             "(your memory is empty)"
@@ -303,7 +284,7 @@ module BuiltinTools =
             |> List.sortBy (fun (scope, _) -> scopeRank scope)
             |> List.collect (fun (scope, xs) ->
                 ("# " + scopeStr scope)
-                :: (xs |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] (%s) %s" id (kindStr i.kind) (Format.partsText i.content))))
+                :: (xs |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))))
             |> String.concat "\n"
 
     // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
@@ -332,10 +313,8 @@ module ConsoleFaces =
     // A not-her status line. A closed match over Notice, so a new case must be rendered here.
     let render (n: Notice) : string =
         match n with
-        | Resting -> "resting"
         | MindUnreachable -> "her mind is unreachable right now — no reply this turn"
         | NonAdvancing -> "not advancing — resting on a fixed point until something new arrives"
-        | LowOnResources -> "low on resources"
         | Sealed -> "sealed — she has ended"
 
     let create () : Faces =

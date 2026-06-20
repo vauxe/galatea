@@ -81,13 +81,14 @@ module Loop =
             | Noted(_, o) -> (match o with Returned ps -> ps | Refused r -> [ Text r ])
             | Remembered i -> i.content)
 
-    // furnish her attention for one think: her authored identity (Constitution + Self, always present so approximate
-    // recall can never lose her spine) + an approximate recall over the cue, then pure assemble. readAll is her
-    // guaranteed self-transparency; the tool catalog is fetched live from the world, never folded into her State.
+    // furnish her attention for one think: her spine (Constitution), always present so approximate recall can never
+    // lose it — and it alone, since it is the bounded, immutable seed; her grown self and all the rest surface
+    // through recall over the cue, so attention stays bounded as her lossless memory grows. Then pure assemble.
+    // readAll is her guaranteed self-transparency; the tool catalog is fetched live, never folded into her State.
     let private attend (env: Env) (live: Live) : Task<Prompt> =
         task {
             let! identity = env.memory.readAll ()
-            let kept = identity |> List.filter (fun m -> m.scope = Constitution || m.scope = Self) |> List.map Remembered
+            let kept = identity |> List.filter (fun m -> m.scope = Constitution) |> List.map Remembered
             let! recalled = env.memory.recall (cueOf live.recent)
             let seen = kept |> List.choose (function Remembered i -> Some i.id | _ -> None) |> Set.ofList
             let extra = recalled |> List.filter (function Remembered i -> not (Set.contains i.id seen) | _ -> true)

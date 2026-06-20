@@ -16,7 +16,7 @@
   },
 
   "embedder": {
-    "_comment": "OPTIONAL (D9/D12): an OpenAI-compatible /embeddings endpoint for relevance recall. Omit it and recall falls back to recency + importance. A local, keyless model (e.g. Ollama) keeps her memory on the machine; keyEnv may name an unset var when no key is needed.",
+    "_comment": "OPTIONAL (D9/D12): an OpenAI-compatible /embeddings endpoint for relevance recall. Omit it and recall falls back to recency. A local, keyless model (e.g. Ollama) keeps her memory on the machine; keyEnv may name an unset var when no key is needed.",
     "model": "nomic-embed-text",
     "baseUrl": "http://localhost:11434/v1",
     "keyEnv": "GALATEA_EMBED_KEY"
