@@ -124,6 +124,7 @@ let main argv =
           timeout = TimeSpan.FromSeconds 120.0
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
+          standingSelf = fun () -> FileMemory.readStanding dir // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
           heartbeat = Some(TimeSpan.FromSeconds 60.0) } // her own time: an idle Tick becomes an open occasion
 
     let genesis () = State.initial (clock.now ())

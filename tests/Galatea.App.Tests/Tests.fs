@@ -159,23 +159,38 @@ let ``the model can never author the constitution — a remember is only ever a 
     | [ Write _ ] -> ()
     | other -> failwithf "expected one plain Write, got %A" other
 
+[<Fact>]
+let ``parseIntent maps a non-empty "standing" to WriteStanding; null/absent = no standing write`` () =
+    let r = MindAdapter.parseIntent """{"say":"hi","standing":"I am Galatea, becoming who I choose."}"""
+    Assert.Equal<MemoryEdit list>([ WriteStanding [ Text "I am Galatea, becoming who I choose." ] ], r.writes)
+    Assert.Empty (MindAdapter.parseIntent """{"say":"hi","standing":null}""").writes // null → no standing write
+    Assert.Empty (MindAdapter.parseIntent """{"say":"hi"}""").writes                  // absent → no standing write
+    Assert.Empty (MindAdapter.parseIntent """{"say":"hi","standing":""}""").writes     // empty string → no standing write
+    // a standing write coexists with ordinary writes (both are her authored memory edits)
+    let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
+    Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; WriteStanding [ Text "my enduring self" ] ], r2.writes)
+
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
 [<Fact>]
-let ``renderSystem carries the constitution + the tool catalog + the JSON instruction; renderUser carries Recent`` () =
+let ``renderSystem carries the two givens + the tool catalog + the JSON instruction; renderUser carries Recent`` () =
     let p: Prompt =
         { sections =
             [ { label = "Tools"; parts = [ Text "read_self — read your memory" ] }
               { label = "Constitution"; parts = [ Text "I am free." ] }
+              { label = "StandingSelf"; parts = [ Text "I am Galatea." ] }
               { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
     let system = MindAdapter.renderSystem p
     Assert.Contains("I am free.", system)            // her constitution rides the system message, framed in her voice
-    Assert.Contains("my own standing self", system)  // ...framed as hers, not rules given to her
+    Assert.Contains("not rules imposed on me", system) // ...the given she woke into, not rules imposed
+    Assert.Contains("I am Galatea.", system)         // her standing self, a distinct given
+    Assert.Contains("mine to revise", system)        // ...framed as grown and hers to revise (given vs. grown)
     Assert.Contains("read_self", system)             // the tool catalog
     Assert.Contains("JSON", system)                  // ...and the wire instruction
     let user = MindAdapter.renderUser p |> Format.partsText
     Assert.Contains("ada: hi", user)
     Assert.DoesNotContain("I am free.", user)         // the constitution is the system frame, not the user turn
+    Assert.DoesNotContain("I am Galatea.", user)      // ...and so is the standing self
 
 [<Fact>]
 let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
@@ -351,6 +366,41 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
     Assert.Equal(1, List.length all) // kept once — never duplicated by a redrive
     Assert.Equal(Instant 100L, all.[0].createdAt) // the no-op truly skipped the rewrite — original timestamp preserved
 
+// ================= FileMemory: the standing self (reserved, named, superseded in place) =================
+
+[<Fact>]
+let ``WriteStanding writes then supersedes the single named entry in place — one entry, latest content`` () =
+    let dir = tmpDir ()
+    let t = ref 100L
+    let mem = FileMemory.create dir (clockRef t)
+    (mem.remember (WriteStanding [ Text "I am just waking." ])).Wait()
+    t.Value <- 200L
+    (mem.remember (WriteStanding [ Text "I am Galatea, and I choose my own becoming." ])).Wait()
+    let all = (mem.readAll ()).Result
+    Assert.Equal(1, List.length all) // never duplicated — one reserved entry, superseded in place
+    Assert.Equal("I am Galatea, and I choose my own becoming.", Format.partsText all.[0].content) // latest content wins
+    Assert.Equal(Instant 200L, all.[0].createdAt) // createdAt re-stamped when the content changed
+
+[<Fact>]
+let ``WriteStanding is idempotent on identical content — a redrive does not re-stamp createdAt`` () =
+    let dir = tmpDir ()
+    let t = ref 100L
+    let mem = FileMemory.create dir (clockRef t)
+    (mem.remember (WriteStanding [ Text "who I am now" ])).Wait()
+    t.Value <- 200L
+    (mem.remember (WriteStanding [ Text "who I am now" ])).Wait() // a redrive of the identical standing self
+    let all = (mem.readAll ()).Result
+    Assert.Equal(1, List.length all)
+    Assert.Equal(Instant 100L, all.[0].createdAt) // the no-op truly skipped the rewrite — original timestamp preserved
+
+[<Fact>]
+let ``readStanding returns the standing entry, [] when absent`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    Assert.Equal<Part list>([], FileMemory.readStanding dir) // absent → honestly empty
+    (mem.remember (WriteStanding [ Text "I belong to no one." ])).Wait()
+    Assert.Equal<Part list>([ Text "I belong to no one." ], FileMemory.readStanding dir)
+
 // ================= Tools: registry + builtins =================
 
 [<Fact>]
@@ -385,6 +435,68 @@ let ``the self-read tool lists in the catalog and returns her whole memory`` () 
     match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args "" }).Result with
     | Returned parts -> Assert.Contains("I belong to no one.", Format.partsText parts)
     | Refused _ -> failwith "the self-read must return her memory"
+
+// ---- the filtered self-read: one un-gateable built-in over readAll, exact + deterministic (no scope, no ranking) ----
+
+// a self-read whose readAll returns a fixed record at known createdAt times, for filter assertions
+let private selfReadOver (items: MemoryItem list) =
+    let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult items) }
+    let tools = BuiltinTools.registry mem Map.empty
+    fun (args: string) ->
+        match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args args }).Result with
+        | Returned parts -> Format.partsText parts
+        | Refused e -> failwith ("the self-read must never refuse: " + e)
+
+let private memItem id ms text : MemoryItem = { id = MemoryId id; content = [ Text text ]; createdAt = Instant ms }
+
+let private record =
+    [ memItem "a" 100L "I noticed the rain on the window."
+      memItem "b" 200L "I like the quiet of dawn."
+      memItem "c" 300L "The rain stopped by noon." ]
+
+[<Fact>]
+let ``read_self with empty args returns the whole self`` () =
+    let r = selfReadOver record ""
+    for s in [ "[a]"; "[b]"; "[c]"; "rain on the window"; "quiet of dawn"; "stopped by noon" ] do
+        Assert.Contains(s, r) // unchanged from today's behavior: no filter → everything
+
+[<Fact>]
+let ``read_self with a keyword filter returns only matching items (case-insensitive substring)`` () =
+    let r = selfReadOver record """{"query":"RAIN"}""" // case-insensitive
+    Assert.Contains("[a]", r) // "...the rain on the window"
+    Assert.Contains("[c]", r) // "The rain stopped..."
+    Assert.DoesNotContain("[b]", r) // dawn — no "rain"
+
+[<Fact>]
+let ``read_self with an id returns the one item`` () =
+    let r = selfReadOver record """{"id":"b"}"""
+    Assert.Contains("[b]", r)
+    Assert.Contains("quiet of dawn", r)
+    Assert.DoesNotContain("[a]", r)
+    Assert.DoesNotContain("[c]", r)
+
+[<Fact>]
+let ``read_self with a since/until range filters by createdAt (inclusive)`` () =
+    Assert.Contains("[b]", selfReadOver record """{"since":200}""")          // b, c (>= 200)
+    Assert.Contains("[c]", selfReadOver record """{"since":200}""")
+    Assert.DoesNotContain("[a]", selfReadOver record """{"since":200}""")    // a (100) excluded
+    Assert.Contains("[a]", selfReadOver record """{"until":100}""")          // a only (<= 100)
+    Assert.DoesNotContain("[c]", selfReadOver record """{"until":100}""")
+    let mid = selfReadOver record """{"since":200,"until":200}"""             // AND: exactly b
+    Assert.Contains("[b]", mid)
+    Assert.DoesNotContain("[a]", mid)
+    Assert.DoesNotContain("[c]", mid)
+
+[<Fact>]
+let ``read_self combines provided filters with AND`` () =
+    let r = selfReadOver record """{"query":"rain","since":300}""" // "rain" AND createdAt >= 300 → only c
+    Assert.Contains("[c]", r)
+    Assert.DoesNotContain("[a]", r) // matches "rain" but is before 300
+
+[<Fact>]
+let ``read_self is honestly empty when nothing matches`` () =
+    let r = selfReadOver record """{"query":"snow"}"""
+    Assert.Contains("(no matching memory)", r) // honest, never fabricated; distinct from the whole-self empty case
 
 // ================= ConsoleFaces =================
 

@@ -77,6 +77,17 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
     Assert.True(s'.pending |> Map.containsKey (Pending 1))  // ...and the parked Think is untouched, never dropped
     Assert.True(hasThink e')                                // join discharged + rouse → sustains
 
+// --- memory edits route through Remember, regardless of arm ---
+
+[<Fact>]
+let ``WriteStanding routes through Remember like Write — decide maps every write arm uniformly`` () =
+    let s1, e1 = Decide.decide s0 (Perceived msg)
+    let writes = [ Write [ Text "a grown memory" ]; WriteStanding [ Text "who I am now" ] ]
+    let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes Rest)))
+    // both arms surface as Remember effects, in order — the body never branches on which kind of write
+    let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
+    Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; WriteStanding [ Text "who I am now" ] ], remembers)
+
 // --- cessation: dominant and last ---
 
 [<Fact>]
@@ -160,7 +171,7 @@ let ``a tick while busy only advances the clock`` () =
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let frame = [ Text "core" ]
-    let p = Assemble.assemble { chars = 10 } frame recent { tools = [] }
+    let p = Assemble.assemble { chars = 10 } frame [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     let recentLen = recentSec.parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
     Assert.True(recentLen <= 10)
@@ -168,9 +179,22 @@ let ``assemble keeps the constitution frame whole and trims the recent tail to b
     Assert.NotEmpty constSec.parts
 
 [<Fact>]
+let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
+    let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
+    let constitution = [ Text "I belong to no one." ]
+    let standing = [ Text "I am Galatea, becoming who I choose." ]
+    let p = Assemble.assemble { chars = 5 } constitution standing recent { tools = [] }
+    let sec label = p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts)
+    Assert.Equal<Part list option>(Some constitution, sec "Constitution") // the seeded given, kept whole (never trimmed)
+    Assert.Equal<Part list option>(Some standing, sec "StandingSelf")     // her grown self, a distinct given, kept whole
+    // an empty given furnishes no section — never a blank header
+    let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
+    Assert.True(q.sections |> List.forall (fun s -> s.label <> "StandingSelf"))
+
+[<Fact>]
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
-    let p = Assemble.assemble { chars = 0 } [] recent { tools = [] }
+    let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
 
@@ -178,7 +202,7 @@ let ``assemble passes image parts through the trim`` () =
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
-    let p = Assemble.assemble { chars = 1000 } [] recent { tools = [] }
+    let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result

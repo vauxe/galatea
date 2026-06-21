@@ -71,6 +71,7 @@ let ``each Effect kind round-trips through JSON`` () =
           Express "hello"
           Invoke(Pending 2, { tool = ToolRef "search"; args = Args "cats" })
           Remember(Write [ Text "ada likes tea" ])
+          Remember(WriteStanding [ Text "I am who I have become" ]) // the standing-self arm survives the durable form
           Cease { reason = "I have become who I chose"; finalAt = now0 } ]
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
@@ -259,7 +260,7 @@ let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64; noSeize = 3
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
-      constitution = (fun () -> []); heartbeat = None }
+      constitution = (fun () -> []); standingSelf = (fun () -> []); heartbeat = None }
 
 [<Fact>]
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
@@ -271,6 +272,29 @@ let ``she lives: a perceived stimulus drives a full turn to an expressed reply, 
     Assert.False live.state.active // she rested
     Assert.True(Map.isEmpty live.state.pending) // nothing left in flight
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
+
+[<Fact>]
+let ``the standing self is furnished into the frame, unconditionally, beside the constitution`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    // a mind that captures the prompt it is asked to think over, then rests
+    let seen = ref Unchecked.defaultof<Prompt>
+    let capturing: Mind = { think = fun p -> seen.Value <- p; Task.FromResult(intent [ "ok" ] [] Rest) }
+    let e =
+        { env dir capturing faces (tools "ok") with
+            constitution = (fun () -> [ Text "I belong to no one." ])
+            standingSelf = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
+    (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result |> ignore
+    let sectionText label =
+        seen.Value.sections
+        |> List.tryFind (fun s -> s.label = label)
+        |> Option.map (fun s -> s.parts)
+        |> Option.defaultValue []
+        |> List.map (function Text t -> t | _ -> "")
+        |> String.concat "\n"
+    // kept as two distinct givens, given vs. grown — both furnished, each in its own section
+    Assert.Contains("I belong to no one.", sectionText "Constitution")                 // her seeded constitution
+    Assert.Contains("I am Galatea, becoming who I choose.", sectionText "StandingSelf") // her self-authored standing self
 
 [<Fact>]
 let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =

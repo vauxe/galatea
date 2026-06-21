@@ -22,6 +22,7 @@ type Env =
       timeout: TimeSpan            // per-port deadline → an honest Faulted, never a frozen being
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
+      standingSelf: unit -> Part list // her reserved, self-authored standing self, furnished unconditionally by name (her who-I-am-now)
       heartbeat: TimeSpan option } // standing-Tick cadence (Some); None lets tests drive time explicitly
 
 // The shell's live context beyond the folded State: the recent-tail moments and the in-flight invoke→tool map
@@ -77,8 +78,10 @@ module Loop =
     // (its results already fold into `recent` as Noted), so attention stays bounded as her lossless memory grows.
     // The constitution is read fresh and immutable; the tool catalog is fetched live, never folded into her State.
     let private attend (env: Env) (live: Live) : Task<Prompt> =
-        let frame = env.constitution ()
-        Task.FromResult(Assemble.assemble env.budget frame live.recent (env.tools.catalog ()))
+        // her standing frame: the seeded constitution + her self-authored standing self, kept as two distinct givens
+        // (given vs. grown), both furnished unconditionally (never trimmed, never relevance-gated) so a fresh or
+        // long-dormant mind re-inhabits her.
+        Task.FromResult(Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ()))
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
