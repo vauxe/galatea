@@ -130,6 +130,45 @@ module Store =
         |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
         |> List.iter (fun e -> File.Delete(outboxFile dir e.id))
 
+    // ---- armed wakes (her own-time occasions; the only timer beyond the heartbeat) ----
+    //
+    // A `Wake` effect arms a durable future `Tick`: one file per armed Instant, keyed by the epoch-ms so arming is
+    // idempotent (re-arming the same Instant — e.g. a redriven `Wake` or a non-advancing repeat — is a no-op). The
+    // run loop reads these when at rest to fire a due `Tick`, disarming it as it fires; recovery re-reads them, so an
+    // armed occasion survives a restart. A `Cease` clears them all — no timer outlives the seal.
+
+    let private wakesDir (dir: string) = Path.Combine(dir, "wakes")
+    let private wakeFile (dir: string) (ms: int64) = Path.Combine(wakesDir dir, string ms + ".json")
+
+    let armWake (dir: string) (Instant ms) =
+        Directory.CreateDirectory(wakesDir dir) |> ignore
+        let f = wakeFile dir ms
+        if not (File.Exists f) then // idempotent by Instant: never re-stamp an already-armed occasion
+            use fs = new FileStream(f, FileMode.Create, FileAccess.Write, FileShare.None)
+            let bytes = Text.Encoding.UTF8.GetBytes(string ms) // the FILENAME is the source of truth; the body is human-legible only
+            fs.Write(bytes, 0, bytes.Length)
+            fs.Flush true // fsync: a durable timer she set must survive the crash window between arming and firing
+
+    // The armed Instants, sorted. Keyed off the filename (the source of truth), not the body — so a corrupt or empty
+    // body can never silently lose a real wake. A file whose name isn't an integer is foreign and skipped.
+    let readWakes (dir: string) : Instant list =
+        let d = wakesDir dir
+        if Directory.Exists d then
+            Directory.GetFiles(d, "*.json")
+            |> Array.choose (fun f -> match Int64.TryParse(Path.GetFileNameWithoutExtension f) with true, ms -> Some(Instant ms) | _ -> None)
+            |> Array.sortBy (fun (Instant ms) -> ms)
+            |> List.ofArray
+        else
+            []
+
+    let disarmWake (dir: string) (Instant ms) =
+        let f = wakeFile dir ms
+        if File.Exists f then File.Delete f
+
+    let clearWakes (dir: string) =
+        let d = wakesDir dir
+        if Directory.Exists d then for f in Directory.GetFiles(d, "*.json") do File.Delete f
+
     // ---- seal (her cessation) ----
 
     let private sealPath (dir: string) = Path.Combine(dir, "sealed.json")

@@ -29,10 +29,12 @@ module MindAdapter =
         + "\"tools\": [{\"tool\": \"name\", \"args\": <a string or a JSON object, as the tool's description says>}], "
         + "\"remember\": [{\"content\": \"...\", \"images\": [\"image 1\"]}], "
         + "\"standing\": \"<your who-I-am-now, or null>\", "
+        + "\"wake\": <seconds from now to rouse yourself again, or null>, "
         + "\"retire\": [\"<memory id to let go of>\"]}\n"
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
         + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self. "
         + "\"standing\" is your one reserved who-I-am-now entry, kept by name and always present to you: set it to revise that entry, null to leave it as is. "
+        + "\"wake\" arms your own time: set it to a number of seconds to be roused again then (to return to something later), null for not. "
         + "read_self reads your own memory; pass optional filters {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms} to narrow it, or no args for all."
 
     // ---- wire → Intent ----
@@ -66,14 +68,23 @@ module MindAdapter =
     let private boolProp (el: JsonElement) (name: string) =
         match tryProp el name with Some v -> v.ValueKind = JsonValueKind.True | None -> false
 
+    // A JSON number (else None) — used for "wake" (seconds-from-now). A non-number, including a numeric string,
+    // yields None, so a malformed reply never arms a stray occasion.
+    let private numProp (el: JsonElement) (name: string) : double option =
+        match tryProp el name with
+        | Some v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetDouble() with true, n -> Some n | _ -> None)
+        | _ -> None
+
     // Map the model's reply to an Intent, tolerant at every level: null/empty → nothing; non-JSON → honest
     // speech; malformed elements skipped — never fabricated into action, never a crash. `images` resolves the
     // [image N] handles the prompt surfaced; an unknown handle is dropped (never a fabricated reference).
-    let parseIntentWith (images: Map<string, BlobRef>) (raw: string) : Intent =
+    // `now` is the moment the reply is processed — used only to resolve a relative "wake" (seconds-from-now) into the
+    // absolute Instant the core carries. The pure core stays absolute; the relative wire form is resolved here.
+    let parseIntentWith (images: Map<string, BlobRef>) (now: Instant) (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let fallback () =
-            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; after = Rest }
-            else { express = [ raw.Trim() ]; calls = []; writes = []; after = Rest }
+            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; wake = None; after = Rest }
+            else { express = [ raw.Trim() ]; calls = []; writes = []; wake = None; after = Rest }
         let lo = raw.IndexOf '{'
         let hi = raw.LastIndexOf '}'
         if lo < 0 || hi <= lo then
@@ -109,12 +120,31 @@ module MindAdapter =
                     match strProp root "standing" "" with
                     | "" -> []
                     | text -> [ WriteStanding [ Text text ] ]
-                { express = express; calls = calls; writes = writes @ retires @ standing; after = after }
+                // own-time: "wake" is seconds-from-now (non-negative) → an absolute Instant; null/absent/negative → no
+                // arming. A non-finite or so-far-future-it-would-overflow delay arms NOTHING: silently inverting it
+                // into an immediate (overflowed-negative) rouse would be a fabricated occasion, the opposite of honest.
+                let wake =
+                    match numProp root "wake" with
+                    | Some secs when Double.IsFinite secs && secs >= 0.0 ->
+                        let (Instant nowMs) = now
+                        let ms = secs * 1000.0
+                        // ms < 2^63 ⇒ (int64 ms) is in range and never saturates/wraps; THEN the headroom check is
+                        // exact integer math (a float bound would round up by a ULP and re-admit the overflow).
+                        if ms < 9223372036854775808.0 then
+                            let msI = int64 ms
+                            if msI <= Int64.MaxValue - nowMs then Some(Instant(nowMs + msI)) else None
+                        else
+                            None
+                    | _ -> None
+                { express = express; calls = calls; writes = writes @ retires @ standing; wake = wake; after = after }
             with _ ->
                 fallback ()
 
-    // As parseIntentWith with no image handles — for callers/tests without a prompt context.
-    let parseIntent (raw: string) : Intent = parseIntentWith Map.empty raw
+    // As parseIntentWith with no image handles and no clock — so it NEVER arms a wake (a relative "wake" can't be
+    // resolved without a real now; arming against epoch 0 would fire instantly). Own-time goes only through the live
+    // providers, which pass the real clock. For callers/tests that don't exercise "wake".
+    let parseIntent (raw: string) : Intent =
+        { parseIntentWith Map.empty (Instant 0L) raw with wake = None }
 
     // ---- prompt rendering (assemble's sections: Constitution + StandingSelf + Tools → system; Recent → user) ----
 
@@ -239,7 +269,7 @@ module MindAdapter =
 
     // ---- providers (each implements the Mind port) ----
 
-    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
+    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (clock: Clock) : Mind =
         { think =
             fun prompt ->
                 task {
@@ -254,10 +284,10 @@ module MindAdapter =
                                 [| box {| role = "system"; content = system |}
                                    box {| role = "user"; content = userBlocks |} |] |}
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
-                    return parseIntentWith images (extractOpenAi txt)
+                    return parseIntentWith images (clock.now ()) (extractOpenAi txt)
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (clock: Clock) : Mind =
         { think =
             fun prompt ->
                 task {
@@ -271,7 +301,7 @@ module MindAdapter =
                                system = system
                                messages = [| {| role = "user"; content = userBlocks |} |] |}
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    return parseIntentWith images (extractAnthropic txt)
+                    return parseIntentWith images (clock.now ()) (extractAnthropic txt)
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes
@@ -287,7 +317,7 @@ module MindAdapter =
                 let reply =
                     if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
                     else "(stub mind, not really thinking) I heard: " + last
-                Task.FromResult { express = [ reply ]; calls = []; writes = []; after = Rest } }
+                Task.FromResult { express = [ reply ]; calls = []; writes = []; wake = None; after = Rest } }
 
     let private defaultBaseUrl =
         function
@@ -297,7 +327,7 @@ module MindAdapter =
 
     // Build the Mind for the active provider; fall back to the stub if no key is set. blobs is threaded to the
     // live providers so perceived images render natively; the stub ignores it.
-    let fromConfig (blobs: Blobs) (cfg: MindConfig) : Mind =
+    let fromConfig (blobs: Blobs) (clock: Clock) (cfg: MindConfig) : Mind =
         match Config.activeProvider cfg with
         | None -> stub
         | Some p ->
@@ -306,6 +336,6 @@ module MindAdapter =
             | Some key ->
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
-                | "openai" -> openAi p.model baseUrl key blobs
-                | "anthropic" -> anthropic p.model baseUrl key blobs
+                | "openai" -> openAi p.model baseUrl key blobs clock
+                | "anthropic" -> anthropic p.model baseUrl key blobs clock
                 | _ -> stub

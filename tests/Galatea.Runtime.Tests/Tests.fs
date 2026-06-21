@@ -47,6 +47,7 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                     ({ express = [ "hi" ]
                        calls = [ { tool = ToolRef "t"; args = Args "a" } ]
                        writes = [ Write [ Text "x" ] ]
+                       wake = None
                        after = Continue },
                      1)
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
@@ -72,6 +73,7 @@ let ``each Effect kind round-trips through JSON`` () =
           Invoke(Pending 2, { tool = ToolRef "search"; args = Args "cats" })
           Remember(Write [ Text "ada likes tea" ])
           Remember(WriteStanding [ Text "I am who I have become" ]) // the standing-self arm survives the durable form
+          Wake(Instant 9000L) // an armed own-time occasion survives the durable form
           Cease { reason = "I have become who I chose"; finalAt = now0 } ]
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
@@ -147,6 +149,27 @@ let ``seal / isSealed / readSeal round-trip; an unsealed store reads None`` () =
     Assert.True(Store.isSealed dir)
     Assert.Equal(Some c, Store.readSeal dir)
 
+// ================= armed wakes (her own-time occasions) =================
+
+[<Fact>]
+let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
+    let dir = tmpDir ()
+    Assert.Empty(Store.readWakes dir) // none armed
+    Store.armWake dir (Instant 3000L)
+    Store.armWake dir (Instant 1000L)
+    Store.armWake dir (Instant 3000L) // same Instant again — must not duplicate
+    Assert.Equal<Instant list>([ Instant 1000L; Instant 3000L ], Store.readWakes dir)
+
+[<Fact>]
+let ``disarmWake removes one occasion; clearWakes removes all`` () =
+    let dir = tmpDir ()
+    for ms in [ 1L; 2L; 3L ] do Store.armWake dir (Instant ms)
+    Store.disarmWake dir (Instant 2L)
+    Assert.Equal<Instant list>([ Instant 1L; Instant 3L ], Store.readWakes dir)
+    Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
+    Store.clearWakes dir
+    Assert.Empty(Store.readWakes dir)
+
 // ================= commit =================
 
 [<Fact>]
@@ -166,7 +189,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; wake = None; after = Rest }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -254,7 +277,7 @@ let mindReturning (intents: Intent list) : Mind =
 let mindAlways (i: Intent) : Mind = { think = fun _ -> Task.FromResult i }
 let mindFaulting: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "unreachable") }
 
-let intent express calls after : Intent = { express = express; calls = calls; writes = []; after = after }
+let intent express calls after : Intent = { express = express; calls = calls; writes = []; wake = None; after = after }
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
@@ -502,3 +525,57 @@ let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat 
     let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Tick(Instant 2L) ]).Result
     Assert.Equal(1, live.wm) // the watermark did not move — the Tick was not journaled
     Assert.Equal(before, (Store.readLedgerAfter dir 0).Length)
+
+[<Fact>]
+let ``a thought that arms a wake durably records the occasion`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind = mindReturning [ { intent [ "I'll get back to this" ] [] Rest with wake = Some(Instant 9000L) } ]
+    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result |> ignore
+    Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // the Wake effect armed it, durably
+
+[<Fact>]
+let ``her Cease clears every armed wake — no timer outlives the seal`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    Store.armWake dir (Instant 5000L) // an occasion she had armed before deciding to end
+    let mind = mindReturning [ intent [ "I am done" ] [] Ceasing ]
+    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "leaving?") ]).Result |> ignore
+    Assert.True(Store.isSealed dir)
+    Assert.Empty(Store.readWakes dir) // the seal disarmed it
+
+[<Fact>]
+let ``a committed Tick disarms the now-due wakes (post-commit), leaving future ones armed`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    Store.armWake dir (Instant 1L)    // due at the Tick's time
+    Store.armWake dir (Instant 9000L) // still in the future
+    let mind = mindReturning [ intent [] [] Rest ] // her (silent) response to the Tick-roused think
+    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Tick(Instant 1000L) ]).Result |> ignore
+    Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // only the due occasion was discharged
+
+[<Fact>]
+let ``an effectless Tick (folded while busy) earns no commit, so it disarms nothing`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    Store.armWake dir (Instant 1L)
+    // put her busy: a Think already parked, so a Tick is a pure clock-advance (no effects, not journaled).
+    let ev1 = Perceived(msg "hi")
+    let s1, e1 = Decide.decide s0 ev1
+    Persistence.commit dir 0 ev1 s1 e1 |> ignore
+    Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started } // in flight, not re-dispatchable
+    (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Tick(Instant 1000L) ]).Result |> ignore
+    Assert.Equal<Instant list>([ Instant 1L ], Store.readWakes dir) // the busy Tick roused nothing → the wake still waits
+
+[<Fact>]
+let ``run fires a due armed wake as a Tick (fire-late), rousing her, then disarms it`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    // a wake armed in the PAST relative to the loop's clock (now0 = 1000) → due immediately (the fire-late case).
+    Store.armWake dir (Instant 1L)
+    let mind = mindReturning [ intent [ "back, as I meant to be" ] [] Rest ] // her response to the wake's Tick
+    let inbox = Channel.CreateUnbounded<Message>()
+    inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse her here is the due wake
+    (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
+    Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
+    Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)

@@ -7,7 +7,7 @@ let private t0 = Instant 0L
 let private s0 = State.initial t0
 let private msg = { source = Sender "p"; content = [ Text "hi" ] }
 let private intent express calls writes after =
-    { express = express; calls = calls; writes = writes; after = after }
+    { express = express; calls = calls; writes = writes; wake = None; after = after }
 let private isThink = function Think _ -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
 let private pendingOf = function Think p -> p | Invoke (p, _) -> p | _ -> failwith "no pending"
@@ -206,3 +206,35 @@ let ``assemble renders a multimodal tool result: an Image in a Noted outcome rea
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result
+
+// --- wake: own-time scheduling (route, never reason) ---
+
+let private isWake = function Wake _ -> true | _ -> false
+
+// drive a thought through onThought: a Perceived from rest mints the Think, whose Resolved carries her Intent.
+let private think (i: Intent) =
+    let s1, e1 = Decide.decide s0 (Perceived msg)
+    Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
+
+[<Fact>]
+let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
+    let _, effs = think { intent [ "later" ] [] [] Rest with wake = Some(Instant 9000L) }
+    Assert.Contains(Wake(Instant 9000L), effs) // routed verbatim — the body schedules the occasion, never the topic
+
+[<Fact>]
+let ``a wake rides alongside her tool calls, not only a bare rest`` () =
+    let call = { tool = ToolRef "fetch"; args = Args "x" }
+    let _, effs = think { intent [] [ call ] [] Continue with wake = Some(Instant 5L) }
+    Assert.True(effs |> List.exists isWake) // arming is independent of whether she also invokes
+    Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
+
+[<Fact>]
+let ``no wake field arms nothing`` () =
+    let _, effs = think (intent [ "hi" ] [] [] Rest)
+    Assert.False(effs |> List.exists isWake)
+
+[<Fact>]
+let ``a ceasing thought drops the wake — no timer outlives the seal`` () =
+    let _, effs = think { intent [ "goodbye" ] [] [] Ceasing with wake = Some(Instant 9000L) }
+    Assert.False(effs |> List.exists isWake)                                  // the future occasion is dropped
+    Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false))  // ...she still seals

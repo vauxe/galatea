@@ -32,6 +32,7 @@ type Intent =
     { express: string list
       calls: ToolCall list
       writes: MemoryEdit list
+      wake: Instant option              // own-time scheduling: arm a future occasion (an absolute Instant) to return to a thing later; None = no arming
       after: Disposition }
 
 type Pending = Pending of int            // correlation token for a result-bearing effect
@@ -53,6 +54,7 @@ type Effect =
     | Express of string
     | Invoke of Pending * ToolCall
     | Remember of MemoryEdit
+    | Wake of Instant                    // arm a durable future occasion (a Tick at that Instant) — fire-and-forget, the only timer beyond the heartbeat
     | Cease of Cessation
 
 // View types (the shell's; what assemble builds for the model) — not folded by decide.

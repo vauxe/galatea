@@ -63,7 +63,7 @@ let main argv =
             | Some _ when known -> log ("mind — " + cfg.active)
             | Some _ -> log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
             | None -> log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active)
-            MindAdapter.fromConfig blobs cfg
+            MindAdapter.fromConfig blobs clock cfg
         else
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let her think)"
             MindAdapter.stub
