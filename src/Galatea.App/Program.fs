@@ -129,7 +129,7 @@ let main argv =
             log "genesis — constitution copied into the store; memory starts empty"
             Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now sealed off
 
-        // Recover the durable state. (Wall-clock is the shell's — stamped on each Tick for wake-disarm — never in State.)
+        // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
         let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm)
 

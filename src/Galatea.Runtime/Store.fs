@@ -132,9 +132,9 @@ module Store =
 
     // ---- armed wakes (her own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
     //
-    // A `Wake` effect arms a durable future `Tick`: one file per armed Instant, keyed by the epoch-ms so arming is
+    // A `Wake` effect arms a durable future `Woke`: one file per armed Instant, keyed by the epoch-ms so arming is
     // idempotent (re-arming the same Instant — e.g. a redriven `Wake` or a non-advancing repeat — is a no-op). The
-    // run loop reads these when at rest to fire a due `Tick`, disarming it as it fires; recovery re-reads them, so an
+    // run loop reads these when at rest to fire a due `Woke`, disarming it as it fires; recovery re-reads them, so an
     // armed occasion survives a restart.
 
     let private wakesDir (dir: string) = Path.Combine(dir, "wakes")

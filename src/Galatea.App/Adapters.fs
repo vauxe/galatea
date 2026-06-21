@@ -13,7 +13,7 @@ module Format =
         |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
         |> String.concat ""
 
-// Wall-clock time — stamps memory createdAt and a firing wake Tick.
+// Wall-clock time — stamps memory createdAt and a firing wake (the Woke's Instant).
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
@@ -179,7 +179,7 @@ module FileMemory =
                             let (Instant ms) = clock.now ()
                             let item = { id = id; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
-                    | WriteStanding content ->
+                    | Revise content ->
                         // her standing self: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
                         // content (a redrive is a no-op); when the content changes, the entry is overwritten and its
                         // createdAt re-stamped to now. readAll surfaces it like any other item.

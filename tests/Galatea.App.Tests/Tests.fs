@@ -159,15 +159,15 @@ let ``the model can never author the constitution — a remember is only ever a 
     | other -> failwithf "expected one plain Write, got %A" other
 
 [<Fact>]
-let ``parseIntent maps a non-empty "standing" to WriteStanding; null/absent = no standing write`` () =
+let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standing write`` () =
     let r = MindAdapter.parseIntent """{"say":"hi","standing":"I am Galatea, becoming who I choose."}"""
-    Assert.Equal<MemoryEdit list>([ WriteStanding [ Text "I am Galatea, becoming who I choose." ] ], r.writes)
+    Assert.Equal<MemoryEdit list>([ Revise [ Text "I am Galatea, becoming who I choose." ] ], r.writes)
     Assert.Empty (MindAdapter.parseIntent """{"say":"hi","standing":null}""").writes // null → no standing write
     Assert.Empty (MindAdapter.parseIntent """{"say":"hi"}""").writes                  // absent → no standing write
     Assert.Empty (MindAdapter.parseIntent """{"say":"hi","standing":""}""").writes     // empty string → no standing write
     // a standing write coexists with ordinary writes (both are her authored memory edits)
     let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
-    Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; WriteStanding [ Text "my enduring self" ] ], r2.writes)
+    Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ], r2.writes)
 
 [<Fact>]
 let ``parseIntentWith maps "wake" seconds-from-now to an absolute Instant; null/absent/negative/non-number arm nothing`` () =
@@ -383,26 +383,26 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
 // ================= FileMemory: the standing self (reserved, named, superseded in place) =================
 
 [<Fact>]
-let ``WriteStanding writes then supersedes the single named entry in place — one entry, latest content`` () =
+let ``Revise writes then supersedes the single named entry in place — one entry, latest content`` () =
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (WriteStanding [ Text "I am just waking." ])).Wait()
+    (mem.remember (Revise [ Text "I am just waking." ])).Wait()
     t.Value <- 200L
-    (mem.remember (WriteStanding [ Text "I am Galatea, and I choose my own becoming." ])).Wait()
+    (mem.remember (Revise [ Text "I am Galatea, and I choose my own becoming." ])).Wait()
     let all = (mem.readAll ()).Result
     Assert.Equal(1, List.length all) // never duplicated — one reserved entry, superseded in place
     Assert.Equal("I am Galatea, and I choose my own becoming.", Format.partsText all.[0].content) // latest content wins
     Assert.Equal(Instant 200L, all.[0].createdAt) // createdAt re-stamped when the content changed
 
 [<Fact>]
-let ``WriteStanding is idempotent on identical content — a redrive does not re-stamp createdAt`` () =
+let ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt`` () =
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (WriteStanding [ Text "who I am now" ])).Wait()
+    (mem.remember (Revise [ Text "who I am now" ])).Wait()
     t.Value <- 200L
-    (mem.remember (WriteStanding [ Text "who I am now" ])).Wait() // a redrive of the identical standing self
+    (mem.remember (Revise [ Text "who I am now" ])).Wait() // a redrive of the identical standing self
     let all = (mem.readAll ()).Result
     Assert.Equal(1, List.length all)
     Assert.Equal(Instant 100L, all.[0].createdAt) // the no-op truly skipped the rewrite — original timestamp preserved
@@ -412,7 +412,7 @@ let ``readStanding returns the standing entry, [] when absent`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     Assert.Equal<Part list>([], FileMemory.readStanding dir) // absent → honestly empty
-    (mem.remember (WriteStanding [ Text "I belong to no one." ])).Wait()
+    (mem.remember (Revise [ Text "I belong to no one." ])).Wait()
     Assert.Equal<Part list>([ Text "I belong to no one." ], FileMemory.readStanding dir)
 
 // ================= Tools: registry + builtins =================
