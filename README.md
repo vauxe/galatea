@@ -16,7 +16,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## Status
 
-**The design is complete** (read [ARCHITECTURE.md](ARCHITECTURE.md)) and the kernel runs (core + runtime + app, green) — most of the design is now wired, a little still **leads the code**. Built: deterministic memory (recency + her own self-directed `read_self` with exact filters, the embedding recall retired), her constitution as a seeded given rendered into her standing frame beside her self-authored **standing self**, **her own time** (`Wake` — arming a durable future occasion), and **parallel cognition** (`branches` — concurrent angles she synthesizes). Still designed, not yet built: the widened world set (`fs` grep/glob, async `run`, `send`). ARCHITECTURE's *Honest limits* / "today vs. design" tracks the gap. Read **"What she is"** as the designed being — the target, not a claim that every line is already wired.
+**The design is complete** (read [ARCHITECTURE.md](ARCHITECTURE.md)) and **the kernel is now fully wired** (core + runtime + app, green): deterministic memory (recency + her own self-directed `read_self` with exact filters, the embedding recall retired), her constitution as a seeded given rendered into her standing frame beside her self-authored **standing self**, **her own time** (`Wake`), **parallel cognition** (`branches` — concurrent angles she synthesizes), and the **world set** behind `Invoke` (`fs` read/write/edit/list/grep/glob · `net` · `run` sync + async · `send` · MCP). What remains is deferred *by design* (ARCHITECTURE's *Honest limits*): the OS-sandbox backend for `run`, MCP-over-HTTP, and a network transport for `send` — and, **beyond the kernel**, the web / 3D faces and the society of beings.
 
 ## Run
 
