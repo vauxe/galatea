@@ -28,6 +28,12 @@ let ``an Event round-trips through JSON`` () =
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
 [<Fact>]
+let ``a branch's Resolved (Branched) round-trips through the ledger JSON`` () =
+    // a branch's conclusion is journaled as a self-describing Resolved, so pin the Branched resolution case.
+    let ev = Resolved(Pending 7, Branched("the adversarial angle", "it fails when the disk is full"))
+    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+
+[<Fact>]
 let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` () =
     // a multipart Perceived with a Blob ref is journaled and re-folded on recovery, so pin the Image union case.
     let ev =
@@ -47,10 +53,11 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                     ({ express = [ "hi" ]
                        calls = [ { tool = ToolRef "t"; args = Args "a" } ]
                        writes = [ Write [ Text "x" ] ]
+                       branches = []
                        wake = None
                        after = Continue },
                      1)
-            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
+            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke); (Pending 3, AwaitingBranch) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 
 [<Fact>]
@@ -74,6 +81,7 @@ let ``each Effect kind round-trips through JSON`` () =
           Remember(Write [ Text "ada likes tea" ])
           Remember(WriteStanding [ Text "I am who I have become" ]) // the standing-self arm survives the durable form
           Wake(Instant 9000L) // an armed own-time occasion survives the durable form
+          Branch(Pending 4, "the adversarial angle") // a focused branch survives the durable form
           Cease { reason = "I have become who I chose"; finalAt = now0 } ]
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
@@ -189,7 +197,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; wake = None; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; branches = []; wake = None; after = Rest }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -277,7 +285,7 @@ let mindReturning (intents: Intent list) : Mind =
 let mindAlways (i: Intent) : Mind = { think = fun _ -> Task.FromResult i }
 let mindFaulting: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "unreachable") }
 
-let intent express calls after : Intent = { express = express; calls = calls; writes = []; wake = None; after = after }
+let intent express calls after : Intent = { express = express; calls = calls; writes = []; branches = []; wake = None; after = after }
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
@@ -579,3 +587,89 @@ let ``run fires a due armed wake as a Tick (fire-late), rousing her, then disarm
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
     Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
     Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)
+
+// ================= branches (parallel / adversarial cognition) =================
+
+// a section's text from a Prompt — lets a test mind branch on Focus / Recent without the App's private helpers.
+let private secText (p: Prompt) label =
+    p.sections
+    |> List.tryFind (fun s -> s.label = label)
+    |> Option.map (fun s -> s.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "")
+    |> Option.defaultValue ""
+
+[<Fact>]
+let ``branches fan out concurrently, fold back as attributed considerations, and feed her synthesis`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    // one mind, three roles by prompt shape: a Focus = a branch (conclude on the angle); a Recent already holding
+    // considerations = the synthesis (rest); otherwise the main line (fan out two angles).
+    let mind: Mind =
+        { think =
+            fun p ->
+                let focus = secText p "Focus"
+                if focus <> "" then Task.FromResult(intent [ "concluded: " + focus ] [] Rest)
+                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "both sides weighed" ] [] Rest)
+                else Task.FromResult { intent [] [] Continue with branches = [ "for"; "against" ] } }
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "should I?") ]).Result
+    Assert.True(live.recent |> List.exists (function Considered("for", c) -> c = "concluded: for" | _ -> false))      // her two angles
+    Assert.True(live.recent |> List.exists (function Considered("against", c) -> c = "concluded: against" | _ -> false)) // ...folded, attributed
+    Assert.Contains("both sides weighed", said) // ...and synthesized after both landed
+    Assert.False live.state.active              // then she rested
+
+[<Fact>]
+let ``a faulted branch folds an honest no-answer, and the synthesis still proceeds`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    let mind: Mind =
+        { think =
+            fun p ->
+                let focus = secText p "Focus"
+                if focus <> "" then Task.FromException<Intent>(Exception "branch unreachable") // the branch's mind faults
+                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "went on anyway" ] [] Rest)
+                else Task.FromResult { intent [] [] Continue with branches = [ "lonely" ] } }
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "?") ]).Result
+    Assert.True(live.recent |> List.exists (function Considered("lonely", c) -> c.Contains "no answer" | _ -> false)) // honest, not fabricated
+    Assert.Contains("went on anyway", said) // a faulted branch never blocks the synthesis
+
+[<Fact>]
+let ``a branch that says nothing folds an honest (no conclusion), never a blank`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind: Mind =
+        { think =
+            fun p ->
+                let focus = secText p "Focus"
+                if focus <> "" then Task.FromResult(intent [] [] Rest) // a branch that concludes nothing (empty say)
+                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "noted" ] [] Rest)
+                else Task.FromResult { intent [] [] Continue with branches = [ "silent" ] } }
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "?") ]).Result
+    Assert.True(live.recent |> List.exists (function Considered("silent", c) -> c = "(no conclusion)" | _ -> false)) // not a blank "[considered — silent] "
+
+[<Fact>]
+let ``a branch-request fixed point trips the no-seize reflex through the synthesis Think`` () =
+    let dir = tmpDir ()
+    let _, notices, faces = recordingFaces ()
+    // a mind stuck re-requesting the same branch forever: every main-line/synthesis thought is byte-identical, so the
+    // synthesis Think is a fixed point the reflex must catch (a branch loop is never an unbounded cognition).
+    let mind: Mind =
+        { think =
+            fun p ->
+                if secText p "Focus" <> "" then Task.FromResult(intent [ "c" ] [] Rest)  // the branch concludes
+                else Task.FromResult { intent [] [] Rest with branches = [ "x" ] } }       // ...she just re-asks for it
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
+    Assert.Contains(NonAdvancing, notices) // the reflex tripped on the repeating synthesis — bounded, never a runaway
+    Assert.False live.state.active         // ...and she came to rest
+
+[<Fact>]
+let ``a redriven branch stays blind to a sibling's already-folded conclusion (recovery)`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    // the crash story: a sibling branch already concluded and journaled; THIS branch was still in flight (Started).
+    Store.appendEvent dir 1 (Resolved(Pending 2, Branched("sibling", "SIB-CONCLUSION"))) // → a Considered in the recovered recent
+    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Branch(Pending 1, "my angle"); status = Started }
+    let seen = ref Unchecked.defaultof<Prompt>
+    let capturing: Mind = { think = (fun p -> seen.Value <- p; Task.FromResult(intent [ "c" ] [] Rest)) }
+    let st = { s0 with pending = Map.ofList [ (Pending 1, AwaitingBranch) ]; counter = 2 }
+    (Loop.redrive (env dir capturing faces (tools "ok")) st 1).Result |> ignore
+    Assert.DoesNotContain("SIB-CONCLUSION", secText seen.Value "Recent") // blind to its sibling, even on recovery
+    Assert.Contains("my angle", secText seen.Value "Focus")             // ...still focused on its own angle
