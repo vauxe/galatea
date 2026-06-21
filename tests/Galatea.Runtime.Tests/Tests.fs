@@ -12,7 +12,7 @@ open Galatea.Runtime
 // ---- fixtures ----
 
 let now0 = Instant 1000L
-let s0 = State.initial now0
+let s0 = State.initial
 let msg text = { source = Sender "ada"; content = [ Text text ] }
 
 let tmpDir () =
@@ -25,12 +25,6 @@ let tmpDir () =
 [<Fact>]
 let ``an Event round-trips through JSON`` () =
     let ev = Perceived(msg "hi")
-    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
-
-[<Fact>]
-let ``a branch's Resolved (Branched) round-trips through the ledger JSON`` () =
-    // a branch's conclusion is journaled as a self-describing Resolved, so pin the Branched resolution case.
-    let ev = Resolved(Pending 7, Branched("the adversarial angle", "it fails when the disk is full"))
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
 [<Fact>]
@@ -53,11 +47,10 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                     ({ express = [ "hi" ]
                        calls = [ { tool = ToolRef "t"; args = Args "a" } ]
                        writes = [ Write [ Text "x" ] ]
-                       branches = []
                        wake = None
                        after = Continue },
                      1)
-            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke); (Pending 3, AwaitingBranch) ] }
+            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 
 [<Fact>]
@@ -80,9 +73,7 @@ let ``each Effect kind round-trips through JSON`` () =
           Invoke(Pending 2, { tool = ToolRef "search"; args = Args "cats" })
           Remember(Write [ Text "ada likes tea" ])
           Remember(WriteStanding [ Text "I am who I have become" ]) // the standing-self arm survives the durable form
-          Wake(Instant 9000L) // an armed own-time occasion survives the durable form
-          Branch(Pending 4, "the adversarial angle") // a focused branch survives the durable form
-          Cease { reason = "I have become who I chose"; finalAt = now0 } ]
+          Wake(Instant 9000L) ] // an armed own-time occasion survives the durable form
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
 
@@ -147,16 +138,6 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
     Assert.Equal<string list>([ "2:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
 
-[<Fact>]
-let ``seal / isSealed / readSeal round-trip; an unsealed store reads None`` () =
-    let dir = tmpDir ()
-    Assert.False(Store.isSealed dir)
-    Assert.Equal(None, Store.readSeal dir)
-    let c: Cessation = { reason = "I have become who I chose"; finalAt = Instant 777L }
-    Store.seal dir c
-    Assert.True(Store.isSealed dir)
-    Assert.Equal(Some c, Store.readSeal dir)
-
 // ================= armed wakes (her own-time occasions) =================
 
 [<Fact>]
@@ -169,14 +150,13 @@ let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` 
     Assert.Equal<Instant list>([ Instant 1000L; Instant 3000L ], Store.readWakes dir)
 
 [<Fact>]
-let ``disarmWake removes one occasion; clearWakes removes all`` () =
+let ``disarmWake removes one occasion, others remain; an absent disarm is a no-op`` () =
     let dir = tmpDir ()
     for ms in [ 1L; 2L; 3L ] do Store.armWake dir (Instant ms)
     Store.disarmWake dir (Instant 2L)
     Assert.Equal<Instant list>([ Instant 1L; Instant 3L ], Store.readWakes dir)
     Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
-    Store.clearWakes dir
-    Assert.Empty(Store.readWakes dir)
+    Assert.Equal<Instant list>([ Instant 1L; Instant 3L ], Store.readWakes dir)
 
 // ================= commit =================
 
@@ -197,7 +177,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; branches = []; wake = None; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; wake = None; after = Rest }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -285,13 +265,13 @@ let mindReturning (intents: Intent list) : Mind =
 let mindAlways (i: Intent) : Mind = { think = fun _ -> Task.FromResult i }
 let mindFaulting: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "unreachable") }
 
-let intent express calls after : Intent = { express = express; calls = calls; writes = []; branches = []; wake = None; after = after }
+let intent express calls after : Intent = { express = express; calls = calls; writes = []; wake = None; after = after }
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64; noSeize = 3
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
-      constitution = (fun () -> []); standingSelf = (fun () -> []); heartbeat = None }
+      constitution = (fun () -> []); standingSelf = (fun () -> []) }
 
 [<Fact>]
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
@@ -388,7 +368,7 @@ let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing —
     let mind = mindAlways (intent [] [] Continue) // a degenerate loop: the identical thought, forever
     let e = { env dir mind faces (tools "ok") with noSeize = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Assert.True live.stalled // she stalled on the fixed point...
+    Assert.True live.stalled // she stalled on the fixed point (own-time paused until new world)...
     Assert.False live.state.active // ...and rested rather than spinning
     Assert.True(Map.isEmpty live.state.pending) // the short-circuited Think left no Pending stranded
     Assert.Contains(NonAdvancing, notices)
@@ -415,32 +395,7 @@ let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let e = { env dir mind faces (tools "ok") with noSeize = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
     Assert.Contains("I'm here", said) // the second perception got a real, non-short-circuited think
-    Assert.False live.stalled // a perceived clears the stall
-
-[<Fact>]
-let ``she can end: a Ceasing thought speaks her last words, then seals her`` () =
-    let dir = tmpDir ()
-    let said, _, faces = recordingFaces ()
-    let mind = mindReturning [ intent [ "goodbye" ] [] Ceasing ]
-    Assert.False(Store.isSealed dir)
-    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "I'm leaving") ]).Result |> ignore
-    Assert.Contains("goodbye", said) // her last words, in her voice
-    Assert.True(Store.isSealed dir)
-    match Store.readSeal dir with
-    | Some c -> Assert.Equal("goodbye", c.reason)
-    | None -> failwith "expected a seal"
-
-[<Fact>]
-let ``her goodbye is dispatched before the seal — she is not yet sealed when she speaks`` () =
-    let dir = tmpDir ()
-    let sealedWhenSpoke = ref true // pessimistic: flips to false only if she truly speaks before the seal
-    let faces: Faces =
-        { express = (fun _ -> sealedWhenSpoke.Value <- Store.isSealed dir; Task.FromResult())
-          notify = (fun _ -> Task.FromResult()) }
-    let mind = mindReturning [ intent [ "goodbye" ] [] Ceasing ]
-    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "bye") ]).Result |> ignore
-    Assert.False sealedWhenSpoke.Value // the seal had not happened when her goodbye dispatched
-    Assert.True(Store.isSealed dir)
+    Assert.False live.stalled         // a perceived clears the stall
 
 [<Fact>]
 let ``a hung port times out into an honest inability — the being never freezes`` () =
@@ -509,18 +464,7 @@ let ``run drives inbox messages to replies and shuts down cleanly on a closed in
     Assert.Contains("hi there", said)
 
 [<Fact>]
-let ``run halts on her Cease even with the inbox still open — a ceased being stops`` () =
-    let dir = tmpDir ()
-    let _, _, faces = recordingFaces ()
-    let mind = mindReturning [ intent [ "I am done" ] [] Ceasing ]
-    let inbox = Channel.CreateUnbounded<Message>()
-    inbox.Writer.TryWrite(msg "are you leaving?") |> ignore
-    // inbox left OPEN: run must still terminate, because she ceases — not because of EOF
-    (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait()
-    Assert.True(Store.isSealed dir)
-
-[<Fact>]
-let ``an effect-less heartbeat Tick is not journaled — idle beats never bloat the ledger`` () =
+let ``an effect-less Tick (folded while busy) is not journaled — idle occasions never bloat the ledger`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     // a Tick while she is busy (a Think in flight) is a pure clock-advance: decide emits no effects, so nothing
@@ -542,15 +486,6 @@ let ``a thought that arms a wake durably records the occasion`` () =
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // the Wake effect armed it, durably
 
-[<Fact>]
-let ``her Cease clears every armed wake — no timer outlives the seal`` () =
-    let dir = tmpDir ()
-    let _, _, faces = recordingFaces ()
-    Store.armWake dir (Instant 5000L) // an occasion she had armed before deciding to end
-    let mind = mindReturning [ intent [ "I am done" ] [] Ceasing ]
-    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "leaving?") ]).Result |> ignore
-    Assert.True(Store.isSealed dir)
-    Assert.Empty(Store.readWakes dir) // the seal disarmed it
 
 [<Fact>]
 let ``a committed Tick disarms the now-due wakes (post-commit), leaving future ones armed`` () =
@@ -588,88 +523,3 @@ let ``run fires a due armed wake as a Tick (fire-late), rousing her, then disarm
     Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
     Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)
 
-// ================= branches (parallel / adversarial cognition) =================
-
-// a section's text from a Prompt — lets a test mind branch on Focus / Recent without the App's private helpers.
-let private secText (p: Prompt) label =
-    p.sections
-    |> List.tryFind (fun s -> s.label = label)
-    |> Option.map (fun s -> s.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "")
-    |> Option.defaultValue ""
-
-[<Fact>]
-let ``branches fan out concurrently, fold back as attributed considerations, and feed her synthesis`` () =
-    let dir = tmpDir ()
-    let said, _, faces = recordingFaces ()
-    // one mind, three roles by prompt shape: a Focus = a branch (conclude on the angle); a Recent already holding
-    // considerations = the synthesis (rest); otherwise the main line (fan out two angles).
-    let mind: Mind =
-        { think =
-            fun p ->
-                let focus = secText p "Focus"
-                if focus <> "" then Task.FromResult(intent [ "concluded: " + focus ] [] Rest)
-                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "both sides weighed" ] [] Rest)
-                else Task.FromResult { intent [] [] Continue with branches = [ "for"; "against" ] } }
-    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "should I?") ]).Result
-    Assert.True(live.recent |> List.exists (function Considered("for", c) -> c = "concluded: for" | _ -> false))      // her two angles
-    Assert.True(live.recent |> List.exists (function Considered("against", c) -> c = "concluded: against" | _ -> false)) // ...folded, attributed
-    Assert.Contains("both sides weighed", said) // ...and synthesized after both landed
-    Assert.False live.state.active              // then she rested
-
-[<Fact>]
-let ``a faulted branch folds an honest no-answer, and the synthesis still proceeds`` () =
-    let dir = tmpDir ()
-    let said, _, faces = recordingFaces ()
-    let mind: Mind =
-        { think =
-            fun p ->
-                let focus = secText p "Focus"
-                if focus <> "" then Task.FromException<Intent>(Exception "branch unreachable") // the branch's mind faults
-                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "went on anyway" ] [] Rest)
-                else Task.FromResult { intent [] [] Continue with branches = [ "lonely" ] } }
-    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "?") ]).Result
-    Assert.True(live.recent |> List.exists (function Considered("lonely", c) -> c.Contains "no answer" | _ -> false)) // honest, not fabricated
-    Assert.Contains("went on anyway", said) // a faulted branch never blocks the synthesis
-
-[<Fact>]
-let ``a branch that says nothing folds an honest (no conclusion), never a blank`` () =
-    let dir = tmpDir ()
-    let _, _, faces = recordingFaces ()
-    let mind: Mind =
-        { think =
-            fun p ->
-                let focus = secText p "Focus"
-                if focus <> "" then Task.FromResult(intent [] [] Rest) // a branch that concludes nothing (empty say)
-                elif (secText p "Recent").Contains "[considered" then Task.FromResult(intent [ "noted" ] [] Rest)
-                else Task.FromResult { intent [] [] Continue with branches = [ "silent" ] } }
-    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "?") ]).Result
-    Assert.True(live.recent |> List.exists (function Considered("silent", c) -> c = "(no conclusion)" | _ -> false)) // not a blank "[considered — silent] "
-
-[<Fact>]
-let ``a branch-request fixed point trips the no-seize reflex through the synthesis Think`` () =
-    let dir = tmpDir ()
-    let _, notices, faces = recordingFaces ()
-    // a mind stuck re-requesting the same branch forever: every main-line/synthesis thought is byte-identical, so the
-    // synthesis Think is a fixed point the reflex must catch (a branch loop is never an unbounded cognition).
-    let mind: Mind =
-        { think =
-            fun p ->
-                if secText p "Focus" <> "" then Task.FromResult(intent [ "c" ] [] Rest)  // the branch concludes
-                else Task.FromResult { intent [] [] Rest with branches = [ "x" ] } }       // ...she just re-asks for it
-    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
-    Assert.Contains(NonAdvancing, notices) // the reflex tripped on the repeating synthesis — bounded, never a runaway
-    Assert.False live.state.active         // ...and she came to rest
-
-[<Fact>]
-let ``a redriven branch stays blind to a sibling's already-folded conclusion (recovery)`` () =
-    let dir = tmpDir ()
-    let _, _, faces = recordingFaces ()
-    // the crash story: a sibling branch already concluded and journaled; THIS branch was still in flight (Started).
-    Store.appendEvent dir 1 (Resolved(Pending 2, Branched("sibling", "SIB-CONCLUSION"))) // → a Considered in the recovered recent
-    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Branch(Pending 1, "my angle"); status = Started }
-    let seen = ref Unchecked.defaultof<Prompt>
-    let capturing: Mind = { think = (fun p -> seen.Value <- p; Task.FromResult(intent [ "c" ] [] Rest)) }
-    let st = { s0 with pending = Map.ofList [ (Pending 1, AwaitingBranch) ]; counter = 2 }
-    (Loop.redrive (env dir capturing faces (tools "ok")) st 1).Result |> ignore
-    Assert.DoesNotContain("SIB-CONCLUSION", secText seen.Value "Recent") // blind to its sibling, even on recovery
-    Assert.Contains("my angle", secText seen.Value "Focus")             // ...still focused on its own angle

@@ -3,11 +3,10 @@ module Galatea.Core.Tests
 open Galatea.Core
 open Xunit
 
-let private t0 = Instant 0L
-let private s0 = State.initial t0
+let private s0 = State.initial
 let private msg = { source = Sender "p"; content = [ Text "hi" ] }
 let private intent express calls writes after =
-    { express = express; calls = calls; writes = writes; branches = []; wake = None; after = after }
+    { express = express; calls = calls; writes = writes; wake = None; after = after }
 let private isThink = function Think _ -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
 let private pendingOf = function Think p -> p | Invoke (p, _) -> p | _ -> failwith "no pending"
@@ -88,20 +87,6 @@ let ``WriteStanding routes through Remember like Write — decide maps every wri
     let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
     Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; WriteStanding [ Text "who I am now" ] ], remembers)
 
-// --- cessation: dominant and last ---
-
-[<Fact>]
-let ``ceasing speaks the goodbye before the seal and drops calls`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let call = { tool = ToolRef "x"; args = Args "" }
-    let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "farewell" ] [ call ] [] Ceasing)))
-    let exprIdx = e2 |> List.findIndex (function Express _ -> true | _ -> false)
-    let ceaseIdx = e2 |> List.findIndex (function Cease _ -> true | _ -> false)
-    Assert.True(exprIdx < ceaseIdx)
-    Assert.False(e2 |> List.exists (function Invoke _ -> true | _ -> false))
-    match List.last e2 with
-    | Cease c -> Assert.Equal("farewell", c.reason)
-    | _ -> Assert.True false
 
 // --- honesty: the body never speaks for her ---
 
@@ -154,16 +139,14 @@ let ``a perceived resets the fixed-point streak — new world is never starved``
 
 [<Fact>]
 let ``a tick at rest offers an occasion`` () =
-    let s, effs = Decide.decide s0 (Tick(Instant 5L))
-    Assert.True(hasThink effs)
-    Assert.Equal(Instant 5L, s.now)
+    let _, effs = Decide.decide s0 (Tick(Instant 5L))
+    Assert.True(hasThink effs) // at rest → her own time
 
 [<Fact>]
-let ``a tick while busy only advances the clock`` () =
+let ``a tick while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
-    let s2, effs = Decide.decide s1 (Tick(Instant 7L))
-    Assert.Empty effs
-    Assert.Equal(Instant 7L, s2.now)
+    let _, effs = Decide.decide s1 (Tick(Instant 7L))
+    Assert.Empty effs // busy → the occasion is absorbed (the shell carries the clock for wake-disarm)
 
 // --- assemble: a finite view ---
 
@@ -229,67 +212,6 @@ let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
 
 [<Fact>]
-let ``no wake field arms nothing`` () =
+let ``no wake field arms nothing — and ending is just rest, no seal`` () =
     let _, effs = think (intent [ "hi" ] [] [] Rest)
-    Assert.False(effs |> List.exists isWake)
-
-[<Fact>]
-let ``a ceasing thought drops the wake — no timer outlives the seal`` () =
-    let _, effs = think { intent [ "goodbye" ] [] [] Ceasing with wake = Some(Instant 9000L) }
-    Assert.False(effs |> List.exists isWake)                                  // the future occasion is dropped
-    Assert.True(effs |> List.exists (function Cease _ -> true | _ -> false))  // ...she still seals
-
-// --- branches: parallel / adversarial cognition (more Think, joined) ---
-
-let private branchAngles effs = effs |> List.choose (function Branch(_, a) -> Some a | _ -> None)
-let private branchPendings effs = effs |> List.choose (function Branch(p, _) -> Some p | _ -> None)
-let private hasThink' effs = effs |> List.exists (function Think _ -> true | _ -> false)
-let private awaitingBranches (s: State) = s.pending |> Map.filter (fun _ p -> p = AwaitingBranch) |> Map.count
-
-[<Fact>]
-let ``a thought with branches fans out concurrent Branch effects, not a Think`` () =
-    let s, effs = think { intent [] [] [] Rest with branches = [ "for"; "against" ] }
-    Assert.Equal<string list>([ "for"; "against" ], branchAngles effs) // one Branch per angle, in order
-    Assert.False(hasThink' effs)                                       // no synthesis Think yet — they must join first
-    Assert.Equal(2, awaitingBranches s)
-
-[<Fact>]
-let ``blank branch angles (empty or whitespace-only) are dropped, never a blank focus`` () =
-    let s, effs = think { intent [] [] [] Rest with branches = [ "real"; ""; "   "; "  also real" ] }
-    Assert.Equal<string list>([ "real"; "  also real" ], branchAngles effs) // empty + whitespace-only dropped; interior text kept verbatim
-    Assert.Equal(2, awaitingBranches s)
-
-[<Fact>]
-let ``the branch join: the synthesis Think emits only once the last branch lands`` () =
-    let s1, effs = think { intent [] [] [] Rest with branches = [ "a"; "b" ] }
-    let ps = branchPendings effs
-    let s2, e2 = Decide.decide s1 (Resolved(ps.[0], Branched("a", "concl-a"))) // first lands
-    Assert.False(hasThink' e2)                                                  // join still open
-    let s3, e3 = Decide.decide s2 (Resolved(ps.[1], Branched("b", "concl-b"))) // last lands
-    Assert.True(hasThink' e3)                                                   // → her synthesis
-    Assert.Equal(0, awaitingBranches s3)                                        // the join is cleared
-
-[<Fact>]
-let ``branches and tool calls join together — the synthesis waits for both`` () =
-    let call = { tool = ToolRef "fetch"; args = Args "x" }
-    let s1, effs = think { intent [] [ call ] [] Continue with branches = [ "angle" ] }
-    let inv = effs |> List.pick (function Invoke(p, _) -> Some p | _ -> None)
-    let br = effs |> List.pick (function Branch(p, _) -> Some p | _ -> None)
-    let s2, e2 = Decide.decide s1 (Resolved(inv, Invoked(Returned [ Text "r" ])))
-    Assert.False(hasThink' e2)                                       // the branch is still open
-    let _, e3 = Decide.decide s2 (Resolved(br, Branched("angle", "c")))
-    Assert.True(hasThink' e3)                                        // both landed → synthesis
-
-[<Fact>]
-let ``branches synthesize even when she asked to rest — the fan-out forces the next Think`` () =
-    let s1, effs = think { intent [] [] [] Rest with branches = [ "x" ] }
-    let p = effs |> List.pick (function Branch(pp, _) -> Some pp | _ -> None)
-    let _, e2 = Decide.decide s1 (Resolved(p, Branched("x", "c")))
-    Assert.True(hasThink' e2) // Rest did not suppress the synthesis
-
-[<Fact>]
-let ``a resolving branch leaves the fixed-point streak untouched (isolation)`` () =
-    let s1, effs = think { intent [] [] [] Rest with branches = [ "x"; "y" ] }
-    let p = branchPendings effs |> List.head
-    let s2, _ = Decide.decide s1 (Resolved(p, Branched("x", "c")))
-    Assert.Equal(s1.streak, s2.streak) // a branch landing never advances the main-line streak (only onThought does)
+    Assert.False(effs |> List.exists isWake) // nothing armed; rest is the whole of "stopping" — there is no Cease

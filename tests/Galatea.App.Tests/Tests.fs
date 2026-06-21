@@ -108,13 +108,12 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     Assert.Equal(Rest, r.after) // continue:false, no end → Rest
 
 [<Fact>]
-let ``parseIntent disposition: end -> Ceasing, continue -> Continue, default -> Rest; ending is conservative`` () =
-    Assert.Equal(Ceasing, (MindAdapter.parseIntent """{"say":"goodbye","end":true}""").after)
+let ``parseIntent disposition: continue -> Continue, default -> Rest`` () =
     Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":null,"continue":true,"tools":[{"tool":"x","args":""}]}""").after)
     Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi"}""").after)
-    // an irreversible act must not be triggered by a malformed/ambiguous reply
-    Assert.NotEqual(Ceasing, (MindAdapter.parseIntent """{"say":"hi","end":"true"}""").after) // string, not bool
-    Assert.NotEqual(Ceasing, (MindAdapter.parseIntent """{"say":"hi","end":null}""").after)
+    Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":"hi","continue":true}""").after)
+    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi","continue":false}""").after)
+    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi","continue":"true"}""").after) // a string is not a bool → Rest
 
 [<Fact>]
 let ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest`` () =
@@ -185,13 +184,6 @@ let ``parseIntentWith maps "wake" seconds-from-now to an absolute Instant; null/
     Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""").wake)
     Assert.Equal(0, (let r = MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""" in match r.wake with Some(Instant w) -> int (w - 1000L) | None -> -1)) // 0s = rouse now (boundary still arms)
 
-[<Fact>]
-let ``parseIntent maps "branches" to focused angles, dropping empty and non-string entries`` () =
-    let r = MindAdapter.parseIntent """{"say":"thinking","branches":["argue for","argue against","",123]}"""
-    Assert.Equal<string list>([ "argue for"; "argue against" ], r.branches) // empty string and non-string dropped
-    Assert.Empty (MindAdapter.parseIntent """{"say":"hi"}""").branches                 // absent → none
-    Assert.Empty (MindAdapter.parseIntent """{"say":"hi","branches":[]}""").branches    // empty → none
-
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
 [<Fact>]
@@ -213,18 +205,6 @@ let ``renderSystem carries the two givens + the tool catalog + the JSON instruct
     Assert.Contains("ada: hi", user)
     Assert.DoesNotContain("I am free.", user)         // the constitution is the system frame, not the user turn
     Assert.DoesNotContain("I am Galatea.", user)      // ...and so is the standing self
-
-[<Fact>]
-let ``renderUser frames a branch's Focus angle beside the recent; absent Focus = a plain turn`` () =
-    let withFocus: Prompt =
-        { sections =
-            [ { label = "Recent"; parts = [ Text "ada: should I?" ] }
-              { label = "Focus"; parts = [ Text "the risks" ] } ] }
-    let u = MindAdapter.renderUser withFocus |> Format.partsText
-    Assert.Contains("Focus only on: the risks", u) // the one angle, framed
-    Assert.Contains("should I?", u)                 // ...beside the shared recent (blind to her other branches)
-    let noFocus: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
-    Assert.DoesNotContain("Focus only on", MindAdapter.renderUser noFocus |> Format.partsText) // a normal turn carries no focus
 
 [<Fact>]
 let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
@@ -538,8 +518,7 @@ let ``read_self is honestly empty when nothing matches`` () =
 let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line`` () =
     Assert.Contains("unreachable", ConsoleFaces.render MindUnreachable)
     Assert.Contains("advancing", ConsoleFaces.render NonAdvancing)
-    Assert.Contains("sealed", ConsoleFaces.render Sealed)
-    for n in [ MindUnreachable; NonAdvancing; Sealed ] do
+    for n in [ MindUnreachable; NonAdvancing ] do
         Assert.False(String.IsNullOrWhiteSpace(ConsoleFaces.render n))
 
 // ================= the membrane: NetPolicy + Capability + Sandbox (dormant) =================

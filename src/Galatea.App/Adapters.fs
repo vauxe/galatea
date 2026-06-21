@@ -13,7 +13,7 @@ module Format =
         |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
         |> String.concat ""
 
-// Wall-clock time — stamps memory createdAt, a firing heartbeat Tick, and the cessation seal.
+// Wall-clock time — stamps memory createdAt and a firing wake Tick.
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
@@ -311,7 +311,6 @@ module ConsoleFaces =
         match n with
         | MindUnreachable -> "her mind is unreachable right now — no reply this turn"
         | NonAdvancing -> "not advancing — resting on a fixed point until something new arrives"
-        | Sealed -> "sealed — she has ended"
 
     let create () : Faces =
         { express = fun s -> task { printfn "%s" s }

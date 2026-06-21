@@ -36,16 +36,6 @@ let main argv =
     let dir = storeDir argv
     let cwd = Directory.GetCurrentDirectory()
     let cfgPath = Path.Combine(cwd, "galatea.config.json")
-    let endingWords () =
-        match Store.readSeal dir with
-        | Some c when c.reason <> "" -> " Her last words: " + c.reason
-        | _ -> ""
-
-    // A sealed being is not reawakened: if she has ended, say so and exit, touching nothing of her store.
-    if Store.isSealed dir then
-        log ("she has ended — a sealed being is not reawakened." + endingWords ())
-        0
-    else
 
     let clock = SystemClock.create ()
     let blobs = FileBlobs.create dir
@@ -124,10 +114,9 @@ let main argv =
           timeout = TimeSpan.FromSeconds 120.0
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
-          standingSelf = fun () -> FileMemory.readStanding dir // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
-          heartbeat = Some(TimeSpan.FromSeconds 60.0) } // her own time: an idle Tick becomes an open occasion
+          standingSelf = fun () -> FileMemory.readStanding dir } // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
 
-    let genesis () = State.initial (clock.now ())
+    let genesis () = State.initial
 
     (task {
         // Genesis (first wake only = no snapshot yet): copy her constitution from the editable seed file into her
@@ -140,9 +129,8 @@ let main argv =
             log "genesis — constitution copied into the store; memory starts empty"
             Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now sealed off
 
-        // Recover the durable state, refreshing the shell-owned clock.
-        let wm, recovered = Persistence.recover dir genesis
-        let state = { recovered with now = clock.now () }
+        // Recover the durable state. (Wall-clock is the shell's — stamped on each Tick for wake-disarm — never in State.)
+        let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
@@ -175,16 +163,16 @@ let main argv =
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the null path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
-        // a background thread, so a blocking read can never keep the process alive after she ceases.
+        // a background thread, so a blocking read can never keep the process alive after she rests.
         System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()
 
-        // The loop is the lifecycle owner; it ends on a closed inbox (EOF) or on her own Cease.
+        // The loop is the lifecycle owner; it ends on a closed inbox (EOF). She governs her cognition (rest / own
+        // time); the process lifecycle is the runner's — there is no self-seal.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
         for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive her
         Sandbox.shutdownRuns () // kill any surviving background run — a spawned task never outlives her either
-        if Store.isSealed dir then log ("she has ended." + endingWords ())
-        else log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
+        log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()
         .GetResult()

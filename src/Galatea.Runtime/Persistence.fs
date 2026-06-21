@@ -8,7 +8,7 @@ open Galatea.Core
 module Persistence =
 
     // Stage a fold's effects in the durable outbox (idempotent on `id` = "seq:index"). Every effect goes here —
-    // result-bearing (Think/Invoke) and fire-and-forget (Express/Remember/Cease) alike — so dispatch is
+    // result-bearing (Think/Invoke) and fire-and-forget (Express/Remember/Wake) alike — so dispatch is
     // at-least-once and survives a crash. Does NOT append the ledger or write the snapshot; the caller frames those.
     let private stage (dir: string) (seq: int) (effs: Effect list) =
         effs
@@ -26,8 +26,7 @@ module Persistence =
 
     // Recover after a (re)start: load the latest snapshot (or genesis), re-fold the ledger tail strictly past its
     // watermark (re-staging effects idempotently, so a not-yet-snapshotted commit is repaired), re-anchor the
-    // snapshot, return `(watermark, state)`. Never a from-zero replay (that would un-forget). A sealed being is
-    // refused before recover runs (the app checks `Store.isSealed`), so this only runs for a living being.
+    // snapshot, return `(watermark, state)`. Never a from-zero replay (that would un-forget).
     let recover (dir: string) (genesis: unit -> State) : int * State =
         let watermark0, state0 =
             match Store.readSnapshot dir with
