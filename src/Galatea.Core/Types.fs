@@ -73,17 +73,17 @@ type State =
     { now: Instant
       pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
-      lastIntent: Intent option          // fixed-point detection (the no-seize guard, in the shell, reads the count)
-      repeats: int
+      streak: (Intent * int) option      // fixed-point detection: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
       counter: int }                     // monotonic Pending source
     // at-rest ⟺ nothing in flight — derived, never stored (one truth, so the two can't drift out of sync).
     member this.active = not (Map.isEmpty this.pending)
+    // the no-seize count: extra consecutive repeats of her current sustained thought (0 = seen once / no streak).
+    member this.repeats = match this.streak with Some(_, k) -> k | None -> 0
 
 module State =
     let initial (now: Instant) =
         { now = now
           pending = Map.empty
           rouse = false
-          lastIntent = None
-          repeats = 0
+          streak = None
           counter = 0 }

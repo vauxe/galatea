@@ -42,13 +42,13 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
         { s0 with
             counter = 3
             rouse = true
-            repeats = 1
-            lastIntent =
+            streak =
                 Some
-                    { express = [ "hi" ]
-                      calls = [ { tool = ToolRef "t"; args = Args "a" } ]
-                      writes = [ Write(Self, [ Text "x" ]) ]
-                      after = Continue }
+                    ({ express = [ "hi" ]
+                       calls = [ { tool = ToolRef "t"; args = Args "a" } ]
+                       writes = [ Write(Self, [ Text "x" ]) ]
+                       after = Continue },
+                     1)
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 

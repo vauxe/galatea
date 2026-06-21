@@ -17,15 +17,15 @@ module Decide =
     // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade). With pending now
     // empty (the resolved Think is gone, no new effect minted), she is at-rest by derivation.
     let private quiesce (s: State) =
-        { s with rouse = false; repeats = 0; lastIntent = None }, []
+        { s with rouse = false; streak = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
         // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
         // (the no-seize reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
-        let isRepeat = s.lastIntent = Some intent
-        let s = { s with
-                    repeats = (if isRepeat then s.repeats + 1 else 0)
-                    lastIntent = Some intent }
+        // n = how many times this exact Intent has repeated in a row (0 = first seen); isRepeat ⟺ n > 0.
+        let n = match s.streak with Some(i, k) when i = intent -> k + 1 | _ -> 0
+        let isRepeat = n > 0
+        let s = { s with streak = Some(intent, n) }
         let writes = intent.writes |> List.map Remember
         match intent.after with
         | Ceasing ->                                       // dominant and last: goodbye (always spoken), then seal; calls dropped
@@ -69,7 +69,7 @@ module Decide =
 
         | Perceived _ ->
             // new world breaks the fixed-point streak — so a Perceived is never starved by the no-seize guard.
-            let state = { state with repeats = 0; lastIntent = None }
+            let state = { state with streak = None }
             if Map.isEmpty state.pending then think state   // idle → respond
             else { state with rouse = true }, []            // busy → seen at the next think
 
