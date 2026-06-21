@@ -37,29 +37,42 @@ module Decide =
             // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
             // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly.
             let armed = match intent.wake with Some t -> [ Wake t ] | None -> []
-            let rouse = s.rouse || after = Continue
-            if List.isEmpty intent.calls then
+            // her parallel work for this thought: tool calls + focused branches, all result-bearing and joined
+            // together (the join counts both). Branches reuse the invoke machinery — a branch is just more Think.
+            let s, invokes =
+                intent.calls
+                |> List.fold
+                    (fun (st, acc) c ->
+                        let p, st = mint st
+                        { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke(p, c) :: acc)
+                    (s, [])
+            let s, branches =
+                intent.branches
+                |> List.filter (fun a -> not (System.String.IsNullOrWhiteSpace a)) // a blank angle is no angle
+                |> List.fold
+                    (fun (st, acc) a ->
+                        let p, st = mint st
+                        { st with pending = Map.add p AwaitingBranch st.pending }, Branch(p, a) :: acc)
+                    (s, [])
+            let work = List.rev invokes @ List.rev branches
+            // branches always synthesize (that's their point), so a fan-out forces the next Think regardless of `after`.
+            let rouse = s.rouse || after = Continue || not (List.isEmpty branches)
+            if List.isEmpty work then
                 let s', effs = if rouse then think s else quiesce s
                 s', writes @ armed @ says @ effs
             else
-                let s, invokes =
-                    intent.calls
-                    |> List.fold
-                        (fun (st, acc) c ->
-                            let p, st = mint st
-                            { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke (p, c) :: acc)
-                        (s, [])
-                { s with rouse = rouse },
-                writes @ armed @ says @ List.rev invokes
+                { s with rouse = rouse }, writes @ armed @ says @ work
 
-    // the invoke-join: are any of this thought's invokes still parked? Only AwaitingInvoke counts — a co-resident
-    // AwaitingThink never inflates it; and onThought emits a Think XOR an invoke batch (never both), and the next
-    // Think is minted only once this hits empty, so exactly one join generation is ever resident.
-    let private joinOpen (s: State) = s.pending |> Map.exists (fun _ p -> p = AwaitingInvoke)
+    // the join: is any result-bearing member of this thought's fan-out still parked? Both AwaitingInvoke and
+    // AwaitingBranch count — a co-resident AwaitingThink never inflates it; and onThought emits a Think XOR a
+    // result-bearing batch (invokes + branches, never a Think with them), and the next Think is minted only once
+    // this hits empty, so exactly one join generation is ever resident.
+    let private joinOpen (s: State) = s.pending |> Map.exists (fun _ p -> p = AwaitingInvoke || p = AwaitingBranch)
 
-    // an invoke resolved (Invoked or Faulted both discharge the join); its Pending is already removed from `pending`
-    // (the Resolved handler removes it before we run), so the join is complete exactly when none remain.
-    let private onInvoked (s: State) : State * Effect list =
+    // a fan-out member resolved (any resolution discharges the join); its Pending is already removed from `pending`
+    // (the Resolved handler removes it before we run), so the join is complete exactly when none remain. When the
+    // last lands and she's roused, the next Think is her synthesis — over the branch conclusions now in her recent.
+    let private onJoined (s: State) : State * Effect list =
         if joinOpen s then s, []
         elif s.rouse then think s
         else quiesce s
@@ -85,4 +98,4 @@ module Decide =
                 match parked, resolution with
                 | AwaitingThink, Thought intent -> onThought s intent
                 | AwaitingThink, _ -> quiesce s                    // mind faulted: the shell surfaces a not-her Notice
-                | AwaitingInvoke, _ -> onInvoked s
+                | (AwaitingInvoke | AwaitingBranch), _ -> onJoined s

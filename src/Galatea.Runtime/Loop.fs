@@ -62,6 +62,7 @@ module Loop =
         match ev with
         | Perceived m -> [ Heard m ]
         | Resolved(_, Thought i) -> i.express |> List.map Said
+        | Resolved(_, Branched(angle, conclusion)) -> [ Considered(angle, conclusion) ] // self-describing: no map needed, rehydrate-safe
         | Resolved(p, Invoked o) -> (match Map.tryFind p toolOf with Some t -> [ Noted(t, o) ] | None -> [])
         | Resolved(p, Faulted d) ->
             match Map.tryFind p toolOf with
@@ -82,6 +83,17 @@ module Loop =
         // (given vs. grown), both furnished unconditionally (never trimmed, never relevance-gated) so a fresh or
         // long-dormant mind re-inhabits her.
         Task.FromResult(Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ()))
+
+    // furnish a focused branch's attention: her standing frame + her recent history (MINUS raw considerations) + a
+    // Focus on this one angle. Considerations are dropped because they are sibling/earlier branch scratch-work that
+    // feeds only the synthesis, never another branch — this is what makes "blind to each other" hold on EVERY path,
+    // including recovery (where a sibling's Considered may already be journaled into the recovered recent). The tool
+    // catalog is dropped too: a branch is cognition only (its calls/writes are not acted on), so showing tools it
+    // can't use would be dishonest. (Cost is N×(frame+recent) by design — parallel cognition pays for each angle.)
+    let private attendBranch (env: Env) (live: Live) (angle: string) : Task<Prompt> =
+        let recent = live.recent |> List.filter (function Considered _ -> false | _ -> true)
+        let basePrompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) recent { tools = [] }
+        Task.FromResult { basePrompt with sections = basePrompt.sections @ [ { label = "Focus"; parts = [ Text angle ] } ] }
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
@@ -117,6 +129,20 @@ module Loop =
                     return Some(Resolved(p, Invoked outcome)), false
                 with ex ->
                     return Some(Resolved(p, Faulted(faultOf ex))), false
+            | Branch(p, angle) ->
+                // a focused, concurrent Think on one angle. Its conclusion is its reasoning (`say`); its other fields
+                // are dropped (a branch is cognition, not action — only the synthesis acts). A faulted branch folds an
+                // honest "no answer", an empty one "(no conclusion)" — the synthesis never sees a fabricated or blank
+                // result dressed as a real one. No `pace` here: like a thought's concurrent Invokes, branches are a
+                // parallel burst; pace governs the serial main-line cadence and stays single-threaded (no shared race).
+                setStatus Started
+                try
+                    let! prompt = awaited (attendBranch env live angle)
+                    let! intent = awaited (env.mind.think prompt)
+                    let conclusion = match String.concat " " intent.express with "" -> "(no conclusion)" | c -> c
+                    return Some(Resolved(p, Branched(angle, conclusion))), false
+                with ex ->
+                    return Some(Resolved(p, Branched(angle, "(no answer — " + faultOf ex + ")"))), false
             | Think p ->
                 if live.state.repeats >= env.noSeize then
                     setStatus Started // the reflex ran; the loop settles it once its Resolved is journaled
@@ -141,11 +167,12 @@ module Loop =
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once),
     // returning each result-bearing effect's `(id, Resolved)` and whether the no-seize reflex tripped.
     //
-    // A thought's several `Invoke`s are a parallel SET (joined by the AwaitingInvoke count in `pending`, which `decide` discharges
-    // order-independently), so they dispatch CONCURRENTLY — her tool calls overlap in wall-clock instead of
+    // A thought's fan-out — its several `Invoke`s AND its `branches` — is a parallel SET (joined by the
+    // AwaitingInvoke/AwaitingBranch count in `pending`, which `decide` discharges order-independently), so they
+    // dispatch CONCURRENTLY: her tool calls and her parallel lines of thought overlap in wall-clock instead of
     // serializing, while she stays one continuous self: only the slow IO overlaps; State and the ledger are
     // untouched here (the loop is still their single writer) and the results fold back one event at a time.
-    // The other effects — Express / Remember / Cease (and a lone Think) — keep emission order, so a goodbye
+    // The other effects — Express / Remember / Wake / Cease (and a lone Think) — keep emission order, so a goodbye
     // `Express` still precedes the `Cease` it shares a fold with. Concurrency is safe at the store, too: each
     // outbox entry is its own file, so concurrent `Started` writes never collide.
     let private dispatchEligible (env: Env) (live: Live) (includeStarted: bool) : Task<(string * Event) list * bool> =
@@ -155,15 +182,15 @@ module Loop =
 
             let results = List<string * Event>()
             let mutable stalled = false
-            let invokeTasks = List<string * Task<Event option * bool>>()
+            let fanOutTasks = List<string * Task<Event option * bool>>()
             for e in Store.readOutbox env.dir |> List.filter eligible do
                 match e.effect with
-                | Invoke _ -> invokeTasks.Add(e.id, dispatchOne env live e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited together below
+                | Invoke _ | Branch _ -> fanOutTasks.Add(e.id, dispatchOne env live e) // concurrent fan-out (tool IO / branch cognition); only the slow tail overlaps, awaited together below
                 | _ ->
                     let! ev, st = dispatchOne env live e // ordered effects stay serial, in emission order
                     match ev with Some r -> results.Add(e.id, r) | None -> ()
                     if st then stalled <- true
-            for (id, t) in invokeTasks do
+            for (id, t) in fanOutTasks do
                 let! ev, st = t
                 match ev with Some r -> results.Add(id, r) | None -> ()
                 if st then stalled <- true

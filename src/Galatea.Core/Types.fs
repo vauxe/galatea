@@ -32,6 +32,7 @@ type Intent =
     { express: string list
       calls: ToolCall list
       writes: MemoryEdit list
+      branches: string list             // parallel cognition: focused angles she wants thought CONCURRENTLY, blind to each other, then synthesized; [] = none
       wake: Instant option              // own-time scheduling: arm a future occasion (an absolute Instant) to return to a thing later; None = no arming
       after: Disposition }
 
@@ -40,6 +41,7 @@ type Pending = Pending of int            // correlation token for a result-beari
 type Resolution =
     | Thought of Intent                  // the mind answered
     | Invoked of Outcome                 // a tool answered
+    | Branched of string * string        // a focused branch answered: (angle, its conclusion) — self-describing, so the ledger event needs no shell-side map to classify it
     | Faulted of string                  // no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop)
 
 type Cessation = { reason: string; finalAt: Instant }
@@ -53,6 +55,7 @@ type Effect =
     | Think of Pending
     | Express of string
     | Invoke of Pending * ToolCall
+    | Branch of Pending * string         // a focused, concurrent Think on one angle (the string) — result-bearing, joined with the thought's invokes
     | Remember of MemoryEdit
     | Wake of Instant                    // arm a durable future occasion (a Tick at that Instant) — fire-and-forget, the only timer beyond the heartbeat
     | Cease of Cessation
@@ -62,6 +65,7 @@ type Moment =
     | Heard of Message
     | Said of string
     | Noted of ToolRef * Outcome
+    | Considered of string * string      // a focused branch's (angle, conclusion) folded back for her to synthesize
     | Remembered of MemoryItem
 
 type Budget = { chars: int }
@@ -69,11 +73,11 @@ type PromptSection = { label: string; parts: Part list }
 type Prompt = { sections: PromptSection list }
 
 // What a parked Pending awaits.
-type Parked = AwaitingThink | AwaitingInvoke
+type Parked = AwaitingThink | AwaitingInvoke | AwaitingBranch
 
 type State =
     { now: Instant
-      pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
+      pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke/AwaitingBranch here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
       streak: (Intent * int) option      // fixed-point detection: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
       counter: int }                     // monotonic Pending source

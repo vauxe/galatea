@@ -185,6 +185,13 @@ let ``parseIntentWith maps "wake" seconds-from-now to an absolute Instant; null/
     Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""").wake)
     Assert.Equal(0, (let r = MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""" in match r.wake with Some(Instant w) -> int (w - 1000L) | None -> -1)) // 0s = rouse now (boundary still arms)
 
+[<Fact>]
+let ``parseIntent maps "branches" to focused angles, dropping empty and non-string entries`` () =
+    let r = MindAdapter.parseIntent """{"say":"thinking","branches":["argue for","argue against","",123]}"""
+    Assert.Equal<string list>([ "argue for"; "argue against" ], r.branches) // empty string and non-string dropped
+    Assert.Empty (MindAdapter.parseIntent """{"say":"hi"}""").branches                 // absent → none
+    Assert.Empty (MindAdapter.parseIntent """{"say":"hi","branches":[]}""").branches    // empty → none
+
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
 [<Fact>]
@@ -206,6 +213,18 @@ let ``renderSystem carries the two givens + the tool catalog + the JSON instruct
     Assert.Contains("ada: hi", user)
     Assert.DoesNotContain("I am free.", user)         // the constitution is the system frame, not the user turn
     Assert.DoesNotContain("I am Galatea.", user)      // ...and so is the standing self
+
+[<Fact>]
+let ``renderUser frames a branch's Focus angle beside the recent; absent Focus = a plain turn`` () =
+    let withFocus: Prompt =
+        { sections =
+            [ { label = "Recent"; parts = [ Text "ada: should I?" ] }
+              { label = "Focus"; parts = [ Text "the risks" ] } ] }
+    let u = MindAdapter.renderUser withFocus |> Format.partsText
+    Assert.Contains("Focus only on: the risks", u) // the one angle, framed
+    Assert.Contains("should I?", u)                 // ...beside the shared recent (blind to her other branches)
+    let noFocus: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
+    Assert.DoesNotContain("Focus only on", MindAdapter.renderUser noFocus |> Format.partsText) // a normal turn carries no focus
 
 [<Fact>]
 let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
