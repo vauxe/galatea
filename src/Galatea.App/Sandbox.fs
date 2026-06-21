@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Net
 open System.Runtime.InteropServices
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -217,3 +218,66 @@ module Sandbox =
             | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
+
+    // ---- background (async) run: start a program, return a handle, poll later; never outlives her ----
+    //
+    // A long task shouldn't freeze her cognition. `startBackground` spawns detached and returns immediately with a
+    // handle; `pollBackground` reports its status + drained output; `shutdownRuns` kills any survivor when she rests
+    // or ceases (a background task never outlives her — symmetric with the MCP clients). Process-global: there is one
+    // being per process, so the registry is the process's. Output is drained continuously (else a full pipe buffer
+    // would block the child) into a bounded buffer. (Interrupt-one and durable cross-restart tracking are named
+    // Honest-limits, built when load-bearing — a background run does not survive a restart.)
+
+    [<Literal>]
+    let private maxBgOutput = 262144 // 256 KiB — bound the captured output to one attention window
+
+    type private BgRun = { proc: Process; output: StringBuilder; gate: obj }
+
+    let private bgRuns = System.Collections.Concurrent.ConcurrentDictionary<string, BgRun>()
+
+    let startBackground (program: string) (argv: string list) : Outcome =
+        try
+            let psi = ProcessStartInfo(program, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+            for a in argv do psi.ArgumentList.Add a
+            let bg = { proc = new Process(StartInfo = psi); output = StringBuilder(); gate = obj () }
+            let append (s: string) = // OutputDataReceived fires on a threadpool thread → guard the buffer
+                if not (isNull s) then lock bg.gate (fun () -> if bg.output.Length < maxBgOutput then bg.output.AppendLine s |> ignore)
+            bg.proc.OutputDataReceived.Add(fun e -> append e.Data)
+            bg.proc.ErrorDataReceived.Add(fun e -> append e.Data)
+            bg.proc.Start() |> ignore
+            bg.proc.BeginOutputReadLine()
+            bg.proc.BeginErrorReadLine()
+            let handle = Guid.NewGuid().ToString("N").Substring(0, 8)
+            bgRuns.[handle] <- bg
+            Returned [ Text(sprintf "started in the background (handle: %s) — use run_poll with this handle to check on it" handle) ]
+        with ex ->
+            Refused("could not run: " + ex.Message)
+
+    let pollBackground (handle: string) : Outcome =
+        if handle = "" then
+            Refused "bad args: expected {handle}"
+        else
+            match bgRuns.TryGetValue handle with
+            | false, _ -> Returned [ Text "(no such run handle — it may have finished and been cleared, or never existed)" ]
+            | true, bg ->
+                // HasExited is the authoritative, thread-safe terminal check (no cross-thread flag). On exit, block on
+                // the parameterless WaitForExit FIRST — it returns only once the async readers have flushed the pipes,
+                // so the captured output is complete; reading before it can drop the trailing output (a dishonest
+                // "exited" with a truncated tail). The process has already exited, so this returns near-instantly.
+                if bg.proc.HasExited then
+                    (try bg.proc.WaitForExit() with _ -> ())
+                    let out = lock bg.gate (fun () -> bg.output.ToString())
+                    let code = bg.proc.ExitCode
+                    bgRuns.TryRemove handle |> ignore // a finished run is reported once, then cleared
+                    (try bg.proc.Dispose() with _ -> ())
+                    Returned [ Text(sprintf "exited %d:\n%s" code out) ]
+                else
+                    let out = lock bg.gate (fun () -> bg.output.ToString())
+                    Returned [ Text(sprintf "still running:\n%s" out) ]
+
+    // Kill every surviving background run — called when the loop ends, so no spawned task outlives her.
+    let shutdownRuns () =
+        for kv in bgRuns do
+            (try kv.Value.proc.Kill true with _ -> ())
+            (try kv.Value.proc.Dispose() with _ -> ())
+        bgRuns.Clear()

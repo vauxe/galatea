@@ -136,6 +136,128 @@ module WorldTools =
                         return Returned [ Text("(list failed: " + ex.Message + ")") ]
             }
 
+    let fsEdit (cap: Capability) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let path = argStrict "path" args // object-only: a bare string must not alias the three fields
+                let oldS = argStrict "old" args
+                let newS = argStrict "new" args
+                if path = "" || oldS = "" then
+                    return Refused "bad args: expected {path, old, new} with a non-empty old"
+                elif not (Capability.within cap.writes path) then
+                    return Refused "not permitted: path is outside the granted writes"
+                elif not (File.Exists path) then
+                    return Returned [ Text "(no such file)" ]
+                else
+                    try
+                        let text = File.ReadAllText path
+                        // count non-overlapping occurrences; require EXACTLY one, so an edit is never ambiguous.
+                        let occurrences = (text.Length - text.Replace(oldS, "").Length) / oldS.Length
+                        if occurrences = 0 then return Returned [ Text "(no change: the old text was not found)" ]
+                        elif occurrences > 1 then return Returned [ Text(sprintf "(no change: the old text appears %d times — not unique; include more surrounding context)" occurrences) ]
+                        else
+                            File.WriteAllText(path, text.Replace(oldS, newS))
+                            return Returned [ Text(sprintf "edited %s (1 replacement)" path) ]
+                    with ex ->
+                        return Returned [ Text("(edit failed: " + ex.Message + ")") ]
+            }
+
+    // ---- fs grep / glob: search the granted workspace (recursive), bounded so one search fits one attention window ----
+
+    [<Literal>]
+    let private maxGlob = 1000
+    [<Literal>]
+    let private maxGrepMatches = 200
+    [<Literal>]
+    let private maxGrepFileBytes = 1048576L // 1 MiB — skip a file larger than this rather than blow the window
+
+    // Recursive enumeration that ignores what it can't read (a permission-denied entry never aborts the walk) and
+    // does NOT follow symlinks — skipping reparse points stops the walk descending out of the granted tree at the
+    // source (RecurseSubdirectories WILL otherwise descend into a symlinked dir). The real boundary remains the
+    // post-walk `Capability.within` filter on each yielded path; this is defense-in-depth, not the guarantee.
+    let private walkOpts () =
+        EnumerationOptions(
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            MatchCasing = MatchCasing.CaseInsensitive,
+            AttributesToSkip = FileAttributes.ReparsePoint)
+
+    // resolve the search root: the given path, else her first granted reads dir; then bound it to the grant.
+    let private rootWithin (cap: Capability) (given: string) =
+        let root = if given = "" then (List.tryHead cap.reads |> Option.defaultValue "") else given
+        if root = "" then Error "bad args: no path given and no granted reads"
+        elif not (Capability.within cap.reads root) then Error "not permitted: path is outside the granted reads"
+        elif not (Directory.Exists root) then Error "(no such directory)"
+        else Ok root
+
+    let fsGlob (cap: Capability) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let pattern = argStrict "pattern" args
+                if pattern = "" then
+                    return Refused "bad args: expected {pattern, path?} — a filename pattern like \"*.fs\""
+                else
+                    match rootWithin cap (argStrict "path" args) with
+                    | Error e -> return (if e.StartsWith "(" then Returned [ Text e ] else Refused e)
+                    | Ok root ->
+                        try
+                            let hits =
+                                Directory.EnumerateFiles(root, pattern, walkOpts ())
+                                |> Seq.filter (fun f -> Capability.within cap.reads f) // a symlinked file escaping the grant is excluded
+                                |> Seq.truncate (maxGlob + 1)
+                                |> Seq.toList
+                            let shown = hits |> List.truncate maxGlob
+                            let note = if hits.Length > maxGlob then sprintf "\n(truncated at %d)" maxGlob else ""
+                            return Returned [ Text(if List.isEmpty shown then "(no matches)" else String.concat "\n" shown + note) ]
+                        with ex ->
+                            return Returned [ Text("(glob failed: " + ex.Message + ")") ]
+            }
+
+    // True if the file's first bytes contain a NUL — a cheap "is this binary?" so grep never dumps binary garbage.
+    let private looksBinary (path: string) =
+        try
+            use fs = File.OpenRead path
+            let buf = Array.zeroCreate (int (min 8192L fs.Length))
+            let n = fs.Read(buf, 0, buf.Length)
+            Array.exists ((=) 0uy) buf.[0 .. n - 1]
+        with _ -> true // unreadable → treat as binary (skip)
+
+    let fsGrep (cap: Capability) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let query = argStrict "query" args
+                let glob = match argStrict "glob" args with "" -> "*" | g -> g
+                if query = "" then
+                    return Refused "bad args: expected {query, path?, glob?}"
+                else
+                    match rootWithin cap (argStrict "path" args) with
+                    | Error e -> return (if e.StartsWith "(" then Returned [ Text e ] else Refused e)
+                    | Ok root ->
+                        try
+                            let q = query.ToLowerInvariant()
+                            let hits = ResizeArray<string>()
+                            let mutable truncated = false
+                            use files = (Directory.EnumerateFiles(root, glob, walkOpts ()) |> Seq.filter (fun f -> Capability.within cap.reads f)).GetEnumerator()
+                            while not truncated && files.MoveNext() do
+                                let f = files.Current
+                                try
+                                    if FileInfo(f).Length <= maxGrepFileBytes && not (looksBinary f) then
+                                        let mutable ln = 0
+                                        use reader = new StreamReader(f)
+                                        let mutable line = reader.ReadLine()
+                                        while not truncated && not (isNull line) do
+                                            ln <- ln + 1
+                                            if line.ToLowerInvariant().Contains q then
+                                                if hits.Count >= maxGrepMatches then truncated <- true
+                                                else hits.Add(sprintf "%s:%d: %s" f ln (line.Trim()))
+                                            line <- if truncated then null else reader.ReadLine()
+                                with _ -> () // an unreadable file mid-walk → skip, never abort the search
+                            let note = if truncated then sprintf "\n(truncated at %d matches)" maxGrepMatches else ""
+                            return Returned [ Text(if hits.Count = 0 then "(no matches)" else String.concat "\n" (List.ofSeq hits) + note) ]
+                        with ex ->
+                            return Returned [ Text("(grep failed: " + ex.Message + ")") ]
+            }
+
     // ---- net: HTTP egress, SSRF-hardened ----
 
     // Raised by the connect callback when a host resolves only to non-global addresses — the rebind/SSRF block.
@@ -241,7 +363,37 @@ module WorldTools =
                                 | None -> return raise ex // a genuine network failure: no answer → Faulted
             }
 
+    // ---- send: the social seam — reach an absent person / peer. Minimal transport: a maildir drop into a granted
+    // outbox directory (the peer's inbox, which their perception adapter reads); honest Refused when none is granted.
+    // (A network transport — POST to a peer endpoint — is the society layer, built when load-bearing.) ----
+
+    let send (cap: Capability) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let recipient = argStrict "to" args
+                let body = argStrict "body" args
+                match cap.writes with
+                | [] -> return Refused "send has no transport — grant it an outbox directory (the peer's inbox) to deliver into"
+                | outbox :: _ ->
+                    if recipient = "" || body = "" then
+                        return Refused "bad args: expected {to, body}"
+                    elif not (Capability.within cap.writes outbox) then
+                        return Refused "not permitted: the outbox is outside the granted writes" // defensive; outbox came from writes
+                    else
+                        try
+                            Directory.CreateDirectory outbox |> ignore
+                            // a structured, addressed message (not a raw file) — the social shape the inbound Perceived mirrors.
+                            let msg = JsonSerializer.Serialize {|``to`` = recipient; body = body |}
+                            let name = Guid.NewGuid().ToString("N") + ".json"
+                            File.WriteAllText(Path.Combine(outbox, name), msg)
+                            return Returned [ Text(sprintf "sent to %s" recipient) ]
+                        with ex ->
+                            return Returned [ Text("(send failed: " + ex.Message + ")") ]
+            }
+
     // ---- run: execute a program (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
+    // sync (block for its output) OR async/background (start, return a handle, poll later). A background run never
+    // outlives her: `shutdownRuns` kills any survivor when she rests or ceases.
 
     let run (cap: Capability) : ToolRegistry.Handler =
         fun args ->
@@ -250,6 +402,17 @@ module WorldTools =
                 if program = "" then return Refused "bad args: expected {program, argv}"
                 else return! Sandbox.run cap program (argList "argv" args)
             }
+
+    let runBackground (cap: Capability) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let program = arg "program" args
+                if program = "" then return Refused "bad args: expected {program, argv}"
+                else return Sandbox.startBackground program (argList "argv" args)
+            }
+
+    let runPoll: ToolRegistry.Handler =
+        fun args -> task { return Sandbox.pollBackground (arg "handle" args) }
 
 
     // ---- provisioning: owner grants → registry entries, each validated against the store ----
@@ -282,9 +445,16 @@ module WorldTools =
                 | "fs" ->
                     [ entry "fs_read" "Read a file in your granted workspace. args: {\"path\": \"...\"} (or just the path). Returns its text, or the image." (fsRead blobs cap)
                       entry "fs_write" "Write a file in your granted workspace. args: {\"path\": \"...\", \"content\": \"...\"}." (fsWrite cap)
-                      entry "fs_list" "List a directory in your granted workspace. args: {\"path\": \"...\"} (or just the path)." (fsList cap) ]
+                      entry "fs_edit" "Replace an exact, unique snippet in a file in your granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (fsEdit cap)
+                      entry "fs_list" "List a directory in your granted workspace. args: {\"path\": \"...\"} (or just the path)." (fsList cap)
+                      entry "fs_glob" "Find files by name pattern in your granted workspace (recursive). args: {\"pattern\": \"*.fs\", \"path\": \"...\"?}. Returns matching paths." (fsGlob cap)
+                      entry "fs_grep" "Search file contents in your granted workspace (recursive, case-insensitive). args: {\"query\": \"...\", \"path\": \"...\"?, \"glob\": \"*.fs\"?}. Returns file:line: text." (fsGrep cap) ]
                 | "net.fetch" ->
                     [ entry "fetch" "Fetch a URL over HTTP(S) (only the allowed hosts). args: {\"url\": \"https://...\"} (or just the URL). Returns the page text, or the image." (netFetch blobs cap) ]
+                | "send" ->
+                    // the social seam: deliver a message into a granted outbox (the peer's inbox). No outbox → the
+                    // tool itself Refuses honestly at call time, so a grant without `writes` is still registered.
+                    [ entry "send" "Send a message to an absent person or peer. args: {\"to\": \"name\", \"body\": \"...\"}. Delivered into your granted outbox; honestly refuses if you have no transport." (send cap) ]
                 | "run" ->
                     // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned program has
                     // this process's full privileges and can reach her store, voiding the whole membrane. So it is
@@ -295,7 +465,9 @@ module WorldTools =
                         []
                     else
                         warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a program it runs has this process's full privileges and can reach her store"
-                        [ entry "run" "Run a program (UNCONFINED — no OS sandbox; the owner opted in). args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run cap) ]
+                        [ entry "run" "Run a program to completion (UNCONFINED — no OS sandbox; the owner opted in). args: {\"program\": \"/path\", \"argv\": [\"...\"]}. Returns its output." (run cap)
+                          entry "run_async" "Start a program in the background and return immediately with a handle (for a long task — does not freeze your cognition). args: {\"program\": \"/path\", \"argv\": [\"...\"]}." (runBackground cap)
+                          entry "run_poll" "Check on a background run: its status and output so far. args: {\"handle\": \"...\"} (from run_async)." runPoll ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []
