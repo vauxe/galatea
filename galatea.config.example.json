@@ -15,13 +15,6 @@
     }
   },
 
-  "embedder": {
-    "_comment": "OPTIONAL (D9/D12): an OpenAI-compatible /embeddings endpoint for relevance recall. Omit it and recall falls back to recency. A local, keyless model (e.g. Ollama) keeps her memory on the machine; keyEnv may name an unset var when no key is needed.",
-    "model": "nomic-embed-text",
-    "baseUrl": "http://localhost:11434/v1",
-    "keyEnv": "GALATEA_EMBED_KEY"
-  },
-
   "tools": [
     {
       "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup).",

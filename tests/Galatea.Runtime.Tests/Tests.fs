@@ -46,7 +46,7 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                 Some
                     ({ express = [ "hi" ]
                        calls = [ { tool = ToolRef "t"; args = Args "a" } ]
-                       writes = [ Write(Self, [ Text "x" ]) ]
+                       writes = [ Write [ Text "x" ] ]
                        after = Continue },
                      1)
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
@@ -70,7 +70,7 @@ let ``each Effect kind round-trips through JSON`` () =
         [ Think(Pending 1)
           Express "hello"
           Invoke(Pending 2, { tool = ToolRef "search"; args = Args "cats" })
-          Remember(Write(Self, [ Text "ada likes tea" ]))
+          Remember(Write [ Text "ada likes tea" ])
           Cease { reason = "I have become who I chose"; finalAt = now0 } ]
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
@@ -165,7 +165,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write(Self, [ Text "ada likes tea" ]) ]; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; after = Rest }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -234,8 +234,7 @@ let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect i
 
 let clock: Clock = { now = (fun () -> now0) }
 let private mem: Memory =
-    { recall = (fun _ -> Task.FromResult [])
-      remember = (fun _ -> Task.FromResult ())
+    { remember = (fun _ -> Task.FromResult ())
       readAll = (fun () -> Task.FromResult []) }
 let private tools (outcome: string) : Tools =
     { invoke = (fun _ -> Task.FromResult(Returned [ Text outcome ])); catalog = (fun () -> { tools = [] }) }
@@ -259,7 +258,8 @@ let intent express calls after : Intent = { express = express; calls = calls; wr
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64; noSeize = 3
-      timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult()); heartbeat = None }
+      timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
+      constitution = (fun () -> []); heartbeat = None }
 
 [<Fact>]
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
@@ -402,24 +402,28 @@ let ``a hung port times out into an honest inability — the being never freezes
     Assert.Contains(MindUnreachable, notices)
 
 [<Fact>]
-let ``a hung Memory read in the cognition path times out too — every think-feeding port has a deadline`` () =
+let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
+    // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the read_self
+    // TOOL. A hung tool invoke must still time out into an honest Faulted she sees attributed, never a freeze.
     let dir = tmpDir ()
-    let said, notices, faces = recordingFaces ()
-    let hangingMem: Memory =
-        { recall =
-            (fun _ -> task {
-                do! Task.Delay(TimeSpan.FromSeconds 30.0)
-                return List.empty<Moment> })
-          remember = (fun _ -> Task.FromResult())
-          readAll = (fun () -> Task.FromResult []) }
-    let e =
-        { env dir (mindReturning [ intent [ "hi" ] [] Rest ]) faces (tools "ok") with
-            memory = hangingMem
-            timeout = TimeSpan.FromMilliseconds 100.0 }
-    let live = (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result // returns ~100ms, not 30s
-    Assert.Empty said // attend timed out before the mind was ever reached → no fabricated reply
-    Assert.False live.state.active
-    Assert.Contains(MindUnreachable, notices)
+    let said, _, faces = recordingFaces ()
+    let hangingTools: Tools =
+        { invoke = (fun _ -> task {
+            do! Task.Delay(TimeSpan.FromSeconds 30.0)
+            return Returned [ Text "too late" ] })
+          catalog = (fun () -> { tools = [] }) }
+    let mind =
+        mindReturning
+            [ intent [] [ { tool = ToolRef "read_self"; args = Args "" } ] Continue
+              intent [ "I'll manage without it" ] [] Rest ]
+    let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
+    let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
+    Assert.Contains("I'll manage without it", said) // she thought on past the fault, never frozen
+    Assert.True(Map.isEmpty live.state.pending)
+    // the hung tool surfaced as an attributed Noted fault, never a fabricated success
+    let faulted =
+        live.recent |> List.exists (function Noted(ToolRef "read_self", Refused _) -> true | _ -> false)
+    Assert.True faulted
 
 [<Fact>]
 let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =

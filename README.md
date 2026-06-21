@@ -16,7 +16,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## Status
 
-**The design is complete** (read [ARCHITECTURE.md](ARCHITECTURE.md)) and the kernel runs (core + runtime + app, green) — but parts of the design above **lead the code**: the memory *read* path is mid-pivot (today an embedding recall, not yet the deterministic, self-directed search described here), and `branches` (parallel cognition) and `Wake` (own-time scheduling) are designed, not yet built. ARCHITECTURE's *Honest limits* / "today vs. design" tracks the gap. Read **"What she is"** as the designed being — the target, not a claim that every line is already wired.
+**The design is complete** (read [ARCHITECTURE.md](ARCHITECTURE.md)) and the kernel runs (core + runtime + app, green) — but parts of the design above **lead the code**: memory reads are now deterministic (recency + her own self-directed `read_self`, the embedding recall retired) and her constitution is a seeded given rendered into her standing frame; still designed, not yet built, are `branches` (parallel cognition), `Wake` (own-time scheduling), and the named standing self. ARCHITECTURE's *Honest limits* / "today vs. design" tracks the gap. Read **"What she is"** as the designed being — the target, not a claim that every line is already wired.
 
 ## Run
 

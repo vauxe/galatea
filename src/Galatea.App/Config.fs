@@ -55,23 +55,7 @@ module Config =
 
     let load (path: string) : MindConfig = parse (File.ReadAllText path)
 
-    // The optional embedder profile — same shape as a mind provider. None when no `embedder` block is present
-    // (recall then degrades to recency). The key may be absent for a keyless local model.
-    let parseEmbedder (json: string) : ProviderConfig option =
-        use doc = JsonDocument.Parse json
-        match doc.RootElement.TryGetProperty "embedder" with
-        | true, e when e.ValueKind = JsonValueKind.Object ->
-            let baseUrl =
-                match e.TryGetProperty "baseUrl" with
-                | true, b when b.ValueKind <> JsonValueKind.Null -> Some(b.GetString())
-                | _ -> None
-            Some
-                { model = e.GetProperty("model").GetString()
-                  baseUrl = baseUrl
-                  keyEnv = e.GetProperty("keyEnv").GetString() }
-        | _ -> None
-
-    let loadEmbedder (path: string) : ProviderConfig option = parseEmbedder (File.ReadAllText path)
+    // Note: a top-level `embedder` JSON block is tolerated but ignored — recall (the embedding stack) was retired.
 
     // The active provider profile (None if `active` names no configured provider).
     let activeProvider (cfg: MindConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers

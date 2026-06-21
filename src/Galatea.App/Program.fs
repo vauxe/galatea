@@ -49,9 +49,7 @@ let main argv =
 
     let clock = SystemClock.create ()
     let blobs = FileBlobs.create dir
-    let embedderCfg = if File.Exists cfgPath then Config.loadEmbedder cfgPath else None
-    let embedder = EmbedderAdapter.fromConfig blobs embedderCfg
-    let memory = FileMemory.createEmbedding embedder dir clock
+    let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
@@ -125,30 +123,21 @@ let main argv =
           noSeize = 6                // rest only after this many byte-identical sustained thoughts (a fixed point)
           timeout = TimeSpan.FromSeconds 120.0
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
+          constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
           heartbeat = Some(TimeSpan.FromSeconds 60.0) } // her own time: an idle Tick becomes an open occasion
 
     let genesis () = State.initial (clock.now ())
 
     (task {
-        match embedderCfg with
-        | Some p ->
-            log ("recall — relevance via " + p.model)
-            let! reembedded = FileMemory.backfillEmbeddings embedder dir
-            if reembedded > 0 then log (sprintf "recall — re-embedded %d memories" reembedded)
-        | None -> log "recall — recency (no embedder configured)"
-
-        // Genesis (first wake only = no snapshot yet): if Memory is empty, seed her spine + starting self from the
-        // editable seed files (constitution required — loadSeed fails loud if absent), then anchor a genesis
-        // snapshot so later wakes hydrate from snapshot + Memory and the seed files are never re-read.
+        // Genesis (first wake only = no snapshot yet): copy her constitution from the editable seed file into her
+        // store, exactly once (loadConstitution then reads it as her standing frame). Her memory/ starts empty —
+        // her character is unwritten, hers to grow by living. Then anchor a genesis snapshot so later wakes hydrate
+        // from snapshot + store and the seed file is never re-read.
         if Store.readSnapshot dir |> Option.isNone then
             let seedDir = Path.Combine(cwd, "seed")
-            let! existing = memory.readAll ()
-            if List.isEmpty existing then
-                let seed, source = Genesis.loadSeed seedDir
-                for (scope, content) in seed do
-                    do! memory.remember (Write(scope, content))
-                log (sprintf "%s — seeded %d entries" source (List.length seed))
-            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now sealed off
+            Genesis.copyConstitution seedDir dir // constitution required — fails loud if absent
+            log "genesis — constitution copied into the store; memory starts empty"
+            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now sealed off
 
         // Recover the durable state, refreshing the shell-owned clock.
         let wm, recovered = Persistence.recover dir genesis

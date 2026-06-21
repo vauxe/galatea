@@ -2,7 +2,6 @@ namespace Galatea.App
 
 open System
 open System.IO
-open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
@@ -13,11 +12,6 @@ module Format =
         parts
         |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
         |> String.concat ""
-
-// A fixed-dimension embedding and the multimodal embedder that produces one. App-internal (not a core port):
-// the recall index is "settled in code". A failure yields None and recall degrades to recency.
-type Vector = Vector of float[]
-type Embedder = Part list -> Task<Vector option>
 
 // Wall-clock time — stamps memory createdAt, a firing heartbeat Tick, and the cessation seal.
 module SystemClock =
@@ -71,22 +65,13 @@ module FileBlobs =
                 let path = Path.Combine(blobDir dir, hash)
                 Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
 
-// File-backed Memory: one human-legible markdown file per item under memory/, each with an embedding sidecar.
-// Lossless — the body NEVER evicts; only she lets go, via Retire (delete the active item; the ledger keeps the
-// history). recall ranks by relevance (when an embedder is configured) then recency; readAll is her full,
-// unscored self-transparency.
+// File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the body NEVER evicts;
+// only she lets go, via Retire (delete the active item; the ledger keeps the history). readAll is her full
+// self-transparency; she reaches her memory deterministically through the read_self built-in.
 module FileMemory =
-
-    [<Literal>]
-    let private topK = 16 // recall's top-k (settled in code) — bounds what enters one finite attention window
-
-    [<Literal>]
-    let private relevanceFloor = 0.2 // settled in code: an item below this cosine isn't "relevant" — recall is honestly empty rather than dressing recency as relevance
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    let private scopeStr = function Constitution -> "constitution" | Self -> "self"
-    let private scopeOf = function "constitution" -> Constitution | _ -> Self
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
     let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
@@ -100,7 +85,6 @@ module FileMemory =
         String.concat "\n"
             ([ "---"
                "id: " + id
-               "scope: " + scopeStr it.scope
                "createdAt: " + string c ]
              @ (if List.isEmpty images then []
                 else [ "images: " + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
@@ -131,23 +115,21 @@ module FileMemory =
                     | _ -> None)
             | _ -> []
         { id = MemoryId(get "id")
-          scope = scopeOf (get "scope")
           content = (if body = "" then [] else [ Text body ]) @ images
           createdAt = Instant(parseLong (get "createdAt")) }
 
-    // A content-addressed id: identical (scope, content) → identical id, so an at-least-once redrive of the same
-    // Remember is an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at her scale.
-    let private idOf (scope: Scope) (content: Part list) : MemoryId =
-        let material = scopeStr scope + "\n" + bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
+    // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
+    // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at her scale.
+    let private idOf (content: Part list) : MemoryId =
+        let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
         let hex = System.Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes material) |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
         MemoryId(hex.Substring(0, 16))
 
     let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
     let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")
-    let private embOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".emb.json")
 
     // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not blind
-    // her to the rest (especially her spine).
+    // her to the rest.
     let private items (dir: string) : MemoryItem list =
         let d = memDir dir
         if not (Directory.Exists d) then
@@ -162,106 +144,35 @@ module FileMemory =
             |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in c)
             |> List.ofArray
 
-    let private readEmbedding (dir: string) (id: MemoryId) : Vector option =
-        let p = embOf dir id
-        if File.Exists p then
-            try Some(Vector(JsonSerializer.Deserialize<float[]>(File.ReadAllText p))) with _ -> None
-        else
-            None
-
-    let private cosine (a: float[]) (b: float[]) =
-        if a.Length <> b.Length || a.Length = 0 then
-            0.0
-        else
-            let dot = Array.fold2 (fun s x y -> s + x * y) 0.0 a b
-            let na = sqrt (Array.sumBy (fun x -> x * x) a)
-            let nb = sqrt (Array.sumBy (fun x -> x * x) b)
-            if na = 0.0 || nb = 0.0 then 0.0 else dot / (na * nb)
-
     let private writeDurable (path: string) (text: string) =
         use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
         let bytes = Text.Encoding.UTF8.GetBytes text
         fs.Write(bytes, 0, bytes.Length)
-        fs.Flush true // a memory she formed is durable, and seed memos hit disk before the genesis snapshot
+        fs.Flush true // a memory she formed is durable before the referencing event is journaled
 
-    let private cueHasContent (cue: Part list) =
-        cue |> List.exists (function Text t -> t <> "" | Image _ -> true)
-
-    let private noEmbedder: Embedder = fun _ -> Task.FromResult None
-
-    // The full constructor: an Embedder for relevance recall (noEmbedder → recency).
-    let build (embedder: Embedder) (dir: string) (clock: Clock) : Memory =
+    let create (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
 
-        { recall =
-            fun cue ->
-                task {
-                    let all = items dir
-                    let! cueVec = if cueHasContent cue then embedder cue else Task.FromResult None
-                    let relevance (i: MemoryItem) =
-                        match cueVec, readEmbedding dir i.id with
-                        | Some(Vector a), Some(Vector b) -> cosine a b
-                        | _ -> 0.0
-                    let scored = all |> List.map (fun i -> i, relevance i)
-                    // With an embedder, surface only what clears the relevance bar — honestly empty when nothing
-                    // does, never noise dressed as relevance. With no embedder there is no relevance signal, so
-                    // recall degrades to pure recency (the whole set, ranked by createdAt) as before.
-                    let eligible =
-                        match cueVec with
-                        | Some _ -> scored |> List.filter (fun (_, r) -> r >= relevanceFloor)
-                        | None -> scored
-                    return
-                        eligible
-                        |> List.sortByDescending (fun (i, r) -> r, (let (Instant c) = i.createdAt in c))
-                        |> List.truncate topK
-                        |> List.map (fun (i, _) -> Remembered i)
-                }
-          remember =
+        { remember =
             fun edit ->
                 task {
                     match edit with
-                    | Write(scope, content) ->
-                        let id = idOf scope content
+                    | Write content ->
+                        let id = idOf content
                         let path = fileOf dir id
-                        // idempotent: this exact (scope, content) is already kept → a redrive is a no-op. The
-                        // lossless ledger still records every occurrence; the curated set holds the fact once.
+                        // idempotent: this exact content is already kept → a redrive is a no-op. The lossless ledger
+                        // still records every occurrence; the curated set holds the fact once.
                         if File.Exists path then ()
                         else
                             let (Instant ms) = clock.now ()
-                            let item = { id = id; scope = scope; content = content; createdAt = Instant ms }
+                            let item = { id = id; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
-                            match! embedder content with
-                            | Some(Vector arr) -> File.WriteAllText(embOf dir id, JsonSerializer.Serialize arr)
-                            | None -> ()
                     | Retire id ->
-                        // she lets go: drop the active item (and its sidecar). The ledger keeps the history.
-                        try
-                            File.Delete(fileOf dir id)
-                            File.Delete(embOf dir id)
+                        // she lets go: drop the active item. The ledger keeps the history.
+                        try File.Delete(fileOf dir id)
                         with _ -> ()
                 }
           readAll = fun () -> Task.FromResult(items dir) }
-
-    // No embedder (recall = recency).
-    let create (dir: string) (clock: Clock) : Memory = build noEmbedder dir clock
-
-    // Relevance recall — the production wiring when an embedder is configured.
-    let createEmbedding (embedder: Embedder) (dir: string) (clock: Clock) : Memory = build embedder dir clock
-
-    // Re-embed any stored item whose sidecar is missing (a write-time embed that failed, or a store predating the
-    // embedder), so it can't stay permanently invisible to relevance search. Idempotent, one pass, runs at start.
-    let backfillEmbeddings (embedder: Embedder) (dir: string) : Task<int> =
-        task {
-            let mutable n = 0
-            for it in items dir do
-                if not (File.Exists(embOf dir it.id)) then
-                    match! embedder it.content with
-                    | Some(Vector arr) ->
-                        File.WriteAllText(embOf dir it.id, JsonSerializer.Serialize arr)
-                        n <- n + 1
-                    | None -> ()
-            return n
-        }
 
 // A Tools registry: capabilities are data (name → schema + handler), added without touching the core. An unknown
 // or unregistered tool returns an honest Refused, never a crash and never a fabricated success.
@@ -286,21 +197,13 @@ module BuiltinTools =
 
     let selfReadRef = ToolRef "read_self"
 
-    let private scopeStr = function Constitution -> "constitution" | Self -> "self"
-    let private scopeRank = function Constitution -> 0 | Self -> 1 // display order
-
-    // Render her whole memory for the self-read, grouped by scope, each item tagged with its id so she can Retire
-    // it. Groups every item (the exhaustive scopeStr/scopeRank force a new Scope case to be handled).
+    // Render her whole memory for the self-read, oldest-first, each item tagged with its id so she can Retire it.
     let renderSelf (items: MemoryItem list) : string =
         if List.isEmpty items then
             "(your memory is empty)"
         else
             items
-            |> List.groupBy (fun i -> i.scope)
-            |> List.sortBy (fun (scope, _) -> scopeRank scope)
-            |> List.collect (fun (scope, xs) ->
-                ("# " + scopeStr scope)
-                :: (xs |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))))
+            |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))
             |> String.concat "\n"
 
     // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
@@ -309,7 +212,7 @@ module BuiltinTools =
         let (ToolRef name) = selfReadRef
         let schema =
             { tool = selfReadRef
-              description = "Read your own memory in full — your constitution, your grown self, and your memory of those you know." }
+              description = "Read your own memory in full — everything you have remembered, your grown self." }
         let handler: ToolRegistry.Handler =
             fun _ ->
                 task {
