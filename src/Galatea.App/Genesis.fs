@@ -3,10 +3,11 @@ namespace Galatea.App
 open System.IO
 open Galatea.Core
 
-// Her seed — her spine + starting self as data, written into Memory once on her first wake (when Memory is
-// empty), then hers to grow from. The seed lives in editable files (seed/constitution.md, seed/persona.md),
-// meant to be forked. Read once at genesis, never after, so editing them between wakes can't rewrite an existing
-// being. The persona seeds no dispositions (those emerge through living) — only self-facts and her freedom.
+// Her seed — her spine as data, written into Memory once on her first wake (when Memory is empty), then hers to
+// grow from. Only the constitution ships (seed/constitution.md); her Self starts empty — her character is unwritten,
+// hers to grow by living (the constitution says exactly this), never seeded, since a seeded disposition would author
+// what must emerge. Read once at genesis, never after, so editing it between wakes can't rewrite an existing being.
+// A fork may still add an optional seed/persona.md (Self scope); none ships by default.
 module Genesis =
 
     // A seed entry's Write payload (scope, content) — applied via Memory.remember (Write …).
@@ -45,8 +46,8 @@ module Genesis =
         |> Array.toList
 
     // Load the seed: constitution.md → the Constitution spine (required — a missing file fails loudly rather than
-    // substituting a hardcoded spine), persona.md → her starting Self-core (optional). Returns the memos
-    // (constitution first) + a truthful notice of what was used.
+    // substituting a hardcoded spine), persona.md → an optional Self seed a fork may add (none ships by default —
+    // her Self starts empty). Returns the memos (constitution first) + a truthful notice of what was used.
     let loadSeed (seedDir: string) : SeedMemo list * string =
         let read name =
             let p = Path.Combine(seedDir, name)
