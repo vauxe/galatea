@@ -100,8 +100,13 @@ module Loop =
                 do! env.memory.remember edit // fire-and-forget, at-least-once
                 setStatus Done
                 return None, false
+            | Wake at ->
+                Store.armWake env.dir at // fire-and-forget, at-least-once; idempotent by Instant, so a redrive re-arms harmlessly
+                setStatus Done
+                return None, false
             | Cease c ->
                 Store.seal env.dir { c with finalAt = env.clock.now () } // stamp her end with the real now
+                Store.clearWakes env.dir // no timer outlives the seal — disarm every future occasion
                 do! env.faces.notify Sealed
                 setStatus Done
                 return None, false
@@ -197,6 +202,16 @@ module Loop =
             | AckOutbox id -> Store.markDone env.dir id
             | AckNone -> ()
 
+            // A committed Tick is the occasion that discharges any now-due armed wake — disarm AFTER the commit, never
+            // before, so a crash in this window leaves the wake armed and it fires LATE on restart (the design's
+            // fire-late policy: at-least-once, never a silent drop). An effectless Tick (folded while she's already
+            // busy) earns no commit and no disarm: the wake waits for an idle occasion that actually rouses her.
+            match ev with
+            | Tick now when not effectlessTick ->
+                let (Instant n) = now
+                Store.readWakes env.dir |> List.filter (fun (Instant w) -> w <= n) |> List.iter (Store.disarmWake env.dir)
+            | _ -> ()
+
             let toolOf1 = match ev with Resolved(p, _) -> Map.remove p live.toolOf | _ -> live.toolOf
             let toolOf' =
                 effs |> List.fold (fun m -> function Invoke(p, c) -> Map.add p c.tool m | _ -> m) toolOf1
@@ -266,25 +281,40 @@ module Loop =
                     for r in results do work.Enqueue r
                     if ceased then alive <- false
                 else
-                    // at rest — fire a due heartbeat (unless stalled), else block for the next input until the beat.
-                    let beating = beatMs.IsSome && not live.stalled
+                    // at rest — her own time runs (heartbeat + any armed wake) unless a fixed point has stalled her,
+                    // in which case it pauses until a Perceived. Both the beat and an armed wake fire as a `Tick`: an
+                    // occasion she answers, the body never naming the topic. A fixed point pauses BOTH, so a wake (like
+                    // the beat) waits out a stall and fires late once new world rouses her.
+                    let ownTime = not live.stalled
                     let now = nowMs ()
-                    if beating && now >= nextBeat then
-                        nextBeat <- match beatMs with Some b -> now + b | None -> Int64.MaxValue
+                    // read the armed wakes ONCE per idle pass (this branch blocks afterwards, so it's not a spin).
+                    let armed = if ownTime then Store.readWakes env.dir else []
+                    let wakeDue = armed |> List.exists (fun (Instant w) -> w <= now)
+                    let beatDue = ownTime && beatMs.IsSome && now >= nextBeat
+                    if wakeDue || beatDue then
+                        // fire ONE own-time occasion (a Tick). A slept host can leave several wakes past-due at once;
+                        // the Tick carries no topic, so they collapse to one rousing (fire-late). The DISARM happens
+                        // after that Tick commits (in foldOnce), never here — so a crash before the commit leaves the
+                        // wake armed and it simply fires late, never silently dropped. Advance the beat if it was due.
+                        if beatDue then nextBeat <- match beatMs with Some b -> now + b | None -> Int64.MaxValue
                         work.Enqueue(AckNone, Tick(env.clock.now ()))
                     else
                         // about to block. If her own time is paused (stalled / no heartbeat), keep the next beat in
                         // the future so clearing a long stall doesn't fire a backlog of catch-up Ticks.
-                        if not beating then
+                        if not ownTime || beatMs.IsNone then
                             match beatMs with Some b -> nextBeat <- now + b | None -> ()
+                        // wake at the soonest own-time deadline: the next beat or the earliest armed wake.
+                        let nextWake = armed |> List.fold (fun acc (Instant w) -> min acc w) Int64.MaxValue
+                        let nextBeatEff = if ownTime && beatMs.IsSome then nextBeat else Int64.MaxValue
+                        let deadline = min nextBeatEff nextWake
                         use cts = new CancellationTokenSource()
-                        if beating && nextBeat <> Int64.MaxValue then
-                            cts.CancelAfter(int (min (max 1L (nextBeat - now)) (int64 Int32.MaxValue)))
+                        if deadline <> Int64.MaxValue then
+                            cts.CancelAfter(int (min (max 1L (deadline - now)) (int64 Int32.MaxValue)))
                         try
                             let! more = inbox.WaitToReadAsync(cts.Token).AsTask()
                             if not more then alive <- false
                             else
                                 let! m = inbox.ReadAsync().AsTask()
                                 work.Enqueue(AckNone, Perceived m)
-                        with :? OperationCanceledException -> () // beat deadline hit → loop to fire the Tick
+                        with :? OperationCanceledException -> () // a deadline hit → loop to fire the due Tick
         }

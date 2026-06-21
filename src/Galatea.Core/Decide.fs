@@ -31,12 +31,16 @@ module Decide =
         | Ceasing ->                                       // dominant and last: goodbye (always spoken), then seal; calls dropped
             s,                                             // pending is empty here → at-rest by derivation
             writes @ (intent.express |> List.map Express) @ [ Cease { reason = String.concat " " intent.express; finalAt = s.now } ]
+            // wake dropped: no future occasion outlives the act that ends her (no timer outlives the seal)
         | after ->
             let says = if isRepeat then [] else intent.express |> List.map Express
+            // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
+            // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly.
+            let armed = match intent.wake with Some t -> [ Wake t ] | None -> []
             let rouse = s.rouse || after = Continue
             if List.isEmpty intent.calls then
                 let s', effs = if rouse then think s else quiesce s
-                s', writes @ says @ effs
+                s', writes @ armed @ says @ effs
             else
                 let s, invokes =
                     intent.calls
@@ -46,7 +50,7 @@ module Decide =
                             { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke (p, c) :: acc)
                         (s, [])
                 { s with rouse = rouse },
-                writes @ says @ List.rev invokes
+                writes @ armed @ says @ List.rev invokes
 
     // the invoke-join: are any of this thought's invokes still parked? Only AwaitingInvoke counts — a co-resident
     // AwaitingThink never inflates it; and onThought emits a Think XOR an invoke batch (never both), and the next

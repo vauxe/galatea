@@ -142,10 +142,10 @@ let ``parseIntentWith resolves an image handle into a remembered image; an unkno
     let b = { hash = "abc"; mediaType = "image/png" }
     let map = Map.ofList [ "image 1", b ]
     let r =
-        MindAdapter.parseIntentWith map
+        MindAdapter.parseIntentWith map (Instant 0L)
             """{"remember":[{"content":"the red bicycle","images":["image 1"]}]}"""
     Assert.Equal<MemoryEdit list>([ Write [ Text "the red bicycle"; Image b ] ], r.writes)
-    let r2 = MindAdapter.parseIntentWith map """{"remember":[{"content":"x","images":["image 9"]}]}"""
+    let r2 = MindAdapter.parseIntentWith map (Instant 0L) """{"remember":[{"content":"x","images":["image 9"]}]}"""
     Assert.Equal<MemoryEdit list>([ Write [ Text "x" ] ], r2.writes) // hallucinated handle dropped
 
 [<Fact>]
@@ -169,6 +169,21 @@ let ``parseIntent maps a non-empty "standing" to WriteStanding; null/absent = no
     // a standing write coexists with ordinary writes (both are her authored memory edits)
     let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
     Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; WriteStanding [ Text "my enduring self" ] ], r2.writes)
+
+[<Fact>]
+let ``parseIntentWith maps "wake" seconds-from-now to an absolute Instant; null/absent/negative/non-number arm nothing`` () =
+    let now = Instant 1000L // ms
+    let r = MindAdapter.parseIntentWith Map.empty now """{"say":"later","wake":60}""" // 60s from now
+    Assert.Equal(Some(Instant(1000L + 60_000L)), r.wake)
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":null}""").wake) // null → nothing
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi"}""").wake)             // absent → nothing
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":-5}""").wake)   // negative → nothing
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":"60"}""").wake) // a numeric string is not a number → nothing
+    // a delay so far out it would overflow the Instant arms NOTHING — never silently inverts into an immediate rouse
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":1e18}""").wake)
+    // the boundary band: a value whose *2^63-ULP float bound* would round up and re-admit the overflow (exact-int guard)
+    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""").wake)
+    Assert.Equal(0, (let r = MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""" in match r.wake with Some(Instant w) -> int (w - 1000L) | None -> -1)) // 0s = rouse now (boundary still arms)
 
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
@@ -248,7 +263,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let dir = tmpDir ()
     let blobs = FileBlobs.create dir
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
-    let mind = MindAdapter.fromConfig blobs cfg
+    let mind = MindAdapter.fromConfig blobs clock cfg
     let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "hi" ] } ] }
     match (mind.think p).Result.express with
     | [ line ] -> Assert.Contains("stub", line)
