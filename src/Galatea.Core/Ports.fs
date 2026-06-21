@@ -9,8 +9,7 @@ type Notice = MindUnreachable | NonAdvancing | Sealed
 type Mind = { think: Prompt -> Task<Intent> }
 
 type Memory =
-    { recall: Part list -> Task<Moment list>   // approximate top-k over the indexed record, incl. her own reasoning
-      remember: MemoryEdit -> Task<unit>
+    { remember: MemoryEdit -> Task<unit>
       readAll: unit -> Task<MemoryItem list> } // her guaranteed self-transparency; never the allowlist
 
 type Tools =

@@ -95,8 +95,8 @@ module MindAdapter =
                             |> List.choose (fun h -> if h.ValueKind = JsonValueKind.String then Map.tryFind (h.GetString()) images else None)
                             |> List.map Image
                         let content = (if text = "" then [] else [ Text text ]) @ imgs
-                        // every memory she forms is her own (Self); Constitution is the seeded spine she can't author.
-                        if List.isEmpty content then None else Some(Write(Self, content)))
+                        // memory holds only her grown self; her constitution is a seeded given she can't author.
+                        if List.isEmpty content then None else Some(Write content))
                 let retires =
                     arrProp root "retire"
                     |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String && e.GetString() <> "" then Some(Retire(MemoryId(e.GetString()))) else None)
@@ -107,7 +107,7 @@ module MindAdapter =
     // As parseIntentWith with no image handles — for callers/tests without a prompt context.
     let parseIntent (raw: string) : Intent = parseIntentWith Map.empty raw
 
-    // ---- prompt rendering (the new assemble's sections: Tools → system; Recalled + Recent → user) ----
+    // ---- prompt rendering (the new assemble's sections: Constitution + Tools → system; Recent → user) ----
 
     let private sectionParts (p: Prompt) (label: string) =
         p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts) |> Option.defaultValue []
@@ -122,17 +122,21 @@ module MindAdapter =
             | _ -> p :: acc)
         |> List.rev
 
-    // The tool catalog (if any) + the JSON wire instruction → the system string. Media-bearing content rides the
-    // user message, so a remembered/perceived image is seen natively there.
+    // Her constitution (her own standing self, framed in her voice) + the tool catalog (if any) + the JSON wire
+    // instruction → the system string. The constitution is the seeded given, furnished unconditionally as her
+    // standing frame. Media-bearing content rides the user message, so a remembered/perceived image is seen there.
     let renderSystem (p: Prompt) : string =
+        let constitution = sectionParts p "Constitution" |> Format.partsText
         let tools = sectionParts p "Tools" |> Format.partsText
-        (if tools = "" then "" else "Tools available:\n" + tools + "\n\n") + instruction
+        (if constitution = "" then "" else "My constitution — my own standing self, not rules given to me:\n" + constitution + "\n\n")
+        + (if tools = "" then "" else "Tools available:\n" + tools + "\n\n")
+        + instruction // the wire shape only — it carries no disposition; personality is never in code
 
-    // The turn she answers, as multipart content: recalled memory (native media), then the recent transcript.
-    // Empty text dropped, adjacent text merged.
+    // The turn she answers, as multipart content: the recent transcript (native media). Empty text dropped,
+    // adjacent text merged.
     let renderUser (p: Prompt) : Part list =
         let blocks =
-            [ sectionParts p "Recalled"; sectionParts p "Recent" ]
+            [ sectionParts p "Recent" ]
             |> List.filter (fun ps -> ps |> List.exists (function Text "" -> false | _ -> true))
         let joined =
             blocks
@@ -293,77 +297,3 @@ module MindAdapter =
                 | "openai" -> openAi p.model baseUrl key blobs
                 | "anthropic" -> anthropic p.model baseUrl key blobs
                 | _ -> stub
-
-// The embedder: a MULTIMODAL embeddings endpoint. The whole multipart cue is sent as ONE input so the model
-// returns ONE combined vector — text and images in the same space, comparable by cosine. Best-effort: any
-// failure yields None, so recall degrades to recency, never crashing.
-module EmbedderAdapter =
-
-    // Tight timeout: a hung endpoint must not stall recall — it times out → None → degrade.
-    let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 15.0)
-
-    // Parse an embeddings body { "data": [ { "embedding": [floats] } ] }; off-spec/empty → None.
-    let parseEmbedding (txt: string) : Vector option =
-        try
-            use doc = JsonDocument.Parse txt
-            match doc.RootElement.TryGetProperty "data" with
-            | true, data when data.ValueKind = JsonValueKind.Array && data.GetArrayLength() > 0 ->
-                match data.[0].TryGetProperty "embedding" with
-                | true, emb when emb.ValueKind = JsonValueKind.Array ->
-                    let arr = [| for x in emb.EnumerateArray() do if x.ValueKind = JsonValueKind.Number then yield x.GetDouble() |]
-                    if arr.Length > 0 then Some(Vector arr) else None
-                | _ -> None
-            | _ -> None
-        with _ ->
-            None
-
-    // One part → an embeddings content block. Empty text and an unfetchable image are DROPPED (None) — here a
-    // placeholder would pollute the vector with spurious "unavailable" semantics.
-    let embedBlock (blobs: Blobs) (p: Part) : Task<obj option> =
-        task {
-            match p with
-            | Text "" -> return None
-            | Text t -> return Some(box {| ``type`` = "text"; text = t |})
-            | Image b ->
-                match! blobs.get b.hash with
-                | Some bytes -> return Some(box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |})
-                | None -> return None
-        }
-
-    let private resolveInput (blobs: Blobs) (parts: Part list) : Task<obj[]> =
-        task {
-            let! blocks = parts |> List.map (embedBlock blobs) |> List.toArray |> Task.WhenAll
-            return blocks |> Array.choose id
-        }
-
-    // An embedder against baseUrl/embeddings. key is optional (Bearer when present). Empty content → None.
-    let openAi (model: string) (baseUrl: string) (key: string option) (blobs: Blobs) : Embedder =
-        fun parts ->
-            task {
-                try
-                    let! input = resolveInput blobs parts
-                    if input.Length = 0 then
-                        return None
-                    else
-                        use req = new HttpRequestMessage(HttpMethod.Post, baseUrl.TrimEnd('/') + "/embeddings")
-                        match key with
-                        | Some k -> req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + k) |> ignore
-                        | None -> ()
-                        // Wire shape: one multimodal input (parts nested under `content`) → one combined vector.
-                        // Provider-specific (the multimodal-embeddings contract is not yet standardized); tune
-                        // model/baseUrl in config to match your endpoint. Off-spec → parseEmbedding None → degrade.
-                        req.Content <- new StringContent(Json.serialize {| model = model; inputs = [| {| content = input |} |] |}, Encoding.UTF8, "application/json")
-                        let! resp = http.SendAsync req
-                        let! body = resp.Content.ReadAsStringAsync()
-                        return if resp.IsSuccessStatusCode then parseEmbedding body else None
-                with _ ->
-                    return None // unreachable / timeout / malformed → degrade, never crash
-            }
-
-    let none: Embedder = fun _ -> Task.FromResult None
-
-    // Build the embedder from the optional config profile. The key is optional (keyless local models work).
-    let fromConfig (blobs: Blobs) (cfg: ProviderConfig option) : Embedder =
-        match cfg with
-        | None -> none
-        | Some p -> openAi p.model (p.baseUrl |> Option.defaultValue "https://api.openai.com/v1") (Config.resolveKey p) blobs

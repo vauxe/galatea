@@ -157,20 +157,20 @@ let ``a tick while busy only advances the clock`` () =
 // --- assemble: a finite view ---
 
 [<Fact>]
-let ``assemble keeps the recalled set and trims the recent tail to budget`` () =
+let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
-    let recalled = [ Remembered { id = MemoryId "m"; scope = Self; content = [ Text "core" ]; createdAt = t0 } ]
-    let p = Assemble.assemble { chars = 10 } recent recalled { tools = [] }
+    let frame = [ Text "core" ]
+    let p = Assemble.assemble { chars = 10 } frame recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     let recentLen = recentSec.parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
     Assert.True(recentLen <= 10)
-    let recalledSec = p.sections |> List.find (fun s -> s.label = "Recalled")
-    Assert.NotEmpty recalledSec.parts
+    let constSec = p.sections |> List.find (fun s -> s.label = "Constitution")
+    Assert.NotEmpty constSec.parts
 
 [<Fact>]
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
-    let p = Assemble.assemble { chars = 0 } recent [] { tools = [] }
+    let p = Assemble.assemble { chars = 0 } [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
 
@@ -178,7 +178,7 @@ let ``assemble passes image parts through the trim`` () =
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
-    let p = Assemble.assemble { chars = 1000 } recent [] { tools = [] }
+    let p = Assemble.assemble { chars = 1000 } [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result

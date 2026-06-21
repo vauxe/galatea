@@ -21,6 +21,7 @@ type Env =
       noSeize: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
       timeout: TimeSpan            // per-port deadline → an honest Faulted, never a frozen being
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
+      constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
       heartbeat: TimeSpan option } // standing-Tick cadence (Some); None lets tests drive time explicitly
 
 // The shell's live context beyond the folded State: the recent-tail moments and the in-flight invoke→tool map
@@ -71,29 +72,13 @@ module Loop =
         let len = List.length xs
         if len <= n then xs else xs |> List.skip (len - n)
 
-    // the recall cue: the content of what she's currently attending to (her recent tail). The tail holds only
-    // Heard/Said/Noted; the Remembered arm is for Moment exhaustiveness (recalled memories never enter the cue).
-    let private cueOf (recent: Moment list) : Part list =
-        recent
-        |> List.collect (function
-            | Heard m -> m.content
-            | Said s -> [ Text s ]
-            | Noted(_, o) -> (match o with Returned ps -> ps | Refused r -> [ Text r ])
-            | Remembered i -> i.content)
-
-    // furnish her attention for one think: her spine (Constitution), always present so approximate recall can never
-    // lose it — and it alone, since it is the bounded, immutable seed; her grown self and all the rest surface
-    // through recall over the cue, so attention stays bounded as her lossless memory grows. Then pure assemble.
-    // readAll is her guaranteed self-transparency; the tool catalog is fetched live, never folded into her State.
+    // furnish her attention for one think: her constitution (the seeded given), always present as the standing frame
+    // assemble never trims; her grown memory is NOT auto-furnished here — she reaches it via the read_self built-in
+    // (its results already fold into `recent` as Noted), so attention stays bounded as her lossless memory grows.
+    // The constitution is read fresh and immutable; the tool catalog is fetched live, never folded into her State.
     let private attend (env: Env) (live: Live) : Task<Prompt> =
-        task {
-            let! identity = env.memory.readAll ()
-            let kept = identity |> List.filter (fun m -> m.scope = Constitution) |> List.map Remembered
-            let! recalled = env.memory.recall (cueOf live.recent)
-            let seen = kept |> List.choose (function Remembered i -> Some i.id | _ -> None) |> Set.ofList
-            let extra = recalled |> List.filter (function Remembered i -> not (Set.contains i.id seen) | _ -> true)
-            return Assemble.assemble env.budget live.recent (kept @ extra) (env.tools.catalog ())
-        }
+        let frame = env.constitution ()
+        Task.FromResult(Assemble.assemble env.budget frame live.recent (env.tools.catalog ()))
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
@@ -134,8 +119,9 @@ module Loop =
                     do! env.pace ()
                     setStatus Started
                     try
-                        // every port in the cognition path is under the deadline: a hung Memory read (recall /
-                        // readAll) inside attend, or a hung mind, surfaces as a Faulted — the being never freezes.
+                        // the cognition path is under the deadline: a hung mind surfaces as a Faulted — the being
+                        // never freezes. (attend is now pure: the constitution is read in-memory, no port awaited —
+                        // a hung Memory read now lives on the read_self Invoke path, surfacing as an attributed Faulted.)
                         let! prompt = awaited (attend env live)
                         let! intent = awaited (env.mind.think prompt)
                         return Some(Resolved(p, Thought intent)), false
@@ -177,8 +163,8 @@ module Loop =
         }
 
     // Rebuild the live context after a (re)start: the in-flight invoke→tool map from the not-done outbox, and the
-    // recent tail by rendering the last `recentBound` ledger events (a restart's tail is thin — recall, over the
-    // lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names).
+    // recent tail by rendering the last `recentBound` ledger events (a restart's tail is thin — her own self-read,
+    // over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let toolOf =
             Store.readOutbox env.dir

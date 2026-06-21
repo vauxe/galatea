@@ -13,12 +13,11 @@ type BlobRef = { hash: string; mediaType: string }   // a content-addressed refe
 type Part = Text of string | Image of BlobRef
 type Message = { source: Sender; content: Part list }
 
-type Scope = Constitution | Self        // her spine (seeded, immutable, always present) vs everything she authors
 type MemoryItem =
-    { id: MemoryId; scope: Scope; content: Part list; createdAt: Instant }
+    { id: MemoryId; content: Part list; createdAt: Instant }   // her grown self; the constitution is a separate seeded given, never a memory item
 
 type MemoryEdit =
-    | Write of Scope * Part list
+    | Write of Part list                  // memory holds ONLY her grown self — the constitution is structurally un-authorable by her
     | Retire of MemoryId
 
 type ToolCall = { tool: ToolRef; args: Args }
@@ -39,7 +38,7 @@ type Pending = Pending of int            // correlation token for a result-beari
 type Resolution =
     | Thought of Intent                  // the mind answered
     | Invoked of Outcome                 // a tool answered
-    | Faulted of string                  // no honest answer (unreachable / timeout / budget-spent)
+    | Faulted of string                  // no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop)
 
 type Cessation = { reason: string; finalAt: Instant }
 
