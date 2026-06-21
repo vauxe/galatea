@@ -18,6 +18,7 @@ type MemoryItem =
 
 type MemoryEdit =
     | Write of Part list                  // memory holds ONLY her grown self — the constitution is structurally un-authorable by her
+    | WriteStanding of Part list          // her reserved, named standing self — one entry, superseded in place, furnished unconditionally by name
     | Retire of MemoryId
 
 type ToolCall = { tool: ToolRef; args: Args }

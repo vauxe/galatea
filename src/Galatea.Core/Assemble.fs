@@ -1,7 +1,7 @@
 namespace Galatea.Core
 
-// Pure: furnish a finite attention view from the frame (her constitution-given standing self) + the recent tail
-// + the catalog, trimmed to the real window. Reads no State; the shell supplies the inputs.
+// Pure: furnish a finite attention view from her two standing givens (the seeded constitution + her grown standing
+// self) + the recent tail + the catalog, trimmed to the real window. Reads no State; the shell supplies the inputs.
 module Assemble =
 
     let private whoOf (Sender s) = s
@@ -35,16 +35,20 @@ module Assemble =
             | Text t :: rest -> loop (Text (t.Substring(0, max 0 rem)) :: acc) 0 rest
         loop [] budget parts
 
-    // frame = the constitution-given parts (later also her standing self) — her spine, furnished unconditionally and
-    // NEVER trimmed; recent (volatile) is trimmed to whatever char budget the frame leaves.
-    let assemble (budget: Budget) (frame: Part list) (recent: Moment list) (catalog: ToolCatalog) : Prompt =
+    // Her standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution
+    // (her seeded given, the spine) and her standing self (grown, self-authored, hers to revise). Recent (volatile)
+    // is trimmed to whatever char budget the two leave. An empty given omits its section — never a blank header.
+    let assemble (budget: Budget) (constitution: Part list) (standingSelf: Part list) (recent: Moment list) (catalog: ToolCatalog) : Prompt =
         let recentParts = render recent
-        let left = max 0 (budget.chars - len frame)   // the frame (stable) kept whole; recent (volatile) trimmed
+        let left = max 0 (budget.chars - len constitution - len standingSelf) // the givens kept whole; recent trimmed
         let tools =
             match catalog.tools with
             | [] -> []
             | ts -> [ { label = "Tools"; parts = [ Text (ts |> List.map toolLine |> String.concat "\n") ] } ]
+        let givens =
+            [ if not (List.isEmpty constitution) then { label = "Constitution"; parts = constitution }
+              if not (List.isEmpty standingSelf) then { label = "StandingSelf"; parts = standingSelf } ]
         { sections =
             tools
-            @ [ { label = "Constitution"; parts = frame }
-                { label = "Recent"; parts = trim left recentParts } ] }
+            @ givens
+            @ [ { label = "Recent"; parts = trim left recentParts } ] }

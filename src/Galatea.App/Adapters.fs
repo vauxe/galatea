@@ -72,6 +72,10 @@ module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
+    // The reserved, well-known name of her standing self — one entry, furnished unconditionally BY THIS NAME (never
+    // a scope tag, never a relevance guess). The writer and reader both go through this id so they always agree.
+    let standingId = MemoryId "standing-self"
+
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
     let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
@@ -150,6 +154,14 @@ module FileMemory =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // a memory she formed is durable before the referencing event is journaled
 
+    // Read her standing self — the reserved, named entry — as raw content parts ([] when she has not authored one).
+    // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
+    let readStanding (dir: string) : Part list =
+        let path = fileOf dir standingId
+        if File.Exists path then
+            try (ofMarkdown (File.ReadAllText path)).content with _ -> []
+        else []
+
     let create (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
 
@@ -166,6 +178,20 @@ module FileMemory =
                         else
                             let (Instant ms) = clock.now ()
                             let item = { id = id; content = content; createdAt = Instant ms }
+                            writeDurable path (toMarkdown item)
+                    | WriteStanding content ->
+                        // her standing self: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
+                        // content (a redrive is a no-op); when the content changes, the entry is overwritten and its
+                        // createdAt re-stamped to now. readAll surfaces it like any other item.
+                        let path = fileOf dir standingId
+                        // Compares the round-tripped on-disk content against the new content. The wire only ever sends
+                        // non-empty content here (the model authors a standing self with substance), and toMarkdown/
+                        // ofMarkdown round-trips that faithfully — so the equality is exact for every reachable input.
+                        let unchanged = File.Exists path && (readStanding dir = content)
+                        if unchanged then ()
+                        else
+                            let (Instant ms) = clock.now ()
+                            let item = { id = standingId; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Retire id ->
                         // she lets go: drop the active item. The ledger keeps the history.
@@ -206,18 +232,69 @@ module BuiltinTools =
             |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))
             |> String.concat "\n"
 
+    // A deterministic, exact filter over her record (no relevance ranking, no scope): query = case-insensitive
+    // substring over the item's text; id = exact MemoryId match; since/until = inclusive createdAt range. The
+    // provided filters combine with AND; an absent filter does not constrain. Empty/absent args → everything.
+    type private SelfFilter =
+        { query: string option; id: string option; since: int64 option; until: int64 option }
+
+    // A tiny, self-contained reader for the self-read's optional filter args (System.Text.Json directly — this
+    // module compiles before WorldTools/Capability, so it depends on neither). A malformed/non-object arg yields
+    // the no-op filter, so a wrong-shape call honestly reads her whole self rather than crashing.
+    let private parseSelfFilter (raw: string) : SelfFilter =
+        let empty = { query = None; id = None; since = None; until = None }
+        if System.String.IsNullOrWhiteSpace raw then empty
+        else
+            try
+                use doc = System.Text.Json.JsonDocument.Parse raw
+                let root = doc.RootElement
+                if root.ValueKind <> System.Text.Json.JsonValueKind.Object then empty
+                else
+                    let str (name: string) =
+                        match root.TryGetProperty name with
+                        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String ->
+                            match v.GetString() with "" -> None | s -> Some s
+                        | _ -> None
+                    let num (name: string) =
+                        match root.TryGetProperty name with
+                        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.Number ->
+                            match v.TryGetInt64() with true, n -> Some n | _ -> None
+                        | _ -> None
+                    { query = str "query"; id = str "id"; since = num "since"; until = num "until" }
+            with _ -> empty
+
+    // Keep an item only if it satisfies every provided filter (AND). Deterministic and exact — never approximate.
+    let private matches (f: SelfFilter) (it: MemoryItem) : bool =
+        let okQuery =
+            match f.query with
+            | Some q -> (Format.partsText it.content).ToLowerInvariant().Contains(q.ToLowerInvariant())
+            | None -> true
+        let okId = match f.id with Some i -> (let (MemoryId id) = it.id in id = i) | None -> true
+        let (Instant c) = it.createdAt
+        let okSince = match f.since with Some s -> c >= s | None -> true
+        let okUntil = match f.until with Some u -> c <= u | None -> true
+        okQuery && okId && okSince && okUntil
+
     // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
-    // through the Memory port and returns the rendering — added last, so a world tool can never shadow it.
+    // through the Memory port, applies the optional exact filter, and returns the rendering — added last, so a
+    // world tool can never shadow it. Un-gateable: her self-transparency is constitutional.
     let handlers (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let (ToolRef name) = selfReadRef
         let schema =
             { tool = selfReadRef
-              description = "Read your own memory in full — everything you have remembered, your grown self." }
+              description = "Read your own memory — your grown self. With no args, returns everything; or pass optional exact filters as a JSON object {\"query\": keyword (case-insensitive substring), \"id\": memory id, \"since\"/\"until\": epoch-ms createdAt range} to narrow it." }
         let handler: ToolRegistry.Handler =
-            fun _ ->
+            fun (Args raw) ->
                 task {
                     let! all = memory.readAll ()
-                    return Returned [ Text(renderSelf all) ]
+                    let filter = parseSelfFilter raw
+                    let kept = all |> List.filter (matches filter)
+                    // honest emptiness: distinguish "no matching memory" (a non-empty filter found nothing) from the
+                    // whole-self empty case ("(your memory is empty)") renderSelf already states.
+                    let body =
+                        if List.isEmpty kept && not (List.isEmpty all) then "(no matching memory)"
+                        else renderSelf kept
+                    return Returned [ Text body ]
                 }
         Map.add name (schema, handler) extra
 

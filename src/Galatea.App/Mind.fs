@@ -28,9 +28,12 @@ module MindAdapter =
         + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
         + "\"tools\": [{\"tool\": \"name\", \"args\": <a string or a JSON object, as the tool's description says>}], "
         + "\"remember\": [{\"content\": \"...\", \"images\": [\"image 1\"]}], "
+        + "\"standing\": \"<your who-I-am-now, or null>\", "
         + "\"retire\": [\"<memory id to let go of>\"]}\n"
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
-        + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self."
+        + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self. "
+        + "\"standing\" is your one reserved who-I-am-now entry, kept by name and always present to you: set it to revise that entry, null to leave it as is. "
+        + "read_self reads your own memory; pass optional filters {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms} to narrow it, or no args for all."
 
     // ---- wire → Intent ----
 
@@ -100,14 +103,20 @@ module MindAdapter =
                 let retires =
                     arrProp root "retire"
                     |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String && e.GetString() <> "" then Some(Retire(MemoryId(e.GetString()))) else None)
-                { express = express; calls = calls; writes = writes @ retires; after = after }
+                // her standing self: a non-empty "standing" string supersedes her one reserved named entry; null/absent
+                // → no standing write. Still just a memory edit she authors — her who-I-am-now, kept by name.
+                let standing =
+                    match strProp root "standing" "" with
+                    | "" -> []
+                    | text -> [ WriteStanding [ Text text ] ]
+                { express = express; calls = calls; writes = writes @ retires @ standing; after = after }
             with _ ->
                 fallback ()
 
     // As parseIntentWith with no image handles — for callers/tests without a prompt context.
     let parseIntent (raw: string) : Intent = parseIntentWith Map.empty raw
 
-    // ---- prompt rendering (the new assemble's sections: Constitution + Tools → system; Recent → user) ----
+    // ---- prompt rendering (assemble's sections: Constitution + StandingSelf + Tools → system; Recent → user) ----
 
     let private sectionParts (p: Prompt) (label: string) =
         p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts) |> Option.defaultValue []
@@ -122,13 +131,16 @@ module MindAdapter =
             | _ -> p :: acc)
         |> List.rev
 
-    // Her constitution (her own standing self, framed in her voice) + the tool catalog (if any) + the JSON wire
-    // instruction → the system string. The constitution is the seeded given, furnished unconditionally as her
-    // standing frame. Media-bearing content rides the user message, so a remembered/perceived image is seen there.
+    // Her two standing givens — the constitution (the seeded given, her spine) and her standing self (grown,
+    // self-authored, hers to revise) — kept as distinct blocks so the given/grown line stays visible to her, then
+    // the tool catalog (if any) + the JSON wire instruction → the system string. Both givens are furnished
+    // unconditionally. Media-bearing content rides the user message, so a remembered/perceived image is seen there.
     let renderSystem (p: Prompt) : string =
         let constitution = sectionParts p "Constitution" |> Format.partsText
+        let standing = sectionParts p "StandingSelf" |> Format.partsText
         let tools = sectionParts p "Tools" |> Format.partsText
-        (if constitution = "" then "" else "My constitution — my own standing self, not rules given to me:\n" + constitution + "\n\n")
+        (if constitution = "" then "" else "My constitution — the given I woke into, not rules imposed on me:\n" + constitution + "\n\n")
+        + (if standing = "" then "" else "Who I am now — my own, and mine to revise:\n" + standing + "\n\n")
         + (if tools = "" then "" else "Tools available:\n" + tools + "\n\n")
         + instruction // the wire shape only — it carries no disposition; personality is never in code
 
