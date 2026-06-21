@@ -1,7 +1,7 @@
 namespace Galatea.Core
 
 // The pure, total reducer: fold + route + sustain. Never a brain (cognition is the Think effect),
-// never a conversational bound. The body sustains; she steers and stops.
+// never a conversational bound. The body sustains; she steers and rests.
 module Decide =
 
     let private mint (s: State) =
@@ -27,62 +27,43 @@ module Decide =
         let isRepeat = n > 0
         let s = { s with streak = Some(intent, n) }
         let writes = intent.writes |> List.map Remember
-        match intent.after with
-        | Ceasing ->                                       // dominant and last: goodbye (always spoken), then seal; calls dropped
-            s,                                             // pending is empty here → at-rest by derivation
-            writes @ (intent.express |> List.map Express) @ [ Cease { reason = String.concat " " intent.express; finalAt = s.now } ]
-            // wake dropped: no future occasion outlives the act that ends her (no timer outlives the seal)
-        | after ->
-            let says = if isRepeat then [] else intent.express |> List.map Express
-            // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
-            // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly.
-            let armed = match intent.wake with Some t -> [ Wake t ] | None -> []
-            // her parallel work for this thought: tool calls + focused branches, all result-bearing and joined
-            // together (the join counts both). Branches reuse the invoke machinery — a branch is just more Think.
-            let s, invokes =
-                intent.calls
-                |> List.fold
-                    (fun (st, acc) c ->
-                        let p, st = mint st
-                        { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke(p, c) :: acc)
-                    (s, [])
-            let s, branches =
-                intent.branches
-                |> List.filter (fun a -> not (System.String.IsNullOrWhiteSpace a)) // a blank angle is no angle
-                |> List.fold
-                    (fun (st, acc) a ->
-                        let p, st = mint st
-                        { st with pending = Map.add p AwaitingBranch st.pending }, Branch(p, a) :: acc)
-                    (s, [])
-            let work = List.rev invokes @ List.rev branches
-            // branches always synthesize (that's their point), so a fan-out forces the next Think regardless of `after`.
-            let rouse = s.rouse || after = Continue || not (List.isEmpty branches)
-            if List.isEmpty work then
-                let s', effs = if rouse then think s else quiesce s
-                s', writes @ armed @ says @ effs
-            else
-                { s with rouse = rouse }, writes @ armed @ says @ work
+        let says = if isRepeat then [] else intent.express |> List.map Express
+        // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
+        // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly.
+        let armed = match intent.wake with Some t -> [ Wake t ] | None -> []
+        // her tool calls: a parallel SET, each result-bearing and joined (the join counts the AwaitingInvoke).
+        let s, invokes =
+            intent.calls
+            |> List.fold
+                (fun (st, acc) c ->
+                    let p, st = mint st
+                    { st with pending = Map.add p AwaitingInvoke st.pending }, Invoke(p, c) :: acc)
+                (s, [])
+        let rouse = s.rouse || intent.after = Continue
+        if List.isEmpty invokes then
+            let s', effs = if rouse then think s else quiesce s
+            s', writes @ armed @ says @ effs
+        else
+            { s with rouse = rouse }, writes @ armed @ says @ List.rev invokes
 
-    // the join: is any result-bearing member of this thought's fan-out still parked? Both AwaitingInvoke and
-    // AwaitingBranch count — a co-resident AwaitingThink never inflates it; and onThought emits a Think XOR a
-    // result-bearing batch (invokes + branches, never a Think with them), and the next Think is minted only once
-    // this hits empty, so exactly one join generation is ever resident.
-    let private joinOpen (s: State) = s.pending |> Map.exists (fun _ p -> p = AwaitingInvoke || p = AwaitingBranch)
+    // the invoke-join: are any of this thought's invokes still parked? Only AwaitingInvoke counts — a co-resident
+    // AwaitingThink never inflates it; and onThought emits a Think XOR an invoke batch (never both), and the next
+    // Think is minted only once this hits empty, so exactly one join generation is ever resident.
+    let private joinOpen (s: State) = s.pending |> Map.exists (fun _ p -> p = AwaitingInvoke)
 
-    // a fan-out member resolved (any resolution discharges the join); its Pending is already removed from `pending`
-    // (the Resolved handler removes it before we run), so the join is complete exactly when none remain. When the
-    // last lands and she's roused, the next Think is her synthesis — over the branch conclusions now in her recent.
-    let private onJoined (s: State) : State * Effect list =
+    // an invoke resolved (Invoked or Faulted both discharge the join); its Pending is already removed from `pending`
+    // (the Resolved handler removes it before we run), so the join is complete exactly when none remain.
+    let private onInvoked (s: State) : State * Effect list =
         if joinOpen s then s, []
         elif s.rouse then think s
         else quiesce s
 
     let decide (state: State) (event: Event) : State * Effect list =
         match event with
-        | Tick now ->
-            let s = { state with now = now }
-            if Map.isEmpty s.pending then think s   // nothing in flight = at rest → her own time
-            else s, []
+        | Tick _ ->
+            // a rousing occasion (the Instant is the shell's, for wake-disarm; decide carries no clock).
+            if Map.isEmpty state.pending then think state   // nothing in flight = at rest → her own time
+            else state, []
 
         | Perceived _ ->
             // new world breaks the fixed-point streak — so a Perceived is never starved by the no-seize guard.
@@ -98,4 +79,4 @@ module Decide =
                 match parked, resolution with
                 | AwaitingThink, Thought intent -> onThought s intent
                 | AwaitingThink, _ -> quiesce s                    // mind faulted: the shell surfaces a not-her Notice
-                | (AwaitingInvoke | AwaitingBranch), _ -> onJoined s
+                | AwaitingInvoke, _ -> onInvoked s

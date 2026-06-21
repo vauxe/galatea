@@ -222,8 +222,8 @@ module Sandbox =
     // ---- background (async) run: start a program, return a handle, poll later; never outlives her ----
     //
     // A long task shouldn't freeze her cognition. `startBackground` spawns detached and returns immediately with a
-    // handle; `pollBackground` reports its status + drained output; `shutdownRuns` kills any survivor when she rests
-    // or ceases (a background task never outlives her — symmetric with the MCP clients). Process-global: there is one
+    // handle; `pollBackground` reports its status + drained output; `shutdownRuns` kills any survivor when the loop
+    // ends (a background task never outlives her — symmetric with the MCP clients). Process-global: there is one
     // being per process, so the registry is the process's. Output is drained continuously (else a full pipe buffer
     // would block the child) into a bounded buffer. (Interrupt-one and durable cross-restart tracking are named
     // Honest-limits, built when load-bearing — a background run does not survive a restart.)

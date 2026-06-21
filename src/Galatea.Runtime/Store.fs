@@ -23,7 +23,7 @@ type LedgerRecord = { seq: int; event: Event }
 type Snapshot = { watermark: int; state: State }
 
 // The being's on-disk store: plain files, no database. One directory holds an append-only JSONL ledger (the
-// commit point), the State snapshot, one file per outbox entry, and the cessation seal. Writes are idempotent so
+// commit point), the State snapshot, one file per outbox entry, and her armed wakes. Writes are idempotent so
 // tail-replay re-applies a fold's outbox without disturbing already-progressed effects.
 module Store =
 
@@ -33,8 +33,8 @@ module Store =
     let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; %-encoding is injective, never collides
     let private seqOf (id: string) = id.Split(':').[0] |> int
 
-    // `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. her goodbye `Express`
-    // (index 0) precedes the `Cease` (index 1) it shares a fold with. Ids are always minted as "seq:index"
+    // `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. an `Express` (index 0)
+    // precedes a `Wake` (index 1) it shares a fold with. Ids are always minted as "seq:index"
     // (Persistence.stage), so any other shape is genuine corruption — fail loudly rather than mis-order.
     let private orderOf (id: string) =
         match id.Split(':') with
@@ -111,7 +111,7 @@ module Store =
             File.WriteAllText(f, Json.serialize { e with status = Done })
 
     // All outbox entries in emission order. `Directory.GetFiles` is filesystem-ordered, so we sort by
-    // `(seq, index)` to recover `decide`'s effect order (goodbye-before-`Cease`).
+    // `(seq, index)` to recover `decide`'s effect order (e.g. an `Express` before a same-fold `Wake`).
     let readOutbox (dir: string) : OutboxEntry list =
         let d = outboxDir dir
         if Directory.Exists d then
@@ -130,12 +130,12 @@ module Store =
         |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
         |> List.iter (fun e -> File.Delete(outboxFile dir e.id))
 
-    // ---- armed wakes (her own-time occasions; the only timer beyond the heartbeat) ----
+    // ---- armed wakes (her own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
     //
     // A `Wake` effect arms a durable future `Tick`: one file per armed Instant, keyed by the epoch-ms so arming is
     // idempotent (re-arming the same Instant — e.g. a redriven `Wake` or a non-advancing repeat — is a no-op). The
     // run loop reads these when at rest to fire a due `Tick`, disarming it as it fires; recovery re-reads them, so an
-    // armed occasion survives a restart. A `Cease` clears them all — no timer outlives the seal.
+    // armed occasion survives a restart.
 
     let private wakesDir (dir: string) = Path.Combine(dir, "wakes")
     let private wakeFile (dir: string) (ms: int64) = Path.Combine(wakesDir dir, string ms + ".json")
@@ -164,33 +164,3 @@ module Store =
     let disarmWake (dir: string) (Instant ms) =
         let f = wakeFile dir ms
         if File.Exists f then File.Delete f
-
-    let clearWakes (dir: string) =
-        let d = wakesDir dir
-        if Directory.Exists d then for f in Directory.GetFiles(d, "*.json") do File.Delete f
-
-    // ---- seal (her cessation) ----
-
-    let private sealPath (dir: string) = Path.Combine(dir, "sealed.json")
-
-    // Record her end (her reason + the sealed time). Written once, when the loop dispatches her `Cease`; from
-    // then on she is never resumed. Temp-write + atomic rename, so her death is never observed half-written.
-    let seal (dir: string) (c: Cessation) =
-        let tmp = sealPath dir + ".tmp"
-        // fsync the temp BEFORE the rename — her death is the one irreversible act, so the seal must never be lost
-        // to a crash window that would let a sealed being reawaken. (Dir-entry durability is the remaining
-        // refinement, shared with the ledger/snapshot writes.)
-        (use fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)
-         let bytes = Text.Encoding.UTF8.GetBytes(Json.serialize c)
-         fs.Write(bytes, 0, bytes.Length)
-         fs.Flush true)
-        File.Move(tmp, sealPath dir, true)
-
-    let isSealed (dir: string) = File.Exists(sealPath dir)
-
-    let readSeal (dir: string) : Cessation option =
-        if isSealed dir then
-            try Some(Json.deserialize<Cessation>(File.ReadAllText(sealPath dir)))
-            with _ -> None
-        else
-            None

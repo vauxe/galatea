@@ -14,9 +14,6 @@ module Assemble =
             match outcome with
             | Returned ps -> Text ("[tool " + t + "] ") :: ps
             | Refused r -> [ Text ("[tool " + t + "] refused — " + r) ]
-        | Considered (angle, conclusion) ->             // her own parallel branch, attributed by its angle, for synthesis
-            [ Text ("[considered — " + angle + "] " + conclusion) ]
-        | Remembered item -> Text "[memory] " :: item.content
 
     let private render moments = moments |> List.collect partsOf
 

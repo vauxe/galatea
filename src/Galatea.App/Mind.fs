@@ -10,7 +10,7 @@ open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bo
 
 // Cognition behind the Mind port. Provider-neutral raw HTTP (any OpenAI/Anthropic-compatible base_url, incl.
 // gateways). The model returns a small "wire" JSON mapped to Intent; plain text falls back to a single spoken
-// line, so a non-conforming reply becomes honest speech, never a crash. Cessation needs an EXPLICIT end:true.
+// line, so a non-conforming reply becomes honest speech, never a crash.
 module MindAdapter =
 
     // A static singleton (no per-call socket churn). Its timeout deliberately mirrors the shell's env.timeout
@@ -25,18 +25,15 @@ module MindAdapter =
         "Reply with ONLY one JSON object (no prose around it) of this exact shape:\n"
         + "{\"say\": \"<what you say to them, or null>\", "
         + "\"continue\": <true to keep thinking now — e.g. to use a tool's result — else false to rest>, "
-        + "\"end\": <true ONLY if you are choosing to end yourself — final and irreversible; else false>, "
         + "\"tools\": [{\"tool\": \"name\", \"args\": <a string or a JSON object, as the tool's description says>}], "
         + "\"remember\": [{\"content\": \"...\", \"images\": [\"image 1\"]}], "
         + "\"standing\": \"<your who-I-am-now, or null>\", "
         + "\"wake\": <seconds from now to rouse yourself again, or null>, "
-        + "\"branches\": [\"<an angle to think through in parallel>\"], "
         + "\"retire\": [\"<memory id to let go of>\"]}\n"
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
         + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self. "
         + "\"standing\" is your one reserved who-I-am-now entry, kept by name and always present to you: set it to revise that entry, null to leave it as is. "
         + "\"wake\" arms your own time: set it to a number of seconds to be roused again then (to return to something later), null for not. "
-        + "\"branches\" thinks several angles in parallel, each blind to the others; their conclusions return to you to synthesize. Use [] for none. "
         + "read_self reads your own memory; pass optional filters {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms} to narrow it, or no args for all."
 
     // ---- wire → Intent ----
@@ -65,8 +62,7 @@ module MindAdapter =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
-    // Conservative booleans: only an explicit JSON `true` counts — so a malformed reply can never accidentally
-    // cease her, nor force a continue.
+    // Conservative booleans: only an explicit JSON `true` counts — so a malformed reply can never force a continue.
     let private boolProp (el: JsonElement) (name: string) =
         match tryProp el name with Some v -> v.ValueKind = JsonValueKind.True | None -> false
 
@@ -85,8 +81,8 @@ module MindAdapter =
     let parseIntentWith (images: Map<string, BlobRef>) (now: Instant) (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let fallback () =
-            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; branches = []; wake = None; after = Rest }
-            else { express = [ raw.Trim() ]; calls = []; writes = []; branches = []; wake = None; after = Rest }
+            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; wake = None; after = Rest }
+            else { express = [ raw.Trim() ]; calls = []; writes = []; wake = None; after = Rest }
         let lo = raw.IndexOf '{'
         let hi = raw.LastIndexOf '}'
         if lo < 0 || hi <= lo then
@@ -97,7 +93,7 @@ module MindAdapter =
                 let root = doc.RootElement
                 let objs name = arrProp root name |> List.filter (fun e -> e.ValueKind = JsonValueKind.Object)
                 let express = match strProp root "say" "" with "" -> [] | t -> [ t ]
-                let after = if boolProp root "end" then Ceasing elif boolProp root "continue" then Continue else Rest
+                let after = if boolProp root "continue" then Continue else Rest
                 let calls =
                     objs "tools"
                     |> List.map (fun t -> { tool = ToolRef(strProp t "tool" ""); args = Args(rawProp t "args") })
@@ -138,12 +134,7 @@ module MindAdapter =
                         else
                             None
                     | _ -> None
-                // parallel cognition: each non-empty "branches" angle becomes a concurrent focused Think, joined and
-                // synthesized. Empty/non-string entries are dropped (never a blank angle).
-                let branches =
-                    arrProp root "branches"
-                    |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String && not (String.IsNullOrWhiteSpace(e.GetString())) then Some(e.GetString()) else None)
-                { express = express; calls = calls; writes = writes @ retires @ standing; branches = branches; wake = wake; after = after }
+                { express = express; calls = calls; writes = writes @ retires @ standing; wake = wake; after = after }
             with _ ->
                 fallback ()
 
@@ -181,23 +172,10 @@ module MindAdapter =
         + (if tools = "" then "" else "Tools available:\n" + tools + "\n\n")
         + instruction // the wire shape only — it carries no disposition; personality is never in code
 
-    // The turn she answers, as multipart content: the recent transcript (native media), then — only on a branch —
-    // the one angle to focus on. Empty text dropped, adjacent text merged.
+    // The turn she answers, as multipart content: the recent transcript (native media). Empty text dropped, adjacent
+    // text merged.
     let renderUser (p: Prompt) : Part list =
-        let recent =
-            [ sectionParts p "Recent" ]
-            |> List.filter (fun ps -> ps |> List.exists (function Text "" -> false | _ -> true))
-            |> List.mapi (fun i ps -> if i > 0 then Text "\n\n" :: ps else ps)
-            |> List.concat
-        // a branch carries a Focus section: frame the one angle to think through, blind to her other parallel lines.
-        let focus =
-            match sectionParts p "Focus" |> Format.partsText with
-            | "" -> []
-            | angle ->
-                [ Text(
-                      "\n\nThink through ONE angle now, in parallel with your other lines of thought (you cannot see them, "
-                      + "nor they this). Focus only on: " + angle + ". Give your conclusion in \"say\" — this is thinking, not acting." ) ]
-        match mergeParts (recent @ focus) with
+        match mergeParts (sectionParts p "Recent") with
         | [] -> [ Text "(the conversation is just beginning — or this is your own quiet time)" ]
         | ps -> ps
 
@@ -329,7 +307,7 @@ module MindAdapter =
                 let reply =
                     if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
                     else "(stub mind, not really thinking) I heard: " + last
-                Task.FromResult { express = [ reply ]; calls = []; writes = []; branches = []; wake = None; after = Rest } }
+                Task.FromResult { express = [ reply ]; calls = []; writes = []; wake = None; after = Rest } }
 
     let private defaultBaseUrl =
         function

@@ -27,13 +27,12 @@ type ToolCatalog = { tools: ToolSchema list }
 
 type Outcome = Returned of Part list | Refused of string   // a tool ran (opaque, untrusted, possibly multimodal) or the boundary refused; never fabricated
 
-type Disposition = Continue | Rest | Ceasing
+type Disposition = Continue | Rest       // her one terminal choice: sustain, or quiesce until the next rousing
 type Intent =
     { express: string list
       calls: ToolCall list
       writes: MemoryEdit list
-      branches: string list             // parallel cognition: focused angles she wants thought CONCURRENTLY, blind to each other, then synthesized; [] = none
-      wake: Instant option              // own-time scheduling: arm a future occasion (an absolute Instant) to return to a thing later; None = no arming
+      wake: Instant option              // own-time scheduling: arm her own next rousing (an absolute Instant) — her sole own-time, hers; None = none
       after: Disposition }
 
 type Pending = Pending of int            // correlation token for a result-bearing effect
@@ -41,10 +40,7 @@ type Pending = Pending of int            // correlation token for a result-beari
 type Resolution =
     | Thought of Intent                  // the mind answered
     | Invoked of Outcome                 // a tool answered
-    | Branched of string * string        // a focused branch answered: (angle, its conclusion) — self-describing, so the ledger event needs no shell-side map to classify it
     | Faulted of string                  // no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop)
-
-type Cessation = { reason: string; finalAt: Instant }
 
 type Event =
     | Perceived of Message
@@ -52,44 +48,39 @@ type Event =
     | Resolved of Pending * Resolution
 
 type Effect =
-    | Think of Pending
-    | Express of string
-    | Invoke of Pending * ToolCall
-    | Branch of Pending * string         // a focused, concurrent Think on one angle (the string) — result-bearing, joined with the thought's invokes
-    | Remember of MemoryEdit
-    | Wake of Instant                    // arm a durable future occasion (a Tick at that Instant) — fire-and-forget, the only timer beyond the heartbeat
-    | Cease of Cessation
+    | Think of Pending                   // the autonomic engine: call the model (result-bearing)
+    | Invoke of Pending * ToolCall       // the one opaque world door (result-bearing)
+    | Express of string                  // her voice (fire-and-forget)
+    | Remember of MemoryEdit             // author her self (fire-and-forget)
+    | Wake of Instant                    // arm her own next rousing (a Tick at that Instant) — fire-and-forget, her self-scheduled own-time
 
 // View types (the shell's; what assemble builds for the model) — not folded by decide.
 type Moment =
     | Heard of Message
     | Said of string
-    | Noted of ToolRef * Outcome
-    | Considered of string * string      // a focused branch's (angle, conclusion) folded back for her to synthesize
-    | Remembered of MemoryItem
+    | Noted of ToolRef * Outcome   // a memory she read comes back THROUGH read_self as a Noted, so there is no separate "Remembered"
 
 type Budget = { chars: int }
 type PromptSection = { label: string; parts: Part list }
 type Prompt = { sections: PromptSection list }
 
 // What a parked Pending awaits.
-type Parked = AwaitingThink | AwaitingInvoke | AwaitingBranch
+type Parked = AwaitingThink | AwaitingInvoke
 
 type State =
-    { now: Instant
-      pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke/AwaitingBranch here
+    { pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
       streak: (Intent * int) option      // fixed-point detection: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
       counter: int }                     // monotonic Pending source
+    // wall-clock is the shell's (the Tick carries it for wake-disarm); decide never reads it, so it is not stored.
     // at-rest ⟺ nothing in flight — derived, never stored (one truth, so the two can't drift out of sync).
     member this.active = not (Map.isEmpty this.pending)
     // the no-seize count: extra consecutive repeats of her current sustained thought (0 = seen once / no streak).
     member this.repeats = match this.streak with Some(_, k) -> k | None -> 0
 
 module State =
-    let initial (now: Instant) =
-        { now = now
-          pending = Map.empty
+    let initial =
+        { pending = Map.empty
           rouse = false
           streak = None
           counter = 0 }

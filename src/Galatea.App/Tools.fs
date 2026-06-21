@@ -393,7 +393,7 @@ module WorldTools =
 
     // ---- run: execute a program (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
     // sync (block for its output) OR async/background (start, return a handle, poll later). A background run never
-    // outlives her: `shutdownRuns` kills any survivor when she rests or ceases.
+    // outlives her: `shutdownRuns` kills any survivor when the loop ends.
 
     let run (cap: Capability) : ToolRegistry.Handler =
         fun args ->
