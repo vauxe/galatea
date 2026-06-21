@@ -117,7 +117,7 @@ module MindAdapter =
                 let standing =
                     match strProp root "standing" "" with
                     | "" -> []
-                    | text -> [ WriteStanding [ Text text ] ]
+                    | text -> [ Revise [ Text text ] ]
                 // own-time: "wake" is seconds-from-now (non-negative) → an absolute Instant; null/absent/negative → no
                 // arming. A non-finite or so-far-future-it-would-overflow delay arms NOTHING: silently inverting it
                 // into an immediate (overflowed-negative) rouse would be a fabricated occasion, the opposite of honest.

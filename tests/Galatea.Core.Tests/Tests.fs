@@ -79,13 +79,13 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
 // --- memory edits route through Remember, regardless of arm ---
 
 [<Fact>]
-let ``WriteStanding routes through Remember like Write — decide maps every write arm uniformly`` () =
+let ``Revise routes through Remember like Write — decide maps every write arm uniformly`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
-    let writes = [ Write [ Text "a grown memory" ]; WriteStanding [ Text "who I am now" ] ]
+    let writes = [ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]
     let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes Rest)))
     // both arms surface as Remember effects, in order — the body never branches on which kind of write
     let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
-    Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; WriteStanding [ Text "who I am now" ] ], remembers)
+    Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ], remembers)
 
 
 // --- honesty: the body never speaks for her ---
@@ -114,38 +114,38 @@ let ``identical thoughts increment the repeat count`` () =
     Assert.Equal(1, s3.repeats)
 
 [<Fact>]
-let ``a rest resets the fixed-point streak`` () =
+let ``a rest clears the fixed point`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     Assert.Equal(0, s2.repeats)
-    // she rests; the streak (and its fingerprint) clears, so the next waking is a fresh occasion
+    // she rests; the fixed point (intent + count) clears, so the next waking is a fresh occasion
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] Rest)))
     Assert.Equal(0, s3.repeats)
-    Assert.True(Option.isNone s3.streak) // the streak (intent + count) clears as one
+    Assert.True(Option.isNone s3.fixedPoint) // the fixed point (intent + count) clears as one
 
 [<Fact>]
-let ``a perceived resets the fixed-point streak — new world is never starved`` () =
+let ``a perceived clears the fixed point — new world is never starved`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
     Assert.Equal(1, s3.repeats)
-    let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival breaks the streak
+    let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival clears the fixed point
     Assert.Equal(0, s4.repeats)
-    Assert.True(Option.isNone s4.streak)
+    Assert.True(Option.isNone s4.fixedPoint)
 
 // --- time is her own ---
 
 [<Fact>]
-let ``a tick at rest offers an occasion`` () =
-    let _, effs = Decide.decide s0 (Tick(Instant 5L))
+let ``a woke at rest offers an occasion`` () =
+    let _, effs = Decide.decide s0 (Woke(Instant 5L))
     Assert.True(hasThink effs) // at rest → her own time
 
 [<Fact>]
-let ``a tick while busy is absorbed — no effects`` () =
+let ``a woke while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
-    let _, effs = Decide.decide s1 (Tick(Instant 7L))
+    let _, effs = Decide.decide s1 (Woke(Instant 7L))
     Assert.Empty effs // busy → the occasion is absorbed (the shell carries the clock for wake-disarm)
 
 // --- assemble: a finite view ---

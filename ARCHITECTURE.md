@@ -68,24 +68,24 @@ a rented pure function (the model — swappable, opaque)
 ```fsharp
 type State    // bookkeeping only: in-flight effects (Pending → Parked: the autonomic Think, or a tool Invoke);
               // the join = the count of a thought's in-flight Invokes; at-rest ⟺ no in-flight effect (derived, not stored);
-              // the rouse flag (think again once work settles); the fixed-point streak (last sustained Intent + its repeat count); the Pending counter.
-              // No clock (wall-time is the shell's — the Tick carries it for wake-disarm; decide never reads it). No transcript, no attention cache (the record is the self); no tunable conversational bound. The tool catalog is the world's — fetched live, never folded in.
-type Pending  // a result-bearing effect's correlation token; decide mints it from a State counter (deterministic across recovery)
+              // the rouse flag (think again once work settles); the cognition's fixed point (last sustained Intent + its repeat count); the Pending counter (minted).
+              // No clock (wall-time is the shell's — the Woke carries it for wake-disarm; decide never reads it). No transcript, no attention cache (the record is the self); no tunable conversational bound. The tool catalog is the world's — fetched live, never folded in.
+type Pending  // a result-bearing effect's correlation token; decide mints it from the State's monotonic `minted` count (deterministic across recovery)
 
 type Resolution  = Thought of Intent | Invoked of Outcome | Faulted of string
                  // a thought / a tool's Outcome / NO honest answer (unreachable, timeout, or the no-seize reflex). decide branches on what was AWAITED, never on a string.
-type Event       = Perceived of Message | Tick of Instant | Resolved of Pending * Resolution        // the three drivers of the fold
+type Event       = Perceived of Message | Woke of Instant | Resolved of Pending * Resolution         // the three drivers: the world reached her / her own appointed time arrived / a rent resolved
 type Effect      = Think of Pending | Express of string | Invoke of Pending * ToolCall | Remember of MemoryEdit | Wake of Instant
-type Intent      = { express: string list; calls: ToolCall list; writes: MemoryEdit list; wake: Instant option; after: Disposition }
+type Intent      = { express: string list; calls: ToolCall list; writes: MemoryEdit list; wake: Instant option; after: Cadence }
                  // wake = arm her own next rousing (an absolute Instant) — her sole own-time, self-scheduled
-type Disposition = Continue | Rest                                                                    // her one terminal choice: sustain, or quiesce until the next rousing
+type Cadence     = Continue | Rest                                                                    // the close of this thought: carry on, or come to rest until the next rousing (not a temperament — no slot for one)
 
 type Part       = Text of string | Image of BlobRef    // BlobRef = a content-addressed reference; bytes live behind the Blobs port
 type Sender     = Sender of string                     // who reached her: a person or a peer being — opaque; the body never branches on which
 type Message    = { source: Sender; content: Part list }
 type Moment     = Heard of Message | Said of string | Noted of ToolRef * Outcome   // any piece of her context (a read memory returns THROUGH read_self as a Noted)
 type MemoryItem = { id; content: Part list; createdAt }   // her grown self: content-addressed, immutable once written (she lets one go via Retire); reached by exact match / recency, never a relevance score
-type MemoryEdit = Write of Part list | WriteStanding of Part list | Retire of MemoryId   // the record holds only her grown self; any seeded given is separate and structurally un-authorable by her
+type MemoryEdit = Write of Part list | Revise of Part list | Retire of MemoryId   // Write appends a grown memory; Revise supersedes her one reserved standing self in place; Retire lets one go — the record holds only her grown self, any seeded given is separate and structurally un-authorable by her
 type Outcome    = Returned of Part list | Refused of string   // a tool's honest answer: it ran (opaque, untrusted, possibly multimodal) or the boundary refused — never a fabricated success
 
 val decide   : State -> Event -> State * Effect list                              // pure, total: fold + route + sustain
@@ -123,7 +123,7 @@ Self-read is the **inward** dual: a result-bearing, **un-gateable** built-in (re
 
 ## Persistence and recovery
 
-Files, no DB. Per being: `ledger.jsonl` (the commit point and lossless record), `snapshot.json` (recovery checkpoint and watermark), `memory/` (her grown self, legible), `blobs/` (content-addressed media), `outbox/` (in-flight effects), `wakes/` (her armed occasions), and a `seed`-copied constitution. Because `decide` is pure, every artifact re-derives: a crash repairs by re-folding the ledger tail past the watermark. In-flight effects are **at-least-once**; `Remember` is content-idempotent, so a crash neither loses nor duplicates a memory (non-idempotent world effects can repeat). An armed `Wake` is durable (re-read on recovery) and disarmed only after the `Tick` it fires commits — so a crash leaves it armed and it fires late, never silently dropped.
+Files, no DB. Per being: `ledger.jsonl` (the commit point and lossless record), `snapshot.json` (recovery checkpoint and watermark), `memory/` (her grown self, legible), `blobs/` (content-addressed media), `outbox/` (in-flight effects), `wakes/` (her armed occasions), and a `seed`-copied constitution. Because `decide` is pure, every artifact re-derives: a crash repairs by re-folding the ledger tail past the watermark. In-flight effects are **at-least-once**; `Remember` is content-idempotent, so a crash neither loses nor duplicates a memory (non-idempotent world effects can repeat). An armed `Wake` is durable (re-read on recovery) and disarmed only after the `Woke` it fires commits — so a crash leaves it armed and it fires late, never silently dropped.
 
 **The contract** an implementer keeps: `decide` and `assemble` pure and total; world in only via `Event`, out only via `Effect`; each result-bearing effect resolves to exactly one consumed `Resolved`; `Pending` minted deterministically; emission order is contract; the single-writer discipline and the fsync / atomic-rename discipline live in code.
 

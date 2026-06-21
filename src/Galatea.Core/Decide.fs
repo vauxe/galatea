@@ -5,27 +5,27 @@ namespace Galatea.Core
 module Decide =
 
     let private mint (s: State) =
-        let n = s.counter + 1
-        Pending n, { s with counter = n }
+        let n = s.minted + 1
+        Pending n, { s with minted = n }
 
     // sustain: the body emits the next Think — minting the AwaitingThink Pending is itself what makes her active
     let private think (s: State) =
         let p, s = mint s
         { s with pending = Map.add p AwaitingThink s.pending; rouse = false }, [ Think p ]
 
-    // rest: a rest ends the fixed-point streak, so the next waking is a fresh occasion (the shell's no-seize
+    // rest: a rest clears the fixed point, so the next waking is a fresh occasion (the shell's no-seize
     // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade). With pending now
     // empty (the resolved Think is gone, no new effect minted), she is at-rest by derivation.
     let private quiesce (s: State) =
-        { s with rouse = false; streak = None }, []
+        { s with rouse = false; fixedPoint = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
         // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
         // (the no-seize reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
         // n = how many times this exact Intent has repeated in a row (0 = first seen); isRepeat ⟺ n > 0.
-        let n = match s.streak with Some(i, k) when i = intent -> k + 1 | _ -> 0
+        let n = match s.fixedPoint with Some(i, k) when i = intent -> k + 1 | _ -> 0
         let isRepeat = n > 0
-        let s = { s with streak = Some(intent, n) }
+        let s = { s with fixedPoint = Some(intent, n) }
         let writes = intent.writes |> List.map Remember
         let says = if isRepeat then [] else intent.express |> List.map Express
         // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
@@ -60,14 +60,14 @@ module Decide =
 
     let decide (state: State) (event: Event) : State * Effect list =
         match event with
-        | Tick _ ->
+        | Woke _ ->
             // a rousing occasion (the Instant is the shell's, for wake-disarm; decide carries no clock).
             if Map.isEmpty state.pending then think state   // nothing in flight = at rest → her own time
             else state, []
 
         | Perceived _ ->
-            // new world breaks the fixed-point streak — so a Perceived is never starved by the no-seize guard.
-            let state = { state with streak = None }
+            // new world clears the fixed point — so a Perceived is never starved by the no-seize guard.
+            let state = { state with fixedPoint = None }
             if Map.isEmpty state.pending then think state   // idle → respond
             else { state with rouse = true }, []            // busy → seen at the next think
 

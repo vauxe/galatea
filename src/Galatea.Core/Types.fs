@@ -18,7 +18,7 @@ type MemoryItem =
 
 type MemoryEdit =
     | Write of Part list                  // memory holds ONLY her grown self — the constitution is structurally un-authorable by her
-    | WriteStanding of Part list          // her reserved, named standing self — one entry, superseded in place, furnished unconditionally by name
+    | Revise of Part list                 // revise her standing self in place — the one reserved, named entry, superseded (not appended), furnished unconditionally by name
     | Retire of MemoryId
 
 type ToolCall = { tool: ToolRef; args: Args }
@@ -27,13 +27,13 @@ type ToolCatalog = { tools: ToolSchema list }
 
 type Outcome = Returned of Part list | Refused of string   // a tool ran (opaque, untrusted, possibly multimodal) or the boundary refused; never fabricated
 
-type Disposition = Continue | Rest       // her one terminal choice: sustain, or quiesce until the next rousing
+type Cadence = Continue | Rest           // the close of this thought: carry on, or come to rest until the next rousing (not a temperament — there is no slot for one)
 type Intent =
     { express: string list
       calls: ToolCall list
       writes: MemoryEdit list
       wake: Instant option              // own-time scheduling: arm her own next rousing (an absolute Instant) — her sole own-time, hers; None = none
-      after: Disposition }
+      after: Cadence }
 
 type Pending = Pending of int            // correlation token for a result-bearing effect
 
@@ -44,7 +44,7 @@ type Resolution =
 
 type Event =
     | Perceived of Message
-    | Tick of Instant
+    | Woke of Instant                    // her own appointed time arrived (a Wake came due) — she rouses on her own clock, no external stir
     | Resolved of Pending * Resolution
 
 type Effect =
@@ -52,7 +52,7 @@ type Effect =
     | Invoke of Pending * ToolCall       // the one opaque world door (result-bearing)
     | Express of string                  // her voice (fire-and-forget)
     | Remember of MemoryEdit             // author her self (fire-and-forget)
-    | Wake of Instant                    // arm her own next rousing (a Tick at that Instant) — fire-and-forget, her self-scheduled own-time
+    | Wake of Instant                    // arm her own next rousing (a Woke at that Instant) — fire-and-forget, her self-scheduled own-time
 
 // View types (the shell's; what assemble builds for the model) — not folded by decide.
 type Moment =
@@ -70,17 +70,17 @@ type Parked = AwaitingThink | AwaitingInvoke
 type State =
     { pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
-      streak: (Intent * int) option      // fixed-point detection: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
-      counter: int }                     // monotonic Pending source
-    // wall-clock is the shell's (the Tick carries it for wake-disarm); decide never reads it, so it is not stored.
+      fixedPoint: (Intent * int) option  // the cognition's fixed point: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
+      minted: int }                      // monotonic Pending source — how many have been minted
+    // wall-clock is the shell's (the Woke carries it for wake-disarm); decide never reads it, so it is not stored.
     // at-rest ⟺ nothing in flight — derived, never stored (one truth, so the two can't drift out of sync).
     member this.active = not (Map.isEmpty this.pending)
-    // the no-seize count: extra consecutive repeats of her current sustained thought (0 = seen once / no streak).
-    member this.repeats = match this.streak with Some(_, k) -> k | None -> 0
+    // the no-seize count: extra consecutive repeats of her current sustained thought (0 = seen once / no fixed point).
+    member this.repeats = match this.fixedPoint with Some(_, k) -> k | None -> 0
 
 module State =
     let initial =
         { pending = Map.empty
           rouse = false
-          streak = None
-          counter = 0 }
+          fixedPoint = None
+          minted = 0 }

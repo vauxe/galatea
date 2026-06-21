@@ -45,7 +45,7 @@ module Loop =
     // what a folded event's outbox entry needs after its commit, carried through the work queue so the
     // single-writer loop stays the only thing that mutates the store.
     type private Ack =
-        | AckNone               // an external input or an own-time Tick — nothing to settle
+        | AckNone               // an external input or an own-time Woke — nothing to settle
         | AckOutbox of string   // a dispatched effect's Resolved — mark its entry Done now it's journaled
 
     let private faultOf (ex: exn) =
@@ -65,7 +65,7 @@ module Loop =
             match Map.tryFind p toolOf with
             | Some t -> [ Noted(t, Refused("no answer — " + d)) ] // a tool gave no answer; she sees it, attributed
             | None -> []
-        | Tick _ -> []
+        | Woke _ -> []
 
     let private trim n xs =
         let len = List.length xs
@@ -176,25 +176,25 @@ module Loop =
 
         { state = state; wm = wm; recent = recent; toolOf = toolOf; stalled = false }
 
-    // Fold one event: render its moment(s); decide; commit (a pure clock-advance Tick with no effects is NOT
+    // Fold one event: render its moment(s); decide; commit (a pure clock-advance Woke with no effects is NOT
     // journaled, else idle beats grow history unbounded); settle the acked entry; update the live caches; dispatch
     // the newly-committed effects. Returns the new live and the results to fold next.
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
             let moments = momentsOf live.toolOf ev
             let state', effs = Decide.decide live.state ev
-            let effectlessTick = List.isEmpty effs && (match ev with Tick _ -> true | _ -> false)
-            let wm' = if effectlessTick then live.wm else Persistence.commit env.dir live.wm ev state' effs
+            let effectlessWoke = List.isEmpty effs && (match ev with Woke _ -> true | _ -> false)
+            let wm' = if effectlessWoke then live.wm else Persistence.commit env.dir live.wm ev state' effs
             match ack with
             | AckOutbox id -> Store.markDone env.dir id
             | AckNone -> ()
 
-            // A committed Tick is the occasion that discharges any now-due armed wake — disarm AFTER the commit, never
+            // A committed Woke is the occasion that discharges any now-due armed wake — disarm AFTER the commit, never
             // before, so a crash in this window leaves the wake armed and it fires LATE on restart (the fire-late
-            // policy: at-least-once, never a silent drop). An effectless Tick (folded while she's already busy) earns
+            // policy: at-least-once, never a silent drop). An effectless Woke (folded while she's already busy) earns
             // no commit and no disarm: the wake waits for an idle occasion that actually rouses her.
             match ev with
-            | Tick now when not effectlessTick ->
+            | Woke now when not effectlessWoke ->
                 let (Instant n) = now
                 Store.readWakes env.dir |> List.filter (fun (Instant w) -> w <= n) |> List.iter (Store.disarmWake env.dir)
             | _ -> ()
@@ -254,7 +254,7 @@ module Loop =
                     live <- live'
                     for r in results do work.Enqueue r
                 else
-                    // at rest — her own time is her armed wakes (no imposed beat). Fire a due one as a `Tick` (an
+                    // at rest — her own time is her armed wakes (no imposed beat). Fire a due one as a `Woke` (an
                     // occasion she answers, the body never naming the topic), else block for the next input until the
                     // earliest armed wake falls due. A fixed-point stall pauses own-time (so an immediate wake can't
                     // re-trigger the loop); a Perceived clears the stall.
@@ -262,11 +262,11 @@ module Loop =
                     let armed = if live.stalled then [] else Store.readWakes env.dir // read once per idle pass (this branch blocks afterwards, so it's not a spin)
                     let dueWake = armed |> List.exists (fun (Instant w) -> w <= now)
                     if dueWake then
-                        // fire ONE own-time occasion. A slept host can leave several wakes past-due at once; the Tick
+                        // fire ONE own-time occasion. A slept host can leave several wakes past-due at once; the Woke
                         // carries no topic, so they collapse to one rousing (fire-late). The DISARM happens after that
-                        // Tick commits (in foldOnce), never here — so a crash before the commit leaves the wake armed
+                        // Woke commits (in foldOnce), never here — so a crash before the commit leaves the wake armed
                         // and it simply fires late, never silently dropped.
-                        work.Enqueue(AckNone, Tick(env.clock.now ()))
+                        work.Enqueue(AckNone, Woke(env.clock.now ()))
                     else
                         let nextWake = armed |> List.fold (fun acc (Instant w) -> min acc w) Int64.MaxValue
                         use cts = new CancellationTokenSource()
@@ -278,5 +278,5 @@ module Loop =
                             else
                                 let! m = inbox.ReadAsync().AsTask()
                                 work.Enqueue(AckNone, Perceived m)
-                        with :? OperationCanceledException -> () // a wake deadline hit → loop to fire the due Tick
+                        with :? OperationCanceledException -> () // a wake deadline hit → loop to fire the due Woke
         }
