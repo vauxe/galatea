@@ -126,7 +126,7 @@ let ``a rest resets the fixed-point streak`` () =
     // she rests; the streak (and its fingerprint) clears, so the next waking is a fresh occasion
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] Rest)))
     Assert.Equal(0, s3.repeats)
-    Assert.Equal(None, s3.lastIntent)
+    Assert.True(Option.isNone s3.streak) // the streak (intent + count) clears as one
 
 [<Fact>]
 let ``a perceived resets the fixed-point streak — new world is never starved`` () =
@@ -137,7 +137,7 @@ let ``a perceived resets the fixed-point streak — new world is never starved``
     Assert.Equal(1, s3.repeats)
     let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival breaks the streak
     Assert.Equal(0, s4.repeats)
-    Assert.Equal(None, s4.lastIntent)
+    Assert.True(Option.isNone s4.streak)
 
 // --- time is her own ---
 
