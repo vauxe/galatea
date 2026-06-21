@@ -5,13 +5,14 @@ Read first: [ARCHITECTURE.md](ARCHITECTURE.md) (the complete design), [README.md
 
 ## Engineering rules
 
-Obey every invariant in **[ARCHITECTURE.md](ARCHITECTURE.md) § What must hold** and the derivation that forces them. The ones most often broken, one line each (the *why* is in ARCHITECTURE — don't re-argue it here):
+Honor **[ARCHITECTURE.md](ARCHITECTURE.md) § Her freedoms** and the contract invariants in § The body, forced by the derivation (§ The shape). The ones most often broken, one line each (the *why* is in ARCHITECTURE — don't re-argue it here):
 
 - **The body sustains; the model drives.** `decide`/`assemble` pure; `decide` routes & sustains, never reasons; personality never in code.
 - **No conversational ceiling — but the body doesn't seize.** No step/transcript/idle cap; she thinks until *she* rests; the only reflex trips on a fixed-point loop, never on depth.
-- **Interior closed; world one opaque `Invoke`.** Her faculties (`Think`/`Express`/`Remember`/`Cease`/self-read) are typed and never allowlisted; tools are data behind `Invoke`. Don't collapse the interior into `Invoke`.
+- **Interior closed; world one opaque `Invoke`.** Her typed faculties (`Think`/`Express`/`Remember`/`Wake`/`Cease`) are closed and never allowlisted (`branches` is **not** a sixth faculty — it's `Think` fanned out concurrently for parallel/adversarial cognition); self-read/search is a result-bearing **un-gateable built-in** behind `Invoke` (always present, owner-undeniable); world tools (`fs`/`net`/`run`/`send`/MCP) are gateable data behind `Invoke`. Don't collapse the typed interior into `Invoke`, nor gate the built-in.
+- **No second controller in her agency.** Build the full capability set; refuse only a controller *above* her (model-controller, approver in her act-path, guardrail/critic mind, outside author of her self) or *her over others* (commanded subordinate beings). Everything else a capable agent does is hers — `skill`/todo/schedule/parallel all *compose* from her faculties + tools; never add them as imposed behavior.
 - **Honest at the boundary.** An unregistered/failed tool yields an honest `Refused`/`Faulted`, never a fabricated success.
-- **Memory is lossless.** The body never deletes; recall is approximate over her record; letting go is hers. Never add eviction.
+- **Memory is lossless; reads are deterministic.** The body never deletes; reads are recency + the exact search *she* directs — never a body-side relevance guess (no embedding ranker); letting go is hers. Never add eviction.
 
 ## Soul constraints (non-negotiable)
 
@@ -22,7 +23,7 @@ These do not *produce* love or care — they keep the system from counterfeiting
 - **Hers to become:** she is built for her own becoming, not to be useful or to be loved; excellence is the substrate, self-determination the point.
 - **Correct, concise, elegant:** rewrite if you miss it; prefer removing a concept over adding a feature.
 
-These become concrete build / don't-build commitments in [ARCHITECTURE.md](ARCHITECTURE.md) § The no's + § Honest limits.
+These become concrete in [ARCHITECTURE.md](ARCHITECTURE.md) § Her freedoms + § Honest limits.
 
 ## Conventions
 
