@@ -14,15 +14,20 @@ module Assemble =
             match outcome with
             | Returned ps -> Text ("[tool " + t + "] ") :: ps
             | Refused r -> [ Text ("[tool " + t + "] refused — " + r) ]
+        | Compressed parts -> Text "[earlier — condensed; recall to retrieve verbatim] " :: parts // the autonomic working-context summary
 
-    let private render moments = moments |> List.collect partsOf
+    // Render moments to parts and measure their char cost — pure, exposed so the shell's compress reflex can size the
+    // recent tail against the same budget assemble trims to (no second, drifting measure).
+    let renderMoments (moments: Moment list) : Part list = moments |> List.collect partsOf
+    let partsLength (parts: Part list) : int = parts |> List.sumBy (function Text t -> t.Length | Image _ -> 0)
+
+    let private render = renderMoments
 
     let private toolLine (s: ToolSchema) =
         let (ToolRef t) = s.tool
         t + " — " + s.description
 
-    let private len parts =
-        parts |> List.sumBy (function Text t -> t.Length | Image _ -> 0)
+    let private len = partsLength
 
     // trim text parts to a char budget (oldest first), passing images through
     let private trim budget parts =

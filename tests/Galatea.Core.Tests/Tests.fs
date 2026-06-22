@@ -190,6 +190,25 @@ let ``assemble renders a multimodal tool result: an Image in a Noted outcome rea
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result
 
+[<Fact>]
+let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)`` () =
+    let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
+    let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
+    let recentText =
+        (p.sections |> List.find (fun s -> s.label = "Recent")).parts
+        |> List.map (function Text t -> t | _ -> "")
+        |> String.concat ""
+    Assert.Contains("condensed", recentText)              // the summary's content reaches her
+    Assert.Contains("older context, condensed", recentText)
+    Assert.Contains("recall", recentText)                 // labeled with the pointer to the verbatim source (lossless underneath)
+    Assert.Contains("I: now", recentText)                 // the verbatim tail still follows it
+
+[<Fact>]
+let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
+    let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]
+    // "p: " + "hi" = 5, "I: yo" = 5 → 10 chars; the same measure assemble's trim uses
+    Assert.Equal(10, Assemble.partsLength (Assemble.renderMoments recent))
+
 // --- wake: own-time scheduling (route, never reason) ---
 
 let private isWake = function Wake _ -> true | _ -> false

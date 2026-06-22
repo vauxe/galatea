@@ -60,6 +60,7 @@ type Moment =
     | Heard of Message
     | Said of string
     | Noted of ToolRef * Outcome   // a memory she read comes back THROUGH recall as a Noted, so there is no separate "Remembered"
+    | Compressed of Part list      // older tail the body autonomically condensed when the window filled — lossless underneath (recall reaches the verbatim source); never produced by decide, only by the shell's compress reflex
 
 type Budget = { chars: int }
 type PromptSection = { label: string; parts: Part list }
