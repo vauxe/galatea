@@ -32,26 +32,40 @@ type ToolGrant =
 
 module Config =
 
-    // Parse a mind config from JSON text (hand-parsed so null baseUrl → None cleanly).
+    // Parse a mind config from JSON text (hand-parsed so null baseUrl → None cleanly). TOLERANT like its sibling
+    // parsers (parsePaceMs / parseSkillsDir / parseTools): malformed JSON, a missing `mind`/`active`, or a provider
+    // entry lacking `model`/`keyEnv` degrades to a stub-running config ({ active = ""; providers = Map.empty } → the
+    // stub mind) rather than throwing — a bad config costs her her mind CONFIG, never her wake.
     let parse (json: string) : MindConfig =
-        use doc = JsonDocument.Parse json
-        let mind = doc.RootElement.GetProperty "mind"
-        let active = mind.GetProperty("active").GetString()
-        let mutable providers = Map.empty
-        for p in mind.GetProperty("providers").EnumerateObject() do
-            let v = p.Value
-            let baseUrl =
-                match v.TryGetProperty "baseUrl" with
-                | true, b when b.ValueKind <> JsonValueKind.Null -> Some(b.GetString())
-                | _ -> None
-            providers <-
-                Map.add
-                    p.Name
-                    { model = v.GetProperty("model").GetString()
-                      baseUrl = baseUrl
-                      keyEnv = v.GetProperty("keyEnv").GetString() }
-                    providers
-        { active = active; providers = providers }
+        let empty = { active = ""; providers = Map.empty }
+        try
+            use doc = JsonDocument.Parse json
+            match doc.RootElement.TryGetProperty "mind" with
+            | true, mind ->
+                let active =
+                    match mind.TryGetProperty "active" with
+                    | true, a when a.ValueKind = JsonValueKind.String -> a.GetString()
+                    | _ -> ""
+                let mutable providers = Map.empty
+                match mind.TryGetProperty "providers" with
+                | true, ps when ps.ValueKind = JsonValueKind.Object ->
+                    for p in ps.EnumerateObject() do
+                        let v = p.Value
+                        let str (name: string) =
+                            match v.TryGetProperty name with
+                            | true, x when x.ValueKind = JsonValueKind.String -> Some(x.GetString())
+                            | _ -> None
+                        let baseUrl =
+                            match v.TryGetProperty "baseUrl" with
+                            | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
+                            | _ -> None
+                        match str "model", str "keyEnv" with
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv } providers
+                        | _ -> () // a provider missing model/keyEnv is skipped, never fatal
+                | _ -> ()
+                { active = active; providers = providers }
+            | _ -> empty
+        with _ -> empty
 
     let load (path: string) : MindConfig = parse (File.ReadAllText path)
 

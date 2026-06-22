@@ -59,6 +59,18 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
 
 [<Fact>]
+let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)`` () =
+    // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
+    for bad in [ "{ not json"; "{}"; """{"mind":{}}"""; """{"mind":{"active":"x"}}"""; """{"mind":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
+        let cfg = Config.parse bad
+        Assert.Equal(None, Config.activeProvider cfg) // no resolvable provider → the stub mind runs, she still wakes
+    // a well-formed provider still parses; a sibling missing model/keyEnv is skipped, not fatal
+    let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","keyEnv":"K"},"broken":{"model":"m"}}}}"""
+    Assert.Equal("openai", cfg.active)
+    Assert.True(cfg.providers.ContainsKey "openai")
+    Assert.False(cfg.providers.ContainsKey "broken")
+
+[<Fact>]
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
     Assert.Equal(Some "sk-test", Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1" })
@@ -324,6 +336,15 @@ let ``FileMemory markdown round-trips text + image refs and an inner --- fence``
           content = [ Text "line one\n--- not a fence ---\nthe photo"; Image { hash = "deadbeef"; mediaType = "image/png" } ]
           createdAt = Instant 111L }
     Assert.Equal(item, FileMemory.ofMarkdown (FileMemory.toMarkdown item))
+
+[<Fact>]
+let ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)`` () =
+    let item: MemoryItem =
+        { id = MemoryId "crlf-1"
+          content = [ Text "first line\r\nsecond line\r\nthird" ] // a body the model emitted with \r\n
+          createdAt = Instant 222L }
+    let rt = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
+    Assert.Equal(item, rt) // the \r is preserved — never silently normalized away
 
 [<Fact>]
 let ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact`` () =
@@ -1254,7 +1275,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
     withHttpMcp
         (fun resp id -> sseResult resp id "pong-via-http"; resp.OutputStream.Close())
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 Assert.Contains(ToolRef "h.ping", (reg.catalog ()).tools |> List.map (fun s -> s.tool)) // listed over HTTP
@@ -1272,7 +1293,7 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             sseResult resp id "held-open-ok"
             resp.OutputStream.Flush()) // deliberately NOT closed — the stream stays open
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
@@ -1291,7 +1312,7 @@ let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stal
             resp.OutputStream.Write(bytes, 0, bytes.Length)
             resp.OutputStream.Close())
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
@@ -1300,6 +1321,18 @@ let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stal
                 Assert.True(call.IsFaulted, "...and it must FAULT (an honest transport error), never fabricate a success")
                 client.dispose ()
             | None -> failwith "http mount should succeed")
+
+[<Fact>]
+let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design`` () =
+    // the runtime overlaps a thought's several Invokes, so two calls to one stdio server hit `send` at once. The
+    // non-thread-safe StandardInput StreamWriter must be serialized; without the gate, concurrent WriteLineAsync
+    // throws "stream is currently in use". `cat` is a stdin→stdout echo, enough to drive the write side concurrently.
+    let t = Mcp.stdioTransport "cat" []
+    try
+        let sends = [| for i in 1..64 -> t.send (sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d}" i) :> Task |]
+        Task.WaitAll(sends) // must complete without an InvalidOperationException ("stream in use")
+    finally
+        t.dispose ()
 
 // ================= find_tool (the inward catalog search) =================
 

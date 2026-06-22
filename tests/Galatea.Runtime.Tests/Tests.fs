@@ -127,6 +127,18 @@ let ``a torn final ledger line is dropped; the good record survives`` () =
     Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
 
 [<Fact>]
+let ``a torn append followed by a normal append: the committed records survive, the torn debris is dropped, no fusion`` () =
+    // the crash-during-append window: a torn (no trailing newline) tail must NOT fuse onto the next committed record,
+    // and the debris must be dropped wherever it sits — never silently losing the committed turn, never failing loud.
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 0L (Perceived(msg "one"))
+    File.AppendAllText(Store.ledgerPath dir, """{"seq":2,"ts":0,"ev""") // a torn partial append (no newline)
+    Store.appendEvent dir 2 0L (Perceived(msg "two")) // the next normal commit must separate, not fuse
+    Store.appendEvent dir 3 0L (Perceived(msg "three"))
+    let seqs = Store.readLedgerAfter dir 0 |> List.map (fun r -> r.seq)
+    Assert.Equal<int list>([ 1; 2; 3 ], seqs) // every committed record preserved; the torn debris dropped; never a throw
+
+[<Fact>]
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
     let mk id = { id = id; effect = Express id; status = Queued }
@@ -136,6 +148,16 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.updateOutbox dir { mk "2:0" with status = Done }
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
     Assert.Equal<string list>([ "2:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
+
+[<Fact>]
+let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — never throws on in-progress debris`` () =
+    let dir = tmpDir ()
+    Store.init dir
+    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Express "hi"; status = Queued }
+    // a crash mid atomic-write leaves a torn ".json.tmp" (the temp), never a torn ".json" — readOutbox's *.json glob
+    // skips it, so the half-written file can never block recovery the way an in-place File.WriteAllText could.
+    File.WriteAllText(Path.Combine(dir, "outbox", "9%3A0.json.tmp"), "{ torn half-written entry")
+    Assert.Equal<string list>([ "1:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
 
 // ================= armed wakes (her own-time occasions) =================
 
@@ -334,7 +356,7 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
 let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
-    let delayMs = 200
+    let delayMs = 400
     // each invoke sleeps; serial dispatch of 4 would take ~4×delay, concurrent ~1×delay.
     let toolsDelaying: Tools =
         { invoke = (fun _ -> task { do! Task.Delay delayMs
@@ -348,8 +370,10 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     Assert.Contains("done", said) // the parallel join discharged, the next thought ran, she replied
     Assert.True(Map.isEmpty live.state.pending)
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) // every concurrent invoke settled
-    // 4 × 200ms serial = 800ms; concurrent ≈ 200ms. A generous 500ms threshold proves overlap, not serialization.
-    Assert.True(sw.ElapsedMilliseconds < 500L, sprintf "expected concurrent dispatch (~%dms), took %dms" delayMs sw.ElapsedMilliseconds)
+    // 4 × 400ms serial = 1600ms; concurrent ≈ 400ms + the loop's fixed per-effect commit cost (ledger/snapshot/outbox
+    // fsyncs, identical in serial or concurrent). A 1100ms threshold proves the tool IO OVERLAPPED — well under the
+    // ~1600ms+ a serialized dispatch would take, with margin for the durable-write overhead.
+    Assert.True(sw.ElapsedMilliseconds < 1100L, sprintf "expected concurrent dispatch (~%dms + commit cost), took %dms" delayMs sw.ElapsedMilliseconds)
 
 [<Fact>]
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =

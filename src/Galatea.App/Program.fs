@@ -53,16 +53,23 @@ let main argv =
             log (sprintf "another process already holds the store %s — refusing to run (one being per store)" dir)
             exit 1
 
-    let mind =
+    // Read the mind config ONCE and resolve the stub-vs-provider decision once: (cfg, is-a-recognized-provider,
+    // has-a-resolvable-key). Both the mind adapter and the `status` model label derive from this — no second parse.
+    let resolvedMind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
-            let known = [ "openai"; "anthropic" ] |> List.contains cfg.active
-            match Config.activeProvider cfg |> Option.bind Config.resolveKey with
-            | Some _ when known -> log ("mind — " + cfg.active)
-            | Some _ -> log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
-            | None -> log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active)
-            MindAdapter.fromConfig blobs clock cfg
+            Some(cfg, [ "openai"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
         else
+            None
+
+    let mind =
+        match resolvedMind with
+        | Some(cfg, known, keyed) ->
+            (if keyed && known then log ("mind — " + cfg.active)
+             elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
+             else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
+            MindAdapter.fromConfig blobs clock cfg
+        | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let her think)"
             MindAdapter.stub
 
@@ -85,7 +92,7 @@ let main argv =
             // `command` doubles as the endpoint: an http(s):// value mounts over the HTTP (Streamable) transport; any
             // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            let transport = if isHttp then Mcp.httpTransport g.command [] else Mcp.stdioTransport g.command g.commandArgs
+            let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
             // mount owns its 30s deadline + cleanup; None on timeout/failure (process already killed, nothing leaked).
             match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) transport).Result with
             | Some(es, c) ->
@@ -138,13 +145,10 @@ let main argv =
     // Report the model she is ACTUALLY running on — mirror the mind's own fallback (stub unless a recognized provider
     // has a resolvable key), so status never claims a provider while she is in fact thinking through the stub.
     let modelDesc =
-        if File.Exists cfgPath then
-            let cfg = Config.load cfgPath
-            let known = [ "openai"; "anthropic" ] |> List.contains cfg.active
-            match Config.activeProvider cfg |> Option.bind Config.resolveKey with
-            | Some _ when known -> Config.activeProvider cfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub"
-            | _ -> "stub"
-        else "stub (no config)"
+        match resolvedMind with
+        | Some(cfg, known, keyed) when keyed && known -> Config.activeProvider cfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub"
+        | Some _ -> "stub"
+        | None -> "stub (no config)"
     let renderStatus () : Outcome =
         let rs = statusSnapshot.Value
         let (Instant nowMs) = clock.now ()

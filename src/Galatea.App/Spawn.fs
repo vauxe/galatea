@@ -116,8 +116,14 @@ module Spawn =
                             let work () : Task =
                                 task {
                                     depth.Value <- lvl + 1
-                                    let! result = runChild d brief
-                                    emitter ("spawn " + id) result
+                                    // Honest at the (async) boundary: if child genesis/drive throws, the promised result
+                                    // must still reach her — surface the failure down the SAME Perceived path the success
+                                    // uses, never let an unobserved Task fault silently swallow the delivery she was told to expect.
+                                    try
+                                        let! result = runChild d brief
+                                        emitter ("spawn " + id) result
+                                    with ex ->
+                                        emitter ("spawn " + id) (sprintf "(spawned task %s failed: %s)" id ex.Message)
                                 }
                             Task.Run(work) |> ignore
                             return Returned [ Text(sprintf "spawned %s (running) — its result will reach you when it finishes" id) ]

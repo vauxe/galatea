@@ -42,11 +42,19 @@ module Mcp =
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
+        // The runtime dispatches a thought's several Invokes concurrently, so two calls to the same stdio server can
+        // hit `send` at once. StandardInput is a plain (non-thread-safe) StreamWriter, so serialize writes: without
+        // this, concurrent WriteLineAsync throws "stream in use" or interleaves two JSON-RPC lines and breaks framing.
+        let sendGate = new System.Threading.SemaphoreSlim(1, 1)
         { send =
             fun line ->
                 task {
-                    do! proc.StandardInput.WriteLineAsync line
-                    do! proc.StandardInput.FlushAsync()
+                    do! sendGate.WaitAsync()
+                    try
+                        do! proc.StandardInput.WriteLineAsync line
+                        do! proc.StandardInput.FlushAsync()
+                    finally
+                        sendGate.Release() |> ignore
                 }
           receive =
             fun () ->
@@ -54,7 +62,10 @@ module Mcp =
                     let! line = proc.StandardOutput.ReadLineAsync()
                     return (if isNull line then None else Some line)
                 }
-          dispose = fun () -> (try (if not proc.HasExited then proc.Kill true) with _ -> ()) }
+          dispose =
+            fun () ->
+                (try (if not proc.HasExited then proc.Kill true) with _ -> ())
+                sendGate.Dispose() }
 
     // HTTP transport (MCP Streamable HTTP): POST each JSON-RPC message to `url`; the response is either a single
     // application/json message or a text/event-stream (SSE) carrying one or more messages — both are fed into an
@@ -62,7 +73,7 @@ module Mcp =
     // The owner configures the URL and trusts it (like a spawned stdio command), and it is often localhost, so no
     // SSRF allowlist is applied here. A standalone server→client GET-SSE stream is not opened — request/response
     // covers initialize / tools / resources / prompts; add it when a server needs unsolicited pushes.
-    let httpTransport (url: string) (extraHeaders: (string * string) list) : Transport =
+    let httpTransport (url: string) : Transport =
         let http = new HttpClient()
         let incoming = Channel.CreateUnbounded<string>()
         let cts = new CancellationTokenSource() // dispose cancels in-flight POST/reads, so a held-open SSE stream can't strand a connection
@@ -75,7 +86,6 @@ module Mcp =
                 req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
                 req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream") |> ignore
                 if sessionId.IsSome then req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
-                for (k, v) in extraHeaders do req.Headers.TryAddWithoutValidation(k, v) |> ignore
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 let mutable sidVals: IEnumerable<string> = null
                 if resp.Headers.TryGetValues("Mcp-Session-Id", &sidVals) then sessionId <- Some(Seq.head sidVals)

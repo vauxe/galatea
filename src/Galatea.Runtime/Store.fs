@@ -62,7 +62,14 @@ module Store =
 
     let appendEvent (dir: string) (seq: int) (ts: int64) (event: Event) =
         let line = Json.serialize { seq = seq; ts = ts; event = event } + "\n"
-        use fs = new FileStream(ledgerPath dir, FileMode.Append, FileAccess.Write, FileShare.Read)
+        use fs = new FileStream(ledgerPath dir, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
+        // If the previous append was torn (a crash before its trailing newline flushed), its bytes carry no record
+        // separator. Write one first, so this committed record can never FUSE onto the torn debris — the debris then
+        // stands as its own incomplete-JSON line, which readLedgerAfter drops, while this record stays whole and safe.
+        if fs.Length > 0L then
+            fs.Seek(-1L, SeekOrigin.End) |> ignore
+            if fs.ReadByte() <> int '\n' then fs.WriteByte(byte '\n')
+        fs.Seek(0L, SeekOrigin.End) |> ignore
         let bytes = Text.Encoding.UTF8.GetBytes line
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // fsync
@@ -71,7 +78,9 @@ module Store =
     // folds with ts = 0, and a pre-P2 Cadence is handled by the Json converter — so a being that lived under an
     // older format still recovers (the event-schema-versioning Honest limit). A torn FINAL line (incomplete JSON
     // from a crash mid-append) is dropped; a COMPLETE but unparseable line is genuine corruption / an unknown future
-    // schema and FAILS LOUDLY — never silently dropped, which would lose a committed turn.
+    // schema and FAILS LOUDLY — never silently dropped, which would lose a committed turn. (A committed record is
+    // always complete, fsync'd, valid JSON; only a torn partial write is incomplete JSON — so incomplete-JSON debris
+    // is dropped wherever it sits, while complete-JSON-but-unparseable stays loud.)
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
         if not (File.Exists(ledgerPath dir)) then
             []
@@ -96,7 +105,7 @@ module Store =
                 match tryParse line with
                 | Some r -> Some r
                 | None ->
-                    if i = lines.Length - 1 && not (isCompleteJson line) then None // torn (incomplete) last line — drop
+                    if not (isCompleteJson line) then None // torn (incomplete JSON) debris from a crashed append — drop, wherever it sits
                     else failwithf "unreadable ledger record at line %d (complete but unparseable — corruption or an unknown schema)" (i + 1))
             |> Array.choose id
             |> Array.filter (fun r -> r.seq > watermark)
@@ -125,11 +134,22 @@ module Store =
 
     let private outboxFile dir id = Path.Combine(outboxDir dir, safe id + ".json")
 
+    // Publish an outbox entry atomically: temp-write + fsync + rename, the same discipline as the snapshot. A crash
+    // mid-write leaves only a `.tmp` (skipped by readOutbox's `*.json` glob), never a torn `.json` — so readOutbox
+    // always sees a complete entry and recovery never trips on a half-written file.
+    let private writeOutboxAtomic (f: string) (e: OutboxEntry) =
+        let tmp = f + ".tmp"
+        (use fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)
+         let bytes = Text.Encoding.UTF8.GetBytes(Json.serialize e)
+         fs.Write(bytes, 0, bytes.Length)
+         fs.Flush true)
+        File.Move(tmp, f, true)
+
     let putOutboxIfAbsent (dir: string) (e: OutboxEntry) =
         let f = outboxFile dir e.id
-        if not (File.Exists f) then File.WriteAllText(f, Json.serialize e)
+        if not (File.Exists f) then writeOutboxAtomic f e
 
-    let updateOutbox (dir: string) (e: OutboxEntry) = File.WriteAllText(outboxFile dir e.id, Json.serialize e)
+    let updateOutbox (dir: string) (e: OutboxEntry) = writeOutboxAtomic (outboxFile dir e.id) e
 
     // Mark an entry Done once its result-bearing `Resolved` is journaled — so a crash before this leaves the
     // entry redrivable, never lost. No-op if absent.
@@ -137,7 +157,7 @@ module Store =
         let f = outboxFile dir id
         if File.Exists f then
             let e = Json.deserialize<OutboxEntry>(File.ReadAllText f)
-            File.WriteAllText(f, Json.serialize { e with status = Done })
+            writeOutboxAtomic f { e with status = Done }
 
     // All outbox entries in emission order. `Directory.GetFiles` is filesystem-ordered, so we sort by
     // `(seq, index)` to recover `decide`'s effect order (e.g. an `Express` before a same-fold `Wake`).

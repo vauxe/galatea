@@ -97,8 +97,11 @@ module FileMemory =
     // Parse a markdown item back. Frontmatter is between the first two --- fences; the body (which may itself
     // contain ---) is everything after the closing fence, so content is never mangled.
     let ofMarkdown (text: string) : MemoryItem =
-        let lines = text.Replace("\r\n", "\n").Split('\n')
-        let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---")) // index of the closing fence
+        // Split on '\n' WITHOUT normalizing CRLF: any trailing '\r' stays on the line, so a body authored with \r\n
+        // round-trips VERBATIM (lossless, and Revise's identical-content no-op holds). Frontmatter values are .Trim()'d
+        // below, and the fence match is CR-tolerant, so this only preserves the body — never mangles parsing.
+        let lines = text.Split('\n')
+        let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---" || l = "---\r")) // index of the closing fence
         let front =
             lines.[1 .. close - 1]
             |> Array.choose (fun l ->
@@ -220,9 +223,6 @@ module ToolRegistry =
                 | None -> Task.FromResult(Refused("no such tool: " + name)) }
 
     let create (handlers: Map<string, ToolSchema * Handler>) : Tools = createDeferring Set.empty handlers
-
-    // The base runtime ships with no world tools — she can still perceive, think, speak, and remember.
-    let empty: Tools = create Map.empty
 
 // Oversized tool output: a result too large for one attention view is preserved LOSSLESSLY in a content-addressed
 // blob, and only a head preview + the ref + an honest, actionable signal folds into her context — never a silent
