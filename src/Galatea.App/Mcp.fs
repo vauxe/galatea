@@ -145,7 +145,7 @@ module Mcp =
 
     let private emptyObj: obj = Dictionary<string, obj>() // serializes to {}
 
-    let connect (t: Transport) : Client =
+    let connect (callTimeout: TimeSpan) (t: Transport) : Client =
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
         let mutable closed = false // read/written via Volatile so a call sees the reader's close promptly
@@ -195,6 +195,16 @@ module Mcp =
                 let id = Interlocked.Increment(&nextId)
                 let tcs = TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
                 pending.[id] <- tcs
+                // A deadline that EVICTS the pending entry if no response arrives — transport-request hygiene, not a
+                // cognition ceiling (the no-ceiling invariant governs her thinking, not a stuck IO request). Without it,
+                // a reachable-but-unresponsive server would orphan one `pending` tcs per call for the process's life
+                // (unbounded growth). Disposed when the call resolves, so a normal response cancels the timer.
+                use cts = new CancellationTokenSource()
+                use _evict =
+                    cts.Token.Register(fun () ->
+                        match pending.TryRemove id with
+                        | true, t -> t.TrySetException(TimeoutException(sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds)) |> ignore
+                        | _ -> ())
                 // re-check AFTER inserting: if the reader closed the transport in the window between our check and
                 // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
                 // a response that will never come.
@@ -213,6 +223,7 @@ module Mcp =
                             tcs.TrySetException(if isNull st.Exception then Exception "mcp send failed" else st.Exception :> exn) |> ignore),
                         TaskContinuationOptions.OnlyOnFaulted)
                     |> ignore
+                    cts.CancelAfter callTimeout // arm the eviction deadline (cancelled on dispose when the call resolves)
                 return! tcs.Task
             }
 
@@ -405,9 +416,9 @@ module Mcp =
     // transport is disposed (which kills the process, ends the reader, and faults the abandoned handshake — which
     // we observe so it isn't an unobserved exception), and None is returned. The Client is returned (and kept
     // alive) ONLY on success — so there is no leaked process or orphaned Client.
-    let mount (blobs: Blobs) (prefix: string) (timeout: TimeSpan) (t: Transport) : Task<(Entry list * Client) option> =
+    let mount (blobs: Blobs) (prefix: string) (timeout: TimeSpan) (callTimeout: TimeSpan) (t: Transport) : Task<(Entry list * Client) option> =
         task {
-            let c = connect t
+            let c = connect callTimeout t
             let handshake: Task<Entry list> =
                 task {
                     let! initRes =

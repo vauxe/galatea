@@ -67,15 +67,6 @@ module WorldTools =
     [<Literal>]
     let private maxRead = 262144 // 256 KiB — bound one file read into one attention window
 
-    // Image types this body recognizes; an image file comes back as a native Image part, anything else as text.
-    let private mediaTypeOf (path: string) =
-        match (Path.GetExtension path).ToLowerInvariant() with
-        | ".png" -> Some "image/png"
-        | ".jpg" | ".jpeg" -> Some "image/jpeg"
-        | ".gif" -> Some "image/gif"
-        | ".webp" -> Some "image/webp"
-        | _ -> None
-
     let fsRead (blobs: Blobs) (cap: Capability) : ToolRegistry.Handler =
         fun args ->
             task {
@@ -90,7 +81,7 @@ module WorldTools =
                     return Returned [ Text "(no such file)" ] // the boundary allowed it; the file simply isn't there
                 else
                     try
-                        match mediaTypeOf path with
+                        match Format.imageMediaTypeOf path with
                         | Some mt ->
                             let! ref = blobs.put mt (File.ReadAllBytes path)
                             return Returned [ Image ref ] // a slice of an image is meaningless — offset/limit ignored
