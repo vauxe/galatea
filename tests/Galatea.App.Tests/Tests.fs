@@ -824,6 +824,70 @@ let ``status is an un-gateable inward built-in rendering the live situation; abs
     let toolsNone = BuiltinTools.registry mem None Map.empty
     Assert.DoesNotContain(BuiltinTools.statusRef, (toolsNone.catalog ()).tools |> List.map (fun s -> s.tool))
 
+// ================= spawn (a child being-instance: joined / session, isolated, recursive) =================
+
+// a mind that echoes whatever reached the child (so we can see the brief landed), then rests.
+let private echoMind: Mind =
+    { think =
+        fun prompt ->
+            let recent =
+                prompt.sections
+                |> List.tryFind (fun s -> s.label = "Recent")
+                |> Option.map (fun s -> s.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "")
+                |> Option.defaultValue ""
+            Task.FromResult { express = [ "child saw: " + recent ]; calls = []; writes = []; after = Rest None } }
+
+// a mind that ALWAYS delegates to a child (recurse forever, but for the depth guard), then rests.
+let private alwaysSpawnsMind: Mind =
+    { think = fun _ -> Task.FromResult { express = []; calls = [ { tool = ToolRef "spawn"; args = Args "{\"task\":\"go deeper\"}" } ]; writes = []; after = Rest None } }
+
+// build a spawn handler whose children get a world containing only spawn (so recursion works), driven by `mind`.
+let private spawnWith (mind: Mind) : ToolRegistry.Handler =
+    let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
+    let deps: Spawn.Deps =
+        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; noSeize = 6; timeout = TimeSpan.FromSeconds 5.0; world = world }
+    let h = Spawn.handler deps
+    world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
+    h
+
+[<Fact>]
+let ``joined spawn runs a child to rest on the brief and returns its expressed result`` () =
+    let h = spawnWith echoMind
+    match (h (Args "{\"task\": \"summarize the report\"}")).Result with
+    | Returned p -> Assert.Contains("summarize the report", Format.partsText p) // the brief reached the child; its output came back
+    | Refused e -> failwith e
+    // a missing task refuses honestly
+    match (h (Args "{}")).Result with
+    | Refused m -> Assert.Contains("task", m)
+    | Returned _ -> failwith "spawn with no task must refuse"
+
+[<Fact>]
+let ``spawn passes the context she hands it into the child's brief`` () =
+    let h = spawnWith echoMind
+    match (h (Args "{\"task\": \"do the thing\", \"context\": \"the secret is plover\"}")).Result with
+    | Returned p -> Assert.Contains("plover", Format.partsText p) // context she gave is in the child's view
+    | Refused e -> failwith e
+
+[<Fact>]
+let ``spawn recursion is depth-bounded — an always-spawning child terminates, never fork-bombs`` () =
+    let h = spawnWith alwaysSpawnsMind
+    let t = h (Args "{\"task\": \"recurse\"}")
+    Assert.True(t.Wait(TimeSpan.FromSeconds 20.0), "spawn must terminate under the depth guard, never recurse forever")
+    match t.Result with
+    | Returned _ -> () // it bottomed out at the depth limit and unwound
+    | Refused _ -> () // (the top itself could be refused if already deep — either way it terminated)
+
+[<Fact>]
+let ``spawn session runs in the background and delivers its result as a Perceived`` () =
+    let captured = System.Collections.Concurrent.ConcurrentQueue<string>()
+    Spawn.setEmitter (fun _ result -> captured.Enqueue result)
+    let h = spawnWith echoMind
+    match (h (Args "{\"task\": \"background-marker-xyz\", \"session\": true}")).Result with
+    | Returned p -> Assert.Contains("running", Format.partsText p) // returns a handle at once
+    | Refused e -> failwith e
+    waitUntil (fun () -> captured |> Seq.exists (fun s -> s.Contains "background-marker-xyz"))
+    Assert.True(captured |> Seq.exists (fun s -> s.Contains "background-marker-xyz"), "the backgrounded result must arrive as a Perceived")
+
 // ================= Mcp: mounting an external MCP server over a fake in-memory transport =================
 
 // A minimal in-memory MCP server: handles initialize / tools/list / tools/call (echo + an image tool), so the

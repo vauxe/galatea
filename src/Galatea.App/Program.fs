@@ -86,6 +86,9 @@ let main argv =
                 log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
                 [])
 
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds)
+    let recentBound, noSeize, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
+
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
     // the self-read built-in is layered on top, so a world tool can never shadow it.
     let worldEntries =
@@ -96,6 +99,15 @@ let main argv =
                  m)
             else
                 Map.add k v m)
+    // spawn is always available — her delegation capability (a fresh child instance of her body). `spawnWorld` lets a
+    // child be built with the same world tools (incl. spawn → recursion), broken out of the registry cycle via a ref;
+    // wired to the final world map just below.
+    let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
+    let spawnDeps: Spawn.Deps =
+        { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout; world = spawnWorld }
+    let worldEntries = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) worldEntries
+    spawnWorld.Value <- worldEntries
+
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
     // together with the sources the App holds (open sessions, armed wakes, the clock, her model, substrate disk).
     let statusSnapshot = ref RuntimeStatus.empty
@@ -151,9 +163,9 @@ let main argv =
           faces = faces
           clock = clock
           budget = budget
-          recentBound = 64           // how many recent moments to carry as the volatile tail
-          noSeize = 6                // rest only after this many byte-identical sustained thoughts (a fixed point)
-          timeout = TimeSpan.FromSeconds 120.0
+          recentBound = recentBound  // how many recent moments to carry as the volatile tail
+          noSeize = noSeize          // rest only after this many byte-identical sustained thoughts (a fixed point)
+          timeout = thinkTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
           standingSelf = fun () -> FileMemory.readStanding dir // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
@@ -182,6 +194,8 @@ let main argv =
         let inbox = Channel.CreateUnbounded<Message>()
         // a run session's output reaches her as a Perceived through the SAME inbox a person uses — no new core path.
         Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite { source = Sender("session " + id); content = [ Text burst ] } |> ignore)
+        // a backgrounded spawn's result likewise returns as a Perceived through the same inbox.
+        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite { source = Sender id; content = [ Text result ] } |> ignore)
         let who =
             let u = Environment.UserName
             Sender(if String.IsNullOrWhiteSpace u then "you" else u)

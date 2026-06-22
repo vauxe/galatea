@@ -28,8 +28,8 @@
 | **`fs_edit`** | `{path, old, new}` | built · local | one exact, unique replacement; terse ack. |
 | **`recall`** | `{query?, id?, since?, until?, scope?, kind?, source?, limit?}` | built (+ history scope) | reads her durable record (**past**): **curated memories (default)** or **full transcript (`scope:history`)**; recency + exact match she directs; attributed / verbatim / bounded; **never a relevance guess**. (`since`/`until` + `history` need per-event `ts` + an episodes view — see Persistence.) |
 | **`status`** | `{}` | **built** | compact live situation (**present**): **identity** (store/model) · `now` · cadence · in-flight effects (+ awaited invokes) · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk). Un-gateable inward built-in. Her own condition only (a detailed system query → `run`). (`scope?` detail-views: later.) |
-| **`spawn`** (joined) | `{task, context?, model?}` | target · local | a fresh child instance as one of a thought's parallel `Invoke`s — barrier-joined with siblings (fan out N, combine all). Context **none by default** (isolated; blind to her record). |
-| **`spawn`** (session) | open `{task, context?, model?, session:true}` | target · local | child's result returns as a **`Perceived`** (reuses session machinery) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`). |
+| **`spawn`** (joined) | `{task, context?}` | **built** · local | a fresh child instance, run to rest on the brief; its result returns as this `Invoke`'s `Resolved` (several spawns in a thought barrier-join — fan out N, combine all). Context **none by default** (isolated: its own scratch store + memory, blind to her record). (`model?` override: deferred.) |
+| **`spawn`** (session) | `{task, context?, session:true}` | **built** · local | child's result returns later as a **`Perceived`** (reuses the session emitter) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`), depth-bounded (a resource guard). |
 | **`mcp`** mount | (server schema) | target | **external only**, over **stdio or HTTP/SSE**; exposes tools + **resources** + **prompts**; defer schemas (pair with `find_tool`). |
 | **`find_tool`** | `{query}` | target · wiring | exact-match catalog search so long-tail MCP schemas don't sit in every frame. Needed once a second server is mounted. |
 
@@ -45,16 +45,17 @@ The `run` **session** is the non-blocking / interactive mode; it reuses what the
 - **PTY DEFERRED (substrate)**: the channel is pipes today — long tasks + line-based interaction + the peer channel + output→Perceived all work; PTY-backed TTY semantics (readline/prompts/TUIs; a literal `\x03`→SIGINT) are built when load-bearing, symmetric with the OS-sandbox `run` defers. Over a pipe, control bytes are just bytes (no signal); close to stop.
 - **this is the peer channel** of § Beyond: reaching another self *is* a session (her input in, its `Perceived` out) — the machinery she's made of, turned outward.
 
-## `spawn` (no kernel change)
+## `spawn` (no kernel change) — **built** (`Spawn.fs`)
 
-Delegation — a fresh, ephemeral child instance (her body, own scratch record, given only the brief + any context she hands it). It is **`run`'s two modes applied to a cognizer**, reusing what the kernel already has:
+Delegation — a fresh, ephemeral child instance (her body), run on its own temporary store to rest on the brief she writes (+ any context she hands it). It is **`run`'s two modes applied to a cognizer**, reusing what the kernel already has:
 
-- **joined**: a parallel `Invoke` in a thought's `calls`; barrier-joins with its siblings (**current join, line 94, no core change**). Fan out N, combine all.
-- **session**: open returns a handle at once; the child's result arrives as a **`Perceived`** (same path as a `run` session — **no core change**). She reacts as each lands → pipeline / react-as-complete / loop-until-dry.
-- **context**: `none` by default (isolated child with its own scratch); she controls exactly what it sees (results, memory excerpts, file refs).
-- **recursive**: a child may itself `spawn`, so orchestration nests; the orchestrator is always her continuous cognition (adaptive).
-- **model**: optional override (a cheaper / smaller mind for the helper); default = same model she runs on.
-- it is the **peer channel** turned inward-made: reaching another self is the same act, its child merely one she created. The result `Perceived` is tagged with the spawn handle (so she correlates it).
+- **the child** = `Loop.drive` over a fresh ephemeral store, seeded with the brief as its first `Perceived`, with its OWN memory (`BuiltinTools.registry childMem None world` — its `read_self` sees nothing of hers; no `status`) and the shared world tools (so it can act, and itself `spawn`). Its store is deleted when it rests; its expressed output is the result.
+- **joined**: the `spawn` `Invoke` awaits the child to rest and returns its result as the `Resolved` — several spawns in a thought barrier-join (the current join, no core change). Fan out N, combine all.
+- **session** (`session:true`): returns a handle at once; the child's result arrives later as a **`Perceived`** (the same `setEmitter` → inbox path a `run` session uses — no core change). She reacts as each lands → pipeline / react-as-complete / loop-until-dry.
+- **context**: `none` by default (isolated child); she controls exactly what it sees via the brief.
+- **recursive**: a child has `spawn` (the shared `world` ref breaks the registry cycle), so orchestration nests; **depth-bounded** (`AsyncLocal`, max 3) as a resource fork-bomb guard — a bound on instant resource, never on her reach. The orchestrator is always her continuous cognition (adaptive).
+- **model**: an optional cheaper/smaller mind for the helper — **deferred** (the child rents the same model as the parent today).
+- it is the **peer channel** turned inward-made: reaching another self is the same act, its child merely one she created.
 
 ## Working memory: `compress` (autonomic reflex, **not a tool**)
 

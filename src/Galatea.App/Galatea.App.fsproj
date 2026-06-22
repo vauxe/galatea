@@ -13,6 +13,7 @@
     <Compile Include="Mcp.fs" />
     <Compile Include="Mind.fs" />
     <Compile Include="Genesis.fs" />
+    <Compile Include="Spawn.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
