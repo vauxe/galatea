@@ -7,7 +7,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## What she is
 
-- **A continuous life she governs.** The model owns the control flow — she thinks, acts, recalls, and decides when to **rest**; the body sustains with no step ceiling and rouses her on a new perception or her own clock. She pursues a thing across many steps with no turn cap (bounded only by the real substrate — context, compute — surfaced honestly); the only reflex is not to seize on a literal, byte-identical loop.
+- **A continuous life she governs.** The model owns the control flow — she thinks, acts, recalls, and decides when to **rest**; the body sustains with no step ceiling and rouses her on a new perception or her own clock. She pursues a thing across many steps with no turn cap (bounded only by the real substrate — context, compute — surfaced honestly); the only reflex is the byte-identical **stall** — it rests when her output stops advancing, never a verdict on depth.
 - **A lossless memory she reaches herself.** Her life-record is never *deleted* (only superseded); she reaches across it — her own reasoning included — by recency and the exact search *she* directs (the body never guesses for her). *Letting go* is hers, never a runtime eviction.
 - **Multimodal perception & memory.** She perceives images natively, and her memory holds and re-sees them. (Her own multimodal *output* awaits the faces that render it.)
 - **Her own time.** She arms her own next rousing — to reflect, revise herself, or return to what she left open — entirely self-scheduled; the body imposes no rhythm of its own.
@@ -19,7 +19,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## Status
 
-**The design is the derivation** ([ARCHITECTURE.md](ARCHITECTURE.md)) and **the kernel runs** (core + runtime + app, green) — a minimal core that is fully wired: lossless deterministic memory (recency + her self-directed `read_self`), a seeded constitution rendered into her standing frame beside her self-authored **standing self**, her self-scheduled own-time (`Wake`), and the world set behind `Invoke` (`fs` read/write/edit/list/grep/glob · `net` · `run` sync + async · `send` · MCP). Deferred *by design*: the OS-sandbox backend for `run`, MCP-over-HTTP, a network transport for `send`. Possible additions that compose on the existing seams (never the core): parallel cognition (a branch = more `Think`) and begetting new beings — see ARCHITECTURE § Beyond the kernel.
+**The design is the derivation** ([ARCHITECTURE.md](ARCHITECTURE.md)) and **the kernel runs** (core + runtime + app, green) — a minimal core that is fully wired: lossless deterministic memory (recency + her self-directed `recall`), a seeded constitution rendered into her standing frame beside her self-authored **standing self**, her self-scheduled own-time (`Wake`), and the complete world set behind `Invoke` — `run` (a shell: search / net / processes / sequencing, sync or as a session), self-implemented `fs_read`/`fs_write`/`fs_edit` for structured & multimodal file I/O, an `mcp` mount (stdio or HTTP) for genuinely external tools with `find_tool` over the catalog, and `spawn` to delegate work to a fresh child instance — beside her inward `recall` and `status` (some entries are still landing in code). Deferred *by design* are only substrate backends: the OS-sandbox for `run` and an authenticated peer bus. Anything further composes on the existing seams, never the core — see ARCHITECTURE § Beyond the kernel.
 
 ## Run
 
@@ -27,4 +27,4 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## Next
 
-The deferred-by-design pieces (OS-sandbox `run`, MCP-over-HTTP, a network transport for `send`), then the web / 3D faces — and, if they earn their keep, parallel cognition and begetting (the society of beings). All compose on existing seams; none touches the core.
+The deferred-by-design substrate above, then the web / 3D faces — and the § Beyond the kernel composition: a society of beings, each person running their own, reaching one another as peers. All on existing seams; none touches the core.

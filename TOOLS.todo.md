@@ -1,0 +1,119 @@
+# Tools — implementation checklist (TEMPORARY)
+
+> Transient scaffolding, **not** design. The *why* is in [ARCHITECTURE.md](ARCHITECTURE.md) § The
+> world; the authoritative *what* is the live `catalog()` + the `Tools.fs` / `BuiltinTools` registry,
+> pinned by a golden catalog test. **Delete once the registry + that test supersede it.** On any
+> conflict, the code wins.
+
+**Scope:** the *core* is minimal (the kernel algebra); the *toolset* is **complete** — every entry below ships in v1, none "at scale / later". Minimal core ≠ minimal tools: tools live behind `Invoke` and never touch the core, so completeness is free.
+
+## How a capability is provided — decide in this order (later = costlier / less reliable)
+
+1. **`run`** (shell) — anything a standard CLI does well: search, network, processes, text, **sequencing**. Reuse the real wheel; never reimplement it.
+2. **self-implement a built-in** — only what the shell does *poorly* yet is core & simple in-process: structured / multimodal file I/O, and the inward reads. Beats MCP here: in-process, always-on, reliable.
+3. **a skill** — a composite *procedure* **file** (`skills/`) over the above; a named document she reads in on demand (`run` / `fs_read`), **not a tool**, never always in the frame, **never a memory**.
+4. **`mcp`** — last resort: a genuinely external service / another agent.
+
+**Token reality driving this:** cost is dominated by **results** (bound them), **round-trips**
+(sequence + sessions, never poll), and **catalog** (few tools; defer MCP schemas) — *not* tool count.
+
+## The toolset
+
+| tool | args | status · effort | notes |
+|---|---|---|---|
+| **`run`** (sync) | `{command, cwd?}` | target · local | shell via `bash -lc`; blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. **Reshape from `{program,argv}`** (keep optional `argv`). |
+| **`run`** (session) | open `{command, interactive:true}` · write `{session, input}` | target · local | PTY; open returns a session id at once; output streams back as **`Perceived`** (coalesced per burst). Write is **verbatim** (`\n`, `\x03`=Ctrl-C, `\x04`=EOF are just bytes). A long task = a session you don't write to; interactive = converse with it. Close = cancel-in-flight. |
+| **`fs_read`** | `{path, offset?, limit?}` | built (+ range) · local | text **or** native image/PDF part; `offset`/`limit` reads a slice. |
+| **`fs_write`** | `{path, content}` | built · local | clean content arg; terse ack. |
+| **`fs_edit`** | `{path, old, new}` | built · local | one exact, unique replacement; terse ack. |
+| **`recall`** | `{query?, id?, since?, until?, scope?, kind?, source?, limit?}` | built (+ history scope) | reads her durable record (**past**): **curated memories (default)** or **full transcript (`scope:history`)**; recency + exact match she directs; attributed / verbatim / bounded; **never a relevance guess**. (`since`/`until` + `history` need per-event `ts` + an episodes view — see Persistence.) |
+| **`status`** | `{scope?}` | gap · wiring | compact live situation (**present**): **identity** (self/model/store) · `now` · cadence · in-flight effects · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk/notices). Her own condition only (a detailed system query → `run`). |
+| **`spawn`** (joined) | `{task, context?, model?}` | target · local | a fresh child instance as one of a thought's parallel `Invoke`s — barrier-joined with siblings (fan out N, combine all). Context **none by default** (isolated; blind to her record). |
+| **`spawn`** (session) | open `{task, context?, model?, session:true}` | target · local | child's result returns as a **`Perceived`** (reuses session machinery) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`). |
+| **`mcp`** mount | (server schema) | target | **external only**, over **stdio or HTTP/SSE**; exposes tools + **resources** + **prompts**; defer schemas (pair with `find_tool`). |
+| **`find_tool`** | `{query}` | target · wiring | exact-match catalog search so long-tail MCP schemas don't sit in every frame. Needed once a second server is mounted. |
+
+Composite procedures → **skills** (`skills/` files, read on demand). Orchestration → **many `spawn`s + her continuous cognition** (a mechanical fan-out is a `run` program).
+
+## Sessions (no kernel change)
+
+The `run` **session** is the non-blocking / interactive mode; it reuses what the kernel already has:
+
+- **output → `Perceived`**: the runtime injects the process's output as a `Perceived` (source = the session), the same inbound path a person uses. Open returns the id as a fast `Resolved`; **the join is unchanged. No detached-invoke, no `Parked` variant.**
+- **input → `run` write** (`{session, input}`), **verbatim** — control chars are just bytes; no `signal` / `raw` / `close` ops.
+- **PTY-backed** (prompts / readline behave); **output coalesced** per burst (emit on quiet / size cap) for token efficiency.
+- **this is the peer channel** of § Beyond: reaching another self *is* a session (her input in, its `Perceived` out) — the machinery she's made of, turned outward.
+
+## `spawn` (no kernel change)
+
+Delegation — a fresh, ephemeral child instance (her body, own scratch record, given only the brief + any context she hands it). It is **`run`'s two modes applied to a cognizer**, reusing what the kernel already has:
+
+- **joined**: a parallel `Invoke` in a thought's `calls`; barrier-joins with its siblings (**current join, line 94, no core change**). Fan out N, combine all.
+- **session**: open returns a handle at once; the child's result arrives as a **`Perceived`** (same path as a `run` session — **no core change**). She reacts as each lands → pipeline / react-as-complete / loop-until-dry.
+- **context**: `none` by default (isolated child with its own scratch); she controls exactly what it sees (results, memory excerpts, file refs).
+- **recursive**: a child may itself `spawn`, so orchestration nests; the orchestrator is always her continuous cognition (adaptive).
+- **model**: optional override (a cheaper / smaller mind for the helper); default = same model she runs on.
+- it is the **peer channel** turned inward-made: reaching another self is the same act, its child merely one she created. The result `Perceived` is tagged with the spawn handle (so she correlates it).
+
+## Working memory: `compress` (autonomic reflex, **not a tool**)
+
+The **autonomic layer** (§ ARCHITECTURE The derivation). When the window fills, an **impure reflex** `compress` condenses the record + recent tail into the bounded frame `assemble` lays out — lossy is fine because it is **lossless underneath** (`recall` reaches the verbatim source), **never overrides** her, and stays **neutral** (never toward a disposition). It may call the **`Mind` port autonomically** (same rented model, non-deliberative — distinct from her `Think`). `decide` / `assemble` stay pure; `compress` is a **conditional reflex** (fires when working memory fills, like the `stall` reflex), **not a per-turn step**. It **preserves her live working thread** — the plan / progress / open task — across compaction, so a long task keeps its thread without promoting it to durable memory (the working layer where transient tracking lives; `recall` is the backstop). **She doesn't call it — the body runs it.** (Open: same `Mind` now; a smaller dedicated model later.)
+
+## Skills
+
+A **skill** is a named procedure-document she reads in on demand:
+
+- **`skills/` files** — owner-provisioned (dropped in) or **self-authored** (she `fs_write`s one).
+- **Discovery**: a light **index** (names + when-to-use) furnished with the catalog; `find_tool` for the long tail — mechanical, by location / marker.
+- **Use**: read in via `run` / `fs_read` → enters working memory → she follows it (assets via `run`) → fades when done. Context she reads and follows; honor leaves her free to decline.
+- An **internalised heuristic** is a memory (her grown self); a **loadable procedure** is a file — different homes.
+
+Wiring gap: a `skills/` directory + the light index in the furnished catalog.
+
+## Oversized tool output (never silent-truncate)
+
+When a tool's `Invoked` outcome exceeds the frame budget:
+- **Record the full output losslessly** → content-addressed `blob` (or a workspace file if she redirected). **Nothing is lost.**
+- **Into context: a head preview + the `ref` + an honest, actionable signal** — e.g. `"output is N bytes (too large); full at <ref> — refine or read a slice"`. **Never a silent truncation she might mistake for the whole.** ("too large" is a mechanical fact, like *disk full* — an honest boundary, not a judgment.)
+- **She processes / retries** (the body never picks her method — honor): re-run narrower (`grep` / `head` / range / redirect-to-file), read slices via `fs_read {offset, limit}`, or summarize via a `Think`.
+- **Optional autonomic summary**: the body may summarize the recorded raw into the digestible view (= `compress` applied to a single output — lossless-backed, neutral). Default = mechanical head; summary on demand.
+
+Applies to `run` / `mcp` / `net` results alike. Core unaffected (shell tool-boundary + `blobs/`).
+
+## Inward wiring (gaps)
+
+- **`status`:** the loop must surface to a builtin — live `State` (in-flight, sessions, wakes, watermark, near-stall), the `Clock` (`now`, also stamped into the frame), running identity (self/model/store), and substrate health (disk, notices). Handler sig is `Args→Task<Outcome>` with no `State` today. A **serious substrate change is also pushed as a `Perceived`** (not only pulled).
+- **cancel / close:** cancel an in-flight effect or session referenced via `status` (keyed on its id) — no handle dance.
+- **recovery:** a session does not survive a restart — open already resolved (no dangling `Pending`); a write to a dead session is honestly `Refused`.
+
+## Net change from current code
+
+- **Drop `fs_list` / `fs_glob` / `fs_grep`** → `run` (`ls` / `find` / `rg`/`grep`; search via `run` bounded by `-m` / `| head`).
+- **Drop `net.fetch`** → `run` (`curl`); a structured external HTTP service → `mcp`.
+- **Drop `send`** → `run` (deliver via curl / file); inbound stays `Perceived`; a peer is a `run` **session**.
+- **Reshape `run`** `{program,argv}` → `{command}` via **`bash -lc`**; add the **session** mode.
+- **Delete `run_poll`** (a session's output arrives as `Perceived` — no poll, no handle).
+- **Keep & self-implement `fs_read`/`fs_write`/`fs_edit`** — ergonomics + bounded/multimodal results, *not* security; `fs_read` gains `offset`/`limit`.
+- **Add `spawn`** (joined + session) — a fresh child instance behind `Invoke`, reusing the parallel-join and session / `Perceived` machinery; **no core change**.
+- **Complete `mcp`** — add **HTTP/SSE** transport beside stdio, and **resources** + **prompts** (today: stdio tools only / `mcp.mount` deferred).
+
+## Implementation order
+
+1. **First (local):** `run` reshape to `{command}` (`bash -lc`, sync, bounded) · `fs_read` `offset`/`limit` · drop `fs_list`/`glob`/`grep`, `net.fetch`, `send` (→ `run`) · delete `run_poll`.
+2. **Then (sessions + wiring):** `run` session (PTY manager + inject output as `Perceived` + `{session,input}` write) → `status` (lists sessions / in-flight) → cancel-in-flight closes a session → **`spawn`** (joined first, then session — reuses the same machinery).
+3. **Then (catalog + external):** `mcp` (stdio + HTTP/SSE, tools + resources + prompts) · `find_tool`.
+
+All three steps are v1 — the order is build sequence, not feature gating.
+
+## Persistence (gaps)
+
+Source of truth = files (append-only event-sourcing); see ARCHITECTURE § Persistence.
+- **store lock** — one process per store (a lockfile); a second process on the same store is **refused**. Multi-self single-writer safety. **Highest priority.**
+- **per-event timestamp** — `ledger` records gain a `ts` (epoch ms): time-ranged `recall` over history + point-in-time clone. Cheap.
+- **large outputs / media → blobs** — tool `Invoked` outcomes over a threshold (and media) go to content-addressed `blobs/`; the ledger holds only refs. Compress old ledger/blob segments at rest (~10×, lossless).
+- **`recall` index** — a derived, rebuildable SQLite FTS over the ledger so full-history `recall` stays fast; **mechanical-only (no ranking), never the source**. (Part of `recall` being usable, not an at-scale afterthought.)
+- (event-schema versioning · bit-rot detection · lossless-or-stop are already named in ARCHITECTURE § Honest limits.)
+
+## Out of scope (named, not now)
+
+- **deferred (substrate backends only):** OS-sandbox backend for `run` · an authenticated peer bus (society transport).
