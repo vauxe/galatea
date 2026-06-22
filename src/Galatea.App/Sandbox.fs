@@ -309,10 +309,12 @@ module Sessions =
             proc.ErrorDataReceived.Add(fun e -> onData e.Data)
             proc.EnableRaisingEvents <- true
             proc.Exited.Add(fun _ ->
-                // Drain the async readers to EOF FIRST (the parameterless WaitForExit waits for the output handlers to
-                // complete), so the process's final output is flushed BEFORE the exit notice — honest ordering, no
-                // dropped tail. Then emit the notice (unless she closed it deliberately), remove, and dispose once.
-                (try proc.WaitForExit() with _ -> ())
+                // Drain the async readers to EOF FIRST (WaitForExit waits for the output handlers to complete), so the
+                // process's final output is flushed BEFORE the exit notice — honest ordering, no dropped tail. BOUNDED:
+                // a child that backgrounded a grandchild inheriting the stdout pipe keeps the write end open after it
+                // exits, so an unbounded wait would park this thread-pool thread forever; a short grace caps it (a late
+                // daemon tail may be lost — the same pragmatic bound the sync `run` drain takes).
+                (try proc.WaitForExit 2000 |> ignore with _ -> ())
                 flush ()
                 if not closed.Value then
                     emitter id (sprintf "(session %s exited %d)" id (try proc.ExitCode with _ -> -1))
