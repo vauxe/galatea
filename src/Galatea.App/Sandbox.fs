@@ -91,9 +91,10 @@ module Capability =
 
 // Egress policy: a default-deny allowlist + a pure IP classifier (ported from openclaw net-policy/ip.ts) so a
 // host that resolves into a private/loopback/metadata range can't be reached. Fail-closed on anything unparsed.
-// NOTE: no live caller today — `net.fetch` was folded into `run`. Retained (and unit-tested) for the egress backend
-// that will vet the `mcp` HTTP/SSE transport and confine `run` once the OS sandbox lands; `cap.egress` is likewise
-// carried but not yet consumed. Not dead-by-accident — kept on purpose for the next seam.
+// NOTE: no live caller today — `net.fetch` was folded into `run`, and the `mcp` HTTP transport connects to an
+// owner-configured (often localhost) endpoint, so it is trusted, not allowlist-vetted. Retained (and unit-tested)
+// for the egress backend that will confine `run`'s network once the OS sandbox lands; `cap.egress` is likewise
+// carried but not yet consumed. Not dead-by-accident — kept on purpose for that seam.
 module NetPolicy =
 
     type Decision =

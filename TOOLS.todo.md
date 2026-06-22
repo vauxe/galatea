@@ -30,8 +30,8 @@
 | **`status`** | `{}` | **built** | compact live situation (**present**): **identity** (store/model) · `now` · cadence · in-flight effects (+ awaited invokes) · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk). Un-gateable inward built-in. Her own condition only (a detailed system query → `run`). (`scope?` detail-views: later.) |
 | **`spawn`** (joined) | `{task, context?}` | **built** · local | a fresh child instance, run to rest on the brief; its result returns as this `Invoke`'s `Resolved` (several spawns in a thought barrier-join — fan out N, combine all). Context **none by default** (isolated: its own scratch store + memory, blind to her record). (`model?` override: deferred.) |
 | **`spawn`** (session) | `{task, context?, session:true}` | **built** · local | child's result returns later as a **`Perceived`** (reuses the session emitter) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`), depth-bounded (a resource guard). |
-| **`mcp`** mount | (server schema) | target | **external only**, over **stdio or HTTP/SSE**; exposes tools + **resources** + **prompts**; defer schemas (pair with `find_tool`). |
-| **`find_tool`** | `{query}` | target · wiring | exact-match catalog search so long-tail MCP schemas don't sit in every frame. Needed once a second server is mounted. |
+| **`mcp`** mount | (server schema) | **built** | **external only**, over **stdio or HTTP/SSE** (the `command` grant doubles as an `http(s)://` endpoint); exposes tools + **resources** + **prompts** (the latter two as one dual-mode `<prefix>.resource` / `<prefix>.prompt` tool each, added when the server advertises the capability). Owner-trusted; defer schemas (pair with `find_tool`). |
+| **`find_tool`** | `{query}` | **built** | exact-match (substring) search over the WORLD tools, so the long-tail MCP schemas needn't sit in every frame. Un-gateable inward built-in, always present; honest-empty. |
 
 Composite procedures → **skills** (`skills/` files, read on demand). Orchestration → **many `spawn`s + her continuous cognition** (a mechanical fan-out is a `run` program).
 
@@ -97,7 +97,7 @@ Applies to `run` / `mcp` / `net` results alike. Core unaffected (shell tool-boun
 - **Delete `run_poll`** (a session's output arrives as `Perceived` — no poll, no handle).
 - **Keep & self-implement `fs_read`/`fs_write`/`fs_edit`** — ergonomics + bounded/multimodal results, *not* security; `fs_read` gains `offset`/`limit`.
 - **Add `spawn`** (joined + session) — a fresh child instance behind `Invoke`, reusing the parallel-join and session / `Perceived` machinery; **no core change**.
-- **Complete `mcp`** — add **HTTP/SSE** transport beside stdio, and **resources** + **prompts** (today: stdio tools only / `mcp.mount` deferred).
+- **`mcp` completed** — HTTP/SSE transport beside stdio (Streamable HTTP: POST + JSON-or-SSE response, `Mcp-Session-Id` echoed), and **resources** + **prompts** as dual-mode tools. (Was: stdio tools only.)
 
 ## Implementation order
 

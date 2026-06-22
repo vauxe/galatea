@@ -223,6 +223,7 @@ module BuiltinTools =
 
     let selfReadRef = ToolRef "read_self"
     let statusRef = ToolRef "status"
+    let findToolRef = ToolRef "find_tool"
 
     // Render her whole memory for the self-read, oldest-first, each item tagged with its id so she can Retire it.
     let renderSelf (items: MemoryItem list) : string =
@@ -297,18 +298,50 @@ module BuiltinTools =
                         else renderSelf kept
                     return Returned [ Text body ]
                 }
-        // read_self layered on top of the world tools so none can shadow it; then status (also an un-gateable inward
-        // built-in), when the shell wired a reader — it needs the live loop state / sessions / clock / substrate the App holds.
+        // read_self layered on top of the world tools so none can shadow it; then find_tool; then status — all
+        // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
+        // sessions / clock / substrate the App holds).
         let withRead = Map.add name (schema, handler) extra
+        // find_tool: an exact-match search over the WORLD tools (not the always-present inward ones), so the long tail
+        // of mounted MCP schemas needn't sit in every frame. Mechanical substring, no ranking; honestly empty.
+        let findSchema =
+            { tool = findToolRef
+              description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. The always-present tools (run / fs / your inward reads) you already see." }
+        let findHandler: ToolRegistry.Handler =
+            fun (Args raw) ->
+                let q =
+                    let r = if isNull raw then "" else raw.Trim()
+                    let s =
+                        if r.StartsWith "{" then
+                            try
+                                use d = System.Text.Json.JsonDocument.Parse r
+                                match d.RootElement.TryGetProperty "query" with
+                                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
+                                | _ -> ""
+                            with _ -> ""
+                        else r
+                    s.ToLowerInvariant()
+                let body =
+                    if q = "" then "(give a keyword to search for a tool)"
+                    else
+                        let hits =
+                            extra
+                            |> Map.toList
+                            |> List.filter (fun (n, (s, _)) -> n.ToLowerInvariant().Contains q || s.description.ToLowerInvariant().Contains q)
+                            |> List.map (fun (n, (s, _)) -> n + " — " + s.description)
+                        if List.isEmpty hits then "(no tool matches \"" + q + "\")" else String.concat "\n" hits
+                Task.FromResult(Returned [ Text body ])
+        let (ToolRef fname) = findToolRef
+        let withFind = Map.add fname (findSchema, findHandler) withRead
         match statusReader with
-        | None -> withRead
+        | None -> withFind
         | Some reader ->
             let statusSchema =
                 { tool = statusRef
                   description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, near-stall, and substrate health. Your own condition only — a detailed system query is a run. No args." }
             let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
             let (ToolRef sname) = statusRef
-            Map.add sname (statusSchema, statusHandler) withRead
+            Map.add sname (statusSchema, statusHandler) withFind
 
     // A Tools registry carrying the inward built-ins (self-read + status) plus any extra world handlers.
     let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =

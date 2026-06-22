@@ -913,7 +913,7 @@ let private fakeMcpServer () : Mcp.Transport =
                         | Some id -> toClient.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":%s}""" id resultJson) |> ignore
                         | None -> ()
                     match method with
-                    | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}"""
+                    | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
                     | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}]}"""
                     | "tools/call" ->
@@ -923,6 +923,10 @@ let private fakeMcpServer () : Mcp.Transport =
                         if name = "echo" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize("echoed: " + argsRaw)))
                         elif name = "pic" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String [| 0x89uy; 0x50uy; 0x4euy; 0x47uy |]))
                         else respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
+                    | "resources/list" -> respond """{"resources":[{"uri":"file:///a","name":"A"}]}"""
+                    | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
+                    | "prompts/list" -> respond """{"prompts":[{"name":"greet","description":"a greeting"}]}"""
+                    | "prompts/get" -> respond """{"messages":[{"role":"user","content":{"type":"text","text":"hello from prompt"}}]}"""
                     | _ -> ()
         }
     serve () |> ignore
@@ -1006,3 +1010,136 @@ let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
             false
         with _ -> true
     Assert.True(faulted, "a call after the transport closed must fault, never hang")
+
+[<Fact>]
+let ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them`` () =
+    let entries, client = mountFake "test"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
+    Assert.Contains(ToolRef "test.resource", names)
+    Assert.Contains(ToolRef "test.prompt", names)
+    let txt name args = match (reg.invoke { tool = ToolRef name; args = Args args }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    Assert.Contains("file:///a", txt "test.resource" "")                  // no arg → list
+    Assert.Contains("resource body", txt "test.resource" "{\"uri\":\"file:///a\"}") // uri → read
+    Assert.Contains("greet", txt "test.prompt" "")                        // no arg → list
+    Assert.Contains("hello from prompt", txt "test.prompt" "{\"name\":\"greet\"}") // name → get
+    client.dispose ()
+
+// A tiny localhost HTTP MCP server: handshake (initialize / tools/list) over application/json, and tools/call
+// delegated to `onToolCall` so each test can exercise a different response shape (SSE-closed / held-open / non-2xx).
+let private freePort () =
+    use l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    l.Start()
+    let p = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    l.Stop()
+    p
+
+let private withHttpMcp (onToolCall: System.Net.HttpListenerResponse -> int -> unit) (body: string -> unit) =
+    let port = freePort ()
+    use listener = new System.Net.HttpListener()
+    listener.Prefixes.Add(sprintf "http://127.0.0.1:%d/" port)
+    listener.Start()
+    let serve () =
+        task {
+            try
+                let mutable go = true
+                while go do
+                    let! ctx = listener.GetContextAsync()
+                    use reader = new StreamReader(ctx.Request.InputStream)
+                    let! reqBody = reader.ReadToEndAsync()
+                    use doc = JsonDocument.Parse reqBody
+                    let root = doc.RootElement
+                    let idOpt = match root.TryGetProperty "id" with true, v when v.ValueKind = JsonValueKind.Number -> Some(v.GetInt32()) | _ -> None
+                    let method = match root.TryGetProperty "method" with true, m -> m.GetString() | _ -> ""
+                    let resp = ctx.Response
+                    let writeJson (s: string) =
+                        let bytes = System.Text.Encoding.UTF8.GetBytes s
+                        resp.ContentType <- "application/json"
+                        resp.OutputStream.Write(bytes, 0, bytes.Length)
+                        resp.OutputStream.Close()
+                    match method, idOpt with
+                    | "initialize", Some id -> writeJson (sprintf """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"h","version":"1"}}}""" id)
+                    | "notifications/initialized", _ -> resp.StatusCode <- 202; resp.OutputStream.Close()
+                    | "tools/list", Some id -> writeJson (sprintf """{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"ping","description":"pong"}]}}""" id)
+                    | "tools/call", Some id -> onToolCall resp id
+                    | _ -> resp.StatusCode <- 404; resp.OutputStream.Close()
+            with _ -> () // GetContextAsync throws once the listener stops — end the loop
+        }
+    serve () |> ignore
+    try body (sprintf "http://127.0.0.1:%d/mcp" port)
+    finally listener.Stop()
+
+let private sseResult (resp: System.Net.HttpListenerResponse) (id: int) (text: string) =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(sprintf "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\n\n" id text)
+    resp.ContentType <- "text/event-stream"
+    resp.OutputStream.Write(bytes, 0, bytes.Length)
+
+[<Fact>]
+let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call`` () =
+    withHttpMcp
+        (fun resp id -> sseResult resp id "pong-via-http"; resp.OutputStream.Close())
+        (fun url ->
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            | Some(entries, client) ->
+                let reg = ToolRegistry.create (Map.ofList entries)
+                Assert.Contains(ToolRef "h.ping", (reg.catalog ()).tools |> List.map (fun s -> s.tool)) // listed over HTTP
+                match (reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }).Result with
+                | Returned p -> Assert.Contains("pong-via-http", Format.partsText p) // the SSE-carried result reached her
+                | Refused e -> failwith e
+                client.dispose ()
+            | None -> failwith "http mount should succeed")
+
+[<Fact>]
+let ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)`` () =
+    withHttpMcp
+        (fun resp id ->
+            resp.SendChunked <- true
+            sseResult resp id "held-open-ok"
+            resp.OutputStream.Flush()) // deliberately NOT closed — the stream stays open
+        (fun url ->
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            | Some(entries, client) ->
+                let reg = ToolRegistry.create (Map.ofList entries)
+                let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
+                Assert.True(call.Wait(TimeSpan.FromSeconds 8.0), "the call must return on the SSE result, not block until the stream closes")
+                match call.Result with Returned p -> Assert.Contains("held-open-ok", Format.partsText p) | Refused e -> failwith e
+                client.dispose () // cancels the still-open read — no leaked connection
+            | None -> failwith "http mount should succeed")
+
+[<Fact>]
+let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stall`` () =
+    withHttpMcp
+        (fun resp _ ->
+            resp.StatusCode <- 500
+            let bytes = System.Text.Encoding.UTF8.GetBytes "<html>boom</html>"
+            resp.ContentType <- "text/html"
+            resp.OutputStream.Write(bytes, 0, bytes.Length)
+            resp.OutputStream.Close())
+        (fun url ->
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url [])).Result with
+            | Some(entries, client) ->
+                let reg = ToolRegistry.create (Map.ofList entries)
+                let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
+                let settled = try call.Wait(TimeSpan.FromSeconds 8.0) with _ -> true // Wait throws on fault → settled
+                Assert.True(settled, "a non-2xx must settle the call within bound, never stall")
+                Assert.True(call.IsFaulted, "...and it must FAULT (an honest transport error), never fabricate a success")
+                client.dispose ()
+            | None -> failwith "http mount should succeed")
+
+// ================= find_tool (the inward catalog search) =================
+
+[<Fact>]
+let ``find_tool searches the world tools by keyword — exact substring, honest-empty`` () =
+    let mem = FileMemory.create (tmpDir ()) clock
+    let h: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "x" ])
+    let world =
+        Map.ofList
+            [ "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the server" }, h)
+              "weather.now", ({ tool = ToolRef "weather.now"; description = "the current weather" }, h) ]
+    let tools = BuiltinTools.registry mem None world
+    Assert.Contains(BuiltinTools.findToolRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool)) // always present
+    let find q = match (tools.invoke { tool = BuiltinTools.findToolRef; args = Args q }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    Assert.Contains("weather.now", find "{\"query\":\"weather\"}") // by name
+    Assert.Contains("files.read", find "{\"query\":\"file\"}")     // by description
+    Assert.DoesNotContain("weather", find "{\"query\":\"file\"}")  // only the match
+    Assert.Contains("no tool matches", find "{\"query\":\"zzzznope\"}") // honest-empty
