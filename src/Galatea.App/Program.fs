@@ -171,7 +171,6 @@ let main argv =
         let loop = Loop.run env inbox.Reader state wm
         do! loop
         for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive her
-        Sandbox.shutdownRuns () // kill any surviving background run — a spawned task never outlives her either
         log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()

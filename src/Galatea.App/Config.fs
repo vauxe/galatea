@@ -20,7 +20,7 @@ type MindConfig =
 // (which is compiled after Sandbox, where Capability lives). egress = [] means no network; the store is never
 // grantable (validated where the Capability is built). Default: no tools — she reaches nothing until provisioned.
 type ToolGrant =
-    { kind: string            // "fs" | "net.fetch" | "send" | "run" | "mcp"
+    { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
       egress: string list     // allowed hosts ("*.suffix" ok); [] = no network
