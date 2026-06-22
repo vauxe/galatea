@@ -45,6 +45,14 @@ let main argv =
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
     Store.init dir
 
+    // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
+    let storeLock =
+        match Store.acquireLock dir with
+        | Some l -> l
+        | None ->
+            log (sprintf "another process already holds the store %s — refusing to run (one being per store)" dir)
+            exit 1
+
     let mind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
@@ -110,6 +118,7 @@ let main argv =
     let spawnDeps: Spawn.Deps =
         { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout; world = spawnWorld }
     let worldEntries = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) worldEntries
+    let worldEntries = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // bound every world tool's output (oversized → blob + honest signal)
     spawnWorld.Value <- worldEntries
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
@@ -240,4 +249,5 @@ let main argv =
         .GetAwaiter()
         .GetResult()
 
+    storeLock.Dispose() // release the store lock (the OS would also release it on exit)
     0

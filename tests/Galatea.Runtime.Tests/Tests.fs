@@ -87,8 +87,8 @@ let ``each OutboxStatus round-trips — Held survives the durable form`` () =
 [<Fact>]
 let ``ledger append then readLedgerAfter returns only events past the watermark`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 (Woke(Instant 1L))
-    Store.appendEvent dir 2 (Perceived(msg "a"))
+    Store.appendEvent dir 1 0L (Woke(Instant 1L))
+    Store.appendEvent dir 2 0L (Perceived(msg "a"))
     Assert.Equal(2, (Store.readLedgerAfter dir 0).Length)
     Assert.Equal<int list>([ 2 ], Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq))
 
@@ -122,7 +122,7 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
 [<Fact>]
 let ``a torn final ledger line is dropped; the good record survives`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 (Woke(Instant 1L))
+    Store.appendEvent dir 1 0L (Woke(Instant 1L))
     File.AppendAllText(Store.ledgerPath dir, "{ half-written torn record")
     Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
 
@@ -164,7 +164,7 @@ let ``commit appends the event, snapshots state', and stages every effect to the
     let dir = tmpDir ()
     let ev = Perceived(msg "hello")
     let state', effs = Decide.decide s0 ev // effs = [ Think _ ]
-    let seq = Persistence.commit dir 0 ev state' effs
+    let seq = Persistence.commit dir 0 0L ev state' effs
     Assert.Equal(1, seq)
     Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
     Assert.Equal(Some 1, Store.readSnapshot dir |> Option.map (fun s -> s.watermark))
@@ -178,7 +178,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
     let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; after = (Rest None) }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
-    Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
+    Persistence.commit dir 1 0L (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
     Assert.Equal(1, outbox.Length)
     Assert.True(outbox |> List.exists (fun e -> match e.effect with Remember _ -> true | _ -> false))
@@ -199,11 +199,11 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore // full commit → snapshot at 1
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // full commit → snapshot at 1
     // fold 2: simulate kill -9 AFTER the ledger append, BEFORE the snapshot
     let ev2 = Perceived(msg "b")
     let s2, _ = Decide.decide s1 ev2
-    Store.appendEvent dir 2 ev2 // event durable; snapshot still at 1
+    Store.appendEvent dir 2 0L ev2 // event durable; snapshot still at 1
     let wm, st = Persistence.recover dir genesis
     Assert.Equal(2, wm) // tail re-folded
     Assert.Equal(s2, st) // state rebuilt to include fold 2 — nothing lost
@@ -213,7 +213,7 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
@@ -224,7 +224,7 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done } // the dispatcher ran it
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
@@ -235,7 +235,7 @@ let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect i
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore // stages "1:0" (a Think)
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (a Think)
     let before = Store.readOutbox dir |> List.length
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
@@ -441,7 +441,7 @@ let ``a dispatched-but-unjournaled result is recovered and the turn completes, n
     let e = env dir (mindReturning [ intent [ "back" ] [] (Rest None) ]) faces (tools "ok")
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     // crash window: the Think was dispatched (Started) but died before its Resolved was journaled
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
     let wm, st = Persistence.recover dir (fun () -> s0)
@@ -470,7 +470,7 @@ let ``an effect-less Woke (folded while busy) is not journaled — idle occasion
     // is committed. The parked Think is already Started (dispatched), so the live path won't re-run it.
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore // wm now 1, a Think parked
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // wm now 1, a Think parked
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started } // in flight, not re-dispatchable
     let before = (Store.readLedgerAfter dir 0).Length
     let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 2L) ]).Result
@@ -504,7 +504,7 @@ let ``an effectless Woke (folded while busy) earns no commit, so it disarms noth
     // put her busy: a Think already parked, so a Woke is a pure clock-advance (no effects, not journaled).
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 ev1 s1 e1 |> ignore
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started } // in flight, not re-dispatchable
     (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 1000L) ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 1L ], Store.readWakes dir) // the busy Woke roused nothing → the wake still waits
@@ -531,4 +531,50 @@ let ``the loop reports a live status snapshot for the status built-in`` () =
     (Loop.drive e s0 0 [ Perceived(msg "hello") ]).Result |> ignore
     Assert.True(captured.Value.watermark > 0) // a turn committed (the perceived + her thought)
     Assert.True(captured.Value.atRest)        // she rested at the end — nothing in flight
+
+// ================= persistence gaps (P6): store lock · per-event ts · schema-tolerant recovery =================
+
+[<Fact>]
+let ``the store lock allows one holder, refuses a second, and frees on release`` () =
+    let dir = tmpDir ()
+    match Store.acquireLock dir with
+    | None -> failwith "the first lock must succeed"
+    | Some l1 ->
+        Assert.True(Option.isNone (Store.acquireLock dir), "a second process must be refused while the first holds it")
+        l1.Dispose()
+        match Store.acquireLock dir with
+        | Some l2 -> l2.Dispose() // freed → re-acquirable
+        | None -> failwith "the lock must be re-acquirable after release"
+
+[<Fact>]
+let ``a ledger record carries the per-event timestamp`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 1_700_000_000_000L (Perceived(msg "hi"))
+    match Store.readLedgerAfter dir 0 with
+    | [ r ] -> Assert.Equal(1_700_000_000_000L, r.ts)
+    | other -> failwithf "expected one record, got %d" (List.length other)
+
+[<Fact>]
+let ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and missing ts, no loss`` () =
+    // the event-schema-versioning Honest limit: a being that lived under the OLD kernel still recovers. Build the
+    // pre-P2 on-disk shape by degrading a current serialization (drop `ts`; turn Rest None into the old bare Rest).
+    let dir = tmpDir ()
+    let degraded =
+        (Json.serialize { seq = 1; ts = 5L; event = Resolved(Pending 1, Thought { express = [ "hi" ]; calls = []; writes = []; after = Rest None }) })
+            .Replace("\"ts\":5,", "")           // a pre-ts record had no ts field
+            .Replace(",\"Fields\":[null]", "")  // pre-P2 Rest None serialized as bare {"Case":"Rest"}
+    File.WriteAllText(Store.ledgerPath dir, degraded + "\n")
+    match Store.readLedgerAfter dir 0 with
+    | [ r ] ->
+        Assert.Equal(0L, r.ts) // missing ts → 0
+        match r.event with
+        | Resolved(_, Thought i) -> Assert.Equal(Rest None, i.after) // bare Rest → Rest None (no crash, no drop)
+        | other -> failwithf "expected a Resolved Thought, got %A" other
+    | other -> failwithf "the pre-P2 line must fold to one record, got %d" (List.length other)
+
+[<Fact>]
+let ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)`` () =
+    let dir = tmpDir ()
+    File.WriteAllText(Store.ledgerPath dir, "{\"seq\":1,\"event\":{\"Case\":\"Nonsense\"}}\n") // valid JSON, unknown event
+    Assert.ThrowsAny<exn>(fun () -> Store.readLedgerAfter dir 0 |> ignore) |> ignore
 

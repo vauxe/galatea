@@ -208,7 +208,8 @@ module Loop =
             let moments = momentsOf live.toolOf ev
             let state', effs = Decide.decide live.state ev
             let effectlessWoke = List.isEmpty effs && (match ev with Woke _ -> true | _ -> false)
-            let wm' = if effectlessWoke then live.wm else Persistence.commit env.dir live.wm ev state' effs
+            let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
+            let wm' = if effectlessWoke then live.wm else Persistence.commit env.dir live.wm ts ev state' effs
             match ack with
             | AckOutbox id -> Store.markDone env.dir id
             | AckNone -> ()

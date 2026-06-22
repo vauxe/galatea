@@ -2,6 +2,7 @@ namespace Galatea.Runtime
 
 open System
 open System.IO
+open System.Text.Json
 open Galatea.Core
 
 // An in-flight effect awaiting dispatch. `Queued` never ran; `Held` is a paced `Think` waiting on the compute
@@ -19,7 +20,7 @@ type OutboxEntry =
       effect: Effect
       status: OutboxStatus }
 
-type LedgerRecord = { seq: int; event: Event }
+type LedgerRecord = { seq: int; ts: int64; event: Event } // ts = epoch-ms the event was committed (0 for a pre-ts record)
 type Snapshot = { watermark: int; state: State }
 
 // The being's on-disk store: plain files, no database. One directory holds an append-only JSONL ledger (the
@@ -45,30 +46,58 @@ module Store =
         Directory.CreateDirectory dir |> ignore
         Directory.CreateDirectory(outboxDir dir) |> ignore
 
+    // ---- store lock: one process per store (single-writer safety) ----
+    //
+    // Hold an exclusive OS handle on <dir>/lock for the process's life; a second process on the same store gets None
+    // and must refuse to run. The OS releases the handle on exit OR crash, so there is no stale-lock problem. Caller
+    // keeps the returned handle alive (a dropped/GC'd handle would release the lock).
+    let acquireLock (dir: string) : IDisposable option =
+        Directory.CreateDirectory dir |> ignore
+        try
+            Some(new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) :> IDisposable)
+        with _ ->
+            None
+
     // ---- ledger (append-only, fsync'd; the commit point) ----
 
-    let appendEvent (dir: string) (seq: int) (event: Event) =
-        let line = Json.serialize { seq = seq; event = event } + "\n"
+    let appendEvent (dir: string) (seq: int) (ts: int64) (event: Event) =
+        let line = Json.serialize { seq = seq; ts = ts; event = event } + "\n"
         use fs = new FileStream(ledgerPath dir, FileMode.Append, FileAccess.Write, FileShare.Read)
         let bytes = Text.Encoding.UTF8.GetBytes line
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // fsync
 
-    // Records with `seq > watermark`, oldest first. A torn FINAL line (crash mid-append) is dropped; a malformed
-    // earlier line is genuine corruption and throws. Precondition: one appending writer with a per-record fsync,
-    // so only the last physical line can be torn.
+    // Records with `seq > watermark`, oldest first. Tolerant of schema evolution: a pre-`ts` record (no ts field)
+    // folds with ts = 0, and a pre-P2 Cadence is handled by the Json converter — so a being that lived under an
+    // older format still recovers (the event-schema-versioning Honest limit). A torn FINAL line (incomplete JSON
+    // from a crash mid-append) is dropped; a COMPLETE but unparseable line is genuine corruption / an unknown future
+    // schema and FAILS LOUDLY — never silently dropped, which would lose a committed turn.
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
         if not (File.Exists(ledgerPath dir)) then
             []
         else
-            let lines = File.ReadAllLines(ledgerPath dir) |> Array.filter (String.IsNullOrWhiteSpace >> not)
-            lines
-            |> Array.mapi (fun i line ->
+            let isCompleteJson (line: string) = try (JsonDocument.Parse line |> ignore; true) with _ -> false
+            let tryParse (line: string) : LedgerRecord option =
                 try
                     Some(Json.deserialize<LedgerRecord> line)
                 with _ ->
-                    if i = lines.Length - 1 then None // torn last record — drop
-                    else failwithf "corrupt ledger record at line %d" (i + 1))
+                    try // a pre-ts record: {seq, event} with no `ts` → ts = 0 (the Cadence converter handles old events)
+                        use d = JsonDocument.Parse line
+                        let root = d.RootElement
+                        Some
+                            { seq = root.GetProperty("seq").GetInt32()
+                              ts = 0L
+                              event = Json.deserialize<Event>(root.GetProperty("event").GetRawText()) }
+                    with _ ->
+                        None
+            let lines = File.ReadAllLines(ledgerPath dir) |> Array.filter (String.IsNullOrWhiteSpace >> not)
+            lines
+            |> Array.mapi (fun i line ->
+                match tryParse line with
+                | Some r -> Some r
+                | None ->
+                    if i = lines.Length - 1 && not (isCompleteJson line) then None // torn (incomplete) last line — drop
+                    else failwithf "unreadable ledger record at line %d (complete but unparseable — corruption or an unknown schema)" (i + 1))
             |> Array.choose id
             |> Array.filter (fun r -> r.seq > watermark)
             |> List.ofArray

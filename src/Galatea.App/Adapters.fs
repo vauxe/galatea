@@ -217,6 +217,41 @@ module ToolRegistry =
     // The base runtime ships with no world tools — she can still perceive, think, speak, and remember.
     let empty: Tools = create Map.empty
 
+// Oversized tool output: a result too large for one attention view is preserved LOSSLESSLY in a content-addressed
+// blob, and only a head preview + the ref + an honest, actionable signal folds into her context — never a silent
+// truncation she might mistake for the whole, and never a fabricated success. ("too large" is a mechanical fact,
+// like disk-full — an honest boundary, not a judgment.) The full stays recoverable from the blob.
+module Oversized =
+
+    [<Literal>]
+    let private threshold = 16384 // chars; comfortably under the working frame budget, so an over-budget output is blob'd
+
+    let bound (blobs: Blobs) (outcome: Outcome) : Task<Outcome> =
+        task {
+            match outcome with
+            | Refused _ -> return outcome
+            | Returned parts ->
+                let textLen = parts |> List.sumBy (function Text t -> t.Length | Image _ -> 0)
+                if textLen <= threshold then
+                    return outcome
+                else
+                    let fullText = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
+                    let images = parts |> List.filter (function Image _ -> true | _ -> false)
+                    let! ref = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes fullText)
+                    let cut = if Char.IsHighSurrogate fullText.[threshold - 1] then threshold - 1 else threshold // never split a surrogate pair
+                    let head = fullText.Substring(0, cut)
+                    let signal = sprintf "\n…(output is %d chars — too large for one view; the full output is preserved at blob %s. Refine the command (grep / head / a slice) or read it in pieces.)" fullText.Length ref.hash
+                    return Returned(Text(head + signal) :: images)
+        }
+
+    // Wrap a tool handler so its result is bounded at the boundary (applied to world tools — fs / run / mcp / spawn).
+    let wrap (blobs: Blobs) (h: ToolRegistry.Handler) : ToolRegistry.Handler =
+        fun args ->
+            task {
+                let! o = h args
+                return! bound blobs o
+            }
+
 // Built-in capabilities every being has. For now the self-read tool — her full self-transparency. Opacity to
 // herself would be a form of ownership, so the self-read is constitutional and un-deniable.
 module BuiltinTools =

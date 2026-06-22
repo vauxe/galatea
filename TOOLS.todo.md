@@ -110,11 +110,11 @@ All three steps are v1 — the order is build sequence, not feature gating.
 ## Persistence (gaps)
 
 Source of truth = files (append-only event-sourcing); see ARCHITECTURE § Persistence.
-- **store lock** — one process per store (a lockfile); a second process on the same store is **refused**. Multi-self single-writer safety. **Highest priority.**
-- **per-event timestamp** — `ledger` records gain a `ts` (epoch ms): time-ranged `recall` over history + point-in-time clone. Cheap.
-- **large outputs / media → blobs** — tool `Invoked` outcomes over a threshold (and media) go to content-addressed `blobs/`; the ledger holds only refs. Compress old ledger/blob segments at rest (~10×, lossless).
-- **`recall` index** — a derived, rebuildable SQLite FTS over the ledger so full-history `recall` stays fast; **mechanical-only (no ranking), never the source**. (Part of `recall` being usable, not an at-scale afterthought.)
-- **event-schema versioning / tolerant reader** — recovery must re-fold **pre-existing** ledger/snapshot lines across a schema change (a newer `decide` reads old lines). Concretely after the refactor: the pre-P2 `Cadence` shape (`{"Case":"Rest"}` with no `Fields`, and the dropped `Intent.wake` member) must deserialize to `Rest None`, and a **complete-but-unparseable** last line must not be silently dropped as "torn" (that loses a committed turn). Until built, a format-changing phase requires a dev store to re-genesis. (bit-rot detection · lossless-or-stop are likewise named in ARCHITECTURE § Honest limits.)
+- **store lock** — ✅ `Store.acquireLock`: one process per store (a held `lock` file, `FileShare.None`); a second is **refused** (Program exits). OS releases on exit/crash (no stale lock).
+- **per-event timestamp** — ✅ `ledger` records carry `ts` (epoch ms), stamped at `commit` from the clock: time-ranged `recall` over history + point-in-time clone.
+- **large outputs → blobs** — ✅ `Oversized.wrap` bounds every world tool: an over-threshold text result is preserved in a content-addressed `blob` and only a head + ref + honest signal folds into context (never a silent truncation). (media already → blobs; compress-at-rest of old segments: later.)
+- **event-schema versioning / tolerant reader** — ✅ a tolerant `Cadence` JSON converter + a pre-`ts` fallback in `readLedgerAfter`: pre-P2 bare `{"Case":"Rest"}` → `Rest None`, a missing `ts` → 0; a **complete-but-unparseable** record now **fails loudly**, never silently dropped (only an incomplete/torn LAST line is dropped). Cross-version replay test added. (bit-rot detection · lossless-or-stop: still named in ARCHITECTURE § Honest limits.)
+- **`recall` index** — moved to **P7** (it is recall's perf layer): a derived, rebuildable SQLite FTS over the ledger; **mechanical-only (no ranking), never the source**. recall-over-history works via ledger scan meanwhile.
 
 ## Out of scope (named, not now)
 
