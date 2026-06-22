@@ -91,6 +91,9 @@ module Capability =
 
 // Egress policy: a default-deny allowlist + a pure IP classifier (ported from openclaw net-policy/ip.ts) so a
 // host that resolves into a private/loopback/metadata range can't be reached. Fail-closed on anything unparsed.
+// NOTE: no live caller today — `net.fetch` was folded into `run`. Retained (and unit-tested) for the egress backend
+// that will vet the `mcp` HTTP/SSE transport and confine `run` once the OS sandbox lands; `cap.egress` is likewise
+// carried but not yet consumed. Not dead-by-accident — kept on purpose for the next seam.
 module NetPolicy =
 
     type Decision =
@@ -157,9 +160,9 @@ module NetPolicy =
             | true, _ when isBlockedIp host -> Denied("blocked address: " + host)
             | _ -> if hostAllowed allow host then Allowed else Denied("host not in allowlist: " + host)
 
-    // The post-DNS rebind defense is not a separate list-check here — it lives in net.fetch's connect callback
-    // (WorldTools), which re-resolves the host and connects ONLY to a vetted global IP via `isBlockedIp`, pinning
-    // the connection so a host can't resolve public at check time and private at connect time.
+    // The post-DNS rebind defense — re-resolving the host and connecting ONLY to a vetted global IP via `isBlockedIp`,
+    // pinning the connection so a host can't resolve public at check time and private at connect time — belongs in the
+    // egress backend (the `mcp` HTTP transport / OS sandbox) when it lands. There is no live HTTP caller today.
 
 // Runs an external program for the `run` tool. The OS sandbox (Seatbelt/bwrap) that would confine it to the
 // Capability's reads/writes/egress is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
@@ -167,6 +170,17 @@ module NetPolicy =
 // (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
 // `backend wraps argv`, enforcing the Capability — the seam is this module and the unchanged `Capability` type.
 module Sandbox =
+
+    [<Literal>]
+    let private maxRunOutput = 262144 // 256 KiB — bound one run's output into one attention window (oversized → blob is a later seam)
+
+    // Cap output to one window, with an honest, non-silent truncation note. Back off a split surrogate pair so the
+    // cut never emits a lone U+FFFD.
+    let private bound (s: string) =
+        if s.Length <= maxRunOutput then s
+        else
+            let cut = if maxRunOutput > 0 && Char.IsHighSurrogate s.[maxRunOutput - 1] then maxRunOutput - 1 else maxRunOutput
+            s.Substring(0, cut) + sprintf "\n(truncated; %d chars total)" s.Length
 
     let private firstLine (s: string) =
         match s.Split('\n') |> Array.tryHead with
@@ -185,10 +199,11 @@ module Sandbox =
     // Run a program to completion, mapping its result to an honest Outcome. A timeout is no honest answer (raises →
     // the shell folds it to Faulted); a launch failure is a Refused; a nonzero exit is the tool's own opaque
     // failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
-    let run (cap: Capability) (program: string) (argv: string list) : Task<Outcome> =
+    let run (cap: Capability) (program: string) (argv: string list) (cwd: string) : Task<Outcome> =
         task {
             try
                 let psi = ProcessStartInfo(program, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+                if cwd <> "" then psi.WorkingDirectory <- cwd
                 for a in argv do psi.ArgumentList.Add a
                 use proc = new Process(StartInfo = psi)
                 proc.Start() |> ignore
@@ -211,73 +226,12 @@ module Sandbox =
                 else
                     let! out = outT
                     let! err = errT
-                    if proc.ExitCode = 0 then return Returned [ Text out ]
+                    if proc.ExitCode = 0 then return Returned [ Text(bound out) ]
                     elif looksDenied err then return Refused("not permitted: " + firstLine err)
-                    else return Returned [ Text(sprintf "exit %d: %s%s" proc.ExitCode out err) ] // the tool's own failure, opaque
+                    else return Returned [ Text(bound (sprintf "exit %d: %s%s" proc.ExitCode out err)) ] // the tool's own failure, opaque
             with
             | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
-
-    // ---- background (async) run: start a program, return a handle, poll later; never outlives her ----
-    //
-    // A long task shouldn't freeze her cognition. `startBackground` spawns detached and returns immediately with a
-    // handle; `pollBackground` reports its status + drained output; `shutdownRuns` kills any survivor when the loop
-    // ends (a background task never outlives her — symmetric with the MCP clients). Process-global: there is one
-    // being per process, so the registry is the process's. Output is drained continuously (else a full pipe buffer
-    // would block the child) into a bounded buffer. (Interrupt-one and durable cross-restart tracking are named
-    // Honest-limits, built when load-bearing — a background run does not survive a restart.)
-
-    [<Literal>]
-    let private maxBgOutput = 262144 // 256 KiB — bound the captured output to one attention window
-
-    type private BgRun = { proc: Process; output: StringBuilder; gate: obj }
-
-    let private bgRuns = System.Collections.Concurrent.ConcurrentDictionary<string, BgRun>()
-
-    let startBackground (program: string) (argv: string list) : Outcome =
-        try
-            let psi = ProcessStartInfo(program, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
-            for a in argv do psi.ArgumentList.Add a
-            let bg = { proc = new Process(StartInfo = psi); output = StringBuilder(); gate = obj () }
-            let append (s: string) = // OutputDataReceived fires on a threadpool thread → guard the buffer
-                if not (isNull s) then lock bg.gate (fun () -> if bg.output.Length < maxBgOutput then bg.output.AppendLine s |> ignore)
-            bg.proc.OutputDataReceived.Add(fun e -> append e.Data)
-            bg.proc.ErrorDataReceived.Add(fun e -> append e.Data)
-            bg.proc.Start() |> ignore
-            bg.proc.BeginOutputReadLine()
-            bg.proc.BeginErrorReadLine()
-            let handle = Guid.NewGuid().ToString("N").Substring(0, 8)
-            bgRuns.[handle] <- bg
-            Returned [ Text(sprintf "started in the background (handle: %s) — use run_poll with this handle to check on it" handle) ]
-        with ex ->
-            Refused("could not run: " + ex.Message)
-
-    let pollBackground (handle: string) : Outcome =
-        if handle = "" then
-            Refused "bad args: expected {handle}"
-        else
-            match bgRuns.TryGetValue handle with
-            | false, _ -> Returned [ Text "(no such run handle — it may have finished and been cleared, or never existed)" ]
-            | true, bg ->
-                // HasExited is the authoritative, thread-safe terminal check (no cross-thread flag). On exit, block on
-                // the parameterless WaitForExit FIRST — it returns only once the async readers have flushed the pipes,
-                // so the captured output is complete; reading before it can drop the trailing output (a dishonest
-                // "exited" with a truncated tail). The process has already exited, so this returns near-instantly.
-                if bg.proc.HasExited then
-                    (try bg.proc.WaitForExit() with _ -> ())
-                    let out = lock bg.gate (fun () -> bg.output.ToString())
-                    let code = bg.proc.ExitCode
-                    bgRuns.TryRemove handle |> ignore // a finished run is reported once, then cleared
-                    (try bg.proc.Dispose() with _ -> ())
-                    Returned [ Text(sprintf "exited %d:\n%s" code out) ]
-                else
-                    let out = lock bg.gate (fun () -> bg.output.ToString())
-                    Returned [ Text(sprintf "still running:\n%s" out) ]
-
-    // Kill every surviving background run — called when the loop ends, so no spawned task outlives her.
-    let shutdownRuns () =
-        for kv in bgRuns do
-            (try kv.Value.proc.Kill true with _ -> ())
-            (try kv.Value.proc.Dispose() with _ -> ())
-        bgRuns.Clear()
+    // Non-blocking / interactive execution is the `run` SESSION (PTY-backed, output → Perceived) — a runtime seam,
+    // not a poll-a-handle tool. The old background-run machinery is gone: a long task is a session you don't write to.

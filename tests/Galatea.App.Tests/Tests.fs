@@ -585,7 +585,7 @@ let ``Capability.validate rejects a case-variant of the store on a case-insensit
 [<Fact>]
 let ``Sandbox.run runs the program and returns its output`` () =
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
-    match (Sandbox.run cap "/bin/echo" [ "hello-world" ]).Result with
+    match (Sandbox.run cap "/bin/echo" [ "hello-world" ] "").Result with
     | Returned parts -> Assert.Contains("hello-world", Format.partsText parts)
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
@@ -594,11 +594,11 @@ let ``Sandbox.run times out into an honest fault (no answer), never hangs`` () =
     // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a Faulted —
     // never a fabricated Refused/Returned, never a hang.
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromMilliseconds 200.0 }
-    let t = Sandbox.run cap "/bin/sleep" [ "5" ]
+    let t = Sandbox.run cap "/bin/sleep" [ "5" ] ""
     let ex = Assert.Throws<AggregateException>(fun () -> t.Result |> ignore)
     Assert.IsType<TimeoutException>(ex.InnerException)
 
-// ================= WorldTools: the fs / net / run primitives + provisioning =================
+// ================= WorldTools: the fs + run primitives + provisioning =================
 
 let private blobsIn () = FileBlobs.create (tmpDir ())
 
@@ -609,19 +609,21 @@ let private storeDir () =
     s
 
 [<Fact>]
-let ``WorldTools.provision builds fs/net/run tools, rejects a grant touching the store, warns on an unknown kind`` () =
+let ``WorldTools.provision builds the fs + run world set, rejects a grant touching the store, warns on an unknown kind`` () =
     let store = storeDir ()
     let work = tmpDir ()
     let grants: ToolGrant list =
         [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
-          { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
           { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = true }
-          { kind = "send"; reads = []; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
           { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } // touches the store → rejected
           { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ] // unknown → warned
     let tools, warnings = WorldTools.provision store (blobsIn ()) grants
-    for name in [ "fs_read"; "fs_write"; "fs_edit"; "fs_list"; "fs_glob"; "fs_grep"; "fetch"; "send"; "run"; "run_async"; "run_poll" ] do
+    // the complete local world set: structured / multimodal file I/O + the shell. (search / net / sequencing are run.)
+    for name in [ "fs_read"; "fs_write"; "fs_edit"; "run" ] do
         Assert.True(Map.containsKey name tools, name)
+    // the retired tools are gone — folded into run (search / net), or dropped with the old async-run handle dance
+    for gone in [ "fs_list"; "fs_glob"; "fs_grep"; "fetch"; "send"; "run_async"; "run_poll" ] do
+        Assert.False(Map.containsKey gone tools, gone + " must no longer be registered")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "store"), "the store grant must be rejected")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "frobnicate"), "an unknown kind must be warned")
 
@@ -678,127 +680,79 @@ let ``fs_edit replaces a unique snippet; refuses outside the grant; honest on no
     | Returned _ -> failwith "a path outside the granted writes must be refused"
 
 [<Fact>]
-let ``fs_glob and fs_grep search the granted workspace, stay inside the grant, and skip binary files`` () =
+let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole file`` () =
     let work = tmpDir ()
     let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
-    Directory.CreateDirectory(Path.Combine(work, "sub")) |> ignore
-    File.WriteAllText(Path.Combine(work, "a.fs"), "let needle = 1\nlet other = 2\n")
-    File.WriteAllText(Path.Combine(work, "sub", "b.fs"), "// nothing here\n")
-    File.WriteAllText(Path.Combine(work, "c.txt"), "needle in a txt\n")
-    File.WriteAllBytes(Path.Combine(work, "bin.fs"), [| 0x00uy; 0x01uy; 0x6Euy; 0x65uy; 0x65uy |]) // a binary .fs (has a NUL) — grep must skip it
-    // glob finds .fs files recursively, not the .txt
-    match invoke "fs_glob" "{\"pattern\": \"*.fs\"}" with
-    | Returned p ->
-        let t = Format.partsText p
-        Assert.Contains("a.fs", t)
-        Assert.Contains("b.fs", t)
-        Assert.DoesNotContain("c.txt", t)
-    | Refused e -> failwith ("glob should succeed: " + e)
-    // grep finds the needle in text files, with file:line, skipping the binary
-    match invoke "fs_grep" "{\"query\": \"needle\"}" with
-    | Returned p ->
-        let t = Format.partsText p
-        Assert.Contains("a.fs:1:", t)   // found, attributed by file:line
-        Assert.Contains("c.txt:1:", t)
-        Assert.DoesNotContain("bin.fs", t) // the binary file was skipped, not dumped
-    | Refused e -> failwith ("grep should succeed: " + e)
-    // both refuse a root outside the grant
-    match invoke "fs_grep" "{\"query\": \"x\", \"path\": \"/etc\"}" with
-    | Refused msg -> Assert.Contains("not permitted", msg)
-    | Returned _ -> failwith "a grep root outside the grant must be refused"
+    let f = Path.Combine(work, "lines.txt")
+    File.WriteAllText(f, "one\ntwo\nthree\nfour\nfive\n")
+    // offset (1-based) + limit picks a window
+    match invoke "fs_read" (sprintf "{\"path\": %s, \"offset\": 2, \"limit\": 2}" (JsonSerializer.Serialize f)) with
+    | Returned parts -> Assert.Equal("two\nthree", Format.partsText parts)
+    | Refused e -> failwith ("read slice should succeed: " + e)
+    // offset alone reads from that line to the end
+    match invoke "fs_read" (sprintf "{\"path\": %s, \"offset\": 4}" (JsonSerializer.Serialize f)) with
+    | Returned parts -> Assert.Equal("four\nfive\n", Format.partsText parts)
+    | Refused e -> failwith ("read from offset should succeed: " + e)
+    // no offset/limit reads the whole file
+    match invoke "fs_read" f with
+    | Returned parts -> Assert.Contains("five", Format.partsText parts)
+    | Refused e -> failwith ("whole read should succeed: " + e)
+    // boundary cases: offset past EOF → empty; limit 0 → empty; offset 0 / negative → clamp to line 1
+    let body args = match invoke "fs_read" (sprintf "{\"path\": %s, %s}" (JsonSerializer.Serialize f) args) with Returned p -> Format.partsText p | Refused e -> failwith e
+    Assert.Equal("", body "\"offset\": 99")
+    Assert.Equal("", body "\"limit\": 0")
+    Assert.StartsWith("one", body "\"offset\": 0, \"limit\": 1")   // clamps to the first line, never throws
+    Assert.StartsWith("one", body "\"offset\": -5, \"limit\": 1")
+    // a binary file (NUL in the head) reads back as an honest marker, never mojibake
+    let bin = Path.Combine(work, "blob.bin")
+    File.WriteAllBytes(bin, [| 0x00uy; 0x01uy; 0x02uy; 0xffuy |])
+    match invoke "fs_read" bin with
+    | Returned parts -> Assert.Contains("binary file", Format.partsText parts)
+    | Refused e -> failwith ("binary read should return an honest marker: " + e)
 
 [<Fact>]
-let ``net.fetch refuses no-network, off-allowlist hosts, blocked literal IPs, and bad URLs — never a fabricated success`` () =
-    let store = storeDir ()
-    let blobs = blobsIn ()
-    let tools, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = [ "*.example.com" ]; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips through fs_edit`` () =
+    // regression guard: normalizing CRLF→LF in a slice would make a snippet she reads fail to match on disk.
+    let work = tmpDir ()
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     let reg = ToolRegistry.create tools
-    let fetch (url: string) = (reg.invoke { tool = ToolRef "fetch"; args = Args url }).Result
-    let mustRefuse label o = match o with Refused _ -> () | Returned _ -> failwith (label + ": must refuse, never fabricate a success")
-    mustRefuse "off-allowlist" (fetch "https://evil.com/")
-    mustRefuse "metadata literal IP" (fetch "http://169.254.169.254/")
-    mustRefuse "non-http scheme" (fetch "file:///etc/passwd")
-    mustRefuse "unparseable" (fetch "not a url")
-    // a fetch tool granted no egress has no network at all
-    let toolsNoNet, _ = WorldTools.provision store blobs [ { kind = "net.fetch"; reads = []; writes = []; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
-    match ((ToolRegistry.create toolsNoNet).invoke { tool = ToolRef "fetch"; args = Args "https://anything.example.com/" }).Result with
-    | Refused msg -> Assert.Contains("no network", msg)
-    | Returned _ -> failwith "a fetch tool with empty egress must have no network"
+    let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
+    let f = Path.Combine(work, "crlf.txt")
+    File.WriteAllText(f, "header line\r\nTODO: fix me\r\nfooter line\r\n")
+    // read the first two lines as a slice
+    let snippet = match invoke "fs_read" (sprintf "{\"path\": %s, \"offset\": 1, \"limit\": 2}" (JsonSerializer.Serialize f)) with Returned p -> Format.partsText p | Refused e -> failwith e
+    Assert.Contains("\r", snippet) // the CR survived the slice (not normalized to LF)
+    // the snippet she read matches on disk → fs_edit replaces it (1 replacement), not "(no change: not found)"
+    let editArgs = sprintf "{\"path\": %s, \"old\": %s, \"new\": %s}" (JsonSerializer.Serialize f) (JsonSerializer.Serialize snippet) (JsonSerializer.Serialize "DONE")
+    match invoke "fs_edit" editArgs with
+    | Returned parts -> Assert.Contains("1 replacement", Format.partsText parts)
+    | Refused e -> failwith ("edit of a just-read CRLF snippet should match: " + e)
 
 [<Fact>]
-let ``run executes a program (unconfined — sandbox set aside) and refuses bad args; provisioning warns it is unconfined`` () =
+let ``run executes a shell command via bash -lc (unconfined — sandbox set aside), sequences, and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
     let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = true } ]
     Assert.True(warnings |> List.exists (fun w -> w.Contains "UNCONFINED"), "the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
-    match (reg.invoke { tool = ToolRef "run"; args = Args "{\"program\": \"/bin/echo\", \"argv\": [\"hi\"]}" }).Result with
-    | Returned parts -> Assert.Contains("hi", Format.partsText parts) // it actually runs now
+    // a shell command runs, with sequencing (a && b) in ONE call
+    match (reg.invoke { tool = ToolRef "run"; args = Args "{\"command\": \"echo hi && echo bye\"}" }).Result with
+    | Returned parts ->
+        let t = Format.partsText parts
+        Assert.Contains("hi", t)
+        Assert.Contains("bye", t) // the && sequence ran in one round-trip
     | Refused e -> failwith ("run should execute, got Refused: " + e)
     match (reg.invoke { tool = ToolRef "run"; args = Args "{}" }).Result with
     | Refused msg -> Assert.Contains("bad args", msg)
-    | Returned _ -> failwith "run with no program must refuse"
+    | Returned _ -> failwith "run with no command must refuse"
 
 [<Fact>]
-let ``run, run_async, run_poll are NOT registered without the unconfined opt-in`` () =
+let ``run is NOT registered without the unconfined opt-in`` () =
     let work = tmpDir ()
     let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
-    for name in [ "run"; "run_async"; "run_poll" ] do
-        Assert.False(Map.containsKey name tools, name + " must not register without unconfined: true")
+    Assert.False(Map.containsKey "run" tools, "run must not register without unconfined: true")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "skipped"), "the owner must be told run was skipped")
-
-[<Fact>]
-let ``run_async starts a background program and run_poll reports its completion and output`` () =
-    let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = true } ]
-    let reg = ToolRegistry.create tools
-    let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
-    // start a quick background program; run_async returns IMMEDIATELY with a handle
-    let handle =
-        match invoke "run_async" "{\"program\": \"/bin/echo\", \"argv\": [\"async-hi\"]}" with
-        | Returned parts ->
-            let t = Format.partsText parts
-            Assert.Contains("handle: ", t)
-            let after = t.Substring(t.IndexOf("handle: ") + "handle: ".Length)
-            after.Substring(0, after.IndexOf ')') // the token between "handle: " and ")"
-        | Refused e -> failwith ("run_async should start, got Refused: " + e)
-    // poll until it has exited (echo finishes fast; bound the wait so a hang fails the test rather than spins forever)
-    let mutable out = ""
-    let mutable tries = 0
-    while not (out.Contains "exited") && tries < 50 do
-        System.Threading.Thread.Sleep 20
-        (match invoke "run_poll" (sprintf "{\"handle\": \"%s\"}" handle) with Returned p -> out <- Format.partsText p | Refused e -> failwith e)
-        tries <- tries + 1
-    Assert.Contains("exited 0", out)
-    Assert.Contains("async-hi", out)               // its output was captured
-    // the finished run was cleared — a second poll no longer finds it
-    match invoke "run_poll" (sprintf "{\"handle\": \"%s\"}" handle) with
-    | Returned p -> Assert.Contains("no such run handle", Format.partsText p)
-    | Refused e -> failwith e
-
-[<Fact>]
-let ``send delivers a message into the granted outbox, and refuses honestly with no transport`` () =
-    let outbox = tmpDir ()
-    let store = storeDir ()
-    // a send grant with an outbox (its writes) → delivers
-    let tools, _ = WorldTools.provision store (blobsIn ()) [ { kind = "send"; reads = []; writes = [ outbox ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
-    let reg = ToolRegistry.create tools
-    match (reg.invoke { tool = ToolRef "send"; args = Args "{\"to\": \"ada\", \"body\": \"thinking of you\"}" }).Result with
-    | Returned parts -> Assert.Contains("sent to ada", Format.partsText parts)
-    | Refused e -> failwith ("send should deliver, got Refused: " + e)
-    let dropped = Directory.GetFiles outbox
-    Assert.Equal(1, dropped.Length)                                    // a message file landed in the outbox
-    Assert.Contains("thinking of you", File.ReadAllText dropped.[0])   // ...carrying her message
-    // bad args → refused, nothing dropped
-    match (reg.invoke { tool = ToolRef "send"; args = Args "{\"to\": \"ada\"}" }).Result with
-    | Refused msg -> Assert.Contains("bad args", msg)
-    | Returned _ -> failwith "send with no body must refuse"
-    // a send grant with NO outbox (no writes) → honest no-transport refusal
-    let noTransport, _ = WorldTools.provision store (blobsIn ()) [ { kind = "send"; reads = []; writes = []; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
-    match ((ToolRegistry.create noTransport).invoke { tool = ToolRef "send"; args = Args "{\"to\": \"ada\", \"body\": \"hi\"}" }).Result with
-    | Refused msg -> Assert.Contains("no transport", msg)
-    | Returned _ -> failwith "send with no outbox must refuse honestly"
 
 // ================= Mcp: mounting an external MCP server over a fake in-memory transport =================
 

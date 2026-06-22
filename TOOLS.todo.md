@@ -21,7 +21,7 @@
 
 | tool | args | status · effort | notes |
 |---|---|---|---|
-| **`run`** (sync) | `{command, cwd?}` | target · local | shell via `bash -lc`; blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. **Reshape from `{program,argv}`** (keep optional `argv`). |
+| **`run`** (sync) | `{command, cwd?}` | **built** · local | shell via `bash -lc`; blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. (`argv` dropped — `bash -lc` takes the whole command string.) |
 | **`run`** (session) | open `{command, interactive:true}` · write `{session, input}` | target · local | PTY; open returns a session id at once; output streams back as **`Perceived`** (coalesced per burst). Write is **verbatim** (`\n`, `\x03`=Ctrl-C, `\x04`=EOF are just bytes). A long task = a session you don't write to; interactive = converse with it. Close = cancel-in-flight. |
 | **`fs_read`** | `{path, offset?, limit?}` | built (+ range) · local | text **or** native image/PDF part; `offset`/`limit` reads a slice. |
 | **`fs_write`** | `{path, content}` | built · local | clean content arg; terse ack. |

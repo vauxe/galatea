@@ -17,18 +17,13 @@
 
   "tools": [
     {
-      "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup).",
+      "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup). fs gives structured / multimodal file I/O: fs_read (optional offset/limit line slice), fs_write, fs_edit. Search / network / sequencing are run.",
       "kind": "fs",
       "reads": ["/srv/galatea-workspace"],
       "writes": ["/srv/galatea-workspace"]
     },
     {
-      "kind": "net.fetch",
-      "egress": ["*.wikipedia.org", "api.example.com"],
-      "timeout": 30
-    },
-    {
-      "_comment": "run executes a program. The OS sandbox is not built yet, so run CANNOT be confined in-process — a program it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
+      "_comment": "run is the shell (bash -lc) — the universal local actuator: search (grep/find/rg), network (curl), processes, text, and sequencing (a && b | c in one call). args: {\"command\": \"...\"}. The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
       "kind": "run",
       "unconfined": false,
       "reads": ["/srv/galatea-workspace"],
