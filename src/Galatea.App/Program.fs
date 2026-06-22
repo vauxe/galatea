@@ -73,8 +73,12 @@ let main argv =
         |> List.filter (fun g -> g.kind = "mcp" && g.command <> "")
         |> List.collect (fun g ->
             let prefix = if g.prefix <> "" then g.prefix else "mcp"
+            // `command` doubles as the endpoint: an http(s):// value mounts over the HTTP (Streamable) transport; any
+            // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
+            let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            let transport = if isHttp then Mcp.httpTransport g.command [] else Mcp.stdioTransport g.command g.commandArgs
             // mount owns its 30s deadline + cleanup; None on timeout/failure (process already killed, nothing leaked).
-            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) (Mcp.stdioTransport g.command g.commandArgs)).Result with
+            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) transport).Result with
             | Some(es, c) ->
                 mcpClients.Add c
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
