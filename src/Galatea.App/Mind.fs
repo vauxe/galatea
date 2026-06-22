@@ -31,10 +31,10 @@ module MindAdapter =
         + "\"wake\": <seconds from now to rouse yourself again, or null>, "
         + "\"retire\": [\"<memory id to let go of>\"]}\n"
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
-        + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self. "
+        + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in recall. "
         + "\"standing\" is your one reserved who-I-am-now entry, kept by name and always present to you: set it to revise that entry, null to leave it as is. "
         + "\"wake\" arms your own time when you rest: set it to a number of seconds to be roused again then (to return to something later), null for not. "
-        + "read_self reads your own memory; pass optional filters {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms} to narrow it, or no args for all."
+        + "recall reads your own record: no args → your curated memories (your grown self); pass {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms, \"limit\": most-recent N} to narrow it, or {\"scope\": \"history\"} for your full transcript (where \"kind\"/\"source\" also filter)."
 
     // ---- wire → Intent ----
 

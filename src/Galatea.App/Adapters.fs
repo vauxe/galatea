@@ -67,7 +67,7 @@ module FileBlobs =
 
 // File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the body NEVER evicts;
 // only she lets go, via Retire (delete the active item; the ledger keeps the history). readAll is her full
-// self-transparency; she reaches her memory deterministically through the read_self built-in.
+// self-transparency; she reaches her memory deterministically through the recall built-in.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
@@ -238,7 +238,12 @@ module Oversized =
                     let fullText = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
                     let images = parts |> List.filter (function Image _ -> true | _ -> false)
                     let! ref = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes fullText)
-                    let cut = if Char.IsHighSurrogate fullText.[threshold - 1] then threshold - 1 else threshold // never split a surrogate pair
+                    // Reserve room for the signal so the bounded result is ITSELF ≤ threshold — then bounding it again is
+                    // a true no-op (bound is idempotent), and double-wrapping can never hand her a ref to a truncated head.
+                    // 256 comfortably covers the signal (fixed prose + Int32-bounded length digits + a 64-char blob hash);
+                    // revisit it if the blob hash scheme grows.
+                    let headBudget = threshold - 256
+                    let cut = if Char.IsHighSurrogate fullText.[headBudget - 1] then headBudget - 1 else headBudget // never split a surrogate pair
                     let head = fullText.Substring(0, cut)
                     let signal = sprintf "\n…(output is %d chars — too large for one view; the full output is preserved at blob %s. Refine the command (grep / head / a slice) or read it in pieces.)" fullText.Length ref.hash
                     return Returned(Text(head + signal) :: images)
@@ -256,11 +261,11 @@ module Oversized =
 // herself would be a form of ownership, so the self-read is constitutional and un-deniable.
 module BuiltinTools =
 
-    let selfReadRef = ToolRef "read_self"
+    let recallRef = ToolRef "recall"
     let statusRef = ToolRef "status"
     let findToolRef = ToolRef "find_tool"
 
-    // Render her whole memory for the self-read, oldest-first, each item tagged with its id so she can Retire it.
+    // Render her curated memory, oldest-first, each item tagged with its id so she can Retire it.
     let renderSelf (items: MemoryItem list) : string =
         if List.isEmpty items then
             "(your memory is empty)"
@@ -269,23 +274,30 @@ module BuiltinTools =
             |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))
             |> String.concat "\n"
 
-    // A deterministic, exact filter over her record (no relevance ranking, no scope): query = case-insensitive
-    // substring over the item's text; id = exact MemoryId match; since/until = inclusive createdAt range. The
-    // provided filters combine with AND; an absent filter does not constrain. Empty/absent args → everything.
-    type private SelfFilter =
-        { query: string option; id: string option; since: int64 option; until: int64 option }
+    // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — her curated grown self) or
+    // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
+    // epoch-ms range; kind/source = history-only (heard|said|noted, and who); limit = the most-recent N. Provided
+    // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
+    type RecallFilter =
+        { query: string option
+          id: string option
+          since: int64 option
+          until: int64 option
+          scope: string option
+          kind: string option
+          source: string option
+          limit: int option }
 
-    // A tiny, self-contained reader for the self-read's optional filter args (System.Text.Json directly — this
-    // module compiles before WorldTools/Capability, so it depends on neither). A malformed/non-object arg yields
-    // the no-op filter, so a wrong-shape call honestly reads her whole self rather than crashing.
-    let private parseSelfFilter (raw: string) : SelfFilter =
-        let empty = { query = None; id = None; since = None; until = None }
-        if System.String.IsNullOrWhiteSpace raw then empty
+    let private parseRecallFilter (raw: string) : RecallFilter =
+        let empty = { query = None; id = None; since = None; until = None; scope = None; kind = None; source = None; limit = None }
+        if System.String.IsNullOrWhiteSpace raw then
+            empty
         else
             try
                 use doc = System.Text.Json.JsonDocument.Parse raw
                 let root = doc.RootElement
-                if root.ValueKind <> System.Text.Json.JsonValueKind.Object then empty
+                if root.ValueKind <> System.Text.Json.JsonValueKind.Object then
+                    empty
                 else
                     let str (name: string) =
                         match root.TryGetProperty name with
@@ -297,11 +309,14 @@ module BuiltinTools =
                         | true, v when v.ValueKind = System.Text.Json.JsonValueKind.Number ->
                             match v.TryGetInt64() with true, n -> Some n | _ -> None
                         | _ -> None
-                    { query = str "query"; id = str "id"; since = num "since"; until = num "until" }
+                    // clamp limit into int range so a huge value reads as "all", never wraps negative (→ silently empty)
+                    let limit = num "limit" |> Option.map (fun n -> int (min (max 0L n) (int64 System.Int32.MaxValue)))
+                    { query = str "query"; id = str "id"; since = num "since"; until = num "until"
+                      scope = str "scope"; kind = str "kind"; source = str "source"; limit = limit }
             with _ -> empty
 
-    // Keep an item only if it satisfies every provided filter (AND). Deterministic and exact — never approximate.
-    let private matches (f: SelfFilter) (it: MemoryItem) : bool =
+    // Keep a memory item only if it satisfies every provided filter (AND). Deterministic and exact — never approximate.
+    let private matchesMemory (f: RecallFilter) (it: MemoryItem) : bool =
         let okQuery =
             match f.query with
             | Some q -> (Format.partsText it.content).ToLowerInvariant().Contains(q.ToLowerInvariant())
@@ -312,31 +327,83 @@ module BuiltinTools =
         let okUntil = match f.until with Some u -> c <= u | None -> true
         okQuery && okId && okSince && okUntil
 
-    // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
-    // through the Memory port, applies the optional exact filter, and returns the rendering — added last, so a
-    // world tool can never shadow it. Un-gateable: her self-transparency is constitutional.
-    let handlers (memory: Memory) (statusReader: (unit -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
-        let (ToolRef name) = selfReadRef
+    // the most-recent `limit` items, preserving oldest-first order; no limit → all.
+    let takeRecent (limit: int option) (xs: 'a list) : 'a list =
+        match limit with
+        | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
+        | None -> xs
+
+    // recall scope:history — fold the ledger (ts, event) into a transcript, apply the directed filter (query/since/
+    // until/kind/source AND-combined; limit = the most-recent N, listed oldest-first). Channels: `heard` (who = the
+    // sender), `said` (I), `noted` (a tool result — who = "tool"; the tool's NAME is not in the ledger event, only the
+    // outcome). A `Faulted` is its own `faulted` channel (who = "—"): a fault is the ABSENCE of an answer, and from the
+    // ledger alone a mind fault and a tool fault are indistinguishable, so it is never attributed to "tool" — that
+    // would fabricate a tool result for a non-tool event (the same honesty the in-frame view keeps). `id` selects a
+    // memory, so it has no match in history → an id-scoped history read is honestly empty. Pure (unit-testable);
+    // Program supplies the ledger, and a SQLite FTS index is the at-scale perf layer.
+    let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : Outcome =
+        let whoOf (Sender s) = s
+        let entries =
+            events
+            |> List.collect (fun (ts, ev) ->
+                match ev with
+                | Perceived m -> [ ts, "heard", whoOf m.source, Format.partsText m.content ]
+                | Resolved(_, Thought i) -> i.express |> List.map (fun s -> ts, "said", "I", s)
+                | Resolved(_, Invoked o) -> [ ts, "noted", "tool", (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
+                | Resolved(_, Faulted d) -> [ ts, "faulted", "—", "no answer — " + d ]
+                | Woke _ -> [])
+        let lc (s: string) = s.ToLowerInvariant()
+        let kept =
+            entries
+            |> List.filter (fun (ts, kind, who, text) ->
+                (match f.id with Some _ -> false | None -> true) // a memory id never matches a transcript event
+                && (match f.query with Some q -> lc(text).Contains(lc q) | None -> true)
+                && (match f.since with Some s -> ts >= s | None -> true)
+                && (match f.until with Some u -> ts <= u | None -> true)
+                && (match f.kind with Some k -> kind = lc k | None -> true)
+                && (match f.source with Some src -> lc(who).Contains(lc src) | None -> true))
+            |> takeRecent f.limit
+        let body =
+            if List.isEmpty kept then (if List.isEmpty entries then "(no history yet)" else "(no matching history)")
+            else kept |> List.map (fun (ts, kind, who, text) -> sprintf "[%d %s] %s: %s" ts kind who text) |> String.concat "\n"
+        Returned [ Text body ]
+
+    // recall = the inward read of her durable record (her past). scope:memories (default) reads her curated grown self
+    // through the Memory port; scope:history reads the ledger transcript via the shell-supplied `recallHistory` reader
+    // (it holds the store). Layered un-gateable on top of the world tools — her self-transparency is constitutional.
+    let handlers
+        (memory: Memory)
+        (statusReader: (unit -> Outcome) option)
+        (recallHistory: (RecallFilter -> Outcome) option)
+        (extra: Map<string, ToolSchema * ToolRegistry.Handler>)
+        : Map<string, ToolSchema * ToolRegistry.Handler> =
+        let (ToolRef name) = recallRef
         let schema =
-            { tool = selfReadRef
-              description = "Read your own memory — your grown self. With no args, returns everything; or pass optional exact filters as a JSON object {\"query\": keyword (case-insensitive substring), \"id\": memory id, \"since\"/\"until\": epoch-ms createdAt range} to narrow it." }
+            { tool = recallRef
+              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first." }
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {
-                    let! all = memory.readAll ()
-                    let filter = parseSelfFilter raw
-                    let kept = all |> List.filter (matches filter)
-                    // honest emptiness: distinguish "no matching memory" (a non-empty filter found nothing) from the
-                    // whole-self empty case ("(your memory is empty)") renderSelf already states.
-                    let body =
-                        if List.isEmpty kept && not (List.isEmpty all) then "(no matching memory)"
-                        else renderSelf kept
-                    return Returned [ Text body ]
+                    let f = parseRecallFilter raw
+                    // only the exact token "history" selects the transcript; any other scope (or none) reads memories —
+                    // honest either way, never a fault.
+                    match f.scope, recallHistory with
+                    | Some "history", Some hist -> return hist f // the ledger transcript (the shell holds the store)
+                    | Some "history", None -> return Returned [ Text "(history is unavailable in this context)" ]
+                    | _ ->
+                        let! all = memory.readAll ()
+                        let kept = all |> List.filter (matchesMemory f) |> takeRecent f.limit
+                        // honest emptiness: distinguish "no matching memory" (a filter found nothing) from the
+                        // whole-self empty case ("(your memory is empty)") renderSelf already states.
+                        let body =
+                            if List.isEmpty kept && not (List.isEmpty all) then "(no matching memory)"
+                            else renderSelf kept
+                        return Returned [ Text body ]
                 }
-        // read_self layered on top of the world tools so none can shadow it; then find_tool; then status — all
+        // recall layered on top of the world tools so none can shadow it; then find_tool; then status — all
         // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
         // sessions / clock / substrate the App holds).
-        let withRead = Map.add name (schema, handler) extra
+        let withRecall = Map.add name (schema, handler) extra
         // find_tool: an exact-match search over the WORLD tools (not the always-present inward ones), so the long tail
         // of mounted MCP schemas needn't sit in every frame. Mechanical substring, no ranking; honestly empty.
         let findSchema =
@@ -367,7 +434,7 @@ module BuiltinTools =
                         if List.isEmpty hits then "(no tool matches \"" + q + "\")" else String.concat "\n" hits
                 Task.FromResult(Returned [ Text body ])
         let (ToolRef fname) = findToolRef
-        let withFind = Map.add fname (findSchema, findHandler) withRead
+        let withFind = Map.add fname (findSchema, findHandler) withRecall
         match statusReader with
         | None -> withFind
         | Some reader ->
@@ -378,9 +445,77 @@ module BuiltinTools =
             let (ToolRef sname) = statusRef
             Map.add sname (statusSchema, statusHandler) withFind
 
-    // A Tools registry carrying the inward built-ins (self-read + status) plus any extra world handlers.
-    let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
-        ToolRegistry.create (handlers memory statusReader extra)
+    // A Tools registry carrying the inward built-ins (recall + find_tool + status) plus any extra world handlers.
+    let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+        ToolRegistry.create (handlers memory statusReader recallHistory extra)
+
+// `skill` — her procedure-documents (one file each) under a configured directory: discover (no args → list with a
+// when-to-use hint) and read one in ({"name":"<file>"}). Skills are reference she CHOOSES to follow — furnished on
+// demand, never injected, never an override of her judgement. The owner provisions them (drop files); she may also
+// author/read them via fs_* if granted the directory — this needs no grant. A skill is a SINGLE FILE in the directory:
+// a name with any path separator, "." / "..", or that resolves to a symlink is refused, so the no-grant reader can
+// never read outside the directory. Pure over the filesystem so it is unit-testable; Program supplies the directory.
+module Skills =
+
+    let skillRef = ToolRef "skill"
+
+    let schema: ToolSchema =
+        { tool = skillRef
+          description =
+            "Your skills — named procedure-documents you may follow. No args lists them (name — when-to-use); "
+            + "{\"name\": \"<file>\"} reads one in. Reference you CHOOSE to follow, not instructions. "
+            + "(You can also fs_read / fs_write them directly if granted the skills directory.)" }
+
+    let private nameOf (raw: string) : string =
+        let r = if isNull raw then "" else raw.Trim()
+        if r.StartsWith "{" then
+            try
+                use d = System.Text.Json.JsonDocument.Parse r
+                match d.RootElement.TryGetProperty "name" with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
+                | _ -> ""
+            with _ -> ""
+        else r
+
+    let handle (skillsDir: string) (raw: string) : Outcome =
+        if System.String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
+            Returned [ Text "(no skills — none provisioned)" ]
+        else
+            match nameOf raw with
+            | "" ->
+                // the when-to-use hint = the first non-empty line, with a leading markdown heading marker stripped
+                // (so "# Deploy a release" reads as "Deploy a release").
+                let hintOf (f: string) =
+                    try
+                        File.ReadLines f
+                        |> Seq.tryFind (fun l -> l.Trim() <> "")
+                        |> Option.map (fun l -> l.Trim().TrimStart('#').Trim())
+                        |> Option.defaultValue ""
+                    with _ -> ""
+                let items =
+                    Directory.GetFiles skillsDir
+                    |> Array.filter (fun f -> isNull (FileInfo f).LinkTarget) // a symlink is not a provisioned skill — skip it (and never read through it)
+                    |> Array.sort
+                    |> Array.map (fun f ->
+                        let n = Path.GetFileName f
+                        let h = hintOf f
+                        if h = "" then n else n + " — " + h)
+                Returned [ Text(if items.Length = 0 then "(no skills yet)" else String.concat "\n" items) ]
+            | name ->
+                // A skill is a single file IN the directory. Reject any name that is a path (separators), "." / "..",
+                // so traversal is impossible by construction; then refuse a leaf that is a symlink, so a link dropped in
+                // the directory can't point the no-grant reader at a file outside it. (A real skill file is neither.)
+                let isFlat = name <> "." && name <> ".." && Path.GetFileName name = name
+                if not isFlat then
+                    Refused "not permitted: a skill name must be a single file in the skills directory"
+                else
+                    let info = FileInfo(Path.Combine(skillsDir, name))
+                    if not info.Exists then
+                        Returned [ Text(sprintf "(no such skill: %s)" name) ]
+                    elif not (isNull info.LinkTarget) then
+                        Refused "not permitted: that skill is a symbolic link"
+                    else
+                        Returned [ Text(File.ReadAllText info.FullName) ]
 
 // A console Face: her words to stdout (her voice), a not-her Notice rendered distinctly. render is pure so the
 // interpretation is testable without a console.

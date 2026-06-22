@@ -87,7 +87,7 @@ module Loop =
         if len <= n then xs else xs |> List.skip (len - n)
 
     // furnish her attention for one think: her constitution + her standing self (the two standing givens), always
-    // present and never trimmed; her grown memory is NOT auto-furnished — she reaches it via the read_self built-in
+    // present and never trimmed; her grown memory is NOT auto-furnished — she reaches it via the recall built-in
     // (its results already fold into `recent` as Noted), so attention stays bounded as her lossless memory grows.
     let private attend (env: Env) (live: Live) : Task<Prompt> =
         Task.FromResult(Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ()))
@@ -132,7 +132,7 @@ module Loop =
                     try
                         // the cognition path is under the deadline: a hung mind surfaces as a Faulted — the being
                         // never freezes. (attend is pure: the standing frame is read in-memory, no port awaited —
-                        // a hung Memory read lives on the read_self Invoke path, surfacing as an attributed Faulted.)
+                        // a hung Memory read lives on the recall Invoke path, surfacing as an attributed Faulted.)
                         let! prompt = awaited (attend env live)
                         let! intent = awaited (env.mind.think prompt)
                         return Some(Resolved(p, Thought intent)), false

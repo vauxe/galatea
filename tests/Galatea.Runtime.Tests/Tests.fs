@@ -412,7 +412,7 @@ let ``a hung port times out into an honest inability — the being never freezes
 
 [<Fact>]
 let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
-    // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the read_self
+    // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the recall
     // TOOL. A hung tool invoke must still time out into an honest Faulted she sees attributed, never a freeze.
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -423,7 +423,7 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
           catalog = (fun () -> { tools = [] }) }
     let mind =
         mindReturning
-            [ intent [] [ { tool = ToolRef "read_self"; args = Args "" } ] Continue
+            [ intent [] [ { tool = ToolRef "recall"; args = Args "" } ] Continue
               intent [ "I'll manage without it" ] [] (Rest None) ]
     let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
@@ -431,7 +431,7 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
     Assert.True(Map.isEmpty live.state.pending)
     // the hung tool surfaced as an attributed Noted fault, never a fabricated success
     let faulted =
-        live.recent |> List.exists (function Noted(ToolRef "read_self", Refused _) -> true | _ -> false)
+        live.recent |> List.exists (function Noted(ToolRef "recall", Refused _) -> true | _ -> false)
     Assert.True faulted
 
 [<Fact>]

@@ -79,6 +79,17 @@ module Config =
 
     let loadPaceMs (path: string) : int64 = parsePaceMs (File.ReadAllText path)
 
+    // An optional top-level `skills` directory holding her procedure-documents (one file each). "" = none.
+    let parseSkillsDir (json: string) : string =
+        try
+            use doc = JsonDocument.Parse json
+            match doc.RootElement.TryGetProperty "skills" with
+            | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+            | _ -> ""
+        with _ -> ""
+
+    let loadSkillsDir (path: string) : string = parseSkillsDir (File.ReadAllText path)
+
     // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
     // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
     // wake, so a bad config line costs one tool, not her life.

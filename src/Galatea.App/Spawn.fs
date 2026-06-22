@@ -64,7 +64,7 @@ module Spawn =
         else false
 
     // Run a child to rest on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
-    // expressed output. The child has its OWN memory (isolated — its read_self sees nothing of hers) and the SHARED
+    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of hers) and the SHARED
     // world tools (so it can act, and itself spawn). Its store is deleted when it rests.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir = Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
@@ -76,7 +76,7 @@ module Spawn =
             let gate = obj ()
             try
                 Store.init childDir
-                // ONE memory: the child's own (isolated). Its read_self sees only this, and the store (incl. memory/)
+                // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
                 // is never fs-grantable (Capability.validate), so the child can't reach the parent's memory via fs/run
                 // either — the isolation boundary is her curated record. No status (the child is ephemeral); the shared
                 // world tools (incl. spawn → recursion) come from `world`.
@@ -84,7 +84,7 @@ module Spawn =
                 let childFaces: Faces =
                     { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
                       notify = (fun _ -> Task.FromResult()) }
-                let childTools = BuiltinTools.registry childMem None d.world.Value
+                let childTools = BuiltinTools.registry childMem None None d.world.Value // child: own recall over its own (empty) memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound; noSeize = d.noSeize
