@@ -33,7 +33,7 @@ module MindAdapter =
         + "Use [] for empty lists, null/false for absent fields. Put your spoken reply in \"say\". Set \"continue\": true "
         + "when you call a tool and want to think again with its result. Memory ids are the [bracketed] tokens in read_self. "
         + "\"standing\" is your one reserved who-I-am-now entry, kept by name and always present to you: set it to revise that entry, null to leave it as is. "
-        + "\"wake\" arms your own time: set it to a number of seconds to be roused again then (to return to something later), null for not. "
+        + "\"wake\" arms your own time when you rest: set it to a number of seconds to be roused again then (to return to something later), null for not. "
         + "read_self reads your own memory; pass optional filters {\"query\": keyword, \"id\": memory id, \"since\"/\"until\": epoch ms} to narrow it, or no args for all."
 
     // ---- wire → Intent ----
@@ -81,8 +81,8 @@ module MindAdapter =
     let parseIntentWith (images: Map<string, BlobRef>) (now: Instant) (raw: string) : Intent =
         let raw = if isNull raw then "" else raw
         let fallback () =
-            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; wake = None; after = Rest }
-            else { express = [ raw.Trim() ]; calls = []; writes = []; wake = None; after = Rest }
+            if String.IsNullOrWhiteSpace raw then { express = []; calls = []; writes = []; after = Rest None }
+            else { express = [ raw.Trim() ]; calls = []; writes = []; after = Rest None }
         let lo = raw.IndexOf '{'
         let hi = raw.LastIndexOf '}'
         if lo < 0 || hi <= lo then
@@ -93,7 +93,6 @@ module MindAdapter =
                 let root = doc.RootElement
                 let objs name = arrProp root name |> List.filter (fun e -> e.ValueKind = JsonValueKind.Object)
                 let express = match strProp root "say" "" with "" -> [] | t -> [ t ]
-                let after = if boolProp root "continue" then Continue else Rest
                 let calls =
                     objs "tools"
                     |> List.map (fun t -> { tool = ToolRef(strProp t "tool" ""); args = Args(rawProp t "args") })
@@ -134,7 +133,9 @@ module MindAdapter =
                         else
                             None
                     | _ -> None
-                { express = express; calls = calls; writes = writes @ retires @ standing; wake = wake; after = after }
+                // disposition: continue keeps thinking now; otherwise rest — and an arming wake rides that rest as Rest (Some t).
+                let after = if boolProp root "continue" then Continue else Rest wake
+                { express = express; calls = calls; writes = writes @ retires @ standing; after = after }
             with _ ->
                 fallback ()
 
@@ -142,7 +143,9 @@ module MindAdapter =
     // resolved without a real now; arming against epoch 0 would fire instantly). Own-time goes only through the live
     // providers, which pass the real clock. For callers/tests that don't exercise "wake".
     let parseIntent (raw: string) : Intent =
-        { parseIntentWith Map.empty (Instant 0L) raw with wake = None }
+        // no clock → never arm a wake (a relative "wake" can't be resolved against a real now); strip any armed Instant.
+        let i = parseIntentWith Map.empty (Instant 0L) raw
+        match i.after with Rest (Some _) -> { i with after = Rest None } | _ -> i
 
     // ---- prompt rendering (assemble's sections: Constitution + StandingSelf + Tools → system; Recent → user) ----
 
@@ -307,7 +310,7 @@ module MindAdapter =
                 let reply =
                     if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
                     else "(stub mind, not really thinking) I heard: " + last
-                Task.FromResult { express = [ reply ]; calls = []; writes = []; wake = None; after = Rest } }
+                Task.FromResult { express = [ reply ]; calls = []; writes = []; after = Rest None } }
 
     let private defaultBaseUrl =
         function

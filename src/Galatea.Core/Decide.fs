@@ -29,8 +29,9 @@ module Decide =
         let writes = intent.writes |> List.map Remember
         let says = if isRepeat then [] else intent.express |> List.map Express
         // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
-        // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly.
-        let armed = match intent.wake with Some t -> [ Wake t ] | None -> []
+        // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly. She arms by resting
+        // with an Instant (Rest (Some t)); Continue carries no wake — continuing already sustains her.
+        let armed = match intent.after with Rest (Some t) -> [ Wake t ] | _ -> []
         // her tool calls: a parallel SET, each result-bearing and joined (the join counts the AwaitingInvoke).
         let s, invokes =
             intent.calls

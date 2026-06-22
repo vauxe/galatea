@@ -105,22 +105,22 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     Assert.Equal<string list>([ "hello there" ], r.express)
     Assert.Equal<ToolCall list>([ { tool = ToolRef "search"; args = Args "cats" } ], r.calls)
     Assert.Equal<MemoryEdit list>([ Write [ Text "ada likes cats" ] ], r.writes)
-    Assert.Equal(Rest, r.after) // continue:false, no end → Rest
+    Assert.Equal(Rest None, r.after) // continue:false, no end → Rest
 
 [<Fact>]
 let ``parseIntent disposition: continue -> Continue, default -> Rest`` () =
     Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":null,"continue":true,"tools":[{"tool":"x","args":""}]}""").after)
-    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi"}""").after)
+    Assert.Equal(Rest None, (MindAdapter.parseIntent """{"say":"hi"}""").after)
     Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":"hi","continue":true}""").after)
-    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi","continue":false}""").after)
-    Assert.Equal(Rest, (MindAdapter.parseIntent """{"say":"hi","continue":"true"}""").after) // a string is not a bool → Rest
+    Assert.Equal(Rest None, (MindAdapter.parseIntent """{"say":"hi","continue":false}""").after)
+    Assert.Equal(Rest None, (MindAdapter.parseIntent """{"say":"hi","continue":"true"}""").after) // a string is not a bool → Rest
 
 [<Fact>]
 let ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest`` () =
     Assert.Equal<string list>([ "just talking, no json" ], (MindAdapter.parseIntent "just talking, no json").express)
     let silent = MindAdapter.parseIntent """{"say":null,"continue":false}""" // valid JSON, nothing to say → silent rest
     Assert.Empty silent.express
-    Assert.Equal(Rest, silent.after)
+    Assert.Equal(Rest None, silent.after)
 
 [<Fact>]
 let ``parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty`` () =
@@ -170,19 +170,22 @@ let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standi
     Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ], r2.writes)
 
 [<Fact>]
-let ``parseIntentWith maps "wake" seconds-from-now to an absolute Instant; null/absent/negative/non-number arm nothing`` () =
+let ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Instant); null/absent/negative/non-number arm nothing`` () =
     let now = Instant 1000L // ms
-    let r = MindAdapter.parseIntentWith Map.empty now """{"say":"later","wake":60}""" // 60s from now
-    Assert.Equal(Some(Instant(1000L + 60_000L)), r.wake)
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":null}""").wake) // null → nothing
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi"}""").wake)             // absent → nothing
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":-5}""").wake)   // negative → nothing
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":"60"}""").wake) // a numeric string is not a number → nothing
+    let wakeOf (i: Intent) = match i.after with Rest(Some t) -> Some t | _ -> None // the armed Instant now lives in the Cadence
+    let r = MindAdapter.parseIntentWith Map.empty now """{"say":"later","wake":60}""" // 60s from now, resting
+    Assert.Equal(Some(Instant(1000L + 60_000L)), wakeOf r)
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":null}""")) // null → nothing
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi"}"""))             // absent → nothing
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":-5}"""))   // negative → nothing
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":"60"}""")) // a numeric string is not a number → nothing
     // a delay so far out it would overflow the Instant arms NOTHING — never silently inverts into an immediate rouse
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":1e18}""").wake)
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":1e18}"""))
     // the boundary band: a value whose *2^63-ULP float bound* would round up and re-admit the overflow (exact-int guard)
-    Assert.Equal(None, (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""").wake)
-    Assert.Equal(0, (let r = MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""" in match r.wake with Some(Instant w) -> int (w - 1000L) | None -> -1)) // 0s = rouse now (boundary still arms)
+    Assert.Equal(None, wakeOf (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}"""))
+    Assert.Equal(0, (match wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""") with Some(Instant w) -> int (w - 1000L) | None -> -1)) // 0s = rouse now (boundary still arms)
+    // continue wins over a wake: continuing already sustains her, so an accompanying wake is dropped, not armed
+    Assert.Equal(Continue, (MindAdapter.parseIntentWith Map.empty now """{"say":"x","continue":true,"wake":60}""").after)
 
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
@@ -255,7 +258,7 @@ let ``stub mind echoes honestly and never pretends to think`` () =
     match r.express with
     | [ line ] -> Assert.Contains("ada: hello", line)
     | other -> failwithf "expected one spoken line, got %A" other
-    Assert.Equal(Rest, r.after)
+    Assert.Equal(Rest None, r.after)
 
 [<Fact>]
 let ``fromConfig falls back to the stub when the active provider has no key`` () =

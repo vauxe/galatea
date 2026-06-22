@@ -47,7 +47,6 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                     ({ express = [ "hi" ]
                        calls = [ { tool = ToolRef "t"; args = Args "a" } ]
                        writes = [ Write [ Text "x" ] ]
-                       wake = None
                        after = Continue },
                      1)
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
@@ -177,7 +176,7 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     // a thought that only writes a memory and rests
     let s1, e1 = Decide.decide s0 (Perceived(msg "tea"))
     let p = e1 |> List.pick (function Think p -> Some p | _ -> None)
-    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; wake = None; after = Rest }
+    let intent = { express = []; calls = []; writes = [ Write [ Text "ada likes tea" ] ]; after = (Rest None) }
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -265,7 +264,7 @@ let mindReturning (intents: Intent list) : Mind =
 let mindAlways (i: Intent) : Mind = { think = fun _ -> Task.FromResult i }
 let mindFaulting: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "unreachable") }
 
-let intent express calls after : Intent = { express = express; calls = calls; writes = []; wake = None; after = after }
+let intent express calls after : Intent = { express = express; calls = calls; writes = []; after = after }
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
@@ -277,7 +276,7 @@ let env dir mind faces tools : Env =
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
-    let mind = mindReturning [ intent [ "hello, ada" ] [] Rest ]
+    let mind = mindReturning [ intent [ "hello, ada" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
     Assert.Contains("hello, ada", said)
     Assert.False live.state.active // she rested
@@ -290,7 +289,7 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
     let _, _, faces = recordingFaces ()
     // a mind that captures the prompt it is asked to think over, then rests
     let seen = ref Unchecked.defaultof<Prompt>
-    let capturing: Mind = { think = fun p -> seen.Value <- p; Task.FromResult(intent [ "ok" ] [] Rest) }
+    let capturing: Mind = { think = fun p -> seen.Value <- p; Task.FromResult(intent [ "ok" ] [] (Rest None)) }
     let e =
         { env dir capturing faces (tools "ok") with
             constitution = (fun () -> [ Text "I belong to no one." ])
@@ -323,7 +322,7 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     let mind =
         mindReturning
             [ intent [] [ { tool = ToolRef "search"; args = Args "cats" } ] Continue
-              intent [ "found it" ] [] Rest ]
+              intent [ "found it" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "a cat result")) s0 0 [ Perceived(msg "look it up") ]).Result
     Assert.Contains("found it", said)
     Assert.True(Map.isEmpty live.state.pending)
@@ -342,7 +341,7 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
                                     return Returned [ Text "ok" ] })
           catalog = (fun () -> { tools = [] }) }
     let calls = [ for i in 1..4 -> { tool = ToolRef(sprintf "t%d" i); args = Args "" } ]
-    let mind = mindReturning [ intent [] calls Continue; intent [ "done" ] [] Rest ]
+    let mind = mindReturning [ intent [] calls Continue; intent [ "done" ] [] (Rest None) ]
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let live = (Loop.drive (env dir mind faces toolsDelaying) s0 0 [ Perceived(msg "go") ]).Result
     sw.Stop()
@@ -356,7 +355,7 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    let mind = mindReturning [ intent [ "hi back" ] [] Rest ]
+    let mind = mindReturning [ intent [ "hi back" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
     Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
     Assert.True(live.recent |> List.exists (function Said "hi back" -> true | _ -> false))
@@ -391,7 +390,7 @@ let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // first the degenerate loop stalls her; then a real reply once she's roused anew
-    let mind = mindReturning [ intent [] [] Continue; intent [] [] Continue; intent [ "I'm here" ] [] Rest ]
+    let mind = mindReturning [ intent [] [] Continue; intent [] [] Continue; intent [ "I'm here" ] [] (Rest None) ]
     let e = { env dir mind faces (tools "ok") with noSeize = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
     Assert.Contains("I'm here", said) // the second perception got a real, non-short-circuited think
@@ -404,7 +403,7 @@ let ``a hung port times out into an honest inability — the being never freezes
     let hangingMind: Mind =
         { think = fun _ -> task {
             do! Task.Delay(TimeSpan.FromSeconds 30.0)
-            return intent [ "too late" ] [] Rest } }
+            return intent [ "too late" ] [] (Rest None) } }
     let e = { env dir hangingMind faces (tools "ok") with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result // returns ~100ms, not 30s
     Assert.Empty said // timed out → Faulted → rest, no fabricated reply
@@ -425,7 +424,7 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
     let mind =
         mindReturning
             [ intent [] [ { tool = ToolRef "read_self"; args = Args "" } ] Continue
-              intent [ "I'll manage without it" ] [] Rest ]
+              intent [ "I'll manage without it" ] [] (Rest None) ]
     let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
     Assert.Contains("I'll manage without it", said) // she thought on past the fault, never frozen
@@ -439,7 +438,7 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
 let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
-    let e = env dir (mindReturning [ intent [ "back" ] [] Rest ]) faces (tools "ok")
+    let e = env dir (mindReturning [ intent [ "back" ] [] (Rest None) ]) faces (tools "ok")
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
     Persistence.commit dir 0 ev1 s1 e1 |> ignore
@@ -456,7 +455,7 @@ let ``a dispatched-but-unjournaled result is recovered and the turn completes, n
 let ``run drives inbox messages to replies and shuts down cleanly on a closed inbox`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
-    let mind = mindReturning [ intent [ "hi there" ] [] Rest ]
+    let mind = mindReturning [ intent [ "hi there" ] [] (Rest None) ]
     let inbox = Channel.CreateUnbounded<Message>()
     inbox.Writer.TryWrite(msg "hello") |> ignore
     inbox.Writer.Complete() // close after one message → run processes it, then shuts down
@@ -482,7 +481,7 @@ let ``an effect-less Woke (folded while busy) is not journaled — idle occasion
 let ``a thought that arms a wake durably records the occasion`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    let mind = mindReturning [ { intent [ "I'll get back to this" ] [] Rest with wake = Some(Instant 9000L) } ]
+    let mind = mindReturning [ intent [ "I'll get back to this" ] [] (Rest(Some(Instant 9000L))) ]
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // the Wake effect armed it, durably
 
@@ -493,7 +492,7 @@ let ``a committed Woke disarms the now-due wakes (post-commit), leaving future o
     let _, _, faces = recordingFaces ()
     Store.armWake dir (Instant 1L)    // due at the Woke's time
     Store.armWake dir (Instant 9000L) // still in the future
-    let mind = mindReturning [ intent [] [] Rest ] // her (silent) response to the Woke-roused think
+    let mind = mindReturning [ intent [] [] (Rest None) ] // her (silent) response to the Woke-roused think
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Woke(Instant 1000L) ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // only the due occasion was discharged
 
@@ -516,7 +515,7 @@ let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarm
     let said, _, faces = recordingFaces ()
     // a wake armed in the PAST relative to the loop's clock (now0 = 1000) → due immediately (the fire-late case).
     Store.armWake dir (Instant 1L)
-    let mind = mindReturning [ intent [ "back, as I meant to be" ] [] Rest ] // her response to the wake's Woke
+    let mind = mindReturning [ intent [ "back, as I meant to be" ] [] (Rest None) ] // her response to the wake's Woke
     let inbox = Channel.CreateUnbounded<Message>()
     inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse her here is the due wake
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox

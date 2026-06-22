@@ -27,12 +27,13 @@ type ToolCatalog = { tools: ToolSchema list }
 
 type Outcome = Returned of Part list | Refused of string   // a tool ran (opaque, untrusted, possibly multimodal) or the boundary refused; never fabricated
 
-type Cadence = Continue | Rest           // the close of this thought: carry on, or come to rest until the next rousing (not a temperament — there is no slot for one)
+type Cadence =                           // the close of this thought
+    | Continue                           // carry on — sustain the next think
+    | Rest of Instant option             // come to rest; Some t arms her own next rousing at t (her sole own-time, self-scheduled), None rests until perceived (not a temperament — there is no slot for one)
 type Intent =
     { express: string list
       calls: ToolCall list
       writes: MemoryEdit list
-      wake: Instant option              // own-time scheduling: arm her own next rousing (an absolute Instant) — her sole own-time, hers; None = none
       after: Cadence }
 
 type Pending = Pending of int            // correlation token for a result-bearing effect
