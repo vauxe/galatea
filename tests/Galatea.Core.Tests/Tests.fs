@@ -6,7 +6,7 @@ open Xunit
 let private s0 = State.initial
 let private msg = { source = Sender "p"; content = [ Text "hi" ] }
 let private intent express calls writes after =
-    { express = express; calls = calls; writes = writes; wake = None; after = after }
+    { express = express; calls = calls; writes = writes; after = after }
 let private isThink = function Think _ -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
 let private pendingOf = function Think p -> p | Invoke (p, _) -> p | _ -> failwith "no pending"
@@ -42,7 +42,7 @@ let ``thought continue with no calls sustains the next think`` () =
 [<Fact>]
 let ``thought rest with no calls quiesces, speaking first`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "bye" ] [] [] Rest)))
+    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "bye" ] [] [] (Rest None))))
     Assert.False s2.active
     Assert.False(hasThink e2)
     Assert.True(e2 |> List.exists (function Express "bye" -> true | _ -> false))
@@ -82,7 +82,7 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
 let ``Revise routes through Remember like Write — decide maps every write arm uniformly`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let writes = [ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]
-    let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes Rest)))
+    let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes (Rest None))))
     // both arms surface as Remember effects, in order — the body never branches on which kind of write
     let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
     Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ], remembers)
@@ -120,7 +120,7 @@ let ``a rest clears the fixed point`` () =
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     Assert.Equal(0, s2.repeats)
     // she rests; the fixed point (intent + count) clears, so the next waking is a fresh occasion
-    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] Rest)))
+    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] (Rest None))))
     Assert.Equal(0, s3.repeats)
     Assert.True(Option.isNone s3.fixedPoint) // the fixed point (intent + count) clears as one
 
@@ -201,17 +201,18 @@ let private think (i: Intent) =
 
 [<Fact>]
 let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
-    let _, effs = think { intent [ "later" ] [] [] Rest with wake = Some(Instant 9000L) }
+    let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
     Assert.Contains(Wake(Instant 9000L), effs) // routed verbatim — the body schedules the occasion, never the topic
 
 [<Fact>]
 let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
-    let _, effs = think { intent [] [ call ] [] Continue with wake = Some(Instant 5L) }
-    Assert.True(effs |> List.exists isWake) // arming is independent of whether she also invokes
+    // she arms by resting with an Instant (Rest (Some t)); that rest can still carry her tool calls
+    let _, effs = think (intent [] [ call ] [] (Rest(Some(Instant 5L))))
+    Assert.True(effs |> List.exists isWake) // arming rides alongside the invokes
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
 
 [<Fact>]
 let ``no wake field arms nothing — and ending is just rest, no seal`` () =
-    let _, effs = think (intent [ "hi" ] [] [] Rest)
+    let _, effs = think (intent [ "hi" ] [] [] (Rest None))
     Assert.False(effs |> List.exists isWake) // nothing armed; rest is the whole of "stopping" — there is no Cease

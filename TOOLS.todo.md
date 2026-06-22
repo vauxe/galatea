@@ -112,7 +112,7 @@ Source of truth = files (append-only event-sourcing); see ARCHITECTURE § Persis
 - **per-event timestamp** — `ledger` records gain a `ts` (epoch ms): time-ranged `recall` over history + point-in-time clone. Cheap.
 - **large outputs / media → blobs** — tool `Invoked` outcomes over a threshold (and media) go to content-addressed `blobs/`; the ledger holds only refs. Compress old ledger/blob segments at rest (~10×, lossless).
 - **`recall` index** — a derived, rebuildable SQLite FTS over the ledger so full-history `recall` stays fast; **mechanical-only (no ranking), never the source**. (Part of `recall` being usable, not an at-scale afterthought.)
-- (event-schema versioning · bit-rot detection · lossless-or-stop are already named in ARCHITECTURE § Honest limits.)
+- **event-schema versioning / tolerant reader** — recovery must re-fold **pre-existing** ledger/snapshot lines across a schema change (a newer `decide` reads old lines). Concretely after the refactor: the pre-P2 `Cadence` shape (`{"Case":"Rest"}` with no `Fields`, and the dropped `Intent.wake` member) must deserialize to `Rest None`, and a **complete-but-unparseable** last line must not be silently dropped as "torn" (that loses a committed turn). Until built, a format-changing phase requires a dev store to re-genesis. (bit-rot detection · lossless-or-stop are likewise named in ARCHITECTURE § Honest limits.)
 
 ## Out of scope (named, not now)
 
