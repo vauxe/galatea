@@ -11,7 +11,7 @@
 
 1. **`run`** (shell) — anything a standard CLI does well: search, network, processes, text, **sequencing**. Reuse the real wheel; never reimplement it.
 2. **self-implement a built-in** — only what the shell does *poorly* yet is core & simple in-process: structured / multimodal file I/O, and the inward reads. Beats MCP here: in-process, always-on, reliable.
-3. **a skill** — a composite *procedure* **file** (`skills/`) over the above; a named document she reads in on demand (`run` / `fs_read`), **not a tool**, never always in the frame, **never a memory**.
+3. **a skill** — a composite *procedure* **file** (`skills/`) over the above; a named document she reads in on demand, **never always in the frame**, **never a memory**. Each skill is a **file** (not a registered tool); the `skill` built-in is a single *reader* over the directory (discover + read in), the way `find_tool` reads the catalog — she may also `fs_read`/`fs_write` the files directly.
 4. **`mcp`** — last resort: a genuinely external service / another agent.
 
 **Token reality driving this:** cost is dominated by **results** (bound them), **round-trips**
@@ -26,12 +26,13 @@
 | **`fs_read`** | `{path, offset?, limit?}` | built (+ range) · local | text **or** native image/PDF part; `offset`/`limit` reads a slice. |
 | **`fs_write`** | `{path, content}` | built · local | clean content arg; terse ack. |
 | **`fs_edit`** | `{path, old, new}` | built · local | one exact, unique replacement; terse ack. |
-| **`recall`** | `{query?, id?, since?, until?, scope?, kind?, source?, limit?}` | built (+ history scope) | reads her durable record (**past**): **curated memories (default)** or **full transcript (`scope:history`)**; recency + exact match she directs; attributed / verbatim / bounded; **never a relevance guess**. (`since`/`until` + `history` need per-event `ts` + an episodes view — see Persistence.) |
+| **`recall`** | `{query?, id?, since?, until?, scope?, kind?, source?, limit?}` | **built** | reads her durable record (**past**): **curated memories (default)** or **full transcript (`scope:history`)**; recency + exact match she directs; attributed / verbatim / bounded; **never a relevance guess**. `query`/`since`/`until`/`limit` filter both scopes (AND); `id` selects a memory (no match in `history`); `kind` (heard\|said\|noted\|faulted) / `source` (who) filter `history` — a fault is its own channel, never fabricated as a tool result. Un-gateable inward built-in. (At-scale perf: a derived SQLite FTS index over the ledger — deferred; ledger scan suffices at her scale.) |
 | **`status`** | `{}` | **built** | compact live situation (**present**): **identity** (store/model) · `now` · cadence · in-flight effects (+ awaited invokes) · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk). Un-gateable inward built-in. Her own condition only (a detailed system query → `run`). (`scope?` detail-views: later.) |
 | **`spawn`** (joined) | `{task, context?}` | **built** · local | a fresh child instance, run to rest on the brief; its result returns as this `Invoke`'s `Resolved` (several spawns in a thought barrier-join — fan out N, combine all). Context **none by default** (isolated: its own scratch store + memory, blind to her record). (`model?` override: deferred.) |
 | **`spawn`** (session) | `{task, context?, session:true}` | **built** · local | child's result returns later as a **`Perceived`** (reuses the session emitter) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`), depth-bounded (a resource guard). |
 | **`mcp`** mount | (server schema) | **built** | **external only**, over **stdio or HTTP/SSE** (the `command` grant doubles as an `http(s)://` endpoint); exposes tools + **resources** + **prompts** (the latter two as one dual-mode `<prefix>.resource` / `<prefix>.prompt` tool each, added when the server advertises the capability). Owner-trusted; defer schemas (pair with `find_tool`). |
 | **`find_tool`** | `{query}` | **built** | exact-match (substring) search over the WORLD tools, so the long-tail MCP schemas needn't sit in every frame. Un-gateable inward built-in, always present; honest-empty. |
+| **`skill`** | `{name?}` | **built** | her procedure-documents under the configured `skills` directory: no args → list (name — when-to-use hint); `{name}` → read one in. A single *reader* over the files (needs no fs grant; reads confined to the directory, a `../` escape refused); registered only when a `skills` dir is configured. She may also `fs_read`/`fs_write` them directly. |
 
 Composite procedures → **skills** (`skills/` files, read on demand). Orchestration → **many `spawn`s + her continuous cognition** (a mechanical fan-out is a `run` program).
 
@@ -49,7 +50,7 @@ The `run` **session** is the non-blocking / interactive mode; it reuses what the
 
 Delegation — a fresh, ephemeral child instance (her body), run on its own temporary store to rest on the brief she writes (+ any context she hands it). It is **`run`'s two modes applied to a cognizer**, reusing what the kernel already has:
 
-- **the child** = `Loop.drive` over a fresh ephemeral store, seeded with the brief as its first `Perceived`, with its OWN memory (`BuiltinTools.registry childMem None world` — its `read_self` sees nothing of hers; no `status`) and the shared world tools (so it can act, and itself `spawn`). Its store is deleted when it rests; its expressed output is the result.
+- **the child** = `Loop.drive` over a fresh ephemeral store, seeded with the brief as its first `Perceived`, with its OWN memory (`BuiltinTools.registry childMem None None world` — its `recall` sees nothing of hers; no `status`, no `history`) and the shared world tools (so it can act, and itself `spawn`). Its store is deleted when it rests; its expressed output is the result.
 - **joined**: the `spawn` `Invoke` awaits the child to rest and returns its result as the `Resolved` — several spawns in a thought barrier-join (the current join, no core change). Fan out N, combine all.
 - **session** (`session:true`): returns a handle at once; the child's result arrives later as a **`Perceived`** (the same `setEmitter` → inbox path a `run` session uses — no core change). She reacts as each lands → pipeline / react-as-complete / loop-until-dry.
 - **context**: `none` by default (isolated child); she controls exactly what it sees via the brief.
@@ -61,16 +62,16 @@ Delegation — a fresh, ephemeral child instance (her body), run on its own temp
 
 The **autonomic layer** (§ ARCHITECTURE The derivation). When the window fills, an **impure reflex** `compress` condenses the record + recent tail into the bounded frame `assemble` lays out — lossy is fine because it is **lossless underneath** (`recall` reaches the verbatim source), **never overrides** her, and stays **neutral** (never toward a disposition). It may call the **`Mind` port autonomically** (same rented model, non-deliberative — distinct from her `Think`). `decide` / `assemble` stay pure; `compress` is a **conditional reflex** (fires when working memory fills, like the `stall` reflex), **not a per-turn step**. It **preserves her live working thread** — the plan / progress / open task — across compaction, so a long task keeps its thread without promoting it to durable memory (the working layer where transient tracking lives; `recall` is the backstop). **She doesn't call it — the body runs it.** (Open: same `Mind` now; a smaller dedicated model later.)
 
-## Skills
+## Skills — **built** (`Skills` in `Adapters.fs`)
 
 A **skill** is a named procedure-document she reads in on demand:
 
-- **`skills/` files** — owner-provisioned (dropped in) or **self-authored** (she `fs_write`s one).
-- **Discovery**: a light **index** (names + when-to-use) furnished with the catalog; `find_tool` for the long tail — mechanical, by location / marker.
-- **Use**: read in via `run` / `fs_read` → enters working memory → she follows it (assets via `run`) → fades when done. Context she reads and follows; honor leaves her free to decline.
+- **`skills/` files** — owner-provisioned (dropped into the configured `skills` directory) or **self-authored** (she `fs_write`s one there, if granted the directory). Each skill is a **file**, never a registered tool.
+- **Discovery + read**: the **`skill`** built-in — no args → list (name — first non-empty line, as a when-to-use hint); `{name}` → read one in. A single *reader* over the directory (the way `find_tool` reads the catalog): needs **no fs grant**, reads **confined** to the directory (a `../` escape is `Refused`), registered only when a `skills` dir is configured. She may also `fs_read`/`fs_write` the files directly. `Skills.handle` is pure over the filesystem (unit-tested).
+- **Use**: read in → enters working memory → she follows it (assets via `run`) → fades when done. Context she **reads and follows**; honor leaves her free to decline — a skill is reference she chooses, never an instruction injected over her judgement.
 - An **internalised heuristic** is a memory (her grown self); a **loadable procedure** is a file — different homes.
 
-Wiring gap: a `skills/` directory + the light index in the furnished catalog.
+Not built (a convenience, deferred): auto-**furnishing** a skills index into the frame would require an `assemble` extension (a core touch) — discovery-via-`skill`-call (like `find_tool`) is the chosen path instead, so the core stays pure.
 
 ## Oversized tool output (never silent-truncate)
 
@@ -84,7 +85,7 @@ Applies to `run` / `mcp` / `net` results alike. Core unaffected (shell tool-boun
 
 ## Inward wiring
 
-- **`status`:** **built** — the loop feeds a `RuntimeStatus` snapshot (in-flight, awaited invokes, watermark, at-rest, repeats, stalled) into a ref each fold via `Env.report`; the App's reader renders it with the sources it holds (open sessions, armed wakes, `Clock.now`, model, disk). Layered un-gateable in `BuiltinTools` beside `read_self`. (Open: a **serious substrate change pushed as a `Perceived`** — pull works; push is later.)
+- **`status`:** **built** — the loop feeds a `RuntimeStatus` snapshot (in-flight, awaited invokes, watermark, at-rest, repeats, stalled) into a ref each fold via `Env.report`; the App's reader renders it with the sources it holds (open sessions, armed wakes, `Clock.now`, model, disk). Layered un-gateable in `BuiltinTools` beside `recall`. (Open: a **serious substrate change pushed as a `Perceived`** — pull works; push is later.)
 - **cancel / close:** **built** for sessions — `run {session, close:true}` kills it. (Cancelling an in-flight sync `Invoke` mid-await needs a per-invoke `CancellationToken` — later; sessions are the live case.)
 - **recovery:** a session does not survive a restart — open already resolved (no dangling `Pending`); a write to a dead session is honestly `Refused`.
 
@@ -114,7 +115,7 @@ Source of truth = files (append-only event-sourcing); see ARCHITECTURE § Persis
 - **per-event timestamp** — ✅ `ledger` records carry `ts` (epoch ms), stamped at `commit` from the clock: time-ranged `recall` over history + point-in-time clone.
 - **large outputs → blobs** — ✅ `Oversized.wrap` bounds every world tool: an over-threshold text result is preserved in a content-addressed `blob` and only a head + ref + honest signal folds into context (never a silent truncation). (media already → blobs; compress-at-rest of old segments: later.)
 - **event-schema versioning / tolerant reader** — ✅ a tolerant `Cadence` JSON converter + a pre-`ts` fallback in `readLedgerAfter`: pre-P2 bare `{"Case":"Rest"}` → `Rest None`, a missing `ts` → 0; a **complete-but-unparseable** record now **fails loudly**, never silently dropped (only an incomplete/torn LAST line is dropped). Cross-version replay test added. (bit-rot detection · lossless-or-stop: still named in ARCHITECTURE § Honest limits.)
-- **`recall` index** — moved to **P7** (it is recall's perf layer): a derived, rebuildable SQLite FTS over the ledger; **mechanical-only (no ranking), never the source**. recall-over-history works via ledger scan meanwhile.
+- **`recall` index** — ✅ resolved in **P7**: `recall` (memories + `scope:history`) is fully built over the ledger/Memory via the pure `BuiltinTools.renderHistory` + a linear ledger scan, which suffices at her scale. The derived, rebuildable SQLite FTS index (**mechanical-only — no ranking, never the source**) stays named as the **at-scale perf layer**, deferred until the scan is disproportionate.
 
 ## Out of scope (named, not now)
 

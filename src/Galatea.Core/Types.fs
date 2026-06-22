@@ -59,7 +59,7 @@ type Effect =
 type Moment =
     | Heard of Message
     | Said of string
-    | Noted of ToolRef * Outcome   // a memory she read comes back THROUGH read_self as a Noted, so there is no separate "Remembered"
+    | Noted of ToolRef * Outcome   // a memory she read comes back THROUGH recall as a Noted, so there is no separate "Remembered"
 
 type Budget = { chars: int }
 type PromptSection = { label: string; parts: Part list }

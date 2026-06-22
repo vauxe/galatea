@@ -69,6 +69,7 @@ let main argv =
     // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
     // (default none — she reaches nothing in the world until granted).
     let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
+    let skillsDir = if File.Exists cfgPath then Config.loadSkillsDir cfgPath else "" // her procedure-documents live here ("" = none)
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
@@ -118,8 +119,18 @@ let main argv =
     let spawnDeps: Spawn.Deps =
         { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout; world = spawnWorld }
     let worldEntries = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) worldEntries
-    let worldEntries = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // bound every world tool's output (oversized → blob + honest signal)
-    spawnWorld.Value <- worldEntries
+
+    // `skill` — her procedure-documents under the configured skills directory (the logic lives in Skills.handle, pure
+    // over the filesystem). Registered only when a skills dir is configured (else it would be honest noise in the
+    // catalog). It needs no fs grant; she may also fs_read / fs_write the files directly if granted the directory.
+    let skillHandler: ToolRegistry.Handler = fun (Args raw) -> task { return Skills.handle skillsDir raw }
+    let worldEntries = if skillsDir <> "" then Map.add "skill" (Skills.schema, skillHandler) worldEntries else worldEntries
+
+    // `worldEntries` stays UNWRAPPED here; output-bounding is applied exactly once per handler (the loop's tools below,
+    // and `boundedWorld` for children) — wrapping twice would re-blob an already-bounded result and hand her a ref to
+    // the truncated head instead of the full output, breaking the lossless-underneath guarantee.
+    let boundedWorld = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // children get every world tool's output bounded (oversized → blob + honest signal)
+    spawnWorld.Value <- boundedWorld
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
     // together with the sources the App holds (open sessions, armed wakes, the clock, her model, substrate disk).
@@ -163,7 +174,19 @@ let main argv =
                       "near-stall: " + nearStall
                       "substrate: disk " + disk ]) ]
 
-    let tools = BuiltinTools.registry memory (Some renderStatus) worldEntries
+    // recall scope:history — the ledger transcript (what was heard / she said / tool results), by recency + the exact
+    // filter she directs. A linear ledger scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
+    let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
+        BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
+
+    // Build the full handler map (inward built-ins layered on top of the UNWRAPPED world tools) and bound EVERY
+    // handler's output through Oversized exactly once — including `recall`: a large scope:history dump is a tool output
+    // like any other and must fold in as a lossless head + ref + "refine" signal (here: narrow with limit/since/until/
+    // query), never flood the frame. Built from the unwrapped world map so nothing is wrapped twice (see boundedWorld).
+    let tools =
+        BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) worldEntries
+        |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h)
+        |> ToolRegistry.create
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then
         log (sprintf "tools — %d world tools available" worldCount)

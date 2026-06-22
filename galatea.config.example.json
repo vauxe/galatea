@@ -15,6 +15,9 @@
     }
   },
 
+  "_skills_comment": "OPTIONAL: a directory of her procedure-documents (one file each). When set, the `skill` tool lists them (no args -> name - first line as a when-to-use hint) and reads one in ({\"name\": \"...\"}); reads are confined to this directory. Omit it and the `skill` tool is simply not registered. She can also author/read these via fs_* if you grant the directory below; the `skill` reader needs no grant. The owner provisions skills by dropping files here.",
+  "skills": "/srv/galatea-workspace/skills",
+
   "tools": [
     {
       "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup). fs gives structured / multimodal file I/O: fs_read (optional offset/limit line slice), fs_write, fs_edit. Search / network / sequencing are run.",
