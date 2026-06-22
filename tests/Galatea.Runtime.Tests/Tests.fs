@@ -270,7 +270,7 @@ let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64; noSeize = 3
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
-      constitution = (fun () -> []); standingSelf = (fun () -> []) }
+      constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
 [<Fact>]
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
@@ -521,4 +521,14 @@ let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarm
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
     Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
     Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)
+
+[<Fact>]
+let ``the loop reports a live status snapshot for the status built-in`` () =
+    let dir = tmpDir ()
+    let captured = ref RuntimeStatus.empty
+    let _, _, f = recordingFaces ()
+    let e = { env dir (mindReturning [ intent [ "hi" ] [] (Rest None) ]) f (tools "ok") with report = (fun rs -> captured.Value <- rs) }
+    (Loop.drive e s0 0 [ Perceived(msg "hello") ]).Result |> ignore
+    Assert.True(captured.Value.watermark > 0) // a turn committed (the perceived + her thought)
+    Assert.True(captured.Value.atRest)        // she rested at the end — nothing in flight
 

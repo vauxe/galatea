@@ -222,6 +222,7 @@ module ToolRegistry =
 module BuiltinTools =
 
     let selfReadRef = ToolRef "read_self"
+    let statusRef = ToolRef "status"
 
     // Render her whole memory for the self-read, oldest-first, each item tagged with its id so she can Retire it.
     let renderSelf (items: MemoryItem list) : string =
@@ -278,7 +279,7 @@ module BuiltinTools =
     // The handler map carrying the self-read (plus any extra handlers). The self-read reads her whole memory
     // through the Memory port, applies the optional exact filter, and returns the rendering — added last, so a
     // world tool can never shadow it. Un-gateable: her self-transparency is constitutional.
-    let handlers (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
+    let handlers (memory: Memory) (statusReader: (unit -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let (ToolRef name) = selfReadRef
         let schema =
             { tool = selfReadRef
@@ -296,11 +297,22 @@ module BuiltinTools =
                         else renderSelf kept
                     return Returned [ Text body ]
                 }
-        Map.add name (schema, handler) extra
+        // read_self layered on top of the world tools so none can shadow it; then status (also an un-gateable inward
+        // built-in), when the shell wired a reader — it needs the live loop state / sessions / clock / substrate the App holds.
+        let withRead = Map.add name (schema, handler) extra
+        match statusReader with
+        | None -> withRead
+        | Some reader ->
+            let statusSchema =
+                { tool = statusRef
+                  description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, near-stall, and substrate health. Your own condition only — a detailed system query is a run. No args." }
+            let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
+            let (ToolRef sname) = statusRef
+            Map.add sname (statusSchema, statusHandler) withRead
 
-    // A Tools registry carrying the self-read (plus any extra handlers).
-    let registry (memory: Memory) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
-        ToolRegistry.create (handlers memory extra)
+    // A Tools registry carrying the inward built-ins (self-read + status) plus any extra world handlers.
+    let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+        ToolRegistry.create (handlers memory statusReader extra)
 
 // A console Face: her words to stdout (her voice), a not-her Notice rendered distinctly. render is pure so the
 // interpretation is testable without a console.

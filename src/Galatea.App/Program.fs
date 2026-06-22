@@ -96,7 +96,49 @@ let main argv =
                  m)
             else
                 Map.add k v m)
-    let tools = BuiltinTools.registry memory worldEntries
+    // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
+    // together with the sources the App holds (open sessions, armed wakes, the clock, her model, substrate disk).
+    let statusSnapshot = ref RuntimeStatus.empty
+    // Report the model she is ACTUALLY running on — mirror the mind's own fallback (stub unless a recognized provider
+    // has a resolvable key), so status never claims a provider while she is in fact thinking through the stub.
+    let modelDesc =
+        if File.Exists cfgPath then
+            let cfg = Config.load cfgPath
+            let known = [ "openai"; "anthropic" ] |> List.contains cfg.active
+            match Config.activeProvider cfg |> Option.bind Config.resolveKey with
+            | Some _ when known -> Config.activeProvider cfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub"
+            | _ -> "stub"
+        else "stub (no config)"
+    let renderStatus () : Outcome =
+        let rs = statusSnapshot.Value
+        let (Instant nowMs) = clock.now ()
+        let wakes = (try Store.readWakes dir |> List.map (fun (Instant w) -> string w) with _ -> [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
+        let sessions = Sessions.openSessions ()
+        let disk =
+            try
+                let root = Path.GetPathRoot(Path.GetFullPath dir)
+                let di = DriveInfo(if String.IsNullOrEmpty root then "/" else root)
+                sprintf "%d MB free" (di.AvailableFreeSpace / 1_000_000L)
+            with _ -> "unknown"
+        let nearStall =
+            if rs.stalled then "yes — resting on a fixed point (output not advancing)"
+            elif rs.repeats > 0 then sprintf "approaching (the same thought %d× in a row)" rs.repeats
+            else "no"
+        Returned
+            [ Text(
+                String.concat "\n"
+                    [ "store: " + dir
+                      "model: " + modelDesc
+                      sprintf "now: %d (epoch ms)" nowMs
+                      "cadence: " + (if rs.atRest then "at rest" else "thinking")
+                      sprintf "in-flight effects: %d (awaiting tool results: %d)" rs.inFlight rs.openInvokes
+                      "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
+                      "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
+                      sprintf "watermark: %d" rs.watermark
+                      "near-stall: " + nearStall
+                      "substrate: disk " + disk ]) ]
+
+    let tools = BuiltinTools.registry memory (Some renderStatus) worldEntries
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then
         log (sprintf "tools — %d world tools available" worldCount)
@@ -114,7 +156,8 @@ let main argv =
           timeout = TimeSpan.FromSeconds 120.0
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
-          standingSelf = fun () -> FileMemory.readStanding dir } // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
+          standingSelf = fun () -> FileMemory.readStanding dir // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
+          report = fun rs -> statusSnapshot.Value <- rs } // the loop's live snapshot for the status built-in
 
     let genesis () = State.initial
 
@@ -137,6 +180,8 @@ let main argv =
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
         let inbox = Channel.CreateUnbounded<Message>()
+        // a run session's output reaches her as a Perceived through the SAME inbox a person uses — no new core path.
+        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite { source = Sender("session " + id); content = [ Text burst ] } |> ignore)
         let who =
             let u = Environment.UserName
             Sender(if String.IsNullOrWhiteSpace u then "you" else u)
@@ -171,6 +216,7 @@ let main argv =
         let loop = Loop.run env inbox.Reader state wm
         do! loop
         for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive her
+        Sessions.shutdownAll () // kill any surviving run session — a session never outlives her either
         log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()
