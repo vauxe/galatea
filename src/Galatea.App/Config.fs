@@ -55,7 +55,8 @@ module Config =
 
     let load (path: string) : MindConfig = parse (File.ReadAllText path)
 
-    // Note: a top-level `embedder` JSON block is tolerated but ignored — recall (the embedding stack) was retired.
+    // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
+    // now an exact-match (keyword / id / time) reader over her memory and the ledger, never a relevance ranking.
 
     // The active provider profile (None if `active` names no configured provider).
     let activeProvider (cfg: MindConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
