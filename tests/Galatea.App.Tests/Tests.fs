@@ -1143,3 +1143,24 @@ let ``find_tool searches the world tools by keyword — exact substring, honest-
     Assert.Contains("files.read", find "{\"query\":\"file\"}")     // by description
     Assert.DoesNotContain("weather", find "{\"query\":\"file\"}")  // only the match
     Assert.Contains("no tool matches", find "{\"query\":\"zzzznope\"}") // honest-empty
+
+// ================= oversized tool output → blob (lossless, never silent truncation) =================
+
+[<Fact>]
+let ``Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal`` () =
+    let blobs = blobsIn ()
+    let big = String.replicate 40000 "x" // > the 16384 threshold
+    match (Oversized.bound blobs (Returned [ Text big ])).Result with
+    | Returned [ Text t ] ->
+        Assert.Contains("too large", t)
+        Assert.True(t.Length < big.Length, "the folded view must be a head, not the whole")
+        // the full output is recoverable from the blob the signal names (lossless, never silently truncated)
+        let hash = t.Substring(t.IndexOf "preserved at blob " + 18, 64) // SHA-256 = 64 hex chars; anchored on the unique phrase
+        match (blobs.get hash).Result with
+        | Some bytes -> Assert.Equal(big, System.Text.Encoding.UTF8.GetString bytes)
+        | None -> failwith "the full output must be preserved in the blob"
+    | other -> failwithf "expected a bounded Returned, got %A" other
+    // a small output passes through unchanged
+    match (Oversized.bound blobs (Returned [ Text "small" ])).Result with
+    | Returned [ Text "small" ] -> ()
+    | _ -> failwith "a small output must pass through unchanged"

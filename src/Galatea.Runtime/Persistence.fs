@@ -17,9 +17,9 @@ module Persistence =
 
     // Commit one fold: append the event (the commit point); stage its effects; write the snapshot LAST — so a
     // crash between append and snapshot leaves the watermark behind the event, and tail-replay repairs it.
-    let commit (dir: string) (watermark: int) (ev: Event) (state': State) (effs: Effect list) : int =
+    let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (effs: Effect list) : int =
         let seq = watermark + 1
-        Store.appendEvent dir seq ev
+        Store.appendEvent dir seq ts ev
         stage dir seq effs
         Store.writeSnapshot dir seq state'
         seq
