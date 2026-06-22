@@ -22,12 +22,12 @@
 | tool | args | status · effort | notes |
 |---|---|---|---|
 | **`run`** (sync) | `{command, cwd?}` | **built** · local | shell via `bash -lc`; blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. (`argv` dropped — `bash -lc` takes the whole command string.) |
-| **`run`** (session) | open `{command, interactive:true}` · write `{session, input}` | target · local | PTY; open returns a session id at once; output streams back as **`Perceived`** (coalesced per burst). Write is **verbatim** (`\n`, `\x03`=Ctrl-C, `\x04`=EOF are just bytes). A long task = a session you don't write to; interactive = converse with it. Close = cancel-in-flight. |
+| **`run`** (session) | open `{command, interactive:true}` · write `{session, input}` · close `{session, close:true}` | **built** · local | open returns a session id at once; output streams back as **`Perceived`** (coalesced per burst, into the same inbox). Write is **verbatim**. A long task = a session you don't write to; close = cancel-in-flight. **Channel is pipes; PTY-backed TTY semantics (readline/prompts/TUIs, `\x03`→SIGINT) DEFERRED substrate** — like the OS-sandbox for `run`. Over a pipe, control bytes are just bytes (no signal); to stop, close. |
 | **`fs_read`** | `{path, offset?, limit?}` | built (+ range) · local | text **or** native image/PDF part; `offset`/`limit` reads a slice. |
 | **`fs_write`** | `{path, content}` | built · local | clean content arg; terse ack. |
 | **`fs_edit`** | `{path, old, new}` | built · local | one exact, unique replacement; terse ack. |
 | **`recall`** | `{query?, id?, since?, until?, scope?, kind?, source?, limit?}` | built (+ history scope) | reads her durable record (**past**): **curated memories (default)** or **full transcript (`scope:history`)**; recency + exact match she directs; attributed / verbatim / bounded; **never a relevance guess**. (`since`/`until` + `history` need per-event `ts` + an episodes view — see Persistence.) |
-| **`status`** | `{scope?}` | gap · wiring | compact live situation (**present**): **identity** (self/model/store) · `now` · cadence · in-flight effects · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk/notices). Her own condition only (a detailed system query → `run`). |
+| **`status`** | `{}` | **built** | compact live situation (**present**): **identity** (store/model) · `now` · cadence · in-flight effects (+ awaited invokes) · open sessions · armed wakes · watermark · **near-stall** · **substrate** (disk). Un-gateable inward built-in. Her own condition only (a detailed system query → `run`). (`scope?` detail-views: later.) |
 | **`spawn`** (joined) | `{task, context?, model?}` | target · local | a fresh child instance as one of a thought's parallel `Invoke`s — barrier-joined with siblings (fan out N, combine all). Context **none by default** (isolated; blind to her record). |
 | **`spawn`** (session) | open `{task, context?, model?, session:true}` | target · local | child's result returns as a **`Perceived`** (reuses session machinery) → react-as-complete / pipeline / loop-until-dry. **Recursive** (a child may `spawn`). |
 | **`mcp`** mount | (server schema) | target | **external only**, over **stdio or HTTP/SSE**; exposes tools + **resources** + **prompts**; defer schemas (pair with `find_tool`). |
@@ -35,13 +35,14 @@
 
 Composite procedures → **skills** (`skills/` files, read on demand). Orchestration → **many `spawn`s + her continuous cognition** (a mechanical fan-out is a `run` program).
 
-## Sessions (no kernel change)
+## Sessions (no kernel change) — **built**
 
-The `run` **session** is the non-blocking / interactive mode; it reuses what the kernel already has:
+The `run` **session** is the non-blocking / interactive mode; it reuses what the kernel already has (`Sandbox.Sessions`):
 
-- **output → `Perceived`**: the runtime injects the process's output as a `Perceived` (source = the session), the same inbound path a person uses. Open returns the id as a fast `Resolved`; **the join is unchanged. No detached-invoke, no `Parked` variant.**
-- **input → `run` write** (`{session, input}`), **verbatim** — control chars are just bytes; no `signal` / `raw` / `close` ops.
-- **PTY-backed** (prompts / readline behave); **output coalesced** per burst (emit on quiet / size cap) for token efficiency.
+- **output → `Perceived`**: the session emits its output (source = `Sender "session <id>"`) into the SAME inbox a person writes to (the shell wires `Sessions.setEmitter` to `inbox.Writer` once at startup). Open returns the id at once as the tool's `Resolved`; **the join is unchanged. No detached-invoke, no `Parked` variant.** A session never outlives her (`shutdownAll` on loop end).
+- **input → `run` write** (`{session, input}`), **verbatim**; **close** `{session, close:true}` = cancel-in-flight (kill).
+- **output coalesced** per burst (a debounce timer flushes on quiet, or at a size cap) for token efficiency; an exit emits an honest `(session … exited N)`.
+- **PTY DEFERRED (substrate)**: the channel is pipes today — long tasks + line-based interaction + the peer channel + output→Perceived all work; PTY-backed TTY semantics (readline/prompts/TUIs; a literal `\x03`→SIGINT) are built when load-bearing, symmetric with the OS-sandbox `run` defers. Over a pipe, control bytes are just bytes (no signal); close to stop.
 - **this is the peer channel** of § Beyond: reaching another self *is* a session (her input in, its `Perceived` out) — the machinery she's made of, turned outward.
 
 ## `spawn` (no kernel change)
@@ -80,10 +81,10 @@ When a tool's `Invoked` outcome exceeds the frame budget:
 
 Applies to `run` / `mcp` / `net` results alike. Core unaffected (shell tool-boundary + `blobs/`).
 
-## Inward wiring (gaps)
+## Inward wiring
 
-- **`status`:** the loop must surface to a builtin — live `State` (in-flight, sessions, wakes, watermark, near-stall), the `Clock` (`now`, also stamped into the frame), running identity (self/model/store), and substrate health (disk, notices). Handler sig is `Args→Task<Outcome>` with no `State` today. A **serious substrate change is also pushed as a `Perceived`** (not only pulled).
-- **cancel / close:** cancel an in-flight effect or session referenced via `status` (keyed on its id) — no handle dance.
+- **`status`:** **built** — the loop feeds a `RuntimeStatus` snapshot (in-flight, awaited invokes, watermark, at-rest, repeats, stalled) into a ref each fold via `Env.report`; the App's reader renders it with the sources it holds (open sessions, armed wakes, `Clock.now`, model, disk). Layered un-gateable in `BuiltinTools` beside `read_self`. (Open: a **serious substrate change pushed as a `Perceived`** — pull works; push is later.)
+- **cancel / close:** **built** for sessions — `run {session, close:true}` kills it. (Cancelling an in-flight sync `Invoke` mid-await needs a per-invoke `CancellationToken` — later; sessions are the live case.)
 - **recovery:** a session does not survive a restart — open already resolved (no dangling `Pending`); a write to a dead session is honestly `Refused`.
 
 ## Net change from current code

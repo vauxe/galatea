@@ -7,6 +7,20 @@ open System.Threading.Tasks
 open System.Collections.Generic
 open Galatea.Core
 
+// A compact snapshot of the loop's live numbers, surfaced to the `status` inward built-in (the shell feeds it after
+// each fold; the builtin reads it). Only what the loop alone knows — the rest of status (open sessions, armed wakes,
+// the clock, substrate) the App layers on, since those live outside the loop.
+type RuntimeStatus =
+    { inFlight: int       // result-bearing effects in flight (the pending count)
+      openInvokes: int    // the join: tool invokes still awaited
+      watermark: int      // the durable watermark (events committed)
+      atRest: bool        // nothing in flight ⟺ at rest
+      repeats: int        // consecutive identical sustained thoughts (the no-seize count)
+      stalled: bool }     // the no-seize reflex tripped (her output stopped advancing)
+
+module RuntimeStatus =
+    let empty = { inFlight = 0; openInvokes = 0; watermark = 0; atRest = true; repeats = 0; stalled = false }
+
 // The adapters + tunables the loop runs against. The tunables (budget, recentBound, noSeize, pace) are the
 // "settled in code" knobs ARCHITECTURE.md leaves to the shell — none is a conversational ceiling.
 type Env =
@@ -22,7 +36,8 @@ type Env =
       timeout: TimeSpan            // per-port deadline → an honest Faulted, never a frozen being
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
-      standingSelf: unit -> Part list } // her reserved, self-authored standing self, furnished unconditionally by name (her who-I-am-now)
+      standingSelf: unit -> Part list // her reserved, self-authored standing self, furnished unconditionally by name (her who-I-am-now)
+      report: RuntimeStatus -> unit } // surface the live snapshot for the `status` built-in (no-op if unused)
 
 // The shell's live context beyond the folded State: the recent-tail moments and the in-flight invoke→tool map
 // (both rebuilt from disk on recovery). Public so a driver can inspect what reached her attention.
@@ -176,6 +191,15 @@ module Loop =
 
         { state = state; wm = wm; recent = recent; toolOf = toolOf; stalled = false }
 
+    // The compact live snapshot the `status` built-in reads (only what the loop knows; the App adds sessions etc.).
+    let private statusOf (live: Live) : RuntimeStatus =
+        { inFlight = Map.count live.state.pending
+          openInvokes = live.state.pending |> Map.filter (fun _ p -> p = AwaitingInvoke) |> Map.count
+          watermark = live.wm
+          atRest = not live.state.active
+          repeats = live.state.repeats
+          stalled = live.stalled }
+
     // Fold one event: render its moment(s); decide; commit (a pure clock-advance Woke with no effects is NOT
     // journaled, else idle beats grow history unbounded); settle the acked entry; update the live caches; dispatch
     // the newly-committed effects. Returns the new live and the results to fold next.
@@ -208,7 +232,9 @@ module Loop =
             let live1 = { state = state'; wm = wm'; recent = recent'; toolOf = toolOf'; stalled = stalledBase }
             let! results, stalledNow = dispatchEligible env live1 false
             Store.pruneCompleted env.dir wm'
-            return { live1 with stalled = stalledBase || stalledNow }, (results |> List.map (fun (id, e) -> AckOutbox id, e))
+            let live' = { live1 with stalled = stalledBase || stalledNow }
+            env.report (statusOf live') // surface the live snapshot for the status built-in
+            return live', (results |> List.map (fun (id, e) -> AckOutbox id, e))
         }
 
     // Drive a batch of events to rest (a turn's own cascade drains before the next queued event) — synchronous and
@@ -240,6 +266,7 @@ module Loop =
         task {
             let work = Queue<Ack * Event>()
             let mutable live = rehydrate env state0 wm0
+            env.report (statusOf live) // an initial snapshot, before the first fold or idle block
             let mutable alive = true
 
             let nowMs () = let (Instant n) = env.clock.now () in n

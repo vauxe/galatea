@@ -20,6 +20,22 @@ let tmpDir () =
     Directory.CreateDirectory d |> ignore
     d
 
+// run sessions emit their output process-globally (one being per process); capture it for the session tests, keyed
+// by session id (a GUID), so the tests stay parallel-safe despite the shared emitter. Wired once at module init.
+let private sessionCaptures = System.Collections.Concurrent.ConcurrentQueue<string * string>()
+// Wire the session emitter deterministically PER TEST (not at module init — F# runs a module's `do` only on first
+// access to a module value, which a reflection-invoked test method may not trigger, so an isolated session-test run
+// would otherwise see no emitter). Idempotent + routed to the per-id capture, so it stays parallel-safe.
+let private wireSessions () = Sessions.setEmitter (fun id burst -> sessionCaptures.Enqueue(id, burst))
+let private capturedFor (id: string) = sessionCaptures |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> String.concat "\n"
+let private sessionIdOf (o: Outcome) =
+    match o with
+    | Returned ps -> let t = Format.partsText ps in t.Substring(t.IndexOf("session ") + 8).Split(' ').[0]
+    | Refused e -> failwith ("session open should succeed: " + e)
+let private waitUntil (pred: unit -> bool) =
+    let mutable n = 0
+    while not (pred ()) && n < 200 do System.Threading.Thread.Sleep 20; n <- n + 1
+
 // ================= Format =================
 
 [<Fact>]
@@ -447,7 +463,7 @@ let ``the self-read tool lists in the catalog and returns her whole memory`` () 
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     (mem.remember (Write [ Text "I belong to no one." ])).Wait()
-    let tools = BuiltinTools.registry mem Map.empty
+    let tools = BuiltinTools.registry mem None Map.empty
     Assert.Contains(BuiltinTools.selfReadRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
     match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args "" }).Result with
     | Returned parts -> Assert.Contains("I belong to no one.", Format.partsText parts)
@@ -458,7 +474,7 @@ let ``the self-read tool lists in the catalog and returns her whole memory`` () 
 // a self-read whose readAll returns a fixed record at known createdAt times, for filter assertions
 let private selfReadOver (items: MemoryItem list) =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult items) }
-    let tools = BuiltinTools.registry mem Map.empty
+    let tools = BuiltinTools.registry mem None Map.empty
     fun (args: string) ->
         match (tools.invoke { tool = BuiltinTools.selfReadRef; args = Args args }).Result with
         | Returned parts -> Format.partsText parts
@@ -756,6 +772,57 @@ let ``run is NOT registered without the unconfined opt-in`` () =
     let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
     Assert.False(Map.containsKey "run" tools, "run must not register without unconfined: true")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "skipped"), "the owner must be told run was skipped")
+
+// ================= run sessions (non-blocking / interactive; output → Perceived) =================
+
+[<Fact>]
+let ``a run session streams output back (as Perceived), takes a verbatim write, lists while alive, and closes`` () =
+    wireSessions ()
+    // a `cat` session echoes its stdin: open it, write, and watch the echo arrive through the emitter (her inbox)
+    let id = sessionIdOf (Sessions.openSession "" "cat")
+    let write input = (Sessions.writeSession (TimeSpan.FromSeconds 5.0) id input).Result
+    Assert.Contains(id, Sessions.openSessions () |> List.map fst) // listed while alive (this is what status reads)
+    match write "ping\n" with
+    | Returned _ -> () | Refused e -> failwith ("write should succeed: " + e)
+    waitUntil (fun () -> (capturedFor id).Contains "ping")
+    Assert.Contains("ping", capturedFor id) // its output reached her, verbatim
+    match Sessions.closeSession id with
+    | Returned p -> Assert.Contains("closed", Format.partsText p) | Refused e -> failwith e
+    // a write to a closed session is honestly refused — never a fabricated success
+    match write "more\n" with
+    | Refused _ -> () | Returned _ -> failwith "a write to a closed session must refuse"
+
+[<Fact>]
+let ``writeSession to an unknown session refuses honestly`` () =
+    match (Sessions.writeSession (TimeSpan.FromSeconds 5.0) "deadbeef" "x").Result with
+    | Refused m -> Assert.Contains("no such session", m)
+    | Returned _ -> failwith "an unknown session must refuse, never fabricate a write"
+
+[<Fact>]
+let ``an exiting session flushes its output, reports the exit, and leaves the open set`` () =
+    wireSessions ()
+    let id = sessionIdOf (Sessions.openSession "" "echo done-here")
+    waitUntil (fun () -> (capturedFor id).Contains "done-here" && (capturedFor id).Contains "exited")
+    let got = capturedFor id
+    Assert.Contains("done-here", got) // its output, coalesced
+    Assert.Contains("exited", got)    // and an honest exit notice — she learns it ended
+    Assert.True(got.IndexOf "done-here" < got.IndexOf "exited", "the output must reach her BEFORE the exit notice (honest ordering)")
+    Assert.DoesNotContain(id, Sessions.openSessions () |> List.map fst) // removed from the open set
+
+// ================= status (the inward live-situation built-in) =================
+
+[<Fact>]
+let ``status is an un-gateable inward built-in rendering the live situation; absent when no reader is wired`` () =
+    let mem = FileMemory.create (tmpDir ()) clock
+    let reader () = Returned [ Text "cadence: at rest\nopen sessions: none" ]
+    let tools = BuiltinTools.registry mem (Some reader) Map.empty
+    Assert.Contains(BuiltinTools.statusRef, (tools.catalog ()).tools |> List.map (fun s -> s.tool))
+    match (tools.invoke { tool = BuiltinTools.statusRef; args = Args "" }).Result with
+    | Returned p -> Assert.Contains("cadence", Format.partsText p)
+    | Refused e -> failwith e
+    // with no reader wired, there is no status tool (it's added only when the shell supplies the live sources)
+    let toolsNone = BuiltinTools.registry mem None Map.empty
+    Assert.DoesNotContain(BuiltinTools.statusRef, (toolsNone.catalog ()).tools |> List.map (fun s -> s.tool))
 
 // ================= Mcp: mounting an external MCP server over a fake in-memory transport =================
 

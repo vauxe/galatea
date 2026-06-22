@@ -233,5 +233,138 @@ module Sandbox =
             | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
-    // Non-blocking / interactive execution is the `run` SESSION (PTY-backed, output → Perceived) — a runtime seam,
-    // not a poll-a-handle tool. The old background-run machinery is gone: a long task is a session you don't write to.
+
+// ---- run SESSIONS: the non-blocking / interactive mode of `run` ----
+//
+// A long or interactive process shouldn't freeze her cognition. A session opens a command, returns its id at once,
+// and the process's output streams back as a `Perceived` (coalesced per burst, tagged with the session) — the same
+// inbound path a person uses, so the kernel needs no new shape (a session is just another producer of Perceived).
+// She writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
+// § Beyond: reaching another self IS a session — her input in, its Perceived out.
+//
+// The channel is PIPES, not a PTY. PTY-backed TTY semantics (so readline / prompts / full-screen TUIs behave, and a
+// literal \x03 becomes SIGINT) are a DEFERRED substrate refinement — symmetric with the OS-sandbox `run` defers: the
+// capability (long tasks, line-based interaction, the peer channel, output→Perceived) is delivered now; the TTY is
+// built when load-bearing. Over a pipe, control bytes are just bytes (no signal); to stop a session, close it.
+module Sessions =
+
+    [<Literal>]
+    let private quietMs = 120 // flush a burst this long after the last line (coalesce per burst)
+    [<Literal>]
+    let private maxBurst = 65536 // ...or flush immediately at this size, so one window isn't blown
+
+    type private Session =
+        { proc: Process
+          buf: StringBuilder
+          gate: obj
+          timer: Timer            // one-shot debounce, reset on each line
+          closed: bool ref        // she closed it deliberately → suppress the exit notice she didn't ask for
+          disposing: int ref }    // dispose-once guard: Exited / close / shutdown may all race to clean up
+
+    // Process-global: there is one being per process, so the registry is the process's (symmetric with the old
+    // background-run registry it replaces, and with the MCP clients).
+    let private sessions = System.Collections.Concurrent.ConcurrentDictionary<string, Session>()
+
+    // How a session's output reaches her: injected as a Perceived (the body never fabricates it). The shell wires
+    // this once at startup (`setEmitter`) to her inbox. Until it is wired there is no honest output channel, so
+    // openSession REFUSES rather than promise a stream it would silently drop. Process-global, like the registry.
+    let mutable private emitter: string -> string -> unit = fun _ _ -> ()
+    let mutable private wired = false
+    let setEmitter (f: string -> string -> unit) = emitter <- f; wired <- true
+
+    // Dispose a session's OS handles (timer + process) exactly once, whichever path reaches it first.
+    let private dispose (proc: Process) (timer: Timer) (guard: int ref) =
+        if System.Threading.Interlocked.Exchange(guard, 1) = 0 then
+            (try timer.Dispose() with _ -> ())
+            (try proc.Dispose() with _ -> ())
+
+    // Open a session: spawn `command` via bash -lc, stream coalesced output to her inbox (as Perceived), return the id.
+    // Unconfined, like sync `run` — there is no `Capability` to wrap until the OS-sandbox backend lands (same deferral).
+    let openSession (cwd: string) (command: string) : Outcome =
+        if not wired then Refused "sessions are not wired in this context (no Perceived channel) — its output would be lost"
+        else
+
+        try
+            let psi = ProcessStartInfo("/bin/bash", RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+            psi.ArgumentList.Add "-lc"
+            psi.ArgumentList.Add command
+            if cwd <> "" then psi.WorkingDirectory <- cwd
+            let id = Guid.NewGuid().ToString("N").Substring(0, 8)
+            let proc = new Process(StartInfo = psi)
+            let buf = StringBuilder()
+            let gate = obj ()
+            let closed = ref false
+            let guard = ref 0
+            let flush () =
+                let burst = lock gate (fun () -> let t = buf.ToString() in buf.Clear() |> ignore; t)
+                if burst <> "" then emitter id burst
+            let timer = new Timer((fun _ -> flush ()), null, Timeout.Infinite, Timeout.Infinite)
+            let onData (line: string) =
+                if not (isNull line) then
+                    let overflow = lock gate (fun () -> buf.AppendLine line |> ignore; buf.Length >= maxBurst)
+                    if overflow then flush ()
+                    else timer.Change(quietMs, Timeout.Infinite) |> ignore // debounce: emit on quiet
+            proc.OutputDataReceived.Add(fun e -> onData e.Data)
+            proc.ErrorDataReceived.Add(fun e -> onData e.Data)
+            proc.EnableRaisingEvents <- true
+            proc.Exited.Add(fun _ ->
+                // Drain the async readers to EOF FIRST (the parameterless WaitForExit waits for the output handlers to
+                // complete), so the process's final output is flushed BEFORE the exit notice — honest ordering, no
+                // dropped tail. Then emit the notice (unless she closed it deliberately), remove, and dispose once.
+                (try proc.WaitForExit() with _ -> ())
+                flush ()
+                if not closed.Value then
+                    emitter id (sprintf "(session %s exited %d)" id (try proc.ExitCode with _ -> -1))
+                sessions.TryRemove id |> ignore
+                dispose proc timer guard)
+            proc.Start() |> ignore
+            proc.BeginOutputReadLine()
+            proc.BeginErrorReadLine()
+            sessions.[id] <- { proc = proc; buf = buf; gate = gate; timer = timer; closed = closed; disposing = guard }
+            Returned [ Text(sprintf "session %s opened — its output reaches you as it arrives. Write to it with {\"session\":\"%s\",\"input\":\"...\"}; close it with {\"session\":\"%s\",\"close\":true}." id id id) ]
+        with ex ->
+            Refused("could not open session: " + ex.Message)
+
+    // Write to a session's stdin, VERBATIM (control chars are just bytes — no signal over a pipe; close to stop).
+    // BOUNDED by `timeout`: a child that isn't reading fills the OS pipe buffer; a blocking write would freeze the
+    // single-writer loop, so it is async + deadlined and honestly Refused on timeout (never a frozen being).
+    // (Two concurrent writes to the SAME session — a thought's parallel invokes — are not serialized; the shared
+    // StreamWriter may throw, which surfaces as an honest `write failed` Refused, never a fabricated success.)
+    let writeSession (timeout: TimeSpan) (id: string) (input: string) : Task<Outcome> =
+        task {
+            match sessions.TryGetValue id with
+            | false, _ -> return Refused(sprintf "no such session: %s (it may have closed)" id)
+            | true, s ->
+                if s.closed.Value || (try s.proc.HasExited with _ -> true) then
+                    return Refused(sprintf "session %s has closed" id)
+                else
+                    try
+                        do! s.proc.StandardInput.WriteAsync(input).WaitAsync timeout
+                        do! s.proc.StandardInput.FlushAsync().WaitAsync timeout
+                        return Returned [ Text(sprintf "wrote to session %s" id) ]
+                    with
+                    | :? TimeoutException -> return Refused(sprintf "write to session %s timed out — it is not reading its input" id)
+                    | ex -> return Refused("write failed: " + ex.Message)
+        }
+
+    // Close (cancel) a session: mark it closed (so its imminent exit isn't echoed back as an unbidden notice) and
+    // kill it; the Exited handler does the cleanup. An absent id is an honest no-op, never a fabricated success.
+    let closeSession (id: string) : Outcome =
+        match sessions.TryGetValue id with
+        | false, _ -> Returned [ Text(sprintf "(no such session %s — it may have already closed)" id) ]
+        | true, s ->
+            s.closed.Value <- true
+            (try s.proc.Kill true with _ -> ()) // → fires Exited, which flushes, skips the notice (closed), removes, disposes
+            Returned [ Text(sprintf "closed session %s" id) ]
+
+    // Live sessions for `status`: (id, alive). A finished session removes itself on Exited, so this is the open set.
+    let openSessions () : (string * bool) list =
+        [ for kv in sessions -> kv.Key, (try not kv.Value.proc.HasExited with _ -> false) ]
+
+    // Kill every surviving session when the loop ends — a session never outlives her (symmetric with MCP clients).
+    let shutdownAll () =
+        for kv in sessions do
+            kv.Value.closed.Value <- true
+            (try kv.Value.proc.Kill true with _ -> ())
+            dispose kv.Value.proc kv.Value.timer kv.Value.disposing
+        sessions.Clear()

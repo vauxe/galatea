@@ -37,6 +37,18 @@ module WorldTools =
     let private arg name args = field true name args // single-value tool: a bare string is the value
     let private argStrict name args = field false name args // multi-field tool: object only
 
+    // A boolean field (for run's interactive / close). Only an explicit JSON `true` counts.
+    let private argBool (name: string) (Args a) : bool =
+        let a = if isNull a then "" else a.Trim()
+        if a.StartsWith "{" then
+            try
+                use doc = JsonDocument.Parse a
+                match doc.RootElement.TryGetProperty name with
+                | true, v -> v.ValueKind = JsonValueKind.True
+                | _ -> false
+            with _ -> false
+        else false
+
     // An optional integer field (for fs_read's offset / limit). None if absent/malformed/non-object.
     let private argInt (name: string) (Args a) : int option =
         let a = if isNull a then "" else a.Trim()
@@ -160,17 +172,32 @@ module WorldTools =
             }
 
     // ---- run: a shell command (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
-    // Sync: block for the command's output via `bash -lc`. Covers search / network / processes / text / sequencing
-    // (`a && b | c` in one call). Output is bounded. (Non-blocking / interactive execution is the run SESSION — a
-    // runtime seam, built later: a long task is a session you don't write to, its output streaming back as Perceived.)
+    // Three forms, one tool (matching ARCHITECTURE § The world — `run` sync OR session):
+    //   sync     {command [, cwd]}                  → block via `bash -lc`, one bounded Resolved (search / net / text / sequencing).
+    //   session  {command, interactive:true [, cwd]} → open a long / interactive process; returns its id at once; its
+    //                                                  output streams back as Perceived (coalesced). A long task is one you don't write to.
+    //   write    {session, input}                   → write to a session's stdin, verbatim.
+    //   close    {session, close:true}              → close (cancel) a session.
 
     let run (cap: Capability) : ToolRegistry.Handler =
         fun args ->
             task {
-                let command = argStrict "command" args // object-only: so a bare shell command starting with '{' (a brace group) is never misread as JSON
-                let cwd = argStrict "cwd" args          // optional working directory; "" = inherit
-                if command = "" then return Refused "bad args: expected {command}"
-                else return! Sandbox.run cap "/bin/bash" [ "-lc"; command ] cwd
+                let session = argStrict "session" args
+                let command = argStrict "command" args // object-only: a bare shell command starting with '{' (a brace group) is never misread as JSON
+                if session <> "" then
+                    // operate on an existing session — never silently swallow an accompanying command
+                    if command <> "" then return Refused "ambiguous: name a session OR give a command, not both"
+                    elif argBool "close" args then return Sessions.closeSession session
+                    else
+                        let input = argStrict "input" args
+                        if input = "" then return Refused "expected {session, input} (verbatim) or {session, close:true}"
+                        else return! Sessions.writeSession cap.timeout session input
+                elif command = "" then
+                    return Refused "bad args: expected {command} (sync), {command, interactive:true} (session), or {session, input|close} (write/close)"
+                elif argBool "interactive" args then
+                    return Sessions.openSession (argStrict "cwd" args) command // non-blocking; output returns as Perceived
+                else
+                    return! Sandbox.run cap "/bin/bash" [ "-lc"; command ] (argStrict "cwd" args)
             }
 
 
@@ -215,7 +242,7 @@ module WorldTools =
                         []
                     else
                         warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach her store"
-                        [ entry "run" "Run a shell command to completion via bash -lc (UNCONFINED — no OS sandbox; the owner opted in). args: {\"command\": \"a && b | c\"}. Covers search / network / processes / text / sequencing. Output is bounded." (run cap) ]
+                        [ entry "run" "Run a shell command via bash -lc (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (run cap) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []
