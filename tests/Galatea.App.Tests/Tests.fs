@@ -1319,6 +1319,31 @@ let ``find_tool searches the world tools by keyword — exact substring, honest-
     Assert.DoesNotContain("weather", find "{\"query\":\"file\"}")  // only the match
     Assert.Contains("no tool matches", find "{\"query\":\"zzzznope\"}") // honest-empty
 
+[<Fact>]
+let ``deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)`` () =
+    let h (tag: string) : ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text tag ])
+    let handlers =
+        Map.ofList
+            [ "run", ({ tool = ToolRef "run"; description = "the shell" }, h "RAN")
+              "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the mcp server" }, h "MCP-READ") ]
+    let deferred = Set.ofList [ "files.read" ] // the mounted MCP tool — held out of every frame
+    let tools = ToolRegistry.createDeferring deferred handlers
+    let inFrame = (tools.catalog ()).tools |> List.map (fun s -> let (ToolRef t) = s.tool in t)
+    Assert.Contains("run", inFrame)            // resident — in every frame
+    Assert.DoesNotContain("files.read", inFrame) // deferred — NOT taxing the frame catalog
+    // …but still invokable by exact name (the deferral is a frame economy, never a gate)
+    match (tools.invoke { tool = ToolRef "files.read"; args = Args "" }).Result with
+    | Returned p -> Assert.Contains("MCP-READ", Format.partsText p)
+    | Refused e -> failwith e
+    // …and discoverable via find_tool over the full world (so she can reach the long tail)
+    let mem = FileMemory.create (tmpDir ()) clock
+    let found =
+        let reg = BuiltinTools.registry mem None None handlers
+        match (reg.invoke { tool = BuiltinTools.findToolRef; args = Args "{\"query\":\"mcp\"}" }).Result with
+        | Returned p -> Format.partsText p
+        | Refused e -> failwith e
+    Assert.Contains("files.read", found)
+
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
 [<Fact>]

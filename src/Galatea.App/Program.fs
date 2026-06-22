@@ -183,10 +183,15 @@ let main argv =
     // handler's output through Oversized exactly once — including `recall`: a large scope:history dump is a tool output
     // like any other and must fold in as a lossless head + ref + "refine" signal (here: narrow with limit/since/until/
     // query), never flood the frame. Built from the unwrapped world map so nothing is wrapped twice (see boundedWorld).
+    // The mounted MCP tools (and their resource/prompt duals) are the long tail: kept out of the always-rendered frame
+    // catalog, but still invokable by name and discoverable through `find_tool` — so a server with dozens of tools
+    // costs one `find_tool` round-trip, not every frame's budget. The resident set is run / fs / spawn / skill + her
+    // inward built-ins. (No MCP mounted → the set is empty and the catalog is unchanged.)
+    let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
         BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) worldEntries
         |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h)
-        |> ToolRegistry.create
+        |> ToolRegistry.createDeferring mcpDeferred
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then
         log (sprintf "tools — %d world tools available" worldCount)

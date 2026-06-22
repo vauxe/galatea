@@ -205,14 +205,21 @@ module FileMemory =
 module ToolRegistry =
     type Handler = Args -> Task<Outcome>
 
-    let create (handlers: Map<string, ToolSchema * Handler>) : Tools =
-        { catalog = fun () -> { tools = handlers |> Map.toList |> List.map (fun (_, (s, _)) -> s) }
+    // Build a Tools registry. `deferred` names are kept OUT of the always-rendered catalog (so the long tail of
+    // mounted MCP schemas need not tax every frame) yet stay fully invokable by exact name and discoverable via
+    // `find_tool` — the token-economy the design forces (ARCHITECTURE § The world). deferred = ∅ → everything resident.
+    let createDeferring (deferred: Set<string>) (handlers: Map<string, ToolSchema * Handler>) : Tools =
+        { catalog =
+            fun () ->
+                { tools = handlers |> Map.toList |> List.choose (fun (n, (s, _)) -> if Set.contains n deferred then None else Some s) }
           invoke =
             fun call ->
                 let (ToolRef name) = call.tool
                 match Map.tryFind name handlers with
                 | Some(_, h) -> h call.args
                 | None -> Task.FromResult(Refused("no such tool: " + name)) }
+
+    let create (handlers: Map<string, ToolSchema * Handler>) : Tools = createDeferring Set.empty handlers
 
     // The base runtime ships with no world tools — she can still perceive, think, speak, and remember.
     let empty: Tools = create Map.empty
