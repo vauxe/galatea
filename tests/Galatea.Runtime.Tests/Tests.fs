@@ -360,6 +360,77 @@ let ``the recent tail carries the conversation she just had (Heard then Said)`` 
     Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
     Assert.True(live.recent |> List.exists (function Said "hi back" -> true | _ -> false))
 
+// ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
+
+[<Fact>]
+let ``Compress.apply leaves a tail that fits untouched — the reflex does not fire`` () =
+    let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "hello" ]
+    let mutable called = false
+    let summarize _ = called <- true; Task.FromResult [ Text "SUMMARY" ]
+    let out = (Compress.apply summarize 1000 recent).Result
+    Assert.Equal<Moment list>(recent, out)
+    Assert.False called // it fits → no summarizer call (not a per-turn step)
+
+[<Fact>]
+let ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim`` () =
+    let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ] // 10 distinct ~103-char moments
+    let mutable seen: Moment list = []
+    let summarize prefix = seen <- prefix; Task.FromResult [ Text "SUMMARY" ]
+    let out = (Compress.apply summarize 300 recent).Result // headroom 300 → keep ~2/3*300 newest verbatim
+    match out with
+    | Compressed [ Text "SUMMARY" ] :: tail ->
+        Assert.NotEmpty tail
+        let k = List.length tail
+        Assert.Equal<Moment list>(recent |> List.skip (List.length recent - k), tail) // tail = newest moments, verbatim
+        Assert.Equal<Moment list>(recent |> List.truncate (List.length recent - k), seen) // summarizer saw the older prefix
+    | _ -> failwith "expected a Compressed summary followed by the verbatim newest tail"
+
+[<Fact>]
+let ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing`` () =
+    let recent = [ for _ in 0..9 -> Said(String.replicate 100 "x") ]
+    let summarize _ = Task.FromResult [] // e.g. the mind was unreachable
+    match (Compress.apply summarize 300 recent).Result with
+    | Compressed [ Text marker ] :: _ -> Assert.Contains("recall", marker) // points her at the verbatim source, never fabricates
+    | _ -> failwith "expected a mechanical Compressed marker"
+
+[<Fact>]
+let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
+    let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ]
+    let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a summarizer that returns more than the window
+    let headroom = 400
+    let once = (Compress.apply huge headroom recent).Result
+    Assert.True(Assemble.partsLength (Assemble.renderMoments once) <= headroom) // clamped to fit — never larger than the window
+    // applying it again does NOT fire (it fits) — so no per-fold, summary-of-summary Mind calls on unchanged content
+    let mutable refired = false
+    let track p = refired <- true; huge p
+    let twice = (Compress.apply track headroom once).Result
+    Assert.Equal<Moment list>(once, twice)
+    Assert.False refired
+
+[<Fact>]
+let ``Compress.apply never summarizes away the newest moment, even on a tiny window`` () =
+    let newest = Said "the-current-open-task"
+    let recent = [ Said(String.replicate 500 "old"); newest ] // older huge, newest small
+    let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
+    Assert.True(out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) // her live thread survives verbatim
+
+[<Fact>]
+let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind = mindAlways (intent [ "ok" ] [] (Rest None)) // every think (incl. the autonomic summary) is short
+    let big i = sprintf "m%d-%s" i (String.replicate 2000 "x") // unique, large; budget is 8000 chars
+    let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
+    // the reflex fired: an autonomic Compressed moment is in her tail
+    Assert.True(live.recent |> List.exists (function Compressed _ -> true | _ -> false))
+    // the newest message survives VERBATIM (her live working thread is never summarized away)
+    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text(big 6) ] | _ -> false))
+    // condensation actually reduced the verbatim set (fewer than the 6 Heard moments remain raw)
+    Assert.True((live.recent |> List.filter (function Heard _ -> true | _ -> false) |> List.length) < 6)
+    // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
+    Assert.True(Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false))
+
 [<Fact>]
 let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
     let dir = tmpDir ()

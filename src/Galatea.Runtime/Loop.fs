@@ -86,6 +86,23 @@ module Loop =
         let len = List.length xs
         if len <= n then xs else xs |> List.skip (len - n)
 
+    // The autonomic compress reflex (Compress.apply), wired to this being's substrate: the char headroom assemble
+    // leaves for the recent tail (the givens kept whole), and a summarizer that is the rented Mind under the per-port
+    // deadline — a hung/unreachable mind yields no summary, so compress falls back to its mechanical marker and the
+    // loop never freezes. Fires only when the tail outgrows the window (else returns it untouched). The mind call here
+    // is autonomic (the body's, non-deliberative) and is NEVER journaled — it shapes the view, not her record.
+    let private compressRecent (env: Env) (recent: Moment list) : Task<Moment list> =
+        let headroom = max 0 (env.budget.chars - Assemble.partsLength (env.constitution ()) - Assemble.partsLength (env.standingSelf ()))
+        let summarize (prefix: Moment list) : Task<Part list> =
+            task {
+                try
+                    let! intent = (env.mind.think (Compress.summaryPrompt prefix)).WaitAsync env.timeout
+                    let text = intent.express |> String.concat "\n"
+                    return (if String.IsNullOrWhiteSpace text then [] else [ Text text ])
+                with _ -> return [] // mind unreachable/timeout → mechanical fallback in Compress.apply (still lossless)
+            }
+        Compress.apply summarize headroom recent
+
     // furnish her attention for one think: her constitution + her standing self (the two standing givens), always
     // present and never trimmed; her grown memory is NOT auto-furnished — she reaches it via the recall built-in
     // (its results already fold into `recent` as Noted), so attention stays bounded as her lossless memory grows.
@@ -227,7 +244,8 @@ module Loop =
             let toolOf1 = match ev with Resolved(p, _) -> Map.remove p live.toolOf | _ -> live.toolOf
             let toolOf' =
                 effs |> List.fold (fun m -> function Invoke(p, c) -> Map.add p c.tool m | _ -> m) toolOf1
-            let recent' = trim env.recentBound (live.recent @ moments)
+            // the recency tail, count-bounded, then autonomically compressed if it outgrew the attention window
+            let! recent' = compressRecent env (trim env.recentBound (live.recent @ moments))
             let stalledBase = match ev with Perceived _ -> false | _ -> live.stalled // new world clears a stall
 
             let live1 = { state = state'; wm = wm'; recent = recent'; toolOf = toolOf'; stalled = stalledBase }
