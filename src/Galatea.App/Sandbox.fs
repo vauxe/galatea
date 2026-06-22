@@ -220,8 +220,13 @@ module Sandbox =
                     }
                 if timedOut then
                     killQuietly proc
-                    let! _ = outT // draining the abandoned pipes also waits out the (killed) tree's death
-                    let! _ = errT
+                    // Bound the post-kill drain: a detached grandchild that inherited the pipe survives Kill(true) and
+                    // holds the write end open, so ReadToEnd would never reach EOF. Wait it out under a short grace, then
+                    // raise regardless (the partial output is discarded on timeout anyway) — so `use proc` always disposes
+                    // and a stuck reader can never strand the Process handle / OS pipes.
+                    try
+                        do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
+                    with _ -> ()
                     // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to Faulted.
                     return raise (TimeoutException(sprintf "timed out after %gs" cap.timeout.TotalSeconds))
                 else
@@ -256,8 +261,6 @@ module Sessions =
 
     type private Session =
         { proc: Process
-          buf: StringBuilder
-          gate: obj
           timer: Timer            // one-shot debounce, reset on each line
           closed: bool ref        // she closed it deliberately → suppress the exit notice she didn't ask for
           disposing: int ref }    // dispose-once guard: Exited / close / shutdown may all race to clean up
@@ -309,21 +312,24 @@ module Sessions =
             proc.ErrorDataReceived.Add(fun e -> onData e.Data)
             proc.EnableRaisingEvents <- true
             proc.Exited.Add(fun _ ->
-                // Drain the async readers to EOF FIRST (WaitForExit waits for the output handlers to complete), so the
-                // process's final output is flushed BEFORE the exit notice — honest ordering, no dropped tail. BOUNDED:
-                // a child that backgrounded a grandchild inheriting the stdout pipe keeps the write end open after it
-                // exits, so an unbounded wait would park this thread-pool thread forever; a short grace caps it (a late
-                // daemon tail may be lost — the same pragmatic bound the sync `run` drain takes).
-                (try proc.WaitForExit 2000 |> ignore with _ -> ())
+                // Drain the async readers to EOF FIRST so the process's final output is flushed BEFORE the exit notice
+                // (honest ordering, no dropped tail). The PARAMETERLESS WaitForExit() — not the timed overload — is what
+                // waits for the output handlers to reach EOF; we run it on a task BOUNDED to a short grace so a child
+                // that backgrounded a grandchild holding the pipe open can't park us forever (its late tail just arrives
+                // later, as its own burst). The inner wait self-heals on close/shutdown (Kill closes the tree → EOF).
+                (try (Task.Run(fun () -> proc.WaitForExit())).Wait 2000 |> ignore with _ -> ())
                 flush ()
                 if not closed.Value then
                     emitter id (sprintf "(session %s exited %d)" id (try proc.ExitCode with _ -> -1))
                 sessions.TryRemove id |> ignore
                 dispose proc timer guard)
+            // Register BEFORE Start: a fast-exiting command can fire Exited on a pool thread before the main thread gets
+            // here, so the handler must find the entry to remove (else a dead, disposed session would linger, and the
+            // exit notice could race ahead of the opened-reply). All fields exist pre-Start; only Begin* must follow Start.
+            sessions.[id] <- { proc = proc; timer = timer; closed = closed; disposing = guard }
             proc.Start() |> ignore
             proc.BeginOutputReadLine()
             proc.BeginErrorReadLine()
-            sessions.[id] <- { proc = proc; buf = buf; gate = gate; timer = timer; closed = closed; disposing = guard }
             Returned [ Text(sprintf "session %s opened — its output reaches you as it arrives. Write to it with {\"session\":\"%s\",\"input\":\"...\"}; close it with {\"session\":\"%s\",\"close\":true}." id id id) ]
         with ex ->
             Refused("could not open session: " + ex.Message)

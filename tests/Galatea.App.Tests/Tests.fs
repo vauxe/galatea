@@ -1139,7 +1139,7 @@ let private fakeMcpServer () : Mcp.Transport =
       dispose = (fun () -> toServer.Writer.TryComplete() |> ignore; toClient.Writer.TryComplete() |> ignore) }
 
 let private mountFake prefix =
-    match (Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 10.0) (fakeMcpServer ())).Result with
+    match (Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (fakeMcpServer ())).Result with
     | Some r -> r
     | None -> failwith "mount should succeed against the fake server"
 
@@ -1191,7 +1191,7 @@ let ``Mcp.mount returns None (no hang) when the server never answers within the 
                     return None
                 }) // never delivers a line in time
           dispose = (fun () -> ()) }
-    let r = (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) silent).Result
+    let r = (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent).Result
     Assert.True(Option.isNone r, "a silent server must time out to None, never hang or mount")
 
 [<Fact>]
@@ -1275,7 +1275,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
     withHttpMcp
         (fun resp id -> sseResult resp id "pong-via-http"; resp.OutputStream.Close())
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 Assert.Contains(ToolRef "h.ping", (reg.catalog ()).tools |> List.map (fun s -> s.tool)) // listed over HTTP
@@ -1293,7 +1293,7 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             sseResult resp id "held-open-ok"
             resp.OutputStream.Flush()) // deliberately NOT closed — the stream stays open
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
@@ -1312,7 +1312,7 @@ let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stal
             resp.OutputStream.Write(bytes, 0, bytes.Length)
             resp.OutputStream.Close())
         (fun url ->
-            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
+            match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
                 let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }

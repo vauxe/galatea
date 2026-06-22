@@ -103,6 +103,31 @@ let ``snapshot writes and reads back with its watermark`` () =
     | None -> failwith "no snapshot"
 
 [<Fact>]
+let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 0L (Perceived(msg "hi"))
+    Store.writeSnapshot dir 1 s0
+    File.WriteAllText(Store.snapshotPath dir, "{ corrupt — not valid json") // simulate corruption (a torn write can't happen: temp+fsync+rename)
+    let threw =
+        try
+            Store.readSnapshot dir |> ignore
+            false
+        with _ -> true
+    Assert.True(threw, "a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned effect)")
+
+[<Fact>]
+let ``a loud ledger-corruption error reports the true file line, counting blank lines`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 0L (Perceived(msg "ok")) // file line 1
+    File.AppendAllText(Store.ledgerPath dir, "\n\n{\"complete\":\"json but not a ledger record\"}\n") // blanks then a bad record at line 4
+    let m =
+        try
+            Store.readLedgerAfter dir 0 |> ignore
+            ""
+        with ex -> ex.Message
+    Assert.Contains("line 4", m) // the bad record's TRUE file line, not the post-blank-filter index
+
+[<Fact>]
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
     let e = { id = "1:0"; effect = Express "hi"; status = Queued }
@@ -351,6 +376,23 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     // the tool outcome entered her recent tail as an attributed Noted moment
     let noted = live.recent |> List.choose (function Noted(ToolRef t, o) -> Some(t, o) | _ -> None)
     Assert.Contains((("search"), Returned [ Text "a cat result" ]), noted)
+
+[<Fact>]
+let ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind =
+        mindReturning
+            [ intent [] [ { tool = ToolRef "search"; args = Args "cats" } ] Continue
+              intent [ "found it" ] [] (Rest None) ]
+    let before = (Loop.drive (env dir mind faces (tools "a cat result")) s0 0 [ Perceived(msg "look it up") ]).Result
+    Assert.True(before.recent |> List.exists (function Noted(ToolRef "search", _) -> true | _ -> false)) // present before the restart
+    // restart: recover State from disk, then drive nothing — rehydrate rebuilds the recent tail from the ledger.
+    let wm, state = Persistence.recover dir (fun () -> s0)
+    let after = (Loop.drive (env dir (mindReturning []) faces (tools "x")) state wm []).Result
+    // the Noted must STILL be there: Heard/Said survive trivially, but the tool result's attribution lived only in the
+    // outbox, so without retaining its entry + reading Done entries, it would silently vanish across the restart.
+    Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "a cat result" ]) -> true | _ -> false))
 
 [<Fact>]
 let ``a thought's several tool calls dispatch concurrently, not serially`` () =

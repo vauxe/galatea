@@ -13,6 +13,17 @@ module Format =
         |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
         |> String.concat ""
 
+    // The image file types this body recognizes (an image is ingested as a native Image part, anything else as text).
+    // The one definition, shared by fs_read (WorldTools) and the console `@image` ingest (Program), so they can't drift.
+    let imageMediaTypeOf (path: string) : string option =
+        match (System.IO.Path.GetExtension path).ToLowerInvariant() with
+        | ".png" -> Some "image/png"
+        | ".jpg"
+        | ".jpeg" -> Some "image/jpeg"
+        | ".gif" -> Some "image/gif"
+        | ".webp" -> Some "image/webp"
+        | _ -> None
+
 // Wall-clock time — stamps memory createdAt and a firing wake (the Woke's Instant).
 module SystemClock =
     let create () : Clock =

@@ -99,14 +99,19 @@ module Store =
                               event = Json.deserialize<Event>(root.GetProperty("event").GetRawText()) }
                     with _ ->
                         None
-            let lines = File.ReadAllLines(ledgerPath dir) |> Array.filter (String.IsNullOrWhiteSpace >> not)
+            // carry each line's ORIGINAL 1-based file position before dropping blanks, so a loud-corruption error points
+            // at the true ledger.jsonl line an operator must inspect (blank debris earlier in the file would shift it).
+            let lines =
+                File.ReadAllLines(ledgerPath dir)
+                |> Array.mapi (fun i line -> i + 1, line)
+                |> Array.filter (fun (_, line) -> not (String.IsNullOrWhiteSpace line))
             lines
-            |> Array.mapi (fun i line ->
+            |> Array.map (fun (lineNo, line) ->
                 match tryParse line with
                 | Some r -> Some r
                 | None ->
                     if not (isCompleteJson line) then None // torn (incomplete JSON) debris from a crashed append — drop, wherever it sits
-                    else failwithf "unreadable ledger record at line %d (complete but unparseable — corruption or an unknown schema)" (i + 1))
+                    else failwithf "unreadable ledger record at line %d (complete but unparseable — corruption or an unknown schema)" lineNo)
             |> Array.choose id
             |> Array.filter (fun r -> r.seq > watermark)
             |> List.ofArray
@@ -125,8 +130,14 @@ module Store =
 
     let readSnapshot (dir: string) : Snapshot option =
         if File.Exists(snapshotPath dir) then
-            try Some(Json.deserialize<Snapshot>(File.ReadAllText(snapshotPath dir)))
-            with _ -> None
+            // A present snapshot that won't parse is genuine CORRUPTION, never first-boot: writeSnapshot is temp+fsync
+            // +rename, so a torn snapshot cannot occur. FAIL LOUDLY (as the ledger reader does), never degrade to None —
+            // a None here is read as "no snapshot yet" and triggers a from-zero replay that re-stages and REDRIVES every
+            // long-pruned effect (mass double-dispatch of her whole history). None means ONLY "absent" (legitimate first boot).
+            try
+                Some(Json.deserialize<Snapshot>(File.ReadAllText(snapshotPath dir)))
+            with ex ->
+                failwithf "unreadable snapshot at %s (corruption) — refusing to run rather than replay from zero and redrive pruned effects: %s" (snapshotPath dir) ex.Message
         else
             None
 

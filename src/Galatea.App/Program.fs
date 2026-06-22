@@ -12,15 +12,6 @@ let private storeDir (argv: string[]) =
     if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
     else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
 
-// The image media types this console face ingests. None for anything else — the producer then says so honestly.
-let imageMediaType (path: string) =
-    match (Path.GetExtension path).ToLowerInvariant() with
-    | ".png" -> Some "image/png"
-    | ".jpg" | ".jpeg" -> Some "image/jpeg"
-    | ".gif" -> Some "image/gif"
-    | ".webp" -> Some "image/webp"
-    | _ -> None
-
 // Parse an `@image <path> [caption]` console line into (path, caption). Splits on the first space. Pure.
 let parseImageCommand (line: string) : string * string =
     let rest = line.Substring("@image ".Length).Trim()
@@ -80,6 +71,10 @@ let main argv =
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
+    // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
+    let recentBound, noSeize, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
+
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang her wake; a failed mount kills its process and costs only that server). Their tools join
     // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
@@ -93,8 +88,9 @@ let main argv =
             // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
-            // mount owns its 30s deadline + cleanup; None on timeout/failure (process already killed, nothing leaked).
-            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) transport).Result with
+            // mount owns its 30s handshake deadline + cleanup; per-CALL eviction uses the loop's per-port deadline so a
+            // stuck tool call can't orphan a pending entry. None on timeout/failure (process already killed, nothing leaked).
+            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) thinkTimeout transport).Result with
             | Some(es, c) ->
                 mcpClients.Add c
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
@@ -105,9 +101,6 @@ let main argv =
             | None ->
                 log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
                 [])
-
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds)
-    let recentBound, noSeize, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
 
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
     // the self-read built-in is layered on top, so a world tool can never shadow it.
@@ -257,7 +250,7 @@ let main argv =
                         if not (File.Exists path) then
                             log ("no such image file: " + path)
                         else
-                            match imageMediaType path with
+                            match Format.imageMediaTypeOf path with
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
                                 let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event

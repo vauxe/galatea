@@ -193,11 +193,16 @@ module Loop =
     // recent tail by rendering the last `recentBound` ledger events (a restart's tail is thin — her own self-read,
     // over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
+        // The Pending→ToolRef attribution lives ONLY in the outbox Invoke entry (the Resolved event carries the Outcome
+        // but not the ToolRef), so reconstruct it from ALL outbox Invoke entries still on disk — including Done ones,
+        // whose ToolRef is what renders an already-resolved Invoke's `Noted` in the recent tail. (pruneCompleted retains
+        // Done entries within the recent window for exactly this; see its call site.) Without this, a tool result would
+        // silently vanish from her tail across a restart while Heard/Said survived — an asymmetric working-context loss.
         let toolOf =
             Store.readOutbox env.dir
             |> List.choose (fun e ->
                 match e.effect with
-                | Invoke(p, c) when e.status <> Done -> Some(p, c.tool)
+                | Invoke(p, c) -> Some(p, c.tool)
                 | _ -> None)
             |> Map.ofList
 
@@ -250,7 +255,11 @@ module Loop =
 
             let live1 = { state = state'; wm = wm'; recent = recent'; toolOf = toolOf'; stalled = stalledBase }
             let! results, stalledNow = dispatchEligible env live1 false
-            Store.pruneCompleted env.dir wm'
+            // Prune Done entries below the recent WINDOW, not just the watermark: a Done Invoke whose Resolved is still
+            // within the last `recentBound` events must keep its outbox entry, the sole carrier of its ToolRef, so that
+            // rehydrate can still attribute its `Noted` after a restart. Done entries are never redriven, so retaining
+            // them longer is strictly safe (it deletes a subset of what pruning below the watermark would).
+            Store.pruneCompleted env.dir (wm' - env.recentBound)
             let live' = { live1 with stalled = stalledBase || stalledNow }
             env.report (statusOf live') // surface the live snapshot for the status built-in
             return live', (results |> List.map (fun (id, e) -> AckOutbox id, e))
