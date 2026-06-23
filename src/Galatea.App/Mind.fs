@@ -260,6 +260,32 @@ module MindAdapter =
         let auth = if isOfficial then ("x-api-key", key) else ("Authorization", "Bearer " + key)
         [ auth; ("anthropic-version", "2023-06-01") ]
 
+    // ---- request bodies (structured output: constrain the reply to valid JSON, so the wire isn't free-form prose
+    //      that the tolerant parser must rescue). `convo` is the conversation turns; the system frame is attached here. ----
+
+    // OpenAI: response_format json_object guarantees a JSON object (the system prompt contains "JSON", as the mode requires).
+    let openAiBody (model: string) (system: string) (convo: obj[]) : string =
+        Json.serialize
+            {| model = model
+               max_tokens = maxTokens
+               response_format = {| ``type`` = "json_object" |}
+               messages = Array.append [| box {| role = "system"; content = system |} |] convo |}
+
+    // Anthropic has no json_object flag, so prefill the assistant turn with "{" — the model continues valid JSON from
+    // there (a stable, non-beta technique). The reply is the CONTINUATION, so closeBrace re-attaches the leading "{".
+    let anthropicBody (model: string) (system: string) (convo: obj[]) : string =
+        Json.serialize
+            {| model = model
+               max_tokens = maxTokens
+               system = system
+               messages = Array.append convo [| box {| role = "assistant"; content = "{" |} |] |}
+
+    // Re-attach the "{" the prefill consumed — unless the reply already carries one (the model ignored the prefill).
+    let closeBrace (reply: string) : string =
+        if isNull reply then ""
+        elif (reply.TrimStart()).StartsWith "{" then reply
+        else "{" + reply
+
     // ---- providers (each implements the Mind port) ----
 
     let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (clock: Clock) : Mind =
@@ -269,13 +295,7 @@ module MindAdapter =
                     let system = renderSystem prompt
                     let labeled, images = withImageHandles (renderUser prompt)
                     let! userBlocks = resolveBlocks openAiBlock blobs labeled
-                    let body =
-                        Json.serialize
-                            {| model = model
-                               max_tokens = maxTokens
-                               messages =
-                                [| box {| role = "system"; content = system |}
-                                   box {| role = "user"; content = userBlocks |} |] |}
+                    let body = openAiBody model system [| box {| role = "user"; content = userBlocks |} |]
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
                     return parseIntentWith images (clock.now ()) (extractOpenAi txt)
                 } }
@@ -287,14 +307,9 @@ module MindAdapter =
                     let system = renderSystem prompt
                     let labeled, images = withImageHandles (renderUser prompt)
                     let! userBlocks = resolveBlocks anthropicBlock blobs labeled
-                    let body =
-                        Json.serialize
-                            {| model = model
-                               max_tokens = maxTokens
-                               system = system
-                               messages = [| {| role = "user"; content = userBlocks |} |] |}
+                    let body = anthropicBody model system [| box {| role = "user"; content = userBlocks |} |]
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    return parseIntentWith images (clock.now ()) (extractAnthropic txt)
+                    return parseIntentWith images (clock.now ()) (closeBrace (extractAnthropic txt))
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes
