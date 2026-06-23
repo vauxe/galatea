@@ -459,6 +459,18 @@ let ``the recent tail carries the conversation she just had (Heard then Said)`` 
     Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
     Assert.True(live.recent |> List.exists (function Said "hi back" -> true | _ -> false))
 
+[<Fact>]
+let ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    // the mind sustains the SAME thought; decide speaks it once (the rest are byte-identical repeats it suppresses),
+    // and the no-seize reflex rests her. Her recent tail must show the line ONCE — Said comes from what decide actually
+    // expressed, not the raw intent of every (suppressed) repeat.
+    let mind = mindAlways (intent [ "the same line" ] [] Continue)
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
+    Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once
+    Assert.Equal(1, live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) // and her tail shows it once — no phantoms
+
 // ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
 
 [<Fact>]

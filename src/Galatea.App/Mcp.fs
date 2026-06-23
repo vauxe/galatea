@@ -65,6 +65,7 @@ module Mcp =
           dispose =
             fun () ->
                 (try (if not proc.HasExited then proc.Kill true) with _ -> ())
+                (try proc.Dispose() with _ -> ()) // Kill terminates the child; Dispose releases the Process handle + the redirected stream handles
                 sendGate.Dispose() }
 
     // HTTP transport (MCP Streamable HTTP): POST each JSON-RPC message to `url`; the response is either a single

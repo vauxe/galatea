@@ -253,9 +253,14 @@ let main argv =
                             match Format.imageMediaTypeOf path with
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
-                                let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
-                                let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
-                                inbox.Writer.TryWrite { source = who; content = parts } |> ignore
+                                // guard the read/put per-line: a TOCTOU removal, an unreadable file, or a blobs I/O fault
+                                // must skip THIS line, never escalate to the outer catch (which closes the inbox = EOF and
+                                // would silently end her whole session while stdin is still open).
+                                try
+                                    let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
+                                    let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
+                                    inbox.Writer.TryWrite { source = who; content = parts } |> ignore
+                                with ex -> log ("could not read image " + path + ": " + ex.Message)
                     | l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the null path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop

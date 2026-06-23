@@ -162,6 +162,17 @@ let ``assemble keeps the constitution frame whole and trims the recent tail to b
     Assert.NotEmpty constSec.parts
 
 [<Fact>]
+let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
+    let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
+    let p = Assemble.assemble { chars = 9 } [] [] recent { tools = [] } // room for exactly "I: NEWEST"
+    let recentText =
+        (p.sections |> List.find (fun s -> s.label = "Recent")).parts
+        |> List.map (function Text t -> t | _ -> "")
+        |> String.concat ""
+    Assert.Contains("NEWEST", recentText) // her most recent moment survives the tight window
+    Assert.DoesNotContain("OLDEST", recentText) // the oldest is dropped — never the newest
+
+[<Fact>]
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let constitution = [ Text "I belong to no one." ]
