@@ -4,7 +4,7 @@ open System
 open System.Threading.Tasks
 open Galatea.Core
 
-// The ONE assembly of her tool surface — Program and the test harness both call this, so the wiring can't drift
+// The ONE assembly of the tool surface — Program and the test harness both call this, so the wiring can't drift
 // between them. Given the owner's provisioned world tools (+ any mounted MCP, already merged by the caller), it
 // layers `spawn` and `skill` on, bounds every world-tool output exactly once, defers the MCP long tail from the
 // always-rendered frame, and puts the inward built-ins (recall / status / find_tool) on top. The variable edges —
@@ -27,7 +27,7 @@ module Wiring =
           status: (unit -> Outcome) option                        // the live-situation reader (the status built-in)
           recall: (BuiltinTools.RecallFilter -> Outcome) option } // the ledger-history reader (recall scope:history)
 
-    // `spawn` is always available — a fresh child instance of her body, given the same bounded world so it can act and
+    // `spawn` is always available — a fresh child instance of the body, given the same bounded world so it can act and
     // itself spawn (recursion, depth-bounded in Spawn). `skill` only when a skills dir is configured. The UNWRAPPED
     // `we` feeds the loop's own Oversized.wrap below, so each handler is bounded EXACTLY once — wrapping twice would
     // re-blob an already-bounded result behind a truncated ref. The child world is bounded the same way.

@@ -8,17 +8,17 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
-// spawn: delegate a bounded task to a fresh, ephemeral CHILD instance of the being — her own body, given only the
-// brief she writes (+ any context; none by default → isolated, its own scratch, BLIND to her memory). The child runs
-// on its own temporary store to rest, and its expressed result returns to her. It is a tool behind Invoke; the kernel
-// is unchanged (a child is just another being-instance run to completion).
+// spawn: delegate a bounded task to a fresh, ephemeral CHILD instance of the being — its own body, given only the
+// brief the model writes (+ any context; none by default → isolated, its own scratch, BLIND to the parent's memory).
+// The child runs on its own temporary store to rest, and its expressed result returns to the parent. It is a tool
+// behind Invoke; the kernel is unchanged (a child is just another being-instance run to completion).
 //
 //   joined   {task [, context]}                 → block until the child rests; return its result.
 //   session  {task [, context], session:true}   → return a handle now; the result arrives later as a Perceived (the
 //                                                  same inbound path a run session uses).
 //
 // Recursive (a child has spawn too), depth-bounded as a RESOURCE guard (a fork-bomb bound on instant resource, never
-// a cap on her reach). model override is deferred (the child rents the same model as the parent).
+// a cap on the parent's reach). model override is deferred (the child rents the same model as the parent).
 module Spawn =
 
     let spawnRef = ToolRef "spawn"
@@ -27,7 +27,7 @@ module Spawn =
     let private maxDepth = 3
     let private depth = AsyncLocal<int>() // per spawn-chain (flows through the child's loop), so it bounds nesting depth
 
-    // session-mode result injection: set once by the shell to her inbox (like the run-session emitter).
+    // session-mode result injection: set once by the shell to the parent's inbox (like the run-session emitter).
     let mutable private emitter: string -> string -> unit = fun _ _ -> ()
     let setEmitter (f: string -> string -> unit) = emitter <- f
 
@@ -64,7 +64,7 @@ module Spawn =
         else false
 
     // Run a child to rest on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
-    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of hers) and the SHARED
+    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of the parent's) and the SHARED
     // world tools (so it can act, and itself spawn). Its store is deleted when it rests.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir = Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
@@ -78,7 +78,7 @@ module Spawn =
                 Store.init childDir
                 // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
                 // is never fs-grantable (Capability.validate), so the child can't reach the parent's memory via fs/run
-                // either — the isolation boundary is her curated record. No status (the child is ephemeral); the shared
+                // either — the isolation boundary is the parent's curated record. No status (the child is ephemeral); the shared
                 // world tools (incl. spawn → recursion) come from `world`.
                 let childMem = FileMemory.create childDir d.clock
                 let childFaces: Faces =
@@ -111,7 +111,7 @@ module Spawn =
                         let context = str "context" args
                         let brief = brief0 + (if context = "" then "" else "\n\nContext you were given:\n" + context)
                         if isTrue "session" args then
-                            // async: a fresh flow at depth+1; its result reaches her as a Perceived when it finishes
+                            // async: a fresh flow at depth+1; its result reaches the parent as a Perceived when it finishes
                             let id = Guid.NewGuid().ToString("N").Substring(0, 8)
                             let work () : Task =
                                 task {

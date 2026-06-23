@@ -83,7 +83,7 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
     Expect.equal (remembers) ([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]) "should be equal"
 
 
-// --- honesty: the body never speaks for her ---
+// --- honesty: the body never speaks for the model ---
 
 let ``a faulted mind never speaks for her`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -110,7 +110,7 @@ let ``a rest clears the fixed point`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     Expect.equal (s2.repeats) (0) "should be equal"
-    // she rests; the fixed point (intent + count) clears, so the next waking is a fresh occasion
+    // the loop rests; the fixed point (intent + count) clears, so the next wake is a fresh occasion
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] (Rest None))))
     Expect.equal (s3.repeats) (0) "should be equal"
     Expect.isTrue (Option.isNone s3.fixedPoint) "should hold" // the fixed point (intent + count) clears as one
@@ -125,11 +125,11 @@ let ``a perceived clears the fixed point — new world is never starved`` () =
     Expect.equal (s4.repeats) (0) "should be equal"
     Expect.isTrue (Option.isNone s4.fixedPoint) "should hold"
 
-// --- time is her own ---
+// --- time is self-scheduled ---
 
 let ``a woke at rest offers an occasion`` () =
     let _, effs = Decide.decide s0 (Woke(Instant 5L))
-    Expect.isTrue (hasThink effs) "should hold" // at rest → her own time
+    Expect.isTrue (hasThink effs) "should hold" // at rest → self-scheduled own-time
 
 let ``a woke while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
@@ -155,7 +155,7 @@ let ``assemble trims the recent tail keeping the NEWEST moment, dropping the old
         (p.sections |> List.find (fun s -> s.label = "Recent")).parts
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat ""
-    Expect.stringContains (recentText) ("NEWEST") "should contain" // her most recent moment survives the tight window
+    Expect.stringContains (recentText) ("NEWEST") "should contain" // the most recent moment survives the tight window
     Expect.isFalse ((recentText).Contains("OLDEST")) "should not contain" // the oldest is dropped — never the newest
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
@@ -165,7 +165,7 @@ let ``assemble keeps the two givens as distinct sections, both whole, omitting a
     let p = Assemble.assemble { chars = 5 } constitution standing recent { tools = [] }
     let sec label = p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts)
     Expect.equal (sec "Constitution") (Some constitution) "should be equal" // the seeded given, kept whole (never trimmed)
-    Expect.equal (sec "StandingSelf") (Some standing) "should be equal"     // her grown self, a distinct given, kept whole
+    Expect.equal (sec "StandingSelf") (Some standing) "should be equal"     // the grown standing self, a distinct given, kept whole
     // an empty given furnishes no section — never a blank header
     let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
     Expect.isTrue (q.sections |> List.forall (fun s -> s.label <> "StandingSelf")) "should hold"
@@ -191,7 +191,7 @@ let ``assemble renders a Compressed moment as a labeled, condensed view (the aut
         (p.sections |> List.find (fun s -> s.label = "Recent")).parts
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat ""
-    Expect.stringContains (recentText) ("condensed") "should contain"              // the summary's content reaches her
+    Expect.stringContains (recentText) ("condensed") "should contain"              // the summary's content reaches the model
     Expect.stringContains (recentText) ("older context, condensed") "should contain"
     Expect.stringContains (recentText) ("recall") "should contain"                 // labeled with the pointer to the verbatim source (lossless underneath)
     Expect.stringContains (recentText) ("I: now") "should contain"                 // the verbatim tail still follows it
@@ -205,7 +205,7 @@ let ``Assemble.renderMoments + partsLength measure the rendered tail (what compr
 
 let private isWake = function Wake _ -> true | _ -> false
 
-// drive a thought through onThought: a Perceived from rest mints the Think, whose Resolved carries her Intent.
+// drive a thought through onThought: a Perceived from rest mints the Think, whose Resolved carries the Intent.
 let private think (i: Intent) =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
@@ -216,7 +216,7 @@ let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () 
 
 let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
-    // she arms by resting with an Instant (Rest (Some t)); that rest can still carry her tool calls
+    // arming is resting with an Instant (Rest (Some t)); that rest can still carry tool calls
     let _, effs = think (intent [] [ call ] [] (Rest(Some(Instant 5L))))
     Expect.isTrue (effs |> List.exists isWake) "should hold" // arming rides alongside the invokes
     Expect.isTrue (effs |> List.exists (function Invoke _ -> true | _ -> false)) "should hold"

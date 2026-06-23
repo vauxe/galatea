@@ -185,7 +185,7 @@ let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — ne
     File.WriteAllText(Path.Combine(dir, "outbox", "9%3A0.json.tmp"), "{ torn half-written entry")
     Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0" ]) "should be equal"
 
-// ================= armed wakes (her own-time occasions) =================
+// ================= armed wakes (self-scheduled own-time occasions) =================
 
 let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
     let dir = tmpDir ()
@@ -280,7 +280,7 @@ let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect i
     Persistence.recover dir genesis |> ignore
     Expect.equal (Store.readOutbox dir |> List.length) (before) "should be equal" // same id re-staged → idempotent, count unchanged
 
-// ================= the loop (the "she lives" cycle): interpret · dispatch · pace · stall =================
+// ================= the loop (the live cycle): interpret · dispatch · pace · stall =================
 
 let clock: Clock = { now = (fun () -> now0) }
 let private mem: Memory =
@@ -317,14 +317,14 @@ let ``she lives: a perceived stimulus drives a full turn to an expressed reply, 
     let mind = mindReturning [ intent [ "hello, ada" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
     Expect.contains (said) ("hello, ada") "should contain"
-    Expect.isFalse (live.state.active) "should not hold" // she rested
+    Expect.isFalse (live.state.active) "should not hold" // the loop rested
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold" // nothing left in flight
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold"
 
 let ``the standing self is furnished into the frame, unconditionally, beside the constitution`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    // a mind that captures the prompt it is asked to think over, then rests
+    // a mind that captures the prompt it is asked to think over, then rests (returns a Rest intent)
     let seen = ref Unchecked.defaultof<Prompt>
     let capturing: Mind = { think = fun p -> seen.Value <- p; Task.FromResult(intent [ "ok" ] [] (Rest None)) }
     let e =
@@ -340,16 +340,16 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat "\n"
     // kept as two distinct givens, given vs. grown — both furnished, each in its own section
-    Expect.stringContains (sectionText "Constitution") ("I belong to no one.") "should contain"                 // her seeded constitution
-    Expect.stringContains (sectionText "StandingSelf") ("I am Galatea, becoming who I choose.") "should contain" // her self-authored standing self
+    Expect.stringContains (sectionText "Constitution") ("I belong to no one.") "should contain"                 // the seeded constitution
+    Expect.stringContains (sectionText "StandingSelf") ("I am Galatea, becoming who I choose.") "should contain" // the self-authored standing self
 
 let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let live = (Loop.drive (env dir mindFaulting faces (tools "ok")) s0 0 [ Perceived(msg "are you there?") ]).Result
-    Expect.isEmpty (said) "should be empty" // no reply fabricated in her voice
+    Expect.isEmpty (said) "should be empty" // no reply fabricated as the expressed output
     Expect.isFalse (live.state.active) "should not hold"
-    Expect.contains (notices) (MindUnreachable) "should contain" // the body said so, as a not-her notice
+    Expect.contains (notices) (MindUnreachable) "should contain" // the body said so, as a not-the-model notice
 
 let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result`` () =
     let dir = tmpDir ()
@@ -361,7 +361,7 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     let live = (Loop.drive (env dir mind faces (tools "a cat result")) s0 0 [ Perceived(msg "look it up") ]).Result
     Expect.contains (said) ("found it") "should contain"
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
-    // the tool outcome entered her recent tail as an attributed Noted moment
+    // the tool outcome entered the recent tail as an attributed Noted moment
     let noted = live.recent |> List.choose (function Noted(ToolRef t, o) -> Some(t, o) | _ -> None)
     Expect.contains (noted) ((("search"), Returned [ Text "a cat result" ])) "should contain"
 
@@ -414,7 +414,7 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let calls = [ for i in 1..4 -> { tool = ToolRef(sprintf "t%d" i); args = Args "" } ]
     let mind = mindReturning [ intent [] calls Continue; intent [ "done" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces toolsDelaying) s0 0 [ Perceived(msg "go") ]).Result
-    Expect.contains (said) ("done") "should contain" // the parallel join discharged, the next thought ran, she replied
+    Expect.contains (said) ("done") "should contain" // the parallel join discharged, the next thought ran, the loop replied
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold" // every concurrent invoke settled
     // Overlap proof: the latest start happens BEFORE the earliest finish → all four windows share an instant, so they
@@ -437,22 +437,22 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // the mind sustains the SAME thought; decide speaks it once (the rest are byte-identical repeats it suppresses),
-    // and the stall reflex rests her. Her recent tail must show the line ONCE — Said comes from what decide actually
+    // and the stall reflex rests the loop. The recent tail must show the line ONCE — Said comes from what decide actually
     // expressed, not the raw intent of every (suppressed) repeat.
     let mind = mindAlways (intent [ "the same line" ] [] Continue)
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
     Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once
-    Expect.equal (live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) (1) "should be equal" // and her tail shows it once — no phantoms
+    Expect.equal (live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) (1) "should be equal" // and the tail shows it once — no phantoms
 
 let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     // a Resolved for a Pending not in flight — exactly what an at-least-once redrive produces after a crash where the
     // Resolved was committed but its outbox entry wasn't marked Done. decide absorbs it (no effects, no state change);
-    // the loop must NOT re-commit it (a second copy of the result in her ledger) nor add a phantom Noted to her tail.
+    // the loop must NOT re-commit it (a second copy of the result in the ledger) nor add a phantom Noted to the tail.
     let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s0 0 [ Resolved(Pending 99, Invoked(ToolRef "search", Returned [ Text "dup" ])) ]).Result
-    Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in her record
-    Expect.isFalse (live.recent |> List.exists (function Noted _ -> true | _ -> false)) "should not hold" // and no phantom Noted in her tail
+    Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the record
+    Expect.isFalse (live.recent |> List.exists (function Noted _ -> true | _ -> false)) "should not hold" // and no phantom Noted in the tail
 
 // ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
 
@@ -481,7 +481,7 @@ let ``Compress.apply falls back to a mechanical, lossless marker when the summar
     let recent = [ for _ in 0..9 -> Said(String.replicate 100 "x") ]
     let summarize _ = Task.FromResult [] // e.g. the mind was unreachable
     match (Compress.apply summarize 300 recent).Result with
-    | Compressed [ Text marker ] :: _ -> Expect.stringContains (marker) ("recall") "should contain" // points her at the verbatim source, never fabricates
+    | Compressed [ Text marker ] :: _ -> Expect.stringContains (marker) ("recall") "should contain" // points the model at the verbatim source, never fabricates
     | _ -> failwith "expected a mechanical Compressed marker"
 
 let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
@@ -501,7 +501,7 @@ let ``Compress.apply never summarizes away the newest moment, even on a tiny win
     let newest = Said "the-current-open-task"
     let recent = [ Said(String.replicate 500 "old"); newest ] // older huge, newest small
     let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
-    Expect.isTrue (out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) "should hold" // her live thread survives verbatim
+    Expect.isTrue (out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) "should hold" // the live working thread survives verbatim
 
 let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
     let dir = tmpDir ()
@@ -510,9 +510,9 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     let big i = sprintf "m%d-%s" i (String.replicate 2000 "x") // unique, large; budget is 8000 chars
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
-    // the reflex fired: an autonomic Compressed moment is in her tail
+    // the reflex fired: an autonomic Compressed moment is in the tail
     Expect.isTrue (live.recent |> List.exists (function Compressed _ -> true | _ -> false)) "should hold"
-    // the newest message survives VERBATIM (her live working thread is never summarized away)
+    // the newest message survives VERBATIM (the live working thread is never summarized away)
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text(big 6) ] | _ -> false)) "should hold"
     // condensation actually reduced the verbatim set (fewer than the 6 Heard moments remain raw)
     Expect.isTrue ((live.recent |> List.filter (function Heard _ -> true | _ -> false) |> List.length) < 6) "should hold"
@@ -525,7 +525,7 @@ let ``the stall reflex: a fixed point rests her and surfaces NonAdvancing — ne
     let mind = mindAlways (intent [] [] Continue) // a degenerate loop: the identical thought, forever
     let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Expect.isTrue (live.stalled) "should hold" // she stalled on the fixed point (own-time paused until new world)...
+    Expect.isTrue (live.stalled) "should hold" // the loop stalled on the fixed point (own-time paused until new world)...
     Expect.isFalse (live.state.active) "should not hold" // ...and rested rather than spinning
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold" // the short-circuited Think left no Pending stranded
     Expect.contains (notices) (NonAdvancing) "should contain"
@@ -539,13 +539,13 @@ let ``a repeated SPEAKING fixed point is spoken once, not stallAfter times`` () 
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
     Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // said once — never re-spoken while looping
     Expect.equal (said.Count) (1) "should be equal" // ...and no stray utterance leaked
-    Expect.contains (notices) (NonAdvancing) "should contain" // the reflex still rests her
+    Expect.contains (notices) (NonAdvancing) "should contain" // the reflex still rests the loop
     Expect.isFalse (live.state.active) "should not hold"
 
 let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
-    // first the degenerate loop stalls her; then a real reply once she's roused anew
+    // first the degenerate loop stalls; then a real reply once the loop is roused anew
     let mind = mindReturning [ intent [] [] Continue; intent [] [] Continue; intent [ "I'm here" ] [] (Rest None) ]
     let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
@@ -566,8 +566,8 @@ let ``a hung port times out into an honest inability — the being never freezes
     Expect.contains (notices) (MindUnreachable) "should contain"
 
 let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
-    // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the recall
-    // TOOL. A hung tool invoke must still time out into an honest Faulted she sees attributed, never a freeze.
+    // attend no longer awaits Memory (the constitution is in-memory); the grown memory is reached via the recall
+    // TOOL. A hung tool invoke must still time out into an honest Faulted, attributed, never a freeze.
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     let hangingTools: Tools =
@@ -581,7 +581,7 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
               intent [ "I'll manage without it" ] [] (Rest None) ]
     let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
-    Expect.contains (said) ("I'll manage without it") "should contain" // she thought on past the fault, never frozen
+    Expect.contains (said) ("I'll manage without it") "should contain" // the model thought on past the fault, never frozen
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
     // the hung tool surfaced as an attributed Noted fault, never a fabricated success
     let faulted =
@@ -617,7 +617,7 @@ let ``run drives inbox messages to replies and shuts down cleanly on a closed in
 let ``an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    // a Woke while she is busy (a Think in flight) is a pure clock-advance: decide emits no effects, so nothing
+    // a Woke while busy (a Think in flight) is a pure clock-advance: decide emits no effects, so nothing
     // is committed. The parked Think is already Started (dispatched), so the live path won't re-run it.
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
@@ -641,7 +641,7 @@ let ``a committed Woke disarms the now-due wakes (post-commit), leaving future o
     let _, _, faces = recordingFaces ()
     Store.armWake dir (Instant 1L)    // due at the Woke's time
     Store.armWake dir (Instant 9000L) // still in the future
-    let mind = mindReturning [ intent [] [] (Rest None) ] // her (silent) response to the Woke-roused think
+    let mind = mindReturning [ intent [] [] (Rest None) ] // the (silent) response to the Woke-roused think
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Woke(Instant 1000L) ]).Result |> ignore
     Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // only the due occasion was discharged
 
@@ -649,7 +649,7 @@ let ``an effectless Woke (folded while busy) earns no commit, so it disarms noth
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     Store.armWake dir (Instant 1L)
-    // put her busy: a Think already parked, so a Woke is a pure clock-advance (no effects, not journaled).
+    // put the loop busy: a Think already parked, so a Woke is a pure clock-advance (no effects, not journaled).
     let ev1 = Perceived(msg "hi")
     let s1, e1 = Decide.decide s0 ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
@@ -662,11 +662,11 @@ let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarm
     let said, _, faces = recordingFaces ()
     // a wake armed in the PAST relative to the loop's clock (now0 = 1000) → due immediately (the fire-late case).
     Store.armWake dir (Instant 1L)
-    let mind = mindReturning [ intent [ "back, as I meant to be" ] [] (Rest None) ] // her response to the wake's Woke
+    let mind = mindReturning [ intent [ "back, as I meant to be" ] [] (Rest None) ] // the response to the wake's Woke
     let inbox = Channel.CreateUnbounded<Message>()
-    inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse her here is the due wake
+    inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse the loop here is the due wake
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
-    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed occasion roused her, unbidden
+    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed occasion roused the loop, unbidden
     Expect.isEmpty (Store.readWakes dir) "should be empty"              // ...and it fired exactly once (disarmed)
 
 let ``the loop reports a live status snapshot for the status built-in`` () =
@@ -675,8 +675,8 @@ let ``the loop reports a live status snapshot for the status built-in`` () =
     let _, _, f = recordingFaces ()
     let e = { env dir (mindReturning [ intent [ "hi" ] [] (Rest None) ]) f (tools "ok") with report = (fun rs -> captured.Value <- rs) }
     (Loop.drive e s0 0 [ Perceived(msg "hello") ]).Result |> ignore
-    Expect.isTrue (captured.Value.watermark > 0) "should hold" // a turn committed (the perceived + her thought)
-    Expect.isTrue (captured.Value.atRest) "should hold"        // she rested at the end — nothing in flight
+    Expect.isTrue (captured.Value.watermark > 0) "should hold" // a turn committed (the perceived + the thought)
+    Expect.isTrue (captured.Value.atRest) "should hold"        // the loop rested at the end — nothing in flight
 
 // ================= persistence gaps (P6): store lock · per-event ts · schema-tolerant recovery =================
 

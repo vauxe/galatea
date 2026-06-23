@@ -10,8 +10,8 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-// The membrane between her and the world: one capability = the world-effects a tool may reach. Not a judge of
-// her intent — a bound on effects, enforced by mechanism. Her substrate is never grantable; egress default-deny.
+// The membrane between the being-instance and the world: one capability = the world-effects a tool may reach. Not a judge of
+// intent — a bound on effects, enforced by mechanism. The substrate is never grantable; egress default-deny.
 type Egress =
     | NoNetwork
     | Domains of string list // exact host or "*.suffix"
@@ -76,7 +76,7 @@ module Capability =
         let p = canon path
         roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
 
-    // Reject a capability that would let a tool reach the being's own store — her ledger / seed / memory are never
+    // Reject a capability that would let a tool reach the being's own store — the ledger / seed / memory are never
     // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
@@ -201,7 +201,7 @@ module Sandbox =
     // command" (pipes, &&, redirection, globs), so it needs a shell — but WHICH one is the owner's environment, not
     // a derived constant. An explicit grant value wins; otherwise the platform default: the user's $SHELL (else bash,
     // found on PATH) with -lc on Unix; COMSPEC (else cmd.exe) with /c on Windows. Idempotent on an already-resolved
-    // (non-empty) shell. The command strings she writes are POSIX/bash-shaped, so a non-POSIX $SHELL (e.g. fish) or
+    // (non-empty) shell. The command strings the mind writes are POSIX/bash-shaped, so a non-POSIX $SHELL (e.g. fish) or
     // Windows cmd has different semantics — the owner overrides `shell`/`shellArgs` on the grant when their host needs it.
     let resolveShell (shell: string) (shellArgs: string list) : string * string list =
         let isWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
@@ -262,11 +262,11 @@ module Sandbox =
 
 // ---- run SESSIONS: the non-blocking / interactive mode of `run` ----
 //
-// A long or interactive process shouldn't freeze her cognition. A session opens a command, returns its id at once,
+// A long or interactive process shouldn't freeze cognition. A session opens a command, returns its id at once,
 // and the process's output streams back as a `Perceived` (coalesced per burst, tagged with the session) — the same
 // inbound path a person uses, so the kernel needs no new shape (a session is just another producer of Perceived).
-// She writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
-// § Beyond: reaching another self IS a session — her input in, its Perceived out.
+// The mind writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
+// § Beyond: reaching another self IS a session — input in, its Perceived out.
 //
 // The channel is PIPES, not a PTY. PTY-backed TTY semantics (so readline / prompts / full-screen TUIs behave, and a
 // literal \x03 becomes SIGINT) are a DEFERRED substrate refinement — symmetric with the OS-sandbox `run` defers: the
@@ -282,15 +282,15 @@ module Sessions =
     type private Session =
         { proc: Process
           timer: Timer            // one-shot debounce, reset on each line
-          closed: bool ref        // she closed it deliberately → suppress the exit notice she didn't ask for
+          closed: bool ref        // closed deliberately by the mind → suppress the exit notice it didn't ask for
           disposing: int ref }    // dispose-once guard: Exited / close / shutdown may all race to clean up
 
     // Process-global: there is one being per process, so the registry is the process's (symmetric with the old
     // background-run registry it replaces, and with the MCP clients).
     let private sessions = System.Collections.Concurrent.ConcurrentDictionary<string, Session>()
 
-    // How a session's output reaches her: injected as a Perceived (the body never fabricates it). The shell wires
-    // this once at startup (`setEmitter`) to her inbox. Until it is wired there is no honest output channel, so
+    // How a session's output reaches the mind: injected as a Perceived (the runtime never fabricates it). The shell wires
+    // this once at startup (`setEmitter`) to the inbox. Until it is wired there is no honest output channel, so
     // openSession REFUSES rather than promise a stream it would silently drop. Process-global, like the registry.
     let mutable private emitter: string -> string -> unit = fun _ _ -> ()
     let mutable private wired = false
@@ -303,7 +303,7 @@ module Sessions =
             (try proc.Dispose() with _ -> ())
 
     // Open a session: spawn `command` via the resolved shell (Sandbox.resolveShell — "" / [] = platform default),
-    // stream coalesced output to her inbox (as Perceived), return the id. Unconfined, like sync `run` — there is no
+    // stream coalesced output to the inbox (as Perceived), return the id. Unconfined, like sync `run` — there is no
     // `Capability` to wrap until the OS-sandbox backend lands (same deferral).
     let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : Outcome =
         if not wired then Refused "sessions are not wired in this context (no Perceived channel) — its output would be lost"
@@ -362,7 +362,7 @@ module Sessions =
 
     // Write to a session's stdin, VERBATIM (control chars are just bytes — no signal over a pipe; close to stop).
     // BOUNDED by `timeout`: a child that isn't reading fills the OS pipe buffer; a blocking write would freeze the
-    // single-writer loop, so it is async + deadlined and honestly Refused on timeout (never a frozen being).
+    // single-writer loop, so it is async + deadlined and honestly Refused on timeout (never a frozen loop).
     // (Two concurrent writes to the SAME session — a thought's parallel invokes — are not serialized; the shared
     // StreamWriter may throw, which surfaces as an honest `write failed` Refused, never a fabricated success.)
     let writeSession (timeout: TimeSpan) (id: string) (input: string) : Task<Outcome> =
@@ -396,7 +396,7 @@ module Sessions =
     let openSessions () : (string * bool) list =
         [ for kv in sessions -> kv.Key, (try not kv.Value.proc.HasExited with _ -> false) ]
 
-    // Kill every surviving session when the loop ends — a session never outlives her (symmetric with MCP clients).
+    // Kill every surviving session when the loop ends — a session never outlives the being-instance (symmetric with MCP clients).
     let shutdownAll () =
         for kv in sessions do
             kv.Value.closed.Value <- true

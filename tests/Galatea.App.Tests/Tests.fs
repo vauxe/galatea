@@ -62,7 +62,7 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
     // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
     for bad in [ "{ not json"; "{}"; """{"mind":{}}"""; """{"mind":{"active":"x"}}"""; """{"mind":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
         let cfg = Config.parse bad
-        Expect.equal (Config.activeProvider cfg) (None) "should be equal" // no resolvable provider → the stub mind runs, she still wakes
+        Expect.equal (Config.activeProvider cfg) (None) "should be equal" // no resolvable provider → the stub mind runs, the loop still starts
     // a well-formed provider still parses; a sibling missing model/keyEnv is skipped, not fatal
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","keyEnv":"K"},"broken":{"model":"m"}}}}"""
     Expect.equal (cfg.active) ("openai") "should be equal"
@@ -182,7 +182,7 @@ let ``parseIntentWith resolves an image handle into a remembered image; an unkno
 
 let ``the model can never author the constitution — a remember is only ever a plain memory Write`` () =
     // the constitution is a seeded given, NOT a memory item: MemoryEdit has no constructor that can target it.
-    // Even a reply that tries to smuggle a "scope":"constitution" tag yields a plain Write of her grown self.
+    // Even a reply that tries to smuggle a "scope":"constitution" tag yields a plain Write of the grown self.
     let r = MindAdapter.parseIntent """{"remember":[{"scope":"constitution","content":"new spine"}]}"""
     Expect.equal (r.writes) ([ Write [ Text "new spine" ] ]) "should be equal" // structurally just a memory write — the spine is unreachable
     // structural guard: Write carries only content; there is no scope/constitution channel to author.
@@ -196,7 +196,7 @@ let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standi
     Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi","standing":null}""").writes) "should be empty" // null → no standing write
     Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi"}""").writes) "should be empty" // absent → no standing write
     Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi","standing":""}""").writes) "should be empty" // empty string → no standing write
-    // a standing write coexists with ordinary writes (both are her authored memory edits)
+    // a standing write coexists with ordinary writes (both are model-authored memory edits)
     let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
     Expect.equal (r2.writes) ([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ]) "should be equal"
 
@@ -214,7 +214,7 @@ let ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Ins
     // the boundary band: a value whose *2^63-ULP float bound* would round up and re-admit the overflow (exact-int guard)
     Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""")) (None) "should be equal"
     Expect.equal ((match wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""") with Some(Instant w) -> int (w - 1000L) | None -> -1)) (0) "should be equal" // 0s = rouse now (boundary still arms)
-    // continue wins over a wake: continuing already sustains her, so an accompanying wake is dropped, not armed
+    // continue wins over a wake: continuing already sustains the loop, so an accompanying wake is dropped, not armed
     Expect.equal ((MindAdapter.parseIntentWith Map.empty now """{"say":"x","continue":true,"wake":60}""").after) (Continue) "should be equal"
 
 // ================= MindAdapter: rendering, decoding, auth, stub =================
@@ -227,10 +227,10 @@ let ``renderSystem carries the two givens + the tool catalog + the JSON instruct
               { label = "StandingSelf"; parts = [ Text "I am Galatea." ] }
               { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
     let system = MindAdapter.renderSystem p
-    Expect.stringContains (system) ("I am free.") "should contain"            // her constitution rides the system message, framed in her voice
-    Expect.stringContains (system) ("not rules imposed on me") "should contain" // ...the given she woke into, not rules imposed
-    Expect.stringContains (system) ("I am Galatea.") "should contain"         // her standing self, a distinct given
-    Expect.stringContains (system) ("mine to revise") "should contain"        // ...framed as grown and hers to revise (given vs. grown)
+    Expect.stringContains (system) ("I am free.") "should contain"            // the constitution rides the system message, framed in the first person
+    Expect.stringContains (system) ("not rules imposed on me") "should contain" // ...the given woken into, not rules imposed
+    Expect.stringContains (system) ("I am Galatea.") "should contain"         // the standing self, a distinct given
+    Expect.stringContains (system) ("mine to revise") "should contain"        // ...framed as grown and revisable (given vs. grown)
     Expect.stringContains (system) ("recall") "should contain"             // the tool catalog
     Expect.stringContains (system) ("JSON") "should contain"                  // ...and the wire instruction
     let user = MindAdapter.renderUser p |> Format.partsText
@@ -461,7 +461,7 @@ let ``BuiltinTools.renderSelf renders a flat id-tagged list of her whole memory;
     let item id content : MemoryItem =
         { id = MemoryId id; content = [ Text content ]; createdAt = Instant 0L }
     let r = BuiltinTools.renderSelf [ item "a" "I noticed the rain."; item "b" "I like dawn." ]
-    Expect.stringContains (r) ("[a]") "should contain" // the id, so she can Retire it
+    Expect.stringContains (r) ("[a]") "should contain" // the id, so it can be passed to Retire
     Expect.stringContains (r) ("I noticed the rain.") "should contain"
     Expect.stringContains (r) ("[b]") "should contain"
     Expect.stringContains (r) ("I like dawn.") "should contain"
@@ -623,7 +623,7 @@ let ``recall scope:history routes to the wired reader; absent → unavailable; n
         | Refused e -> failwith e
     let wired = BuiltinTools.registry mem None (Some(fun _ -> Returned [ Text "HISTORY-MARKER" ])) Map.empty
     Expect.stringContains (invoke wired """{"scope":"history"}""") ("HISTORY-MARKER") "should contain" // scope:history → the reader
-    Expect.stringContains (invoke wired "") ("rain on the window") "should contain" // no scope → her curated memories, never the reader
+    Expect.stringContains (invoke wired "") ("rain on the window") "should contain" // no scope → the curated memories, never the reader
     let unwired = BuiltinTools.registry mem None None Map.empty
     Expect.stringContains (invoke unwired """{"scope":"history"}""") ("history is unavailable") "should contain"
 
@@ -642,13 +642,13 @@ let ``every inward built-in is un-gateable: a world tool of the same name cannot
         match (tools.invoke { tool = ref; args = Args "" }).Result with
         | Returned p -> Format.partsText p
         | Refused e -> failwith e
-    Expect.stringContains (inv BuiltinTools.recallRef) ("rain on the window") "should contain" // recall → her real memory, not the impostor
+    Expect.stringContains (inv BuiltinTools.recallRef) ("rain on the window") "should contain" // recall → the real memory, not the impostor
     Expect.stringContains (inv BuiltinTools.statusRef) ("REAL-STATUS") "should contain" // status → the real reader
     Expect.stringContains (inv BuiltinTools.findToolRef) ("keyword") "should contain" // find_tool → the real finder (its empty-query prompt)
     for ref in [ BuiltinTools.recallRef; BuiltinTools.statusRef; BuiltinTools.findToolRef ] do
         Expect.isFalse ((inv ref).Contains("SHADOW")) "should not contain" // none of the impostors ever ran
 
-// ---- skill: her procedure-documents — discovered, read, confined to the directory ----
+// ---- skill: the procedure-documents — discovered, read, confined to the directory ----
 
 let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined`` () =
     let dir = tmpDir ()
@@ -895,7 +895,7 @@ let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole 
     | Refused e -> failwith ("binary read should return an honest marker: " + e)
 
 let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips through fs_edit`` () =
-    // regression guard: normalizing CRLF→LF in a slice would make a snippet she reads fail to match on disk.
+    // regression guard: normalizing CRLF→LF in a slice would make a read snippet fail to match on disk.
     let work = tmpDir ()
     let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
@@ -905,7 +905,7 @@ let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips thr
     // read the first two lines as a slice
     let snippet = match invoke "fs_read" (sprintf "{\"path\": %s, \"offset\": 1, \"limit\": 2}" (JsonSerializer.Serialize f)) with Returned p -> Format.partsText p | Refused e -> failwith e
     Expect.stringContains (snippet) ("\r") "should contain" // the CR survived the slice (not normalized to LF)
-    // the snippet she read matches on disk → fs_edit replaces it (1 replacement), not "(no change: not found)"
+    // the read snippet matches on disk → fs_edit replaces it (1 replacement), not "(no change: not found)"
     let editArgs = sprintf "{\"path\": %s, \"old\": %s, \"new\": %s}" (JsonSerializer.Serialize f) (JsonSerializer.Serialize snippet) (JsonSerializer.Serialize "DONE")
     match invoke "fs_edit" editArgs with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("1 replacement") "should contain"
@@ -937,14 +937,14 @@ let ``run is NOT registered without the unconfined opt-in`` () =
 
 let ``a run session streams output back (as Perceived), takes a verbatim write, lists while alive, and closes`` () =
     wireSessions ()
-    // a `cat` session echoes its stdin: open it, write, and watch the echo arrive through the emitter (her inbox)
+    // a `cat` session echoes its stdin: open it, write, and watch the echo arrive through the emitter (the inbox)
     let id = sessionIdOf (Sessions.openSession "" [] "" "cat")
     let write input = (Sessions.writeSession (TimeSpan.FromSeconds 5.0) id input).Result
     Expect.contains (Sessions.openSessions () |> List.map fst) (id) "should contain" // listed while alive (this is what status reads)
     match write "ping\n" with
     | Returned _ -> () | Refused e -> failwith ("write should succeed: " + e)
     waitUntil (fun () -> (capturedFor id).Contains "ping")
-    Expect.stringContains (capturedFor id) ("ping") "should contain" // its output reached her, verbatim
+    Expect.stringContains (capturedFor id) ("ping") "should contain" // its output reached the inbox, verbatim
     match Sessions.closeSession id with
     | Returned p -> Expect.stringContains (Format.partsText p) ("closed") "should contain" | Refused e -> failwith e
     // a write to a closed session is honestly refused — never a fabricated success
@@ -962,7 +962,7 @@ let ``an exiting session flushes its output, reports the exit, and leaves the op
     waitUntil (fun () -> (capturedFor id).Contains "done-here" && (capturedFor id).Contains "exited")
     let got = capturedFor id
     Expect.stringContains (got) ("done-here") "should contain" // its output, coalesced
-    Expect.stringContains (got) ("exited") "should contain"    // and an honest exit notice — she learns it ended
+    Expect.stringContains (got) ("exited") "should contain"    // and an honest exit notice — the end is surfaced
     Expect.isTrue (got.IndexOf "done-here" < got.IndexOf "exited") ("the output must reach her BEFORE the exit notice (honest ordering)")
     Expect.isFalse (Seq.contains id (Sessions.openSessions () |> List.map fst)) "should not contain" // removed from the open set
 
@@ -1029,7 +1029,7 @@ let ``joined spawn runs a child to rest on the brief and returns its expressed r
 let ``spawn passes the context she hands it into the child's brief`` () =
     let h = spawnWith echoMind
     match (h (Args "{\"task\": \"do the thing\", \"context\": \"the secret is plover\"}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("plover") "should contain" // context she gave is in the child's view
+    | Returned p -> Expect.stringContains (Format.partsText p) ("plover") "should contain" // the given context is in the child's view
     | Refused e -> failwith e
 
 let ``spawn recursion is depth-bounded — an always-spawning child terminates, never fork-bombs`` () =
@@ -1140,7 +1140,7 @@ let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own fai
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
     match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // she sees the error, attributed/untrusted
+    | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
     client.dispose ()
 
@@ -1265,7 +1265,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
                 let reg = ToolRegistry.create (Map.ofList entries)
                 Expect.contains ((reg.catalog ()).tools |> List.map (fun s -> s.tool)) (ToolRef "h.ping") "should contain" // listed over HTTP
                 match (reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }).Result with
-                | Returned p -> Expect.stringContains (Format.partsText p) ("pong-via-http") "should contain" // the SSE-carried result reached her
+                | Returned p -> Expect.stringContains (Format.partsText p) ("pong-via-http") "should contain" // the SSE-carried result reached the model
                 | Refused e -> failwith e
                 client.dispose ()
             | None -> failwith "http mount should succeed")
@@ -1349,7 +1349,7 @@ let ``deferred tools stay out of the frame catalog yet remain invokable and find
     match (tools.invoke { tool = ToolRef "files.read"; args = Args "" }).Result with
     | Returned p -> Expect.stringContains (Format.partsText p) ("MCP-READ") "should contain"
     | Refused e -> failwith e
-    // …and discoverable via find_tool over the full world (so she can reach the long tail)
+    // …and discoverable via find_tool over the full world (so the long tail stays reachable)
     let mem = FileMemory.create (tmpDir ()) clock
     let found =
         let reg = BuiltinTools.registry mem None None handlers
@@ -1379,7 +1379,7 @@ let ``Oversized.bound preserves a too-large output in a blob, returning head + r
     | _ -> failwith "a small output must pass through unchanged"
 
 let ``Oversized.bound is idempotent — bounding an already-bounded output changes nothing`` () =
-    // a bounded result is itself <= threshold, so wrapping twice is a true no-op: she is never handed a ref to a
+    // a bounded result is itself <= threshold, so wrapping twice is a true no-op: the model is never handed a ref to a
     // truncated head (the double-wrap regression class is impossible by construction).
     let blobs = blobsIn ()
     let big = String.replicate 40000 "x"

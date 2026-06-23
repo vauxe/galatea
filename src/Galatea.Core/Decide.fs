@@ -1,38 +1,38 @@
 namespace Galatea.Core
 
 // The pure, total reducer: fold + route + sustain. Never a brain (cognition is the Think effect),
-// never a conversational bound. The body sustains; she steers and rests.
+// never a conversational bound. The loop sustains; the model steers and rests.
 module Decide =
 
     let private mint (s: State) =
         let n = s.minted + 1
         Pending n, { s with minted = n }
 
-    // sustain: the body emits the next Think — minting the AwaitingThink Pending is itself what makes her active
+    // sustain: the loop emits the next Think — minting the AwaitingThink Pending is itself what makes it active
     let private think (s: State) =
         let p, s = mint s
         { s with pending = Map.add p AwaitingThink s.pending; rouse = false }, [ Think p ]
 
     // rest: a rest clears the fixed point, so the next waking is a fresh occasion (the shell's stall
     // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade). With pending now
-    // empty (the resolved Think is gone, no new effect minted), she is at-rest by derivation.
+    // empty (the resolved Think is gone, no new effect minted), the loop is at-rest by derivation.
     let private quiesce (s: State) =
         { s with rouse = false; fixedPoint = None }, []
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
-        // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
-        // (the stall reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
+        // a byte-identical sustained thought is a fixed point: emit the words ONCE, then stay silent as it loops
+        // (the stall reflex then rests the loop) — never re-emit the same line. "Non-advancing speaks nothing."
         // n = how many times this exact Intent has repeated in a row (0 = first seen); isRepeat ⟺ n > 0.
         let n = match s.fixedPoint with Some(i, k) when i = intent -> k + 1 | _ -> 0
         let isRepeat = n > 0
         let s = { s with fixedPoint = Some(intent, n) }
         let writes = intent.writes |> List.map Remember
         let says = if isRepeat then [] else intent.express |> List.map Express
-        // arming her own future is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
-        // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly. She arms by resting
-        // with an Instant (Rest (Some t)); Continue carries no wake — continuing already sustains her.
+        // arming the next wake is fire-and-forget and content-idempotent (keyed by the Instant), so it rides
+        // every fold like a write — a non-advancing repeat re-arms the same Instant harmlessly. Arming is done by resting
+        // with an Instant (Rest (Some t)); Continue carries no wake — continuing already sustains the loop.
         let armed = match intent.after with Rest (Some t) -> [ Wake t ] | _ -> []
-        // her tool calls: a parallel SET, each result-bearing and joined (the join counts the AwaitingInvoke).
+        // the tool calls: a parallel SET, each result-bearing and joined (the join counts the AwaitingInvoke).
         let s, invokes =
             intent.calls
             |> List.fold
@@ -63,7 +63,7 @@ module Decide =
         match event with
         | Woke _ ->
             // a rousing occasion (the Instant is the shell's, for wake-disarm; decide carries no clock).
-            if Map.isEmpty state.pending then think state   // nothing in flight = at rest → her own time
+            if Map.isEmpty state.pending then think state   // nothing in flight = at rest → self-scheduled own-time
             else state, []
 
         | Perceived _ ->
@@ -79,5 +79,5 @@ module Decide =
                 let s = { state with pending = Map.remove p state.pending }
                 match parked, resolution with
                 | AwaitingThink, Thought intent -> onThought s intent
-                | AwaitingThink, _ -> quiesce s                    // mind faulted: the shell surfaces a not-her Notice
+                | AwaitingThink, _ -> quiesce s                    // model faulted: the shell surfaces a system Notice (not the model's output)
                 | AwaitingInvoke, _ -> onInvoked s

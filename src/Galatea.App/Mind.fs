@@ -106,13 +106,13 @@ module MindAdapter =
                             |> List.choose (fun h -> if h.ValueKind = JsonValueKind.String then Map.tryFind (h.GetString()) images else None)
                             |> List.map Image
                         let content = (if text = "" then [] else [ Text text ]) @ imgs
-                        // memory holds only her grown self; her constitution is a seeded given she can't author.
+                        // memory holds only the grown self; the constitution is a seeded given the model can't author.
                         if List.isEmpty content then None else Some(Write content))
                 let retires =
                     arrProp root "retire"
                     |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String && e.GetString() <> "" then Some(Retire(MemoryId(e.GetString()))) else None)
-                // her standing self: a non-empty "standing" string supersedes her one reserved named entry; null/absent
-                // → no standing write. Still just a memory edit she authors — her who-I-am-now, kept by name.
+                // the standing self: a non-empty "standing" string supersedes the one reserved named entry; null/absent
+                // → no standing write. Still just a memory edit the model authors — the who-I-am-now entry, kept by name.
                 let standing =
                     match strProp root "standing" "" with
                     | "" -> []
@@ -162,8 +162,8 @@ module MindAdapter =
             | _ -> p :: acc)
         |> List.rev
 
-    // Her two standing givens — the constitution (the seeded given, her spine) and her standing self (grown,
-    // self-authored, hers to revise) — kept as distinct blocks so the given/grown line stays visible to her, then
+    // The two standing givens — the constitution (the seeded given, the spine) and the standing self (grown,
+    // self-authored, revisable) — kept as distinct blocks so the given/grown line stays visible in the prompt, then
     // the tool catalog (if any) + the JSON wire instruction → the system string. Both givens are furnished
     // unconditionally. Media-bearing content rides the user message, so a remembered/perceived image is seen there.
     let renderSystem (p: Prompt) : string =
@@ -175,14 +175,14 @@ module MindAdapter =
         + (if tools = "" then "" else "Tools available:\n" + tools + "\n\n")
         + instruction // the wire shape only — it carries no disposition; personality is never in code
 
-    // The turn she answers, as multipart content: the recent transcript (native media). Empty text dropped, adjacent
-    // text merged.
+    // The turn the model answers, as multipart content: the recent transcript (native media). Empty text dropped,
+    // adjacent text merged.
     let renderUser (p: Prompt) : Part list =
         match mergeParts (sectionParts p "Recent") with
         | [] -> [ Text "(the conversation is just beginning — or this is your own quiet time)" ]
         | ps -> ps
 
-    // Label each image with an [image N] handle (so she can reference it in a remember) and return the
+    // Label each image with an [image N] handle (so the model can reference it in a remember) and return the
     // handle→BlobRef map for parseIntentWith to resolve.
     let withImageHandles (parts: Part list) : Part list * Map<string, BlobRef> =
         let rev, map, _ =
@@ -298,7 +298,7 @@ module MindAdapter =
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes
-    // what she heard; never pretends to think.
+    // the last input received; never pretends to think.
     let stub: Mind =
         { think =
             fun prompt ->

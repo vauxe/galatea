@@ -23,8 +23,8 @@ type OutboxEntry =
 type LedgerRecord = { seq: int; ts: int64; event: Event } // ts = epoch-ms the event was committed (0 for a pre-ts record)
 type Snapshot = { watermark: int; state: State }
 
-// The being's on-disk store: plain files, no database. One directory holds an append-only JSONL ledger (the
-// commit point), the State snapshot, one file per outbox entry, and her armed wakes. Writes are idempotent so
+// The being-instance's on-disk store: plain files, no database. One directory holds an append-only JSONL ledger (the
+// commit point), the State snapshot, one file per outbox entry, and the armed wakes. Writes are idempotent so
 // tail-replay re-applies a fold's outbox without disturbing already-progressed effects.
 module Store =
 
@@ -74,7 +74,7 @@ module Store =
         fs.Flush true // fsync
 
     // Records with `seq > watermark`, oldest first. Schema-tolerant: a pre-`ts` record folds with ts = 0 and a pre-P2
-    // Cadence goes through the Json converter, so an older-format being still recovers. An incomplete-JSON line is torn
+    // Cadence goes through the Json converter, so an older-format being-instance still recovers. An incomplete-JSON line is torn
     // debris from a crashed append (a committed record is always complete, fsync'd JSON) and is dropped wherever it
     // sits; a COMPLETE but unparseable line is real corruption / an unknown schema → FAILS LOUDLY, never silently lost.
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
@@ -185,7 +185,7 @@ module Store =
         |> List.filter (fun e -> e.status = Done && seqOf e.id <= watermark)
         |> List.iter (fun e -> File.Delete(outboxFile dir e.id))
 
-    // ---- armed wakes (her own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
+    // ---- armed wakes (self-scheduled own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
     //
     // A `Wake` effect arms a durable future `Woke`: one file per armed Instant, keyed by the epoch-ms so arming is
     // idempotent (re-arming the same Instant — e.g. a redriven `Wake` or a non-advancing repeat — is a no-op). The
@@ -202,7 +202,7 @@ module Store =
             use fs = new FileStream(f, FileMode.Create, FileAccess.Write, FileShare.None)
             let bytes = Text.Encoding.UTF8.GetBytes(string ms) // the FILENAME is the source of truth; the body is human-legible only
             fs.Write(bytes, 0, bytes.Length)
-            fs.Flush true // fsync: a durable timer she set must survive the crash window between arming and firing
+            fs.Flush true // fsync: a durable timer the loop set must survive the crash window between arming and firing
 
     // The armed Instants, sorted. Keyed off the filename (the source of truth), not the body — so a corrupt or empty
     // body can never silently lose a real wake. A file whose name isn't an integer is foreign and skipped.

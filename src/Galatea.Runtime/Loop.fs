@@ -16,7 +16,7 @@ type RuntimeStatus =
       watermark: int      // the durable watermark (events committed)
       atRest: bool        // nothing in flight ⟺ at rest
       repeats: int        // consecutive identical sustained thoughts (the stall count)
-      stalled: bool }     // the stall reflex tripped (her output stopped advancing)
+      stalled: bool }     // the stall reflex tripped (the expressed output stopped advancing)
 
 module RuntimeStatus =
     let empty = { inFlight = 0; openInvokes = 0; watermark = 0; atRest = true; repeats = 0; stalled = false }
@@ -33,19 +33,19 @@ type Env =
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent moments to carry as the volatile tail
       stallAfter: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
-      timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Invoked Refused), never a frozen being
+      timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Invoked Refused), never a frozen being-instance
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
-      constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
-      standingSelf: unit -> Part list // her reserved, self-authored standing self, furnished unconditionally by name (her who-I-am-now)
+      constitution: unit -> Part list // the seeded given (the standing frame), read fresh each think — immutable
+      standingSelf: unit -> Part list // the reserved, self-authored standing self, furnished unconditionally by name (the current who-I-am)
       report: RuntimeStatus -> unit } // surface the live snapshot for the `status` built-in (no-op if unused)
 
 // The shell's live context beyond the folded State: the recent-tail moments and the in-flight invoke→tool map
-// (both rebuilt from disk on recovery). Public so a driver can inspect what reached her attention.
+// (both rebuilt from disk on recovery). Public so a driver can inspect what reached the model's attention.
 type Live =
     { state: State
       wm: int
       recent: Moment list            // oldest-first, bounded to recentBound — the volatile short-term tail
-      stalled: bool }                // the stall reflex tripped → pause her own-time (armed wakes) until a Perceived, so a fixed point that arms an immediate wake can't re-trigger itself
+      stalled: bool }                // the stall reflex tripped → pause self-scheduled own-time (armed wakes) until a Perceived, so a fixed point that arms an immediate wake can't re-trigger itself
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is
 // committed; the durable outbox is dispatched through the ports; each result-bearing effect's resolution folds
@@ -68,8 +68,8 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    // the non-Said moment(s) an event contributes to her recent tail. A tool result self-attributes (Invoked carries
-    // its ToolRef). `Said` is NOT rendered here: whether a thought's words were spoken is decide's call (a sustained
+    // the non-Said moment(s) an event contributes to the recent tail. A tool result self-attributes (Invoked carries
+    // its ToolRef). `Said` is NOT rendered here: whether a thought's words were expressed is decide's call (a sustained
     // repeat is suppressed), so saidOf derives it from the Express effects decide emitted. A Faulted is a mind fault — no moment.
     let private momentsOf (ev: Event) : Moment list =
         match ev with
@@ -79,7 +79,7 @@ module Loop =
         | Resolved(_, Faulted _) -> []
         | Woke _ -> []
 
-    // her spoken moments for a fold, from what `decide` ACTUALLY emitted (the speak-once suppression already applied).
+    // the expressed moments for a fold, from what `decide` ACTUALLY emitted (the speak-once suppression already applied).
     let private saidOf (effs: Effect list) : Moment list =
         effs |> List.choose (function Express s -> Some(Said s) | _ -> None)
 
@@ -87,9 +87,9 @@ module Loop =
         let len = List.length xs
         if len <= n then xs else xs |> List.skip (len - n)
 
-    // The autonomic compress reflex, wired to this being: the char headroom assemble leaves for the recent tail, and a
-    // condenser = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The mind
-    // call here is autonomic and NEVER journaled — it shapes the view, not her record.
+    // The autonomic compress reflex, wired to this being-instance: the char headroom assemble leaves for the recent tail,
+    // and a condenser = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The mind
+    // call here is autonomic and NEVER journaled — it shapes the view, not the record.
     let private compressRecent (env: Env) (recent: Moment list) : Task<Moment list> =
         let headroom = max 0 (env.budget.chars - Assemble.partsLength (env.constitution ()) - Assemble.partsLength (env.standingSelf ()))
         let condense (prefix: Moment list) : Task<Part list> =
@@ -137,7 +137,7 @@ module Loop =
             | Think p ->
                 if live.state.repeats >= env.stallAfter then
                     setStatus Started // the reflex ran; the loop settles it once its Resolved is journaled
-                    do! env.faces.notify NonAdvancing // a fixed point, surfaced honestly — never forbidden, just rested
+                    do! env.faces.notify NonAdvancing // a fixed point, surfaced honestly — never forbidden, just at rest
                     return Some(Resolved(p, Faulted nonAdvancing)), true
                 else
                     setStatus Held // committed, awaiting the compute budget
@@ -146,13 +146,13 @@ module Loop =
                     try
                         // Assemble is PURE and awaits no port (the standing frame is read in-memory), so it needs no
                         // deadline — only the mind is a port that can hang, so `awaited` wraps just `mind.think`. A hung
-                        // mind surfaces as a Faulted; the being never freezes. (A hung Memory read lives on the recall
+                        // mind surfaces as a Faulted; the being-instance never freezes. (A hung Memory read lives on the recall
                         // Invoke path, surfacing there as an attributed Invoked Refused.)
                         let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
                         let! intent = awaited (env.mind.think prompt)
                         return Some(Resolved(p, Thought intent)), false
                     with ex ->
-                        do! env.faces.notify MindUnreachable // her mind is unreachable; the body never speaks for her
+                        do! env.faces.notify MindUnreachable // the model is unreachable; the body never speaks for the mind
                         return Some(Resolved(p, Faulted(faultOf ex))), false
         }
 
@@ -160,11 +160,11 @@ module Loop =
     // returning each result-bearing effect's `(id, Resolved)` and whether the stall reflex tripped.
     //
     // A thought's several `Invoke`s are a parallel SET (joined by the AwaitingInvoke count in `pending`, which
-    // `decide` discharges order-independently), so they dispatch CONCURRENTLY — her tool calls overlap in wall-clock
-    // instead of serializing, while she stays one continuous self: only the slow IO overlaps; State and the ledger
-    // are the loop's alone to write, and the results fold back one event at a time. The other effects — Express /
-    // Remember / Wake (and a lone Think) — keep emission order. Concurrency is safe at the store, too: each outbox
-    // entry is its own file, so concurrent `Started` writes never collide.
+    // `decide` discharges order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock
+    // instead of serializing, while the being-instance stays one continuous self: only the slow IO overlaps; State and
+    // the ledger are the loop's alone to write, and the results fold back one event at a time. The other effects —
+    // Express / Remember / Wake (and a lone Think) — keep emission order. Concurrency is safe at the store, too: each
+    // outbox entry is its own file, so concurrent `Started` writes never collide.
     let private dispatchEligible (env: Env) (live: Live) (includeStarted: bool) : Task<(string * Event) list * bool> =
         task {
             let eligible (e: OutboxEntry) =
@@ -219,7 +219,7 @@ module Loop =
             let state', effs = Decide.decide live.state ev
             // A NO-OP fold is never journaled and adds no moment: an idle-beat Woke, or an ABSORBED duplicate Resolved
             // from at-least-once redrive (decide drops an already-discharged Pending → no effects, no state change).
-            // Journaling it would append a second copy of a tool result to her record; it's still settled (markDone), just not re-written.
+            // Journaling it would append a second copy of a tool result to the record; it's still settled (markDone), just not re-written.
             let noop =
                 List.isEmpty effs
                 && (match ev with
@@ -235,8 +235,8 @@ module Loop =
 
             // A committed Woke is the occasion that discharges any now-due armed wake — disarm AFTER the commit, never
             // before, so a crash in this window leaves the wake armed and it fires LATE on restart (the fire-late
-            // policy: at-least-once, never a silent drop). An effectless Woke (folded while she's already busy) earns
-            // no commit and no disarm: the wake waits for an idle occasion that actually rouses her.
+            // policy: at-least-once, never a silent drop). An effectless Woke (folded while the loop is already busy)
+            // earns no commit and no disarm: the wake waits for an idle occasion that actually rouses the runtime.
             match ev with
             | Woke now when not noop ->
                 let (Instant n) = now
@@ -278,7 +278,7 @@ module Loop =
 
     // The production single-writer loop. A turn's cascade drains to rest before the next external input is read
     // (the priority discipline, so an input flood can't starve in-flight results). On start it redrives any outbox
-    // a previous run left. At rest it blocks for the next input, waking when an armed `Wake` falls due (her
+    // a previous run left. At rest it blocks for the next input, waking when an armed `Wake` falls due (the loop's
     // self-scheduled own-time — the only spontaneous trigger; there is no imposed heartbeat). Stops on a closed inbox.
     let run (env: Env) (inbox: ChannelReader<Message>) (state0: State) (wm0: int) : Task =
         task {
@@ -299,16 +299,16 @@ module Loop =
                     live <- live'
                     for r in results do work.Enqueue r
                 else
-                    // at rest — her own time is her armed wakes (no imposed beat). Fire a due one as a `Woke` (an
-                    // occasion she answers, the body never naming the topic), else block for the next input until the
-                    // earliest armed wake falls due. A fixed-point stall pauses own-time (so an immediate wake can't
-                    // re-trigger the loop); a Perceived clears the stall.
+                    // at rest — self-scheduled own-time is the armed wakes (no imposed beat). Fire a due one as a `Woke`
+                    // (an occasion the model answers, the body never naming the topic), else block for the next input
+                    // until the earliest armed wake falls due. A fixed-point stall pauses own-time (so an immediate wake
+                    // can't re-trigger the loop); a Perceived clears the stall.
                     let now = nowMs ()
                     let armed = if live.stalled then [] else Store.readWakes env.dir // read once per idle pass (this branch blocks afterwards, so it's not a spin)
                     let dueWake = armed |> List.exists (fun (Instant w) -> w <= now)
                     if dueWake then
                         // fire ONE own-time occasion. A slept host can leave several wakes past-due at once; the Woke
-                        // carries no topic, so they collapse to one rousing (fire-late). The DISARM happens after that
+                        // carries no topic, so they collapse to one rousing of the runtime (fire-late). The DISARM happens after that
                         // Woke commits (in foldOnce), never here — so a crash before the commit leaves the wake armed
                         // and it simply fires late, never silently dropped.
                         work.Enqueue(AckNone, Woke(env.clock.now ()))

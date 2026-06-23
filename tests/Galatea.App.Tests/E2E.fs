@@ -7,8 +7,8 @@ open Galatea.TestSupport
 // (real FileMemory / FileBlobs / ledger + Persistence / BuiltinTools registry / WorldTools fs+run / Spawn / Skills /
 // Oversized), driven through realistic conversations and operations. The ONE piece that can't be real in a test —
 // the rented LLM — is a SCRIPTED mind (a fixed Intent stream, or a function of the prompt). Everything else is the
-// production code path: events fold through Loop.drive, commit to disk, and her observable outcomes (her spoken
-// words, what persists, what survives a restart, what reaches her recent tail) are asserted.
+// production code path: events fold through Loop.drive, commit to disk, and the observable outcomes (the expressed
+// output, what persists, what survives a restart, what reaches the recent tail) are asserted.
 
 open System
 open System.IO
@@ -101,7 +101,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
 let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ -> mind) grants skillsDir
 
-// fold a batch of events to rest (the production loop's testable core), threading her durable state forward
+// fold a batch of events to rest (the production loop's testable core), threading the durable state forward
 let private drive (b: Being) (events: Event list) : Live =
     let live = (Loop.drive b.env b.st b.wm events).Result
     b.st <- live.state
@@ -109,7 +109,7 @@ let private drive (b: Being) (events: Event list) : Live =
     live
 
 let private hears (b: Being) (text: string) : Live = drive b [ Perceived { source = Sender "kai"; content = [ Text text ] } ]
-// simulate a process restart: recover her durable state from disk, exactly as Program does on wake
+// simulate a process restart: recover the durable state from disk, exactly as Program does on wake
 let private restart (b: Being) =
     let wm, st = Persistence.recover b.dir (fun () -> State.initial)
     b.st <- st
@@ -126,16 +126,16 @@ let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (co
     let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
     Expect.contains (b.said) ("hello, Kai") "should contain"
-    Expect.isFalse (live.state.active) "should not hold" // she rested
+    Expect.isFalse (live.state.active) "should not hold" // the loop rested
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false)) "should hold"
     Expect.isTrue (live.recent |> List.exists (function Said "hello, Kai" -> true | _ -> false)) "should hold"
-    Expect.isNonEmpty (Store.readLedgerAfter b.dir 0) "should be non-empty" // her turn is durably journaled
+    Expect.isNonEmpty (Store.readLedgerAfter b.dir 0) "should be non-empty" // the turn is durably journaled
 
 let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     let b = mkBeing (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
     hears b "my name is Kai" |> ignore
     let live = hears b "what's my name?"
-    // the earlier turn is still in her recent tail (rebuilt from the lossless ledger), so the thread is continuous
+    // the earlier turn is still in the recent tail (rebuilt from the lossless ledger), so the thread is continuous
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false)) "should hold"
     Expect.contains (b.said) ("your name is Kai") "should contain"
 
@@ -145,8 +145,8 @@ let ``E2E: she remembers, then recalls it by keyword`` () =
                                   rest [ "you love dawn" ] ]) [] ""
     hears b "remember that I love dawn" |> ignore
     let live = hears b "what do I love?"
-    Expect.stringContains (notedText live) ("Kai loves the quiet of dawn") "should contain" // recall surfaced the memory she wrote
-    Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in her memory
+    Expect.stringContains (notedText live) ("Kai loves the quiet of dawn") "should contain" // recall surfaced the written memory
+    Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in the memory
 
 let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "a note about tea" ] [ "noted" ]
@@ -165,7 +165,7 @@ let ``E2E: fs round-trip — she writes a file in her granted workspace, then re
     let live = hears b "save a note and read it"
     Expect.isTrue (File.Exists path) "should hold" // the file really exists on disk
     Expect.equal (File.ReadAllText path) ("hello from her hand") "should be equal"
-    Expect.stringContains (notedText live) ("hello from her hand") "should contain" // and the read result reached her
+    Expect.stringContains (notedText live) ("hello from her hand") "should contain" // and the read result reached the model
 
 let ``E2E: she runs a shell command and sees its output`` () =
     let ws = tmp ()
@@ -180,8 +180,8 @@ let ``E2E: recall scope history returns her transcript (heard / said / tool resu
     hears b "hello" |> ignore
     let live = hears b "show me our conversation"
     let h = notedText live
-    Expect.stringContains (h) ("hello") "should contain" // what she heard
-    Expect.stringContains (h) ("hi there") "should contain" // what she said
+    Expect.stringContains (h) ("hello") "should contain" // what was heard
+    Expect.stringContains (h) ("hi there") "should contain" // what was said
 
 let ``E2E: status reports her live situation (her present)`` () =
     let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
@@ -212,13 +212,13 @@ let ``E2E: spawn — she delegates a subtask to a child instance and uses its re
     let b = mkBeing mind [] ""
     let live = hears b "please delegate this"
     Expect.stringContains (notedText live) ("child finished the subtask") "should contain" // the child's expressed result returned as a Noted
-    Expect.contains (b.said) ("the helper reported back") "should contain" // and she acted on it
+    Expect.contains (b.said) ("the helper reported back") "should contain" // and the model acted on it
 
 let ``E2E: persistence — a memory and the conversation survive a restart`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai's project is called Galatea" ] [ "got it" ] ]) [] ""
     hears b "remember my project is called Galatea" |> ignore
-    restart b // simulate stopping and waking her again from the same store
-    // after recovery she recalls the memory and her prior words are still in the transcript
+    restart b // simulate stopping and starting the loop again from the same store
+    // after recovery the model recalls the memory and the prior words are still in the transcript
     let b2 =
         { b with
             env =
@@ -226,31 +226,31 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
                     mind = mindScript [ callC "recall" """{"query":"project"}"""; rest [ "your project is Galatea" ] ] } }
     let live = hears b2 "what's my project?"
     Expect.stringContains (notedText live) ("Kai's project is called Galatea") "should contain" // the memory survived the restart
-    Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and her earlier words remain in the lossless transcript
+    Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and the earlier words remain in the lossless transcript
 
 let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
     let b = mkBeing (mindScript [ armRest [ "okay, I'll come back to it" ] 5000L; rest [ "thinking on my own time now" ] ]) [] ""
     hears b "mull this over and get back to me" |> ignore
-    Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // her own appointed time is armed
-    b.time.Value <- 5000L // her clock reaches it
+    Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // the self-scheduled own-time is armed
+    b.time.Value <- 5000L // the clock reaches it
     let live = drive b [ Woke(Instant 5000L) ] // the occasion arrives — the body never names the topic
-    Expect.contains (b.said) ("thinking on my own time now") "should contain" // she rouses and thinks, unbidden
+    Expect.contains (b.said) ("thinking on my own time now") "should contain" // the loop rouses and thinks, unbidden
     Expect.isFalse (live.state.active) "should not hold"
     Expect.isEmpty (Store.readWakes b.dir) "should be empty" // the wake is disarmed once its Woke commits
 
 let ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice`` () =
     let b = mkBeing mindFault [] ""
     let live = hears b "are you there?"
-    Expect.isEmpty (b.said) "should be empty" // no words put in her mouth
+    Expect.isEmpty (b.said) "should be empty" // no words fabricated as the expressed output
     Expect.contains (b.notices) (MindUnreachable) "should contain"
-    Expect.isFalse (live.state.active) "should not hold" // she comes to rest honestly, not frozen
+    Expect.isFalse (live.state.active) "should not hold" // the loop comes to rest honestly, not frozen
 
 let ``E2E: the stall reflex — a non-advancing thought is spoken once, then she rests`` () =
     let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
     let live = hears b "go"
     Expect.equal (b.said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once, never re-said as it loops
     Expect.contains (b.notices) (NonAdvancing) "should contain" // the reflex surfaced honestly
-    Expect.isFalse (live.state.active) "should not hold" // and rested her
+    Expect.isFalse (live.state.active) "should not hold" // and rested the loop
 
 let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
@@ -284,7 +284,7 @@ let ``E2E: oversized tool output is preserved losslessly — a head + blob ref f
     let b = mkBeing (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "produce a huge output"
     let n = notedText live
-    Expect.stringContains (n) ("too large") "should contain" // she's told it was bounded
+    Expect.stringContains (n) ("too large") "should contain" // the model is told it was bounded
     Expect.stringContains (n) ("blob") "should contain" // ...with a ref to the full, preserved output
     Expect.isTrue (n.Length < 40000) "should hold" // the folded view is a head, not the whole
 
@@ -296,10 +296,10 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
     let live = hears b "run both"
     let n = notedText live
     Expect.stringContains (n) ("FIRST") "should contain"
-    Expect.stringContains (n) ("SECOND") "should contain" // the parallel join discharged and both results reached her
+    Expect.stringContains (n) ("SECOND") "should contain" // the parallel join discharged and both results reached the model
 
 let ``E2E (production loop): she answers over the real inbox and rests at EOF`` () =
-    // exercises the actual Loop.run lifecycle: a message arrives on the channel, she cascades to a reply, and the
+    // exercises the actual Loop.run lifecycle: a message arrives on the channel, the loop cascades to a reply, and the
     // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
     let b = mkBeing (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
     let inbox = Channel.CreateUnbounded<Message>()
@@ -309,7 +309,7 @@ let ``E2E (production loop): she answers over the real inbox and rests at EOF`` 
     Expect.contains (b.said) ("I'm awake, Kai") "should contain"
 
 // ---------------- cognition over a LOCAL fake provider (deterministic; exercises the REAL MindAdapter HTTP path) ----------------
-// These build her with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
+// These build the being with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
 // OpenAI-shaped responses — so the real request-building / response-parsing / wire→Intent path runs end-to-end with no
 // key and no network, only the model's *reasoning* stubbed. (The opt-in tests below use the actual model.)
 
@@ -375,8 +375,8 @@ let ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest spe
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
 // test runner's cwd is the test bin dir, so give an absolute path) whose active provider's key env var is set — exactly
-// the config you run her with. They cost real tokens and are non-deterministic, so the assertions are BEHAVIOURAL
-// (she replied; the file got written; she recalled the fact), never exact wording. The key is read only from its env
+// the config used to run the being. They cost real tokens and are non-deterministic, so the assertions are BEHAVIOURAL
+// (a reply was produced; the file got written; the fact was recalled), never exact wording. The key is read only from its env
 // var, never printed. Run e.g.:
 //   GALATEA_E2E_LLM=1 GALATEA_E2E_CONFIG="$PWD/galatea.config.json" ANTHROPIC_API_KEY=... \
 //     dotnet test tests/Galatea.App.Tests --filter "FullyQualifiedName~LIVE"

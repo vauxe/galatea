@@ -9,7 +9,7 @@ open FsCheck
 
 // --- cross-platform ---
 // The run / session tests drive Unix shell commands (echo, head, /dev/zero, sleep), so they are Unix-only.
-// `unixCase` runs the test on Unix and skips it elsewhere — reported as Ignored (honest), never a failure, on a
+// `unixCase` runs the test on Unix and skips it elsewhere — reported as Ignored, never a failure, on a
 // non-Unix host. (`run` itself resolves the shell per platform; only these command strings are Unix-bound.)
 let isUnix = not (OperatingSystem.IsWindows())
 
