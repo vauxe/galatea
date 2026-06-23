@@ -28,6 +28,23 @@ let ``an Event round-trips through JSON`` () =
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
 [<Fact>]
+let ``a Resolved Invoked round-trips through JSON carrying its ToolRef (self-attributed result)`` () =
+    let ev = Resolved(Pending 5, Invoked(ToolRef "search", Returned [ Text "hit" ]))
+    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+    let faulted = Resolved(Pending 6, Faulted "mind unreachable") // a MIND fault still carries no tool
+    Assert.Equal(faulted, Json.deserialize<Event>(Json.serialize faulted))
+
+[<Fact>]
+let ``a pre-change 1-field Invoked still loads — migrated to a generic tool attribution`` () =
+    // reproduce a legacy ledger line (Invoked carried only the Outcome, no ToolRef) by serializing the current shape
+    // and dropping the ToolRef field — robust to the exact JSON encoding.
+    let node = System.Text.Json.Nodes.JsonNode.Parse(Json.serialize (Resolved(Pending 5, Invoked(ToolRef "search", Returned [ Text "hit" ]))))
+    node.["Fields"].[1].["Fields"].AsArray().RemoveAt 0 // Resolved.Fields=[Pending, Resolution]; Invoked.Fields=[ToolRef, Outcome] → drop ToolRef
+    match Json.deserialize<Event>(node.ToJsonString()) with
+    | Resolved(Pending 5, Invoked(ToolRef t, Returned [ Text "hit" ])) -> Assert.Equal("tool", t) // migrated to the generic attribution
+    | other -> failwithf "expected a migrated Invoked, got %A" other
+
+[<Fact>]
 let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` () =
     // a multipart Perceived with a Blob ref is journaled and re-folded on recovery, so pin the Image union case.
     let ev =
@@ -390,9 +407,25 @@ let ``a resolved tool result survives a restart in the recent tail (rehydrate re
     // restart: recover State from disk, then drive nothing — rehydrate rebuilds the recent tail from the ledger.
     let wm, state = Persistence.recover dir (fun () -> s0)
     let after = (Loop.drive (env dir (mindReturning []) faces (tools "x")) state wm []).Result
-    // the Noted must STILL be there: Heard/Said survive trivially, but the tool result's attribution lived only in the
-    // outbox, so without retaining its entry + reading Done entries, it would silently vanish across the restart.
+    // the Noted must STILL be there: a tool result self-attributes in the ledger (Invoked carries its ToolRef), so it
+    // re-renders on rehydrate exactly as Heard/Said do — no dependence on the (pruned) outbox.
     Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "a cat result" ]) -> true | _ -> false))
+
+[<Fact>]
+let ``a tool Noted survives a restart even when prune has fired (the recentBound boundary case)`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind =
+        mindReturning
+            [ intent [] [ { tool = ToolRef "search"; args = Args "x" } ] Continue
+              intent [ "found it" ] [] (Rest None) ]
+    // a TINY recent window so pruneCompleted deletes the Done Invoke entry within the same turn — the case where the
+    // prune boundary falls in the emit→resolution gap. Self-attribution makes the Noted survive regardless.
+    let small = { env dir mind faces (tools "CAT-RESULT") with recentBound = 2 }
+    (Loop.drive small s0 0 [ Perceived(msg "look") ]).Result |> ignore
+    let wm, state = Persistence.recover dir (fun () -> s0)
+    let after = (Loop.drive { env dir (mindReturning []) faces (tools "x") with recentBound = 2 } state wm []).Result
+    Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "CAT-RESULT" ]) -> true | _ -> false))
 
 [<Fact>]
 let ``a thought's several tool calls dispatch concurrently, not serially`` () =

@@ -78,6 +78,13 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 [<Fact>]
+let ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)`` () =
+    let toolWith t = Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t) |> List.head
+    Assert.Equal(30.0, (toolWith "-1").timeoutSec) // negative → default (a negative TimeSpan throws in CancellationTokenSource)
+    Assert.Equal(30.0, (toolWith "0").timeoutSec)  // zero → default (a zero TimeSpan cancels instantly, faulting every run)
+    Assert.Equal(12.0, (toolWith "12").timeoutSec) // a valid positive timeout is honored
+
+[<Fact>]
 let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
     Assert.Equal(250L, Config.parsePaceMs """{"mind":{"active":"x","providers":{}},"paceMs":250}""")
     Assert.Equal(0L, Config.parsePaceMs """{"mind":{"active":"x","providers":{}}}""")
@@ -564,7 +571,7 @@ let ``recall with a limit returns only the most-recent N memories`` () =
 let private histEvents: (int64 * Event) list =
     [ 100L, Perceived { source = Sender "kai"; content = [ Text "is it raining?" ] }
       150L, Resolved(Pending 1, Thought { express = [ "yes, since dawn" ]; calls = []; writes = []; after = Continue })
-      200L, Resolved(Pending 2, Invoked(Returned [ Text "weather: rain" ]))
+      200L, Resolved(Pending 2, Invoked(ToolRef "weather", Returned [ Text "weather: rain" ]))
       250L, Perceived { source = Sender "mara"; content = [ Text "thanks" ] }
       300L, Resolved(Pending 3, Faulted "mind unreachable") ]
 
@@ -616,6 +623,10 @@ let ``renderHistory: source filters by who (case-insensitive substring)`` () =
     let kai = hist { histAll with kind = Some "heard"; source = Some "KAI" }
     Assert.Contains("is it raining?", kai)
     Assert.DoesNotContain("thanks", kai) // mara
+    // a tool result's who is the TOOL's name (Invoked carries it), so source filters tool results too
+    let byTool = hist { histAll with source = Some "weather" }
+    Assert.Contains("weather: rain", byTool)
+    Assert.DoesNotContain("is it raining?", byTool)
 
 [<Fact>]
 let ``renderHistory: query matches across channels; limit keeps the most-recent N`` () =

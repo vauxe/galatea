@@ -139,7 +139,9 @@ module Config =
                               reads = strList "reads"
                               writes = strList "writes"
                               egress = strList "egress"
-                              timeoutSec = num "timeout" 30.0
+                              // a non-positive timeout would make CancellationTokenSource throw / cancel instantly, silently
+                              // breaking every run/session for this tool — treat <= 0 as invalid and fall back to the default.
+                              timeoutSec = (let t = num "timeout" 30.0 in if t > 0.0 then t else 30.0)
                               command = str "command" ""
                               commandArgs = strList "args"
                               prefix = str "prefix" ""
