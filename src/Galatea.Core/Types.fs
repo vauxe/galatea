@@ -40,8 +40,8 @@ type Pending = Pending of int            // correlation token for a result-beari
 
 type Resolution =
     | Thought of Intent                  // the mind answered
-    | Invoked of Outcome                 // a tool answered
-    | Faulted of string                  // no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop)
+    | Invoked of ToolRef * Outcome       // a tool answered — carries WHICH tool, so the ledger self-attributes the result (no out-of-band map); a tool that gives no answer is an Invoked Refused, never a Faulted
+    | Faulted of string                  // her MIND gave no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop) — never a tool
 
 type Event =
     | Perceived of Message

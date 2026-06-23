@@ -353,12 +353,11 @@ module BuiltinTools =
 
     // recall scope:history — fold the ledger (ts, event) into a transcript, apply the directed filter (query/since/
     // until/kind/source AND-combined; limit = the most-recent N, listed oldest-first). Channels: `heard` (who = the
-    // sender), `said` (I), `noted` (a tool result — who = "tool"; the tool's NAME is not in the ledger event, only the
-    // outcome). A `Faulted` is its own `faulted` channel (who = "—"): a fault is the ABSENCE of an answer, and from the
-    // ledger alone a mind fault and a tool fault are indistinguishable, so it is never attributed to "tool" — that
-    // would fabricate a tool result for a non-tool event (the same honesty the in-frame view keeps). `id` selects a
-    // memory, so it has no match in history → an id-scoped history read is honestly empty. Pure (unit-testable);
-    // Program supplies the ledger, and a SQLite FTS index is the at-scale perf layer.
+    // sender), `said` (I), `noted` (a tool result — who = the tool's name, which `Invoked` carries in the event). A
+    // `Faulted` is its own `faulted` channel (who = "—"): it is a MIND fault, the ABSENCE of an answer — never a tool
+    // result (a tool that gave no answer is an `Invoked` Refused, attributed like any other). `id` selects a memory, so
+    // it has no match in history → an id-scoped history read is honestly empty. Pure (unit-testable); Program supplies
+    // the ledger, and a SQLite FTS index is the at-scale perf layer.
     let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : Outcome =
         let whoOf (Sender s) = s
         let entries =
@@ -367,7 +366,7 @@ module BuiltinTools =
                 match ev with
                 | Perceived m -> [ ts, "heard", whoOf m.source, Format.partsText m.content ]
                 | Resolved(_, Thought i) -> i.express |> List.map (fun s -> ts, "said", "I", s)
-                | Resolved(_, Invoked o) -> [ ts, "noted", "tool", (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
+                | Resolved(_, Invoked(ToolRef tool, o)) -> [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
                 | Resolved(_, Faulted d) -> [ ts, "faulted", "—", "no answer — " + d ]
                 | Woke _ -> [])
         let lc (s: string) = s.ToLowerInvariant()

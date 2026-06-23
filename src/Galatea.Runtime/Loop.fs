@@ -45,7 +45,6 @@ type Live =
     { state: State
       wm: int
       recent: Moment list            // oldest-first, bounded to recentBound — the volatile short-term tail
-      toolOf: Map<Pending, ToolRef>  // an in-flight Invoke's tool, so its result renders as an attributed Noted
       stalled: bool }                // the no-seize reflex tripped → pause her own-time (armed wakes) until a Perceived, so a fixed point that arms an immediate wake can't re-trigger itself
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is
@@ -69,17 +68,16 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    // the moment(s) an event contributes to her recent tail. A Think Faulted (its Pending is absent from toolOf)
-    // contributes none — the shell surfaces a mind fault as a not-her Notice, never as something she "said".
-    let private momentsOf (toolOf: Map<Pending, ToolRef>) (ev: Event) : Moment list =
+    // the moment(s) an event contributes to her recent tail. A tool result is SELF-ATTRIBUTED by its event (Invoked
+    // carries the ToolRef), so the ledger alone renders it — no out-of-band map, and it survives any restart exactly
+    // as Heard/Said do. A Faulted is a MIND fault (unreachable / the no-seize reflex), neither her words nor a tool
+    // result, so it contributes no moment — the shell surfaces it as a not-her Notice.
+    let private momentsOf (ev: Event) : Moment list =
         match ev with
         | Perceived m -> [ Heard m ]
         | Resolved(_, Thought i) -> i.express |> List.map Said
-        | Resolved(p, Invoked o) -> (match Map.tryFind p toolOf with Some t -> [ Noted(t, o) ] | None -> [])
-        | Resolved(p, Faulted d) ->
-            match Map.tryFind p toolOf with
-            | Some t -> [ Noted(t, Refused("no answer — " + d)) ] // a tool gave no answer; she sees it, attributed
-            | None -> []
+        | Resolved(_, Invoked(t, o)) -> [ Noted(t, o) ]
+        | Resolved(_, Faulted _) -> []
         | Woke _ -> []
 
     let private trim n xs =
@@ -134,9 +132,11 @@ module Loop =
                 setStatus Started
                 try
                     let! outcome = awaited (env.tools.invoke call)
-                    return Some(Resolved(p, Invoked outcome)), false
+                    return Some(Resolved(p, Invoked(call.tool, outcome))), false
                 with ex ->
-                    return Some(Resolved(p, Faulted(faultOf ex))), false
+                    // a tool that gives no answer (timeout / throw) IS the tool refusing — keep it an attributed Invoked
+                    // Refused (Faulted is reserved for MIND faults, which carry no tool), so its Noted stays self-described.
+                    return Some(Resolved(p, Invoked(call.tool, Refused("no answer — " + faultOf ex)))), false
             | Think p ->
                 if live.state.repeats >= env.noSeize then
                     setStatus Started // the reflex ran; the loop settles it once its Resolved is journaled
@@ -193,25 +193,12 @@ module Loop =
     // recent tail by rendering the last `recentBound` ledger events (a restart's tail is thin — her own self-read,
     // over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
-        // The Pending→ToolRef attribution lives ONLY in the outbox Invoke entry (the Resolved event carries the Outcome
-        // but not the ToolRef), so reconstruct it from ALL outbox Invoke entries still on disk — including Done ones,
-        // whose ToolRef is what renders an already-resolved Invoke's `Noted` in the recent tail. (pruneCompleted retains
-        // Done entries within the recent window for exactly this; see its call site.) Without this, a tool result would
-        // silently vanish from her tail across a restart while Heard/Said survived — an asymmetric working-context loss.
-        let toolOf =
-            Store.readOutbox env.dir
-            |> List.choose (fun e ->
-                match e.effect with
-                | Invoke(p, c) -> Some(p, c.tool)
-                | _ -> None)
-            |> Map.ofList
-
         let recent =
             Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
-            |> List.collect (fun r -> momentsOf toolOf r.event)
+            |> List.collect (fun r -> momentsOf r.event) // each event self-renders (Invoked carries its ToolRef) — a tool result survives the restart just as Heard/Said do
             |> trim env.recentBound
 
-        { state = state; wm = wm; recent = recent; toolOf = toolOf; stalled = false }
+        { state = state; wm = wm; recent = recent; stalled = false }
 
     // The compact live snapshot the `status` built-in reads (only what the loop knows; the App adds sessions etc.).
     let private statusOf (live: Live) : RuntimeStatus =
@@ -227,7 +214,7 @@ module Loop =
     // the newly-committed effects. Returns the new live and the results to fold next.
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
-            let moments = momentsOf live.toolOf ev
+            let moments = momentsOf ev
             let state', effs = Decide.decide live.state ev
             let effectlessWoke = List.isEmpty effs && (match ev with Woke _ -> true | _ -> false)
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
@@ -246,20 +233,13 @@ module Loop =
                 Store.readWakes env.dir |> List.filter (fun (Instant w) -> w <= n) |> List.iter (Store.disarmWake env.dir)
             | _ -> ()
 
-            let toolOf1 = match ev with Resolved(p, _) -> Map.remove p live.toolOf | _ -> live.toolOf
-            let toolOf' =
-                effs |> List.fold (fun m -> function Invoke(p, c) -> Map.add p c.tool m | _ -> m) toolOf1
             // the recency tail, count-bounded, then autonomically compressed if it outgrew the attention window
             let! recent' = compressRecent env (trim env.recentBound (live.recent @ moments))
             let stalledBase = match ev with Perceived _ -> false | _ -> live.stalled // new world clears a stall
 
-            let live1 = { state = state'; wm = wm'; recent = recent'; toolOf = toolOf'; stalled = stalledBase }
+            let live1 = { state = state'; wm = wm'; recent = recent'; stalled = stalledBase }
             let! results, stalledNow = dispatchEligible env live1 false
-            // Prune Done entries below the recent WINDOW, not just the watermark: a Done Invoke whose Resolved is still
-            // within the last `recentBound` events must keep its outbox entry, the sole carrier of its ToolRef, so that
-            // rehydrate can still attribute its `Noted` after a restart. Done entries are never redriven, so retaining
-            // them longer is strictly safe (it deletes a subset of what pruning below the watermark would).
-            Store.pruneCompleted env.dir (wm' - env.recentBound)
+            Store.pruneCompleted env.dir wm' // the outbox is now redrive-state only (Noted attribution lives in the ledger), so prune Done entries at-or-below the watermark
             let live' = { live1 with stalled = stalledBase || stalledNow }
             env.report (statusOf live') // surface the live snapshot for the status built-in
             return live', (results |> List.map (fun (id, e) -> AckOutbox id, e))

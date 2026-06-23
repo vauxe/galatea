@@ -58,7 +58,7 @@ let ``calls are invoked, then the completed join sustains`` () =
     Assert.False(hasThink e2)
     let invokes = e2 |> List.choose (function Invoke(p, _) -> Some p | _ -> None)
     Assert.Equal(2, List.length invokes)
-    let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(Returned [ Text "ok" ])))
+    let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(ToolRef "x", Returned [ Text "ok" ])))
     Assert.False(hasThink e3)
     let s4, e4 = Decide.decide s3 (Resolved(invokes.[1], Faulted "boom"))
     Assert.True(hasThink e4)
@@ -71,7 +71,7 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
         { s0 with
             rouse = true
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
-    let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(Returned [ Text "ok" ])))
+    let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(ToolRef "x", Returned [ Text "ok" ])))
     Assert.Equal(0, invokesInFlight s')                     // the lone invoke resolved → join empty (the Think did not count)
     Assert.True(s'.pending |> Map.containsKey (Pending 1))  // ...and the parked Think is untouched, never dropped
     Assert.True(hasThink e')                                // join discharged + rouse → sustains
