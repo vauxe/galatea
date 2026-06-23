@@ -50,6 +50,7 @@ module Config =
                 match mind.TryGetProperty "providers" with
                 | true, ps when ps.ValueKind = JsonValueKind.Object ->
                     for p in ps.EnumerateObject() do
+                      if p.Value.ValueKind = JsonValueKind.Object then // a non-object entry is skipped, not fatal (else TryGetProperty throws and loses the WHOLE config) — mirrors parseTools
                         let v = p.Value
                         let str (name: string) =
                             match v.TryGetProperty name with
