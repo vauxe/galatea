@@ -1,7 +1,9 @@
 module Galatea.Core.Tests
 
+open Expecto
+open Galatea.TestSupport
+
 open Galatea.Core
-open Xunit
 
 let private s0 = State.initial
 let private msg = { source = Sender "p"; content = [ Text "hi" ] }
@@ -14,8 +16,6 @@ let private invokesInFlight (s: State) = s.pending |> Map.filter (fun _ p -> p =
 
 // --- rousing ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``perceived when idle emits one Think and goes active`` () =
     let s, effs = Decide.decide s0 (Perceived msg)
     Assert.True s.active
@@ -23,8 +23,6 @@ let ``perceived when idle emits one Think and goes active`` () =
     Assert.True(isThink effs.[0])
     Assert.Equal(1, Map.count s.pending)
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``perceived while busy rouses but emits nothing`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
     let s2, effs = Decide.decide s1 (Perceived msg)
@@ -34,16 +32,12 @@ let ``perceived while busy rouses but emits nothing`` () =
 
 // --- the continuous loop: sustain vs. rest ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``thought continue with no calls sustains the next think`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] [] Continue)))
     Assert.True(hasThink e2)
     Assert.True s2.active
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``thought rest with no calls quiesces, speaking first`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "bye" ] [] [] (Rest None))))
@@ -53,8 +47,6 @@ let ``thought rest with no calls quiesces, speaking first`` () =
 
 // --- the join: any resolution discharges it; no step ceiling ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``calls are invoked, then the completed join sustains`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let call = { tool = ToolRef "x"; args = Args "" }
@@ -69,8 +61,6 @@ let ``calls are invoked, then the completed join sustains`` () =
     Assert.True(hasThink e4)
     Assert.Equal(0, invokesInFlight s4) // join discharged — the last invoke (even Faulted) completed it
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it`` () =
     // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
     let s =
@@ -84,8 +74,6 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
 
 // --- memory edits route through Remember, regardless of arm ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Revise routes through Remember like Write — decide maps every write arm uniformly`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let writes = [ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]
@@ -97,16 +85,12 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
 
 // --- honesty: the body never speaks for her ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a faulted mind never speaks for her`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Faulted "unreachable"))
     Assert.Empty e2
     Assert.False s2.active
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``an unparked resolution is absorbed without effect`` () =
     let s, effs = Decide.decide s0 (Resolved(Pending 999, Thought(intent [] [] [] Continue)))
     Assert.Empty effs
@@ -114,8 +98,6 @@ let ``an unparked resolution is absorbed without effect`` () =
 
 // --- no-seize bookkeeping (the shell reads the count) ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``identical thoughts increment the repeat count`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -123,8 +105,6 @@ let ``identical thoughts increment the repeat count`` () =
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
     Assert.Equal(1, s3.repeats)
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a rest clears the fixed point`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -135,8 +115,6 @@ let ``a rest clears the fixed point`` () =
     Assert.Equal(0, s3.repeats)
     Assert.True(Option.isNone s3.fixedPoint) // the fixed point (intent + count) clears as one
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a perceived clears the fixed point — new world is never starved`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -149,14 +127,10 @@ let ``a perceived clears the fixed point — new world is never starved`` () =
 
 // --- time is her own ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a woke at rest offers an occasion`` () =
     let _, effs = Decide.decide s0 (Woke(Instant 5L))
     Assert.True(hasThink effs) // at rest → her own time
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a woke while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
     let _, effs = Decide.decide s1 (Woke(Instant 7L))
@@ -164,8 +138,6 @@ let ``a woke while busy is absorbed — no effects`` () =
 
 // --- assemble: a finite view ---
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let frame = [ Text "core" ]
@@ -176,8 +148,6 @@ let ``assemble keeps the constitution frame whole and trims the recent tail to b
     let constSec = p.sections |> List.find (fun s -> s.label = "Constitution")
     Assert.NotEmpty constSec.parts
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
     let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
     let p = Assemble.assemble { chars = 9 } [] [] recent { tools = [] } // room for exactly "I: NEWEST"
@@ -188,8 +158,6 @@ let ``assemble trims the recent tail keeping the NEWEST moment, dropping the old
     Assert.Contains("NEWEST", recentText) // her most recent moment survives the tight window
     Assert.DoesNotContain("OLDEST", recentText) // the oldest is dropped — never the newest
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let constitution = [ Text "I belong to no one." ]
@@ -202,16 +170,12 @@ let ``assemble keeps the two givens as distinct sections, both whole, omitting a
     let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
     Assert.True(q.sections |> List.forall (fun s -> s.label <> "StandingSelf"))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
     let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
@@ -220,8 +184,6 @@ let ``assemble renders a multimodal tool result: an Image in a Noted outcome rea
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)`` () =
     let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
@@ -234,8 +196,6 @@ let ``assemble renders a Compressed moment as a labeled, condensed view (the aut
     Assert.Contains("recall", recentText)                 // labeled with the pointer to the verbatim source (lossless underneath)
     Assert.Contains("I: now", recentText)                 // the verbatim tail still follows it
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]
     // "p: " + "hi" = 5, "I: yo" = 5 → 10 chars; the same measure assemble's trim uses
@@ -250,14 +210,10 @@ let private think (i: Intent) =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
     let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
     Assert.Contains(Wake(Instant 9000L), effs) // routed verbatim — the body schedules the occasion, never the topic
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
     // she arms by resting with an Instant (Rest (Some t)); that rest can still carry her tool calls
@@ -265,8 +221,36 @@ let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     Assert.True(effs |> List.exists isWake) // arming rides alongside the invokes
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``no wake field arms nothing — and ending is just rest, no seal`` () =
     let _, effs = think (intent [ "hi" ] [] [] (Rest None))
     Assert.False(effs |> List.exists isWake) // nothing armed; rest is the whole of "stopping" — there is no Cease
+
+let tests =
+    testList "Galatea.Core.Tests" [
+        testList "unit" [
+            testCase "perceived when idle emits one Think and goes active" ``perceived when idle emits one Think and goes active``
+            testCase "perceived while busy rouses but emits nothing" ``perceived while busy rouses but emits nothing``
+            testCase "thought continue with no calls sustains the next think" ``thought continue with no calls sustains the next think``
+            testCase "thought rest with no calls quiesces, speaking first" ``thought rest with no calls quiesces, speaking first``
+            testCase "calls are invoked, then the completed join sustains" ``calls are invoked, then the completed join sustains``
+            testCase "the join counts only AwaitingInvoke — a co-resident parked Think never inflates it" ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it``
+            testCase "Revise routes through Remember like Write — decide maps every write arm uniformly" ``Revise routes through Remember like Write — decide maps every write arm uniformly``
+            testCase "a faulted mind never speaks for her" ``a faulted mind never speaks for her``
+            testCase "an unparked resolution is absorbed without effect" ``an unparked resolution is absorbed without effect``
+            testCase "identical thoughts increment the repeat count" ``identical thoughts increment the repeat count``
+            testCase "a rest clears the fixed point" ``a rest clears the fixed point``
+            testCase "a perceived clears the fixed point — new world is never starved" ``a perceived clears the fixed point — new world is never starved``
+            testCase "a woke at rest offers an occasion" ``a woke at rest offers an occasion``
+            testCase "a woke while busy is absorbed — no effects" ``a woke while busy is absorbed — no effects``
+            testCase "assemble keeps the constitution frame whole and trims the recent tail to budget" ``assemble keeps the constitution frame whole and trims the recent tail to budget``
+            testCase "assemble trims the recent tail keeping the NEWEST moment, dropping the oldest" ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest``
+            testCase "assemble keeps the two givens as distinct sections, both whole, omitting an empty one" ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
+            testCase "assemble passes image parts through the trim" ``assemble passes image parts through the trim``
+            testCase "assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed" ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed``
+            testCase "assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)" ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)``
+            testCase "Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)" ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)``
+            testCase "a thought that arms a wake emits a Wake effect at her chosen Instant" ``a thought that arms a wake emits a Wake effect at her chosen Instant``
+            testCase "a wake rides alongside her tool calls, not only a bare rest" ``a wake rides alongside her tool calls, not only a bare rest``
+            testCase "no wake field arms nothing — and ending is just rest, no seal" ``no wake field arms nothing — and ending is just rest, no seal``
+        ]
+    ]

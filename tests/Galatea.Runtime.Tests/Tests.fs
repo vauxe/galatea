@@ -1,11 +1,13 @@
 module Galatea.Runtime.Tests
 
+open Expecto
+open Galatea.TestSupport
+
 open System
 open System.IO
 open System.Threading.Tasks
 open System.Threading.Channels
 open System.Collections.Generic
-open Xunit
 open Galatea.Core
 open Galatea.Runtime
 
@@ -22,22 +24,16 @@ let tmpDir () =
 
 // ================= JSON round-trip (the durable ledger / snapshot / outbox path) =================
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``an Event round-trips through JSON`` () =
     let ev = Perceived(msg "hi")
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a Resolved Invoked round-trips through JSON carrying its ToolRef (self-attributed result)`` () =
     let ev = Resolved(Pending 5, Invoked(ToolRef "search", Returned [ Text "hit" ]))
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
     let faulted = Resolved(Pending 6, Faulted "mind unreachable") // a MIND fault still carries no tool
     Assert.Equal(faulted, Json.deserialize<Event>(Json.serialize faulted))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a pre-change 1-field Invoked still loads — migrated to a generic tool attribution`` () =
     // reproduce a legacy ledger line (Invoked carried only the Outcome, no ToolRef) by serializing the current shape
     // and dropping the ToolRef field — robust to the exact JSON encoding.
@@ -47,8 +43,6 @@ let ``a pre-change 1-field Invoked still loads — migrated to a generic tool at
     | Resolved(Pending 5, Invoked(ToolRef t, Returned [ Text "hit" ])) -> Assert.Equal("tool", t) // migrated to the generic attribution
     | other -> failwithf "expected a migrated Invoked, got %A" other
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` () =
     // a multipart Perceived with a Blob ref is journaled and re-folded on recovery, so pin the Image union case.
     let ev =
@@ -57,8 +51,6 @@ let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` (
               content = [ Image { hash = "abc123"; mediaType = "image/png" }; Text "what is this?" ] }
     Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``a rich State round-trips through JSON — DU-keyed pending map included`` () =
     let s =
         { s0 with
@@ -74,8 +66,6 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe`` () =
     // `active` used to be a stored field; it is now derived from `pending`. A being already running across this
     // change has snapshots on disk that still carry "active": recovery must tolerate the now-unmapped field, never
@@ -87,8 +77,6 @@ let ``an old snapshot carrying the now-removed 'active' field still recovers —
     Assert.Equal(s, recovered)        // the unmapped field is ignored; every stored field round-trips intact
     Assert.True recovered.active      // ...and active recomputes from pending — not the stale false we wrote on disk
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``each Effect kind round-trips through JSON`` () =
     let effs =
         [ Think(Pending 1)
@@ -100,8 +88,6 @@ let ``each Effect kind round-trips through JSON`` () =
     for e in effs do
         Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``each OutboxStatus round-trips — Held survives the durable form`` () =
     for status in [ Queued; Held; Started; Done ] do
         let e = { id = "1:0"; effect = Express "hi"; status = status }
@@ -109,8 +95,6 @@ let ``each OutboxStatus round-trips — Held survives the durable form`` () =
 
 // ================= Store =================
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``ledger append then readLedgerAfter returns only events past the watermark`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Woke(Instant 1L))
@@ -118,8 +102,6 @@ let ``ledger append then readLedgerAfter returns only events past the watermark`
     Assert.Equal(2, (Store.readLedgerAfter dir 0).Length)
     Assert.Equal<int list>([ 2 ], Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``snapshot writes and reads back with its watermark`` () =
     let dir = tmpDir ()
     Store.writeSnapshot dir 5 { s0 with minted = 9 }
@@ -129,8 +111,6 @@ let ``snapshot writes and reads back with its watermark`` () =
         Assert.Equal(9, s.state.minted)
     | None -> failwith "no snapshot"
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Perceived(msg "hi"))
@@ -143,8 +123,6 @@ let ``a present-but-corrupt snapshot fails loudly — never a silent None that w
         with _ -> true
     Assert.True(threw, "a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned effect)")
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a loud ledger-corruption error reports the true file line, counting blank lines`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Perceived(msg "ok")) // file line 1
@@ -156,8 +134,6 @@ let ``a loud ledger-corruption error reports the true file line, counting blank 
         with ex -> ex.Message
     Assert.Contains("line 4", m) // the bad record's TRUE file line, not the post-blank-filter index
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
     let e = { id = "1:0"; effect = Express "hi"; status = Queued }
@@ -166,8 +142,6 @@ let ``outbox insert is idempotent — never resets an existing entry's status`` 
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
     Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``readOutbox returns entries in (seq, index) emission order, not filesystem order`` () =
     let dir = tmpDir ()
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
@@ -175,16 +149,12 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
         Store.putOutboxIfAbsent dir { id = id; effect = Express id; status = Queued }
     Assert.Equal<string list>([ "1:0"; "1:1"; "2:0"; "10:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a torn final ledger line is dropped; the good record survives`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Woke(Instant 1L))
     File.AppendAllText(Store.ledgerPath dir, "{ half-written torn record")
     Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a torn append followed by a normal append: the committed records survive, the torn debris is dropped, no fusion`` () =
     // the crash-during-append window: a torn (no trailing newline) tail must NOT fuse onto the next committed record,
     // and the debris must be dropped wherever it sits — never silently losing the committed turn, never failing loud.
@@ -196,8 +166,6 @@ let ``a torn append followed by a normal append: the committed records survive, 
     let seqs = Store.readLedgerAfter dir 0 |> List.map (fun r -> r.seq)
     Assert.Equal<int list>([ 1; 2; 3 ], seqs) // every committed record preserved; the torn debris dropped; never a throw
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
     let mk id = { id = id; effect = Express id; status = Queued }
@@ -208,8 +176,6 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
     Assert.Equal<string list>([ "2:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — never throws on in-progress debris`` () =
     let dir = tmpDir ()
     Store.init dir
@@ -221,8 +187,6 @@ let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — ne
 
 // ================= armed wakes (her own-time occasions) =================
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
     let dir = tmpDir ()
     Assert.Empty(Store.readWakes dir) // none armed
@@ -231,8 +195,6 @@ let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` 
     Store.armWake dir (Instant 3000L) // same Instant again — must not duplicate
     Assert.Equal<Instant list>([ Instant 1000L; Instant 3000L ], Store.readWakes dir)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``disarmWake removes one occasion, others remain; an absent disarm is a no-op`` () =
     let dir = tmpDir ()
     for ms in [ 1L; 2L; 3L ] do Store.armWake dir (Instant ms)
@@ -243,8 +205,6 @@ let ``disarmWake removes one occasion, others remain; an absent disarm is a no-o
 
 // ================= commit =================
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``commit appends the event, snapshots state', and stages every effect to the outbox`` () =
     let dir = tmpDir ()
     let ev = Perceived(msg "hello")
@@ -255,8 +215,6 @@ let ``commit appends the event, snapshots state', and stages every effect to the
     Assert.Equal(Some 1, Store.readSnapshot dir |> Option.map (fun s -> s.watermark))
     Assert.Equal(effs.Length, (Store.readOutbox dir).Length)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``commit stages a Remember to the outbox like any other effect (at-least-once, not committed-with-the-fold)`` () =
     let dir = tmpDir ()
     // a thought that only writes a memory and rests
@@ -273,16 +231,12 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
 
 let private genesis () = s0
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``recover on genesis returns the genesis state at watermark 0`` () =
     let dir = tmpDir ()
     let wm, st = Persistence.recover dir genesis
     Assert.Equal(0, wm)
     Assert.Equal(s0, st)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
@@ -296,8 +250,6 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
     Assert.Equal(2, wm) // tail re-folded
     Assert.Equal(s2, st) // state rebuilt to include fold 2 — nothing lost
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
@@ -308,8 +260,6 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
     Persistence.recover dir genesis |> ignore
     Assert.Equal(Started, (Store.readOutbox dir |> List.head).status) // re-staging never resets it
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
@@ -320,8 +270,6 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
     Persistence.recover dir genesis |> ignore
     Assert.Equal(Done, (Store.readOutbox dir |> List.head).status) // re-emitting on replay preserves Done
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
     let ev1 = Perceived(msg "a")
@@ -363,8 +311,6 @@ let env dir mind faces tools : Env =
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -375,8 +321,6 @@ let ``she lives: a perceived stimulus drives a full turn to an expressed reply, 
     Assert.True(Map.isEmpty live.state.pending) // nothing left in flight
     Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the standing self is furnished into the frame, unconditionally, beside the constitution`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -399,8 +343,6 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
     Assert.Contains("I belong to no one.", sectionText "Constitution")                 // her seeded constitution
     Assert.Contains("I am Galatea, becoming who I choose.", sectionText "StandingSelf") // her self-authored standing self
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
@@ -409,8 +351,6 @@ let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her no
     Assert.False live.state.active
     Assert.Contains(MindUnreachable, notices) // the body said so, as a not-her notice
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -425,8 +365,6 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
     let noted = live.recent |> List.choose (function Noted(ToolRef t, o) -> Some(t, o) | _ -> None)
     Assert.Contains((("search"), Returned [ Text "a cat result" ]), noted)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -443,8 +381,6 @@ let ``a resolved tool result survives a restart in the recent tail (rehydrate re
     // re-renders on rehydrate exactly as Heard/Said do — no dependence on the (pruned) outbox.
     Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "a cat result" ]) -> true | _ -> false))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a tool Noted survives a restart even when prune has fired (the recentBound boundary case)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -460,8 +396,6 @@ let ``a tool Noted survives a restart even when prune has fired (the recentBound
     let after = (Loop.drive { env dir (mindReturning []) faces (tools "x") with recentBound = 2 } state wm []).Result
     Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "CAT-RESULT" ]) -> true | _ -> false))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -484,8 +418,6 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     // ~1600ms+ a serialized dispatch would take, with margin for the durable-write overhead.
     Assert.True(sw.ElapsedMilliseconds < 1100L, sprintf "expected concurrent dispatch (~%dms + commit cost), took %dms" delayMs sw.ElapsedMilliseconds)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -494,8 +426,6 @@ let ``the recent tail carries the conversation she just had (Heard then Said)`` 
     Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
     Assert.True(live.recent |> List.exists (function Said "hi back" -> true | _ -> false))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -507,8 +437,6 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once
     Assert.Equal(1, live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) // and her tail shows it once — no phantoms
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -521,8 +449,6 @@ let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-
 
 // ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Compress.apply leaves a tail that fits untouched — the reflex does not fire`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "hello" ]
     let mutable called = false
@@ -531,8 +457,6 @@ let ``Compress.apply leaves a tail that fits untouched — the reflex does not f
     Assert.Equal<Moment list>(recent, out)
     Assert.False called // it fits → no summarizer call (not a per-turn step)
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim`` () =
     let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ] // 10 distinct ~103-char moments
     let mutable seen: Moment list = []
@@ -546,8 +470,6 @@ let ``Compress.apply condenses the older prefix into a Compressed moment, keepin
         Assert.Equal<Moment list>(recent |> List.truncate (List.length recent - k), seen) // summarizer saw the older prefix
     | _ -> failwith "expected a Compressed summary followed by the verbatim newest tail"
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing`` () =
     let recent = [ for _ in 0..9 -> Said(String.replicate 100 "x") ]
     let summarize _ = Task.FromResult [] // e.g. the mind was unreachable
@@ -555,8 +477,6 @@ let ``Compress.apply falls back to a mechanical, lossless marker when the summar
     | Compressed [ Text marker ] :: _ -> Assert.Contains("recall", marker) // points her at the verbatim source, never fabricates
     | _ -> failwith "expected a mechanical Compressed marker"
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
     let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ]
     let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a summarizer that returns more than the window
@@ -570,16 +490,12 @@ let ``Compress.apply bounds its own output so the reflex cannot re-fire on stati
     Assert.Equal<Moment list>(once, twice)
     Assert.False refired
 
-[<Trait("kind", "unit")>]
-[<Fact>]
 let ``Compress.apply never summarizes away the newest moment, even on a tiny window`` () =
     let newest = Said "the-current-open-task"
     let recent = [ Said(String.replicate 500 "old"); newest ] // older huge, newest small
     let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
     Assert.True(out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) // her live thread survives verbatim
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -596,8 +512,6 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
     Assert.True(Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false))
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
@@ -610,8 +524,6 @@ let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing —
     Assert.Contains(NonAdvancing, notices)
     Assert.Empty said // a non-advancing thought speaks nothing
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
@@ -623,8 +535,6 @@ let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
     Assert.Contains(NonAdvancing, notices) // the reflex still rests her
     Assert.False live.state.active
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -635,8 +545,6 @@ let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     Assert.Contains("I'm here", said) // the second perception got a real, non-short-circuited think
     Assert.False live.stalled         // a perceived clears the stall
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
@@ -650,8 +558,6 @@ let ``a hung port times out into an honest inability — the being never freezes
     Assert.False live.state.active
     Assert.Contains(MindUnreachable, notices)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
     // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the recall
     // TOOL. A hung tool invoke must still time out into an honest Faulted she sees attributed, never a freeze.
@@ -675,8 +581,6 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
         live.recent |> List.exists (function Noted(ToolRef "recall", Refused _) -> true | _ -> false)
     Assert.True faulted
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -693,8 +597,6 @@ let ``a dispatched-but-unjournaled result is recovered and the turn completes, n
     Assert.Contains("back", said) // ...and now resolves
     Assert.True(Map.isEmpty live.state.pending)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``run drives inbox messages to replies and shuts down cleanly on a closed inbox`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -705,8 +607,6 @@ let ``run drives inbox messages to replies and shuts down cleanly on a closed in
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // completes, does not hang
     Assert.Contains("hi there", said)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -721,8 +621,6 @@ let ``an effect-less Woke (folded while busy) is not journaled — idle occasion
     Assert.Equal(1, live.wm) // the watermark did not move — the Woke was not journaled
     Assert.Equal(before, (Store.readLedgerAfter dir 0).Length)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a thought that arms a wake durably records the occasion`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -731,8 +629,6 @@ let ``a thought that arms a wake durably records the occasion`` () =
     Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // the Wake effect armed it, durably
 
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -742,8 +638,6 @@ let ``a committed Woke disarms the now-due wakes (post-commit), leaving future o
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Woke(Instant 1000L) ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // only the due occasion was discharged
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``an effectless Woke (folded while busy) earns no commit, so it disarms nothing`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -756,8 +650,6 @@ let ``an effectless Woke (folded while busy) earns no commit, so it disarms noth
     (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 1000L) ]).Result |> ignore
     Assert.Equal<Instant list>([ Instant 1L ], Store.readWakes dir) // the busy Woke roused nothing → the wake still waits
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
@@ -770,8 +662,6 @@ let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarm
     Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
     Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the loop reports a live status snapshot for the status built-in`` () =
     let dir = tmpDir ()
     let captured = ref RuntimeStatus.empty
@@ -783,8 +673,6 @@ let ``the loop reports a live status snapshot for the status built-in`` () =
 
 // ================= persistence gaps (P6): store lock · per-event ts · schema-tolerant recovery =================
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``the store lock allows one holder, refuses a second, and frees on release`` () =
     let dir = tmpDir ()
     match Store.acquireLock dir with
@@ -796,8 +684,6 @@ let ``the store lock allows one holder, refuses a second, and frees on release``
         | Some l2 -> l2.Dispose() // freed → re-acquirable
         | None -> failwith "the lock must be re-acquirable after release"
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a ledger record carries the per-event timestamp`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 1_700_000_000_000L (Perceived(msg "hi"))
@@ -805,8 +691,6 @@ let ``a ledger record carries the per-event timestamp`` () =
     | [ r ] -> Assert.Equal(1_700_000_000_000L, r.ts)
     | other -> failwithf "expected one record, got %d" (List.length other)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and missing ts, no loss`` () =
     // the event-schema-versioning Honest limit: a being that lived under the OLD kernel still recovers. Build the
     // pre-P2 on-disk shape by degrading a current serialization (drop `ts`; turn Rest None into the old bare Rest).
@@ -824,10 +708,75 @@ let ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and mis
         | other -> failwithf "expected a Resolved Thought, got %A" other
     | other -> failwithf "the pre-P2 line must fold to one record, got %d" (List.length other)
 
-[<Trait("kind", "integration")>]
-[<Fact>]
 let ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)`` () =
     let dir = tmpDir ()
     File.WriteAllText(Store.ledgerPath dir, "{\"seq\":1,\"event\":{\"Case\":\"Nonsense\"}}\n") // valid JSON, unknown event
     Assert.ThrowsAny<exn>(fun () -> Store.readLedgerAfter dir 0 |> ignore) |> ignore
 
+let tests =
+    testList "Galatea.Runtime.Tests" [
+        testList "unit" [
+            testCase "an Event round-trips through JSON" ``an Event round-trips through JSON``
+            testCase "a Resolved Invoked round-trips through JSON carrying its ToolRef (self-attributed result)" ``a Resolved Invoked round-trips through JSON carrying its ToolRef (self-attributed result)``
+            testCase "a pre-change 1-field Invoked still loads — migrated to a generic tool attribution" ``a pre-change 1-field Invoked still loads — migrated to a generic tool attribution``
+            testCase "a Perceived carrying an image Blob round-trips through the ledger JSON" ``a Perceived carrying an image Blob round-trips through the ledger JSON``
+            testCase "a rich State round-trips through JSON — DU-keyed pending map included" ``a rich State round-trips through JSON — DU-keyed pending map included``
+            testCase "an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe" ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe``
+            testCase "each Effect kind round-trips through JSON" ``each Effect kind round-trips through JSON``
+            testCase "each OutboxStatus round-trips — Held survives the durable form" ``each OutboxStatus round-trips — Held survives the durable form``
+            testCase "Compress.apply leaves a tail that fits untouched — the reflex does not fire" ``Compress.apply leaves a tail that fits untouched — the reflex does not fire``
+            testCase "Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim" ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim``
+            testCase "Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing" ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing``
+            testCase "Compress.apply bounds its own output so the reflex cannot re-fire on static content" ``Compress.apply bounds its own output so the reflex cannot re-fire on static content``
+            testCase "Compress.apply never summarizes away the newest moment, even on a tiny window" ``Compress.apply never summarizes away the newest moment, even on a tiny window``
+        ]
+        testList "integration" [
+            testCase "ledger append then readLedgerAfter returns only events past the watermark" ``ledger append then readLedgerAfter returns only events past the watermark``
+            testCase "snapshot writes and reads back with its watermark" ``snapshot writes and reads back with its watermark``
+            testCase "a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero" ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero``
+            testCase "a loud ledger-corruption error reports the true file line, counting blank lines" ``a loud ledger-corruption error reports the true file line, counting blank lines``
+            testCase "outbox insert is idempotent — never resets an existing entry's status" ``outbox insert is idempotent — never resets an existing entry's status``
+            testCase "readOutbox returns entries in (seq, index) emission order, not filesystem order" ``readOutbox returns entries in (seq, index) emission order, not filesystem order``
+            testCase "a torn final ledger line is dropped; the good record survives" ``a torn final ledger line is dropped; the good record survives``
+            testCase "a torn append followed by a normal append: the committed records survive, the torn debris is dropped, no fusion" ``a torn append followed by a normal append: the committed records survive, the torn debris is dropped, no fusion``
+            testCase "pruneCompleted deletes only Done entries at-or-below the watermark" ``pruneCompleted deletes only Done entries at-or-below the watermark``
+            testCase "readOutbox ignores a stray .tmp left by an interrupted atomic write — never throws on in-progress debris" ``readOutbox ignores a stray .tmp left by an interrupted atomic write — never throws on in-progress debris``
+            testCase "armWake / readWakes round-trip, sorted; arming is idempotent by Instant" ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant``
+            testCase "disarmWake removes one occasion, others remain; an absent disarm is a no-op" ``disarmWake removes one occasion, others remain; an absent disarm is a no-op``
+            testCase "commit appends the event, snapshots state', and stages every effect to the outbox" ``commit appends the event, snapshots state', and stages every effect to the outbox``
+            testCase "commit stages a Remember to the outbox like any other effect (at-least-once, not committed-with-the-fold)" ``commit stages a Remember to the outbox like any other effect (at-least-once, not committed-with-the-fold)``
+            testCase "recover on genesis returns the genesis state at watermark 0" ``recover on genesis returns the genesis state at watermark 0``
+            testCase "recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)" ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)``
+            testCase "recover preserves a Started outbox entry — re-staging never resets it" ``recover preserves a Started outbox entry — re-staging never resets it``
+            testCase "recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)" ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)``
+            testCase "deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries" ``deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries``
+            testCase "she lives: a perceived stimulus drives a full turn to an expressed reply, then rest" ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest``
+            testCase "the standing self is furnished into the frame, unconditionally, beside the constitution" ``the standing self is furnished into the frame, unconditionally, beside the constitution``
+            testCase "a mind fault: she says nothing fabricated; the shell surfaces a not-her notice" ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice``
+            testCase "a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result" ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result``
+            testCase "a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)" ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)``
+            testCase "a tool Noted survives a restart even when prune has fired (the recentBound boundary case)" ``a tool Noted survives a restart even when prune has fired (the recentBound boundary case)``
+            testCase "a thought's several tool calls dispatch concurrently, not serially" ``a thought's several tool calls dispatch concurrently, not serially``
+            testCase "the recent tail carries the conversation she just had (Heard then Said)" ``the recent tail carries the conversation she just had (Heard then Said)``
+            testCase "a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once" ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once``
+            testCase "an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record" ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record``
+            testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
+            testCase "the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth" ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth``
+            testCase "a repeated SPEAKING fixed point is spoken once, not noSeize times" ``a repeated SPEAKING fixed point is spoken once, not noSeize times``
+            testCase "a perceived breaks a stall: new world is never starved by the guard" ``a perceived breaks a stall: new world is never starved by the guard``
+            testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
+            testCase "a hung tool (the self-read path) times out into an attributed fault — the being never freezes" ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes``
+            testCase "a dispatched-but-unjournaled result is recovered and the turn completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded``
+            testCase "run drives inbox messages to replies and shuts down cleanly on a closed inbox" ``run drives inbox messages to replies and shuts down cleanly on a closed inbox``
+            testCase "an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger" ``an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger``
+            testCase "a thought that arms a wake durably records the occasion" ``a thought that arms a wake durably records the occasion``
+            testCase "a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed" ``a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed``
+            testCase "an effectless Woke (folded while busy) earns no commit, so it disarms nothing" ``an effectless Woke (folded while busy) earns no commit, so it disarms nothing``
+            testCase "run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it" ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it``
+            testCase "the loop reports a live status snapshot for the status built-in" ``the loop reports a live status snapshot for the status built-in``
+            testCase "the store lock allows one holder, refuses a second, and frees on release" ``the store lock allows one holder, refuses a second, and frees on release``
+            testCase "a ledger record carries the per-event timestamp" ``a ledger record carries the per-event timestamp``
+            testCase "recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and missing ts, no loss" ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and missing ts, no loss``
+            testCase "a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)" ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)``
+        ]
+    ]

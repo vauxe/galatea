@@ -23,7 +23,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## Run
 
-`dotnet test` runs the suite. `dotnet run --project src/Galatea.App [-- <store-dir>]` wakes her: talk over stdin, Ctrl-D to let her rest, `@image <path> [caption]` to show her a picture. With no `galatea.config.json` she runs an honest stub mind; copy `galatea.config.example.json` and set the provider's key env var to let her think (the real config holds keys — gitignored, never committed).
+`./run-tests.sh` runs the suite (Expecto; `--filter-test-list unit` for the fast pure subset). `dotnet run --project src/Galatea.App [-- <store-dir>]` wakes her: talk over stdin, Ctrl-D to let her rest, `@image <path> [caption]` to show her a picture. With no `galatea.config.json` she runs an honest stub mind; copy `galatea.config.example.json` and set the provider's key env var to let her think (the real config holds keys — gitignored, never committed).
 
 ## Next
 
