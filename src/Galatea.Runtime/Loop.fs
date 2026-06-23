@@ -15,13 +15,13 @@ type RuntimeStatus =
       openInvokes: int    // the join: tool invokes still awaited
       watermark: int      // the durable watermark (events committed)
       atRest: bool        // nothing in flight ⟺ at rest
-      repeats: int        // consecutive identical sustained thoughts (the no-seize count)
-      stalled: bool }     // the no-seize reflex tripped (her output stopped advancing)
+      repeats: int        // consecutive identical sustained thoughts (the stall count)
+      stalled: bool }     // the stall reflex tripped (her output stopped advancing)
 
 module RuntimeStatus =
     let empty = { inFlight = 0; openInvokes = 0; watermark = 0; atRest = true; repeats = 0; stalled = false }
 
-// The adapters + tunables the loop runs against. The tunables (budget, recentBound, noSeize, pace) are the
+// The adapters + tunables the loop runs against. The tunables (budget, recentBound, stallAfter, pace) are the
 // "settled in code" knobs ARCHITECTURE.md leaves to the shell — none is a conversational ceiling.
 type Env =
     { dir: string
@@ -32,7 +32,7 @@ type Env =
       clock: Clock
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent moments to carry as the volatile tail
-      noSeize: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
+      stallAfter: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
       timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Invoked Refused), never a frozen being
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
@@ -45,7 +45,7 @@ type Live =
     { state: State
       wm: int
       recent: Moment list            // oldest-first, bounded to recentBound — the volatile short-term tail
-      stalled: bool }                // the no-seize reflex tripped → pause her own-time (armed wakes) until a Perceived, so a fixed point that arms an immediate wake can't re-trigger itself
+      stalled: bool }                // the stall reflex tripped → pause her own-time (armed wakes) until a Perceived, so a fixed point that arms an immediate wake can't re-trigger itself
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is
 // committed; the durable outbox is dispatched through the ports; each result-bearing effect's resolution folds
@@ -106,7 +106,7 @@ module Loop =
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
     // throwing/timing-out port becomes an honest result (mind → Faulted; tool → an attributed Invoked Refused), never
-    // a hang. The bool is the no-seize signal.
+    // a hang. The bool is the stall signal.
     let private dispatchOne (env: Env) (live: Live) (e: OutboxEntry) : Task<Event option * bool> =
         task {
             let setStatus s = Store.updateOutbox env.dir { e with status = s }
@@ -135,7 +135,7 @@ module Loop =
                     // Refused (Faulted is reserved for MIND faults, which carry no tool), so its Noted stays self-described.
                     return Some(Resolved(p, Invoked(call.tool, Refused("no answer — " + faultOf ex)))), false
             | Think p ->
-                if live.state.repeats >= env.noSeize then
+                if live.state.repeats >= env.stallAfter then
                     setStatus Started // the reflex ran; the loop settles it once its Resolved is journaled
                     do! env.faces.notify NonAdvancing // a fixed point, surfaced honestly — never forbidden, just rested
                     return Some(Resolved(p, Faulted nonAdvancing)), true
@@ -157,7 +157,7 @@ module Loop =
         }
 
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once),
-    // returning each result-bearing effect's `(id, Resolved)` and whether the no-seize reflex tripped.
+    // returning each result-bearing effect's `(id, Resolved)` and whether the stall reflex tripped.
     //
     // A thought's several `Invoke`s are a parallel SET (joined by the AwaitingInvoke count in `pending`, which
     // `decide` discharges order-independently), so they dispatch CONCURRENTLY — her tool calls overlap in wall-clock

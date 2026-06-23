@@ -69,7 +69,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); notify = (fun n -> notices.Add n; Task.FromResult()) }
     Store.init dir
     let budget: Budget = { chars = 24000 }
-    let recentBound, noSeize, timeout = 64, 6, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
+    let recentBound, stallAfter, timeout = 64, 6, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
     let statusSnapshot = ref RuntimeStatus.empty
@@ -84,13 +84,13 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
-              recentBound = recentBound; noSeize = noSeize; timeout = timeout
+              recentBound = recentBound; stallAfter = stallAfter; timeout = timeout
               world = provisioned; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
-          budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = timeout
+          budget = budget; recentBound = recentBound; stallAfter = stallAfter; timeout = timeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
           standingSelf = (fun () -> FileMemory.readStanding dir)
@@ -245,7 +245,7 @@ let ``E2E: an unreachable mind — she says nothing fabricated; the body surface
     Expect.contains (b.notices) (MindUnreachable) "should contain"
     Expect.isFalse (live.state.active) "should not hold" // she comes to rest honestly, not frozen
 
-let ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests`` () =
+let ``E2E: the stall reflex — a non-advancing thought is spoken once, then she rests`` () =
     let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
     let live = hears b "go"
     Expect.equal (b.said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once, never re-said as it loops
@@ -454,7 +454,7 @@ let tests =
             testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
             testCase "E2E: own-time — she arms a wake and later rouses on her own clock" ``E2E: own-time — she arms a wake and later rouses on her own clock``
             testCase "E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice" ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice``
-            testCase "E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests" ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests``
+            testCase "E2E: the stall reflex — a non-advancing thought is spoken once, then she rests" ``E2E: the stall reflex — a non-advancing thought is spoken once, then she rests``
             unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
             testCase "E2E: a path outside her granted workspace is honestly refused" ``E2E: a path outside her granted workspace is honestly refused``
             testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``

@@ -96,7 +96,7 @@ let ``an unparked resolution is absorbed without effect`` () =
     Expect.isEmpty (effs) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
-// --- no-seize bookkeeping (the shell reads the count) ---
+// --- stall bookkeeping (the shell reads the count) ---
 
 let ``identical thoughts increment the repeat count`` () =
     let same = intent [] [] [] Continue

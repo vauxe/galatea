@@ -280,7 +280,7 @@ let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect i
     Persistence.recover dir genesis |> ignore
     Expect.equal (Store.readOutbox dir |> List.length) (before) "should be equal" // same id re-staged → idempotent, count unchanged
 
-// ================= the loop (the "she lives" cycle): interpret · dispatch · pace · no-seize =================
+// ================= the loop (the "she lives" cycle): interpret · dispatch · pace · stall =================
 
 let clock: Clock = { now = (fun () -> now0) }
 let private mem: Memory =
@@ -307,7 +307,7 @@ let intent express calls after : Intent = { express = express; calls = calls; wr
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
-      budget = { chars = 8000 }; recentBound = 64; noSeize = 3
+      budget = { chars = 8000 }; recentBound = 64; stallAfter = 3
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
@@ -437,7 +437,7 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // the mind sustains the SAME thought; decide speaks it once (the rest are byte-identical repeats it suppresses),
-    // and the no-seize reflex rests her. Her recent tail must show the line ONCE — Said comes from what decide actually
+    // and the stall reflex rests her. Her recent tail must show the line ONCE — Said comes from what decide actually
     // expressed, not the raw intent of every (suppressed) repeat.
     let mind = mindAlways (intent [ "the same line" ] [] Continue)
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
@@ -519,11 +519,11 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
     Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false)) "should hold"
 
-let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
+let ``the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let mind = mindAlways (intent [] [] Continue) // a degenerate loop: the identical thought, forever
-    let e = { env dir mind faces (tools "ok") with noSeize = 2 }
+    let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
     Expect.isTrue (live.stalled) "should hold" // she stalled on the fixed point (own-time paused until new world)...
     Expect.isFalse (live.state.active) "should not hold" // ...and rested rather than spinning
@@ -531,11 +531,11 @@ let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing —
     Expect.contains (notices) (NonAdvancing) "should contain"
     Expect.isEmpty (said) "should be empty" // a non-advancing thought speaks nothing
 
-let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
+let ``a repeated SPEAKING fixed point is spoken once, not stallAfter times`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let mind = mindAlways (intent [ "the same line" ] [] Continue) // the identical *speaking* thought, forever
-    let e = { env dir mind faces (tools "ok") with noSeize = 3 }
+    let e = { env dir mind faces (tools "ok") with stallAfter = 3 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
     Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // said once — never re-spoken while looping
     Expect.equal (said.Count) (1) "should be equal" // ...and no stray utterance leaked
@@ -547,7 +547,7 @@ let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let said, _, faces = recordingFaces ()
     // first the degenerate loop stalls her; then a real reply once she's roused anew
     let mind = mindReturning [ intent [] [] Continue; intent [] [] Continue; intent [ "I'm here" ] [] (Rest None) ]
-    let e = { env dir mind faces (tools "ok") with noSeize = 2 }
+    let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
     Expect.contains (said) ("I'm here") "should contain" // the second perception got a real, non-short-circuited think
     Expect.isFalse (live.stalled) "should not hold" // a perceived clears the stall
@@ -768,8 +768,8 @@ let tests =
             testCase "a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once" ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once``
             testCase "an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record" ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record``
             testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
-            testCase "the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth" ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth``
-            testCase "a repeated SPEAKING fixed point is spoken once, not noSeize times" ``a repeated SPEAKING fixed point is spoken once, not noSeize times``
+            testCase "the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth" ``the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth``
+            testCase "a repeated SPEAKING fixed point is spoken once, not stallAfter times" ``a repeated SPEAKING fixed point is spoken once, not stallAfter times``
             testCase "a perceived breaks a stall: new world is never starved by the guard" ``a perceived breaks a stall: new world is never starved by the guard``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool (the self-read path) times out into an attributed fault — the being never freezes" ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes``
