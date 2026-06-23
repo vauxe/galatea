@@ -29,15 +29,19 @@ module Assemble =
 
     let private len = partsLength
 
-    // trim text parts to a char budget (oldest first), passing images through
+    // Trim text parts to a char budget, KEEPING THE NEWEST (recent is oldest-first, so a recency view must drop the
+    // oldest, never the newest). Consume the budget from the newest end; the oldest part that crosses the boundary is
+    // truncated; images pass through. (A backwards trim that kept the oldest would crush her live working thread — the
+    // message she is responding to — when the window is tight.)
     let private trim budget parts =
-        let rec loop acc rem ps =
+        let rec loop acc rem ps = // ps is newest-first; prepending builds acc oldest-first
             match ps with
-            | [] -> List.rev acc
-            | Image _ as p :: rest -> loop (p :: acc) rem rest
+            | [] -> acc
+            | (Image _ as p) :: rest -> loop (p :: acc) rem rest
             | Text t :: rest when t.Length <= rem -> loop (Text t :: acc) (rem - t.Length) rest
-            | Text t :: rest -> loop (Text (t.Substring(0, max 0 rem)) :: acc) 0 rest
-        loop [] budget parts
+            | Text t :: _ when rem > 0 -> Text(t.Substring(0, rem)) :: acc // the oldest partially-kept moment
+            | _ -> acc
+        loop [] budget (List.rev parts)
 
     // Her standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution
     // (her seeded given, the spine) and her standing self (grown, self-authored, hers to revise). Recent (volatile)

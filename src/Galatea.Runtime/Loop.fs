@@ -68,17 +68,22 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    // the moment(s) an event contributes to her recent tail. A tool result is SELF-ATTRIBUTED by its event (Invoked
-    // carries the ToolRef), so the ledger alone renders it — no out-of-band map, and it survives any restart exactly
-    // as Heard/Said do. A Faulted is a MIND fault (unreachable / the no-seize reflex), neither her words nor a tool
-    // result, so it contributes no moment — the shell surfaces it as a not-her Notice.
+    // the non-Said moment(s) an event contributes to her recent tail. A tool result is SELF-ATTRIBUTED by its event
+    // (Invoked carries the ToolRef). Her `Said` is NOT rendered here: whether a thought's words were actually expressed
+    // is `decide`'s call (a byte-identical sustained repeat is suppressed — spoken once), so `Said` is derived from the
+    // `Express` effects `decide` emitted, not from the raw intent (else a suppressed repeat would add phantom Saids she
+    // never spoke). A Faulted is a MIND fault — not her words and not a tool result — so it contributes nothing.
     let private momentsOf (ev: Event) : Moment list =
         match ev with
         | Perceived m -> [ Heard m ]
-        | Resolved(_, Thought i) -> i.express |> List.map Said
         | Resolved(_, Invoked(t, o)) -> [ Noted(t, o) ]
+        | Resolved(_, Thought _)
         | Resolved(_, Faulted _) -> []
         | Woke _ -> []
+
+    // her spoken moments for a fold, from what `decide` ACTUALLY emitted (the speak-once suppression already applied).
+    let private saidOf (effs: Effect list) : Moment list =
+        effs |> List.choose (function Express s -> Some(Said s) | _ -> None)
 
     let private trim n xs =
         let len = List.length xs
@@ -101,11 +106,6 @@ module Loop =
             }
         Compress.apply summarize headroom recent
 
-    // furnish her attention for one think: her constitution + her standing self (the two standing givens), always
-    // present and never trimmed; her grown memory is NOT auto-furnished — she reaches it via the recall built-in
-    // (its results already fold into `recent` as Noted), so attention stays bounded as her lossless memory grows.
-    let private attend (env: Env) (live: Live) : Task<Prompt> =
-        Task.FromResult(Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ()))
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
@@ -148,10 +148,11 @@ module Loop =
                     do! env.pace ()
                     setStatus Started
                     try
-                        // the cognition path is under the deadline: a hung mind surfaces as a Faulted — the being
-                        // never freezes. (attend is pure: the standing frame is read in-memory, no port awaited —
-                        // a hung Memory read lives on the recall Invoke path, surfacing as an attributed Invoked Refused.)
-                        let! prompt = awaited (attend env live)
+                        // Assemble is PURE and awaits no port (the standing frame is read in-memory), so it needs no
+                        // deadline — only the mind is a port that can hang, so `awaited` wraps just `mind.think`. A hung
+                        // mind surfaces as a Faulted; the being never freezes. (A hung Memory read lives on the recall
+                        // Invoke path, surfacing there as an attributed Invoked Refused.)
+                        let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
                         let! intent = awaited (env.mind.think prompt)
                         return Some(Resolved(p, Thought intent)), false
                     with ex ->
@@ -190,13 +191,18 @@ module Loop =
             return List.ofSeq results, stalled
         }
 
-    // Rebuild the live context after a (re)start: the recent tail, by rendering the last `recentBound` ledger events
-    // (each self-renders — a tool result carries its ToolRef in the event). A restart's tail is thin — her own
-    // self-read, over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names.
+    // Rebuild the live context after a (re)start: the recent tail, by rendering the last `recentBound` ledger events.
+    // A tool result self-renders (Invoked carries its ToolRef). Her `Said` is rendered here from the raw expressed
+    // words — best-effort, since the live path's source (decide's Express effects) isn't journaled; for the common
+    // case it is identical, and only a no-seize stall that SPANS a restart could echo a repeated line, a bounded
+    // thin-tail artifact `recall` corrects. A restart's tail is thin anyway — the dormancy ARCHITECTURE.md names.
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let recent =
             Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
-            |> List.collect (fun r -> momentsOf r.event) // each event self-renders (Invoked carries its ToolRef) — a tool result survives the restart just as Heard/Said do
+            |> List.collect (fun r ->
+                match r.event with
+                | Resolved(_, Thought i) -> i.express |> List.map Said
+                | ev -> momentsOf ev)
             |> trim env.recentBound
 
         { state = state; wm = wm; recent = recent; stalled = false }
@@ -215,8 +221,8 @@ module Loop =
     // the newly-committed effects. Returns the new live and the results to fold next.
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
-            let moments = momentsOf ev
             let state', effs = Decide.decide live.state ev
+            let moments = momentsOf ev @ saidOf effs // Said comes from what decide emitted (speak-once applied), never the raw intent
             let effectlessWoke = List.isEmpty effs && (match ev with Woke _ -> true | _ -> false)
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
             let wm' = if effectlessWoke then live.wm else Persistence.commit env.dir live.wm ts ev state' effs
