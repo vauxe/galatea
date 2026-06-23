@@ -1,5 +1,8 @@
 module Galatea.App.E2ETests
 
+open Expecto
+open Galatea.TestSupport
+
 // End-to-end scenarios from the USER's perspective: the WHOLE body wired together exactly as Program.fs wires it
 // (real FileMemory / FileBlobs / ledger + Persistence / BuiltinTools registry / WorldTools fs+run / Spawn / Skills /
 // Oversized), driven through realistic conversations and operations. The ONE piece that can't be real in a test —
@@ -11,7 +14,6 @@ open System
 open System.IO
 open System.Threading.Tasks
 open System.Threading.Channels
-open Xunit
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -122,8 +124,6 @@ let private notedText (live: Live) =
 
 // ---------------- scenarios ----------------
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
     let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
@@ -133,8 +133,6 @@ let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (co
     Assert.True(live.recent |> List.exists (function Said "hello, Kai" -> true | _ -> false))
     Assert.NotEmpty(Store.readLedgerAfter b.dir 0) // her turn is durably journaled
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     let b = mkBeing (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
     hears b "my name is Kai" |> ignore
@@ -143,8 +141,6 @@ let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false))
     Assert.Contains("your name is Kai", b.said)
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: she remembers, then recalls it by keyword`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai loves the quiet of dawn" ] [ "I'll remember that" ]
                                   callC "recall" """{"query":"dawn"}"""
@@ -154,8 +150,6 @@ let ``E2E: she remembers, then recalls it by keyword`` () =
     Assert.Contains("Kai loves the quiet of dawn", notedText live) // recall surfaced the memory she wrote
     Assert.Contains("Kai loves the quiet of dawn", Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) // and it is durably in her memory
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "a note about tea" ] [ "noted" ]
                                   callC "recall" """{"query":"snow"}"""
@@ -164,8 +158,6 @@ let ``E2E: recall is honestly empty when nothing matches — never fabricated`` 
     let live = hears b "anything about snow?"
     Assert.Contains("(no matching memory)", notedText live)
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "note.txt")
@@ -177,16 +169,12 @@ let ``E2E: fs round-trip — she writes a file in her granted workspace, then re
     Assert.Equal("hello from her hand", File.ReadAllText path)
     Assert.Contains("hello from her hand", notedText live) // and the read result reached her
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: she runs a shell command and sees its output`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run echo for me"
     Assert.Contains("hello-from-shell", notedText live)
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: recall scope history returns her transcript (heard / said / tool results)`` () =
     let b = mkBeing (mindScript [ rest [ "hi there" ]
                                   callC "recall" """{"scope":"history"}"""
@@ -197,8 +185,6 @@ let ``E2E: recall scope history returns her transcript (heard / said / tool resu
     Assert.Contains("hello", h) // what she heard
     Assert.Contains("hi there", h) // what she said
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: status reports her live situation (her present)`` () =
     let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
     let live = hears b "how are you?"
@@ -206,8 +192,6 @@ let ``E2E: status reports her live situation (her present)`` () =
     Assert.Contains("cadence:", s)
     Assert.Contains("watermark:", s)
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
     let skills = tmp ()
     File.WriteAllText(Path.Combine(skills, "deploy.md"), "Use when shipping a release.\nStep 1: tag it.")
@@ -219,8 +203,6 @@ let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
     Assert.Contains("deploy.md", s) // listed (with its when-to-use hint)
     Assert.Contains("Step 1: tag it.", s) // and read in
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: spawn — she delegates a subtask to a child instance and uses its result`` () =
     // a prompt-driven mind: parent emits a spawn; the child (seeded with the brief) replies; the parent reacts to it.
     let mind =
@@ -234,8 +216,6 @@ let ``E2E: spawn — she delegates a subtask to a child instance and uses its re
     Assert.Contains("child finished the subtask", notedText live) // the child's expressed result returned as a Noted
     Assert.Contains("the helper reported back", b.said) // and she acted on it
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: persistence — a memory and the conversation survive a restart`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai's project is called Galatea" ] [ "got it" ] ]) [] ""
     hears b "remember my project is called Galatea" |> ignore
@@ -250,8 +230,6 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
     Assert.Contains("Kai's project is called Galatea", notedText live) // the memory survived the restart
     Assert.Contains("got it", (BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) // and her earlier words remain in the lossless transcript
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
     let b = mkBeing (mindScript [ armRest [ "okay, I'll come back to it" ] 5000L; rest [ "thinking on my own time now" ] ]) [] ""
     hears b "mull this over and get back to me" |> ignore
@@ -262,8 +240,6 @@ let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
     Assert.False live.state.active
     Assert.Empty(Store.readWakes b.dir) // the wake is disarmed once its Woke commits
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice`` () =
     let b = mkBeing mindFault [] ""
     let live = hears b "are you there?"
@@ -271,8 +247,6 @@ let ``E2E: an unreachable mind — she says nothing fabricated; the body surface
     Assert.Contains(MindUnreachable, b.notices)
     Assert.False live.state.active // she comes to rest honestly, not frozen
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests`` () =
     let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
     let live = hears b "go"
@@ -280,8 +254,6 @@ let ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then 
     Assert.Contains(NonAdvancing, b.notices) // the reflex surfaced honestly
     Assert.False live.state.active // and rested her
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
@@ -290,8 +262,6 @@ let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, ne
     Assert.Contains("no answer", n) // honest: a tool that timed out gave no answer
     Assert.True(live.recent |> List.exists (function Noted(ToolRef "run", Refused _) -> true | _ -> false)) // attributed to the tool, as a Refused
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: a path outside her granted workspace is honestly refused`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
@@ -299,15 +269,11 @@ let ``E2E: a path outside her granted workspace is honestly refused`` () =
     Assert.Contains("not permitted", notedText live) // the Capability membrane refused it
     Assert.True(live.recent |> List.exists (function Noted(ToolRef "fs_read", Refused _) -> true | _ -> false))
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: an unregistered tool is refused, never fabricated`` () =
     let b = mkBeing (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
     let live = hears b "teleport to mars"
     Assert.True(live.recent |> List.exists (function Noted(ToolRef "teleport", Refused _) -> true | _ -> false)) // honest boundary: no such tool
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: a multimodal perception (an image) reaches her recent tail intact`` () =
     let b = mkBeing (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
     let img = Image { hash = "abc123"; mediaType = "image/png" }
@@ -315,8 +281,6 @@ let ``E2E: a multimodal perception (an image) reaches her recent tail intact`` (
     Assert.True(live.recent |> List.exists (function Heard m -> List.contains img m.content | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("I see the image you shared", b.said)
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
@@ -326,8 +290,6 @@ let ``E2E: oversized tool output is preserved losslessly — a head + blob ref f
     Assert.Contains("blob", n) // ...with a ref to the full, preserved output
     Assert.True(n.Length < 40000) // the folded view is a head, not the whole
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" }
@@ -338,8 +300,6 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
     Assert.Contains("FIRST", n)
     Assert.Contains("SECOND", n) // the parallel join discharged and both results reached her
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E (production loop): she answers over the real inbox and rests at EOF`` () =
     // exercises the actual Loop.run lifecycle: a message arrives on the channel, she cascades to a reply, and the
     // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
@@ -390,16 +350,12 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
 
 let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs clock -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs clock
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E (real adapter, fake provider): she greets back through the actual request/response/wire path`` () =
     withFakeOpenAi [ openAiResp """{"say":"hello, Kai","continue":false}""" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
         Assert.Contains("hello, Kai", b.said))
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "wire-note.txt")
@@ -411,8 +367,6 @@ let ``E2E (real adapter, fake provider): she calls a tool from the wire, then re
         Assert.Equal("WIRED", File.ReadAllText path)
         Assert.Contains("wrote it", b.said)) // and the next think (over the tool result) replied
 
-[<Trait("kind", "e2e")>]
-[<Fact>]
 let ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash`` () =
     withFakeOpenAi [ openAiResp "just plain words, not the json shape" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
@@ -446,10 +400,9 @@ let private liveCfg () : MindConfig option =
             | _ -> None
 
 let private liveBeing cfg grants skills = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) grants skills
-let private noteSkipped () = eprintfn "LIVE e2e skipped — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
+// Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
+let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
-[<Trait("kind", "live")>]
-[<Fact>]
 let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
     match liveCfg () with
     | None -> noteSkipped ()
@@ -458,8 +411,6 @@ let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
         hears b "Hello — please greet me back in one short sentence." |> ignore
         Assert.NotEmpty b.said // the real model actually produced words
 
-[<Trait("kind", "live")>]
-[<Fact>]
 let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
     match liveCfg () with
     | None -> noteSkipped ()
@@ -471,8 +422,6 @@ let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
         Assert.True(File.Exists path, "she should have written the file via fs_write")
         Assert.Contains("BANANA", File.ReadAllText path)
 
-[<Trait("kind", "live")>]
-[<Fact>]
 let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
     match liveCfg () with
     | None -> noteSkipped ()
@@ -482,8 +431,6 @@ let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
         hears b "What is my favorite number? Use your recall tool if you need to." |> ignore
         Assert.Contains("42", String.concat " " (List.ofSeq b.said))
 
-[<Trait("kind", "live")>]
-[<Fact>]
 let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
     match liveCfg () with
     | None -> noteSkipped ()
@@ -492,3 +439,39 @@ let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
         hears b "My name is Kai. Please remember it for this conversation." |> ignore
         hears b "What is my name?" |> ignore
         Assert.Contains("Kai", String.concat " " (List.ofSeq b.said))
+
+let tests =
+    testList "Galatea.App.E2ETests" [
+        testList "e2e" [
+            testCase "E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)" ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)``
+            testCase "E2E: a multi-turn conversation keeps its thread across turns" ``E2E: a multi-turn conversation keeps its thread across turns``
+            testCase "E2E: she remembers, then recalls it by keyword" ``E2E: she remembers, then recalls it by keyword``
+            testCase "E2E: recall is honestly empty when nothing matches — never fabricated" ``E2E: recall is honestly empty when nothing matches — never fabricated``
+            testCase "E2E: fs round-trip — she writes a file in her granted workspace, then reads it back" ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back``
+            unixCase "E2E: she runs a shell command and sees its output" ``E2E: she runs a shell command and sees its output``
+            testCase "E2E: recall scope history returns her transcript (heard / said / tool results)" ``E2E: recall scope history returns her transcript (heard / said / tool results)``
+            testCase "E2E: status reports her live situation (her present)" ``E2E: status reports her live situation (her present)``
+            testCase "E2E: skill — she lists her procedure-documents and reads one in" ``E2E: skill — she lists her procedure-documents and reads one in``
+            testCase "E2E: spawn — she delegates a subtask to a child instance and uses its result" ``E2E: spawn — she delegates a subtask to a child instance and uses its result``
+            testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
+            testCase "E2E: own-time — she arms a wake and later rouses on her own clock" ``E2E: own-time — she arms a wake and later rouses on her own clock``
+            testCase "E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice" ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice``
+            testCase "E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests" ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests``
+            unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
+            testCase "E2E: a path outside her granted workspace is honestly refused" ``E2E: a path outside her granted workspace is honestly refused``
+            testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``
+            testCase "E2E: a multimodal perception (an image) reaches her recent tail intact" ``E2E: a multimodal perception (an image) reaches her recent tail intact``
+            unixCase "E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation" ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation``
+            unixCase "E2E: several tool calls in one thought are dispatched as a joined set — she sees all results" ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results``
+            testCase "E2E (production loop): she answers over the real inbox and rests at EOF" ``E2E (production loop): she answers over the real inbox and rests at EOF``
+            testCase "E2E (real adapter, fake provider): she greets back through the actual request/response/wire path" ``E2E (real adapter, fake provider): she greets back through the actual request/response/wire path``
+            testCase "E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result" ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result``
+            testCase "E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash" ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash``
+        ]
+        testList "live" [
+            testCase "LIVE (opt-in): she produces a spoken reply to a greeting" ``LIVE (opt-in): she produces a spoken reply to a greeting``
+            testCase "LIVE (opt-in): she writes a file when asked, using her fs tool" ``LIVE (opt-in): she writes a file when asked, using her fs tool``
+            testCase "LIVE (opt-in): she remembers a fact and recalls it on a later turn" ``LIVE (opt-in): she remembers a fact and recalls it on a later turn``
+            testCase "LIVE (opt-in): she keeps the conversation thread across turns" ``LIVE (opt-in): she keeps the conversation thread across turns``
+        ]
+    ]
