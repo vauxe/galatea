@@ -1,0 +1,325 @@
+module Galatea.App.E2ETests
+
+// End-to-end scenarios from the USER's perspective: the WHOLE body wired together exactly as Program.fs wires it
+// (real FileMemory / FileBlobs / ledger + Persistence / BuiltinTools registry / WorldTools fs+run / Spawn / Skills /
+// Oversized), driven through realistic conversations and operations. The ONE piece that can't be real in a test —
+// the rented LLM — is a SCRIPTED mind (a fixed Intent stream, or a function of the prompt). Everything else is the
+// production code path: events fold through Loop.drive, commit to disk, and her observable outcomes (her spoken
+// words, what persists, what survives a restart, what reaches her recent tail) are asserted.
+
+open System
+open System.IO
+open System.Threading.Tasks
+open System.Threading.Channels
+open Xunit
+open Galatea.Core
+open Galatea.Runtime
+open Galatea.App
+
+// ---------------- harness ----------------
+
+let private tmp () =
+    let d = Path.Combine(Path.GetTempPath(), "galatea-e2e-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory d |> ignore
+    d
+
+// scripted minds (the only non-real component)
+let private rest words : Intent = { express = words; calls = []; writes = []; after = Rest None }
+let private go words : Intent = { express = words; calls = []; writes = []; after = Continue } // speak + sustain (another think)
+let private callC tool args : Intent = { express = []; calls = [ { tool = ToolRef tool; args = Args args } ]; writes = []; after = Continue }
+let private callsC calls : Intent = { express = []; calls = calls; writes = []; after = Continue }
+let private rememberRest parts words : Intent = { express = words; calls = []; writes = [ Write parts ]; after = Rest None }
+let private armRest words t : Intent = { express = words; calls = []; writes = []; after = Rest(Some(Instant t)) }
+
+let private mindScript (intents: Intent list) : Mind =
+    let q = System.Collections.Generic.Queue<Intent>(intents)
+    { think = fun _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else rest []) } // exhausted → rest (never loops)
+
+let private promptText (p: Prompt) = p.sections |> List.collect (fun s -> s.parts) |> Format.partsText
+let private mindFn (f: Prompt -> Intent) : Mind = { think = fun p -> Task.FromResult(f p) }
+let private mindFault: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "the mind is unreachable") }
+
+let private fsGrant ws : ToolGrant =
+    { kind = "fs"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = 30.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
+let private runGrant ws sec : ToolGrant =
+    { kind = "run"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = sec; command = ""; commandArgs = []; prefix = ""; unconfined = true }
+
+type Being =
+    { dir: string
+      env: Env
+      said: ResizeArray<string>
+      notices: ResizeArray<Notice>
+      time: int64 ref
+      mutable st: State
+      mutable wm: int }
+
+// Wire the full body over a fresh store, exactly as Program does (minus the LLM, which is the scripted `mind`).
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+    let dir = tmp ()
+    let time = ref 1000L
+    let clock: Clock = { now = fun () -> Instant time.Value }
+    let blobs = FileBlobs.create dir
+    let memory = FileMemory.create dir clock
+    let said = ResizeArray<string>()
+    let notices = ResizeArray<Notice>()
+    let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); notify = (fun n -> notices.Add n; Task.FromResult()) }
+    Store.init dir
+    let budget: Budget = { chars = 24000 }
+    let recentBound, noSeize, timeout = 64, 6, TimeSpan.FromSeconds 30.0
+
+    let provisioned, _ = WorldTools.provision dir blobs grants
+    let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
+    let spawnDeps: Spawn.Deps = { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = timeout; world = spawnWorld }
+    let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) provisioned
+    let we = if skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle skillsDir raw })) we else we
+    spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h))
+
+    let statusSnapshot = ref RuntimeStatus.empty
+    let renderStatus () : Outcome =
+        let rs = statusSnapshot.Value
+        let wakes = (try Store.readWakes dir |> List.map (fun (Instant w) -> string w) with _ -> []) |> String.concat ","
+        Returned [ Text(sprintf "cadence: %s\nin-flight: %d\nwatermark: %d\nnear-stall: %b\narmed wakes: %s" (if rs.atRest then "at rest" else "thinking") rs.inFlight rs.watermark rs.stalled wakes) ]
+    let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
+        BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
+    let tools =
+        BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) we
+        |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h)
+        |> ToolRegistry.create
+
+    let env: Env =
+        { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
+          budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = timeout
+          pace = (fun () -> Task.FromResult())
+          constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
+          standingSelf = (fun () -> FileMemory.readStanding dir)
+          report = fun rs -> statusSnapshot.Value <- rs }
+    Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
+    { dir = dir; env = env; said = said; notices = notices; time = time; st = State.initial; wm = 0 }
+
+// fold a batch of events to rest (the production loop's testable core), threading her durable state forward
+let private drive (b: Being) (events: Event list) : Live =
+    let live = (Loop.drive b.env b.st b.wm events).Result
+    b.st <- live.state
+    b.wm <- live.wm
+    live
+
+let private hears (b: Being) (text: string) : Live = drive b [ Perceived { source = Sender "kai"; content = [ Text text ] } ]
+// simulate a process restart: recover her durable state from disk, exactly as Program does on wake
+let private restart (b: Being) =
+    let wm, st = Persistence.recover b.dir (fun () -> State.initial)
+    b.st <- st
+    b.wm <- wm
+
+let private notedText (live: Live) =
+    live.recent
+    |> List.choose (function Noted(_, o) -> Some(match o with Returned ps -> Format.partsText ps | Refused r -> "refused — " + r) | _ -> None)
+    |> String.concat "\n"
+
+// ---------------- scenarios ----------------
+
+[<Fact>]
+let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
+    let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
+    let live = hears b "hi"
+    Assert.Contains("hello, Kai", b.said)
+    Assert.False live.state.active // she rested
+    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
+    Assert.True(live.recent |> List.exists (function Said "hello, Kai" -> true | _ -> false))
+    Assert.NotEmpty(Store.readLedgerAfter b.dir 0) // her turn is durably journaled
+
+[<Fact>]
+let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
+    let b = mkBeing (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
+    hears b "my name is Kai" |> ignore
+    let live = hears b "what's my name?"
+    // the earlier turn is still in her recent tail (rebuilt from the lossless ledger), so the thread is continuous
+    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false))
+    Assert.Contains("your name is Kai", b.said)
+
+[<Fact>]
+let ``E2E: she remembers, then recalls it by keyword`` () =
+    let b = mkBeing (mindScript [ rememberRest [ Text "Kai loves the quiet of dawn" ] [ "I'll remember that" ]
+                                  callC "recall" """{"query":"dawn"}"""
+                                  rest [ "you love dawn" ] ]) [] ""
+    hears b "remember that I love dawn" |> ignore
+    let live = hears b "what do I love?"
+    Assert.Contains("Kai loves the quiet of dawn", notedText live) // recall surfaced the memory she wrote
+    Assert.Contains("Kai loves the quiet of dawn", Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) // and it is durably in her memory
+
+[<Fact>]
+let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
+    let b = mkBeing (mindScript [ rememberRest [ Text "a note about tea" ] [ "noted" ]
+                                  callC "recall" """{"query":"snow"}"""
+                                  rest [ "nothing on that" ] ]) [] ""
+    hears b "remember tea" |> ignore
+    let live = hears b "anything about snow?"
+    Assert.Contains("(no matching memory)", notedText live)
+
+[<Fact>]
+let ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back`` () =
+    let ws = tmp ()
+    let path = Path.Combine(ws, "note.txt")
+    let b = mkBeing (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from her hand"}""" (System.Text.Json.JsonSerializer.Serialize path))
+                                  callC "fs_read" (sprintf """{"path":%s}""" (System.Text.Json.JsonSerializer.Serialize path))
+                                  rest [ "saved and read it back" ] ]) [ fsGrant ws ] ""
+    let live = hears b "save a note and read it"
+    Assert.True(File.Exists path) // the file really exists on disk
+    Assert.Equal("hello from her hand", File.ReadAllText path)
+    Assert.Contains("hello from her hand", notedText live) // and the read result reached her
+
+[<Fact>]
+let ``E2E: she runs a shell command and sees its output`` () =
+    let ws = tmp ()
+    let b = mkBeing (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
+    let live = hears b "run echo for me"
+    Assert.Contains("hello-from-shell", notedText live)
+
+[<Fact>]
+let ``E2E: recall scope history returns her transcript (heard / said / tool results)`` () =
+    let b = mkBeing (mindScript [ rest [ "hi there" ]
+                                  callC "recall" """{"scope":"history"}"""
+                                  rest [ "that's our chat so far" ] ]) [] ""
+    hears b "hello" |> ignore
+    let live = hears b "show me our conversation"
+    let h = notedText live
+    Assert.Contains("hello", h) // what she heard
+    Assert.Contains("hi there", h) // what she said
+
+[<Fact>]
+let ``E2E: status reports her live situation (her present)`` () =
+    let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
+    let live = hears b "how are you?"
+    let s = notedText live
+    Assert.Contains("cadence:", s)
+    Assert.Contains("watermark:", s)
+
+[<Fact>]
+let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
+    let skills = tmp ()
+    File.WriteAllText(Path.Combine(skills, "deploy.md"), "Use when shipping a release.\nStep 1: tag it.")
+    let b = mkBeing (mindScript [ callC "skill" ""
+                                  callC "skill" """{"name":"deploy.md"}"""
+                                  rest [ "I know how to deploy" ] ]) [] skills
+    let live = hears b "what skills do you have?"
+    let s = notedText live
+    Assert.Contains("deploy.md", s) // listed (with its when-to-use hint)
+    Assert.Contains("Step 1: tag it.", s) // and read in
+
+[<Fact>]
+let ``E2E: spawn — she delegates a subtask to a child instance and uses its result`` () =
+    // a prompt-driven mind: parent emits a spawn; the child (seeded with the brief) replies; the parent reacts to it.
+    let mind =
+        mindFn (fun p ->
+            let t = promptText p
+            if t.Contains "child finished the subtask" then rest [ "the helper reported back" ] // parent's 2nd think: it sees the child's result
+            elif t.Contains "DELEGATE-NOW" then rest [ "child finished the subtask" ] // the child's think (its brief contains the marker)
+            else callC "spawn" """{"task":"DELEGATE-NOW"}""") // parent's 1st think: delegate
+    let b = mkBeing mind [] ""
+    let live = hears b "please delegate this"
+    Assert.Contains("child finished the subtask", notedText live) // the child's expressed result returned as a Noted
+    Assert.Contains("the helper reported back", b.said) // and she acted on it
+
+[<Fact>]
+let ``E2E: persistence — a memory and the conversation survive a restart`` () =
+    let b = mkBeing (mindScript [ rememberRest [ Text "Kai's project is called Galatea" ] [ "got it" ] ]) [] ""
+    hears b "remember my project is called Galatea" |> ignore
+    restart b // simulate stopping and waking her again from the same store
+    // after recovery she recalls the memory and her prior words are still in the transcript
+    let b2 =
+        { b with
+            env =
+                { b.env with
+                    mind = mindScript [ callC "recall" """{"query":"project"}"""; rest [ "your project is Galatea" ] ] } }
+    let live = hears b2 "what's my project?"
+    Assert.Contains("Kai's project is called Galatea", notedText live) // the memory survived the restart
+    Assert.Contains("got it", (BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) // and her earlier words remain in the lossless transcript
+
+[<Fact>]
+let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
+    let b = mkBeing (mindScript [ armRest [ "okay, I'll come back to it" ] 5000L; rest [ "thinking on my own time now" ] ]) [] ""
+    hears b "mull this over and get back to me" |> ignore
+    Assert.Equal<int64 list>([ 5000L ], Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) // her own appointed time is armed
+    b.time.Value <- 5000L // her clock reaches it
+    let live = drive b [ Woke(Instant 5000L) ] // the occasion arrives — the body never names the topic
+    Assert.Contains("thinking on my own time now", b.said) // she rouses and thinks, unbidden
+    Assert.False live.state.active
+    Assert.Empty(Store.readWakes b.dir) // the wake is disarmed once its Woke commits
+
+[<Fact>]
+let ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice`` () =
+    let b = mkBeing mindFault [] ""
+    let live = hears b "are you there?"
+    Assert.Empty b.said // no words put in her mouth
+    Assert.Contains(MindUnreachable, b.notices)
+    Assert.False live.state.active // she comes to rest honestly, not frozen
+
+[<Fact>]
+let ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests`` () =
+    let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
+    let live = hears b "go"
+    Assert.Equal(1, b.said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once, never re-said as it loops
+    Assert.Contains(NonAdvancing, b.notices) // the reflex surfaced honestly
+    Assert.False live.state.active // and rested her
+
+[<Fact>]
+let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
+    let ws = tmp ()
+    let b = mkBeing (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
+    let live = hears b "run the slow thing"
+    let n = notedText live
+    Assert.Contains("no answer", n) // honest: a tool that timed out gave no answer
+    Assert.True(live.recent |> List.exists (function Noted(ToolRef "run", Refused _) -> true | _ -> false)) // attributed to the tool, as a Refused
+
+[<Fact>]
+let ``E2E: a path outside her granted workspace is honestly refused`` () =
+    let ws = tmp ()
+    let b = mkBeing (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
+    let live = hears b "read /etc/hosts"
+    Assert.Contains("not permitted", notedText live) // the Capability membrane refused it
+    Assert.True(live.recent |> List.exists (function Noted(ToolRef "fs_read", Refused _) -> true | _ -> false))
+
+[<Fact>]
+let ``E2E: an unregistered tool is refused, never fabricated`` () =
+    let b = mkBeing (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
+    let live = hears b "teleport to mars"
+    Assert.True(live.recent |> List.exists (function Noted(ToolRef "teleport", Refused _) -> true | _ -> false)) // honest boundary: no such tool
+
+[<Fact>]
+let ``E2E: a multimodal perception (an image) reaches her recent tail intact`` () =
+    let b = mkBeing (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
+    let img = Image { hash = "abc123"; mediaType = "image/png" }
+    let live = drive b [ Perceived { source = Sender "kai"; content = [ img; Text "what is this?" ] } ]
+    Assert.True(live.recent |> List.exists (function Heard m -> List.contains img m.content | _ -> false)) // the image flows through, not flattened away
+    Assert.Contains("I see the image you shared", b.said)
+
+[<Fact>]
+let ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
+    let ws = tmp ()
+    let b = mkBeing (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
+    let live = hears b "produce a huge output"
+    let n = notedText live
+    Assert.Contains("too large", n) // she's told it was bounded
+    Assert.Contains("blob", n) // ...with a ref to the full, preserved output
+    Assert.True(n.Length < 40000) // the folded view is a head, not the whole
+
+[<Fact>]
+let ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results`` () =
+    let ws = tmp ()
+    let b = mkBeing (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" }
+                                           { tool = ToolRef "run"; args = Args """{"command":"echo SECOND"}""" } ]
+                                  rest [ "both done" ] ]) [ runGrant ws 30.0 ] ""
+    let live = hears b "run both"
+    let n = notedText live
+    Assert.Contains("FIRST", n)
+    Assert.Contains("SECOND", n) // the parallel join discharged and both results reached her
+
+[<Fact>]
+let ``E2E (production loop): she answers over the real inbox and rests at EOF`` () =
+    // exercises the actual Loop.run lifecycle: a message arrives on the channel, she cascades to a reply, and the
+    // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
+    let b = mkBeing (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
+    let inbox = Channel.CreateUnbounded<Message>()
+    inbox.Writer.TryWrite { source = Sender "kai"; content = [ Text "good morning" ] } |> ignore
+    inbox.Writer.Complete() // EOF after the one message
+    (Loop.run b.env inbox.Reader b.st b.wm).Wait()
+    Assert.Contains("I'm awake, Kai", b.said)
