@@ -184,14 +184,14 @@ let ``assemble renders a multimodal tool result: an Image in a Noted outcome rea
     Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold" // the image flows through, not flattened away
     Expect.stringContains (recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") ("[tool fetch]") "should contain" // attributed as a tool result
 
-let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)`` () =
+let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)`` () =
     let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
     let recentText =
         (p.sections |> List.find (fun s -> s.label = "Recent")).parts
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat ""
-    Expect.stringContains (recentText) ("condensed") "should contain"              // the summary's content reaches the model
+    Expect.stringContains (recentText) ("condensed") "should contain"              // the condensation's content reaches the model
     Expect.stringContains (recentText) ("older context, condensed") "should contain"
     Expect.stringContains (recentText) ("recall") "should contain"                 // labeled with the pointer to the verbatim source (lossless underneath)
     Expect.stringContains (recentText) ("I: now") "should contain"                 // the verbatim tail still follows it
@@ -247,7 +247,7 @@ let tests =
             testCase "assemble keeps the two givens as distinct sections, both whole, omitting an empty one" ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
             testCase "assemble passes image parts through the trim" ``assemble passes image parts through the trim``
             testCase "assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed" ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed``
-            testCase "assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)" ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)``
+            testCase "assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)" ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)``
             testCase "Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)" ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)``
             testCase "a thought that arms a wake emits a Wake effect at the chosen Instant" ``a thought that arms a wake emits a Wake effect at the chosen Instant``
             testCase "a wake rides alongside its tool calls, not only a bare rest" ``a wake rides alongside its tool calls, not only a bare rest``

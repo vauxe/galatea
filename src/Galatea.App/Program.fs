@@ -198,7 +198,7 @@ let main argv =
           clock = clock
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
-          stallAfter = stallAfter          // rest only after this many byte-identical sustained thoughts (a fixed point)
+          stallAfter = stallAfter    // stall after this many EXTRA byte-identical repeats of a sustained thought (repeats counts extras: 0 = seen once)
           timeout = thinkTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)

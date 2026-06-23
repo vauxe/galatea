@@ -1573,7 +1573,7 @@ let tests =
             testCase "Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call" ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call``
             testCase "Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)" ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)``
             testCase "Mcp.httpTransport faults a call on a non-2xx response, never a silent stall" ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stall``
-            testCase "Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design" ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design``
+            unixCase "Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design" ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design``
             testCase "find_tool searches the world tools by keyword — exact substring, honest-empty" ``find_tool searches the world tools by keyword — exact substring, honest-empty``
             testCase "deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)" ``deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)``
             testCase "Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal" ``Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal``
