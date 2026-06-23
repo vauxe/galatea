@@ -705,7 +705,12 @@ let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line``
     for n in [ MindUnreachable; NonAdvancing ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleFaces.render n)) "should not hold"
 
-// ================= the membrane: NetPolicy + Capability + Sandbox (dormant) =================
+// ================= the membrane: NetPolicy + Capability + Sandbox =================
+// DORMANT — read this before trusting the green checks below. `NetPolicy` has NO production call site today
+// (grep `src/` for `NetPolicy.`): egress confinement is deferred until the OS-sandbox backend lands (see Sandbox.fs).
+// `run` is unconfined and reaches the network unchecked. These tests pin the policy's logic so it is correct WHEN it
+// is wired — they do NOT mean the running product currently enforces an SSRF / egress guard. Capability/Sandbox below
+// ARE live (the fs grant membrane + process execution).
 
 let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
     for blocked in [ "127.0.0.1"; "10.0.0.1"; "172.16.0.1"; "192.168.1.1"; "169.254.169.254"; "100.64.0.1"; "100.100.100.200"; "198.18.0.1"
@@ -1072,13 +1077,15 @@ let private fakeMcpServer () : Mcp.Transport =
                     match method with
                     | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
-                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}]}"""
+                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"}]}"""
                     | "tools/call" ->
                         let p = root.GetProperty "params"
                         let name = p.GetProperty("name").GetString()
                         let argsRaw = (p.GetProperty "arguments").GetRawText()
                         if name = "echo" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize("echoed: " + argsRaw)))
                         elif name = "pic" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String [| 0x89uy; 0x50uy; 0x4euy; 0x47uy |]))
+                        elif name = "huge" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize(String.replicate 300000 "x"))) // > 256 KiB text cap
+                        elif name = "bigimg" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String(Array.zeroCreate (8388608 + 16)))) // > 8 MiB image cap
                         else respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
                     | "resources/list" -> respond """{"resources":[{"uri":"file:///a","name":"A"}]}"""
                     | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
@@ -1135,6 +1142,30 @@ let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own fai
     match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // she sees the error, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
+    client.dispose ()
+
+let ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    // a > 256 KiB text result is truncated to the cap before it can land whole in State / ledger / a blob
+    match (reg.invoke { tool = ToolRef "t.huge"; args = Args "{}" }).Result with
+    | Returned parts ->
+        let len = parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
+        Expect.isTrue (len <= 262144) (sprintf "text must be capped at 256 KiB, got %d chars" len)
+    | Refused e -> failwith ("huge should return bounded text: " + e)
+    // a > 8 MiB image is dropped (never decoded-and-stored, never fabricated) → the result degrades to no-content
+    match (reg.invoke { tool = ToolRef "t.bigimg"; args = Args "{}" }).Result with
+    | Returned parts -> Expect.isFalse (parts |> List.exists (function Image _ -> true | _ -> false)) "an oversized image must be dropped, never ingested"
+    | Refused e -> failwith ("bigimg should return with the image dropped: " + e)
+    client.dispose ()
+
+let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    let echoed (a: string) = match (reg.invoke { tool = ToolRef "t.echo"; args = Args a }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    Expect.stringContains (echoed "{\"a\":1}") ("\"a\":1") "a JSON object passes through to the server verbatim"
+    for bad in [ ""; "not json"; "\"bare string\""; "[1,2]"; "{not valid" ] do
+        Expect.stringContains (echoed bad) ("echoed: {}") (sprintf "non-object args (%s) must coerce to {} — the server validates, never a crash" bad)
     client.dispose ()
 
 let ``Mcp.mount returns None (no hang) when the server never answers within the timeout`` () =
@@ -1298,6 +1329,7 @@ let ``find_tool searches the world tools by keyword — exact substring, honest-
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.findToolRef) "should contain" // always present
     let find q = match (tools.invoke { tool = BuiltinTools.findToolRef; args = Args q }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
     Expect.stringContains (find "{\"query\":\"weather\"}") ("weather.now") "should contain" // by name
+    Expect.stringContains (find "{\"query\":\"WEATHER\"}") ("weather.now") "should contain" // case-insensitive substring (the documented behavior)
     Expect.stringContains (find "{\"query\":\"file\"}") ("files.read") "should contain"     // by description
     Expect.isFalse ((find "{\"query\":\"file\"}").Contains("weather")) "should not contain"  // only the match
     Expect.stringContains (find "{\"query\":\"zzzznope\"}") ("no tool matches") "should contain" // honest-empty
@@ -1375,11 +1407,61 @@ let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them 
     Expect.equal (bare.shell) ("") "should be equal" // "" → Sandbox.resolveShell picks the platform default at run time
     Expect.isEmpty (bare.shellArgs) "should be empty"
 
+let ``Program.parseImageCommand splits the first space into (path, caption), trimming`` () =
+    Expect.equal (Program.parseImageCommand "@image /tmp/a.png a red bike") ("/tmp/a.png", "a red bike") "path then caption"
+    Expect.equal (Program.parseImageCommand "@image /tmp/a.png") ("/tmp/a.png", "") "no caption → empty"
+    Expect.equal (Program.parseImageCommand "@image   /p/q.jpg  hi ") ("/p/q.jpg", "hi") "surrounding space trimmed"
+
+let ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea`` () =
+    Expect.equal (Program.storeDir [| "/srv/being" |]) ("/srv/being") "the first non-blank arg wins"
+    Expect.isTrue ((Program.storeDir [||]).EndsWith ".galatea") "no arg → <cwd>/.galatea"
+    Expect.isTrue ((Program.storeDir [| "   " |]).EndsWith ".galatea") "a blank arg → <cwd>/.galatea"
+
+let ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise`` () =
+    Expect.equal (Format.imageMediaTypeOf "a.png") (Some "image/png") "png"
+    Expect.equal (Format.imageMediaTypeOf "a.jpg") (Some "image/jpeg") "jpg"
+    Expect.equal (Format.imageMediaTypeOf "a.jpeg") (Some "image/jpeg") "jpeg"
+    Expect.equal (Format.imageMediaTypeOf "a.gif") (Some "image/gif") "gif"
+    Expect.equal (Format.imageMediaTypeOf "a.webp") (Some "image/webp") "webp"
+    Expect.equal (Format.imageMediaTypeOf "/x/Y.PNG") (Some "image/png") "uppercase extension recognized"
+    Expect.equal (Format.imageMediaTypeOf "notes.txt") (None) "non-image extension → None"
+    Expect.equal (Format.imageMediaTypeOf "noext") (None) "no extension → None"
+
+let ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise`` () =
+    Expect.equal (Format.jsonFieldOrBare "query" "weather") ("weather") "bare keyword passes through"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":\"cats\"}") ("cats") "named field read"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"other\":\"x\"}") ("") "missing field → empty"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":5}") ("") "non-string field → empty"
+    Expect.equal (Format.jsonFieldOrBare "query" "{bad json") ("") "malformed JSON → empty, never a throw"
+    Expect.equal (Format.jsonFieldOrBare "query" null) ("") "null → empty"
+
+let ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops`` () =
+    // ms <= 0 → off: the pacer never suspends (an already-completed task). Asserting on synchronous completion rather
+    // than wall-clock keeps the test deterministic (no timing flake).
+    let off = Pace.minInterval { now = fun () -> Instant 0L } 0L
+    Expect.isTrue ((off ()).IsCompletedSuccessfully) "ms<=0 must not throttle"
+    // ms > 0 but the clock has already advanced past the interval → no wait
+    let clk = ref 0L
+    let pacer = Pace.minInterval { now = fun () -> Instant clk.Value } 50L
+    clk.Value <- 1000L
+    (pacer ()).Wait() // arms last = 1000
+    clk.Value <- 5000L // 4000ms elapsed >> the 50ms interval
+    Expect.isTrue ((pacer ()).IsCompletedSuccessfully) "no throttle once the interval has elapsed"
+    // ms > 0 and called within the interval (clock not advanced) → it suspends to wait
+    let within = (Pace.minInterval { now = fun () -> Instant 0L } 120L) ()
+    Expect.isFalse (within.IsCompletedSuccessfully) "must throttle when called within the interval"
+    within.Wait()
+
 let tests =
     testList "Galatea.App.Tests" [
         testList "unit" [
             testCase "Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent``
             testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
+            testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
+            testCase "Program.storeDir uses the first non-blank arg, else <cwd>/.galatea" ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea``
+            testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
+            testCase "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise" ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
+            testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
             testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)``
@@ -1435,6 +1517,8 @@ let tests =
             testCase "spawn session runs in the background and delivers its result as a Perceived" ``spawn session runs in the background and delivers its result as a Perceived``
             testCase "Mcp client matches concurrent calls to their own responses by id" ``Mcp client matches concurrent calls to their own responses by id``
             testCase "Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused" ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused``
+            testCase "Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)" ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)``
+            testCase "Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}" ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}``
             testCase "Mcp call fails fast (does not hang) once the transport is closed" ``Mcp call fails fast (does not hang) once the transport is closed``
             testCase "Mcp mounts resources and prompts as dual-mode tools when the server advertises them" ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them``
         ]
