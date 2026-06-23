@@ -8,7 +8,7 @@ open Galatea.Runtime
 
 // Where this being lives on disk: the first arg, else <cwd>/.galatea. One directory holds her whole durable self
 // (ledger, snapshot, memory, outbox, blobs) — self-hosted, on hardware the person keeps.
-let private storeDir (argv: string[]) =
+let storeDir (argv: string[]) =
     if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
     else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
 

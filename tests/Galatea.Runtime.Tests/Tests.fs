@@ -400,23 +400,30 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     let delayMs = 400
-    // each invoke sleeps; serial dispatch of 4 would take ~4×delay, concurrent ~1×delay.
+    // Each invoke records when it STARTS and ENDS. Concurrent dispatch makes all four execution windows OVERLAP (they
+    // run at once); serial dispatch would stagger them, each starting only after the previous finished. Asserting the
+    // overlap is deterministic — it reads the structure of the dispatch, not a wall-clock total that flakes under load.
+    let windows = System.Collections.Concurrent.ConcurrentBag<int64 * int64>()
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let toolsDelaying: Tools =
-        { invoke = (fun _ -> task { do! Task.Delay delayMs
+        { invoke = (fun _ -> task { let start = sw.ElapsedMilliseconds
+                                    do! Task.Delay delayMs
+                                    windows.Add(start, sw.ElapsedMilliseconds)
                                     return Returned [ Text "ok" ] })
           catalog = (fun () -> { tools = [] }) }
     let calls = [ for i in 1..4 -> { tool = ToolRef(sprintf "t%d" i); args = Args "" } ]
     let mind = mindReturning [ intent [] calls Continue; intent [ "done" ] [] (Rest None) ]
-    let sw = System.Diagnostics.Stopwatch.StartNew()
     let live = (Loop.drive (env dir mind faces toolsDelaying) s0 0 [ Perceived(msg "go") ]).Result
-    sw.Stop()
     Expect.contains (said) ("done") "should contain" // the parallel join discharged, the next thought ran, she replied
     Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold" // every concurrent invoke settled
-    // 4 × 400ms serial = 1600ms; concurrent ≈ 400ms + the loop's fixed per-effect commit cost (ledger/snapshot/outbox
-    // fsyncs, identical in serial or concurrent). A 1100ms threshold proves the tool IO OVERLAPPED — well under the
-    // ~1600ms+ a serialized dispatch would take, with margin for the durable-write overhead.
-    Expect.isTrue (sw.ElapsedMilliseconds < 1100L) (sprintf "expected concurrent dispatch (~%dms + commit cost), took %dms" delayMs sw.ElapsedMilliseconds)
+    // Overlap proof: the latest start happens BEFORE the earliest finish → all four windows share an instant, so they
+    // ran simultaneously. Serial dispatch would have the second start only after the first finished (latestStart ≥
+    // earliestEnd). No absolute-time threshold, so commit/fsync cost and a loaded host can't make it flake.
+    let w = windows |> List.ofSeq
+    Expect.equal (List.length w) (4) "all four invokes should have run"
+    let latestStart, earliestEnd = w |> List.map fst |> List.max, w |> List.map snd |> List.min
+    Expect.isTrue (latestStart < earliestEnd) (sprintf "expected overlapping execution (latest start %dms < earliest end %dms); windows %A" latestStart earliestEnd w)
 
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
     let dir = tmpDir ()
