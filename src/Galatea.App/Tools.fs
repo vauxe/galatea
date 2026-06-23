@@ -14,7 +14,7 @@ open Galatea.Core
 // (timeout / unreachable) raises → the shell folds it to an attributed Invoked Refused (a tool gave no answer; Faulted
 // is reserved for MIND faults), never a fabricated success. A multimodal result
 // (an image file) comes back as an Image part through the Blobs port — the reason Outcome carries Part list.
-// (Search / network / sequencing are `run` — `a && b | c` via bash -lc; an external service is `mcp`.)
+// (Search / network / sequencing are `run` — `a && b | c` via the resolved shell; an external service is `mcp`.)
 module WorldTools =
 
     // ---- arg parsing: a tool's opaque Args string is a JSON object OR a bare single value ----
@@ -165,13 +165,14 @@ module WorldTools =
 
     // ---- run: a shell command (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
     // Three forms, one tool (matching ARCHITECTURE § The world — `run` sync OR session):
-    //   sync     {command [, cwd]}                  → block via `bash -lc`, one bounded Resolved (search / net / text / sequencing).
+    //   sync     {command [, cwd]}                  → block via the resolved shell, one bounded Resolved (search / net / text / sequencing).
     //   session  {command, interactive:true [, cwd]} → open a long / interactive process; returns its id at once; its
     //                                                  output streams back as Perceived (coalesced). A long task is one you don't write to.
     //   write    {session, input}                   → write to a session's stdin, verbatim.
     //   close    {session, close:true}              → close (cancel) a session.
 
-    let run (cap: Capability) : ToolRegistry.Handler =
+    let run (cap: Capability) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
+        let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs // resolve once at build time; the same shell for sync + session
         fun args ->
             task {
                 let session = argStrict "session" args
@@ -187,9 +188,9 @@ module WorldTools =
                 elif command = "" then
                     return Refused "bad args: expected {command} (sync), {command, interactive:true} (session), or {session, input|close} (write/close)"
                 elif argBool "interactive" args then
-                    return Sessions.openSession (argStrict "cwd" args) command // non-blocking; output returns as Perceived
+                    return Sessions.openSession shellProg shellArgv (argStrict "cwd" args) command // non-blocking; output returns as Perceived
                 else
-                    return! Sandbox.run cap "/bin/bash" [ "-lc"; command ] (argStrict "cwd" args)
+                    return! Sandbox.run cap shellProg (shellArgv @ [ command ]) (argStrict "cwd" args)
             }
 
 
@@ -234,7 +235,7 @@ module WorldTools =
                         []
                     else
                         warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach her store"
-                        [ entry "run" "Run a shell command via bash -lc (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (run cap) ]
+                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (run cap g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []

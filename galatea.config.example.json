@@ -26,9 +26,11 @@
       "writes": ["/srv/galatea-workspace"]
     },
     {
-      "_comment": "run is the shell (bash -lc) — the universal local actuator: search (grep/find/rg), network (curl), processes, text, and sequencing (a && b | c in one call). args: {\"command\": \"...\"}. The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
+      "_comment": "run is the shell — the universal local actuator: search (grep/find/rg), network (curl), processes, text, and sequencing (a && b | c in one call). args: {\"command\": \"...\"}. By default it runs through the platform shell ($SHELL or bash on Unix with -lc; %COMSPEC% or cmd on Windows with /c); set the optional \"shell\" and \"shellArgs\" below to override. The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
       "kind": "run",
       "unconfined": false,
+      "shell": "",
+      "shellArgs": [],
       "reads": ["/srv/galatea-workspace"],
       "writes": ["/srv/galatea-workspace"],
       "egress": [],

@@ -21,7 +21,7 @@
 
 | tool | args | status · effort | notes |
 |---|---|---|---|
-| **`run`** (sync) | `{command, cwd?}` | **built** · local | shell via `bash -lc`; blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. (`argv` dropped — `bash -lc` takes the whole command string.) |
+| **`run`** (sync) | `{command, cwd?}` | **built** · local | via the platform shell (`$SHELL`/bash + `-lc` on Unix, `cmd /c` on Windows; owner-overridable on the grant); blocks, one `Resolved`. Covers search / net / processes / text / **sequencing**. Output bounded. (`argv` dropped — the shell takes the whole command string.) |
 | **`run`** (session) | open `{command, interactive:true}` · write `{session, input}` · close `{session, close:true}` | **built** · local | open returns a session id at once; output streams back as **`Perceived`** (coalesced per burst, into the same inbox). Write is **verbatim**. A long task = a session you don't write to; close = cancel-in-flight. **Channel is pipes; PTY-backed TTY semantics (readline/prompts/TUIs, `\x03`→SIGINT) DEFERRED substrate** — like the OS-sandbox for `run`. Over a pipe, control bytes are just bytes (no signal); to stop, close. |
 | **`fs_read`** | `{path, offset?, limit?}` | built (+ range) · local | text **or** native image/PDF part; `offset`/`limit` reads a slice. |
 | **`fs_write`** | `{path, content}` | built · local | clean content arg; terse ack. |

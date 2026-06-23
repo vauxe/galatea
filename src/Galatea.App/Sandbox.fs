@@ -197,6 +197,28 @@ module Sandbox =
 
     let private killQuietly (p: Process) = try p.Kill true with _ -> ()
 
+    // Resolve which shell `run` / a session executes a command line with. `run`'s contract is "interpret a shell
+    // command" (pipes, &&, redirection, globs), so it needs a shell — but WHICH one is the owner's environment, not
+    // a derived constant. An explicit grant value wins; otherwise the platform default: the user's $SHELL (else bash,
+    // found on PATH) with -lc on Unix; COMSPEC (else cmd.exe) with /c on Windows. Idempotent on an already-resolved
+    // (non-empty) shell. The command strings she writes are POSIX/bash-shaped, so a non-POSIX $SHELL (e.g. fish) or
+    // Windows cmd has different semantics — the owner overrides `shell`/`shellArgs` on the grant when their host needs it.
+    let resolveShell (shell: string) (shellArgs: string list) : string * string list =
+        let isWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
+        let envOr name dflt =
+            match Environment.GetEnvironmentVariable name with
+            | null | "" -> dflt
+            | v -> v
+        let prog =
+            if shell <> "" then shell
+            elif isWindows then envOr "COMSPEC" "cmd.exe"
+            else envOr "SHELL" "bash"
+        let argv =
+            if not (List.isEmpty shellArgs) then shellArgs
+            elif isWindows then [ "/c" ]
+            else [ "-lc" ]
+        prog, argv
+
     // Run a program to completion, mapping its result to an honest Outcome. A timeout is no honest answer (raises →
     // the shell folds it to an attributed Invoked Refused); a launch failure is a Refused; a nonzero exit is the tool's
     // own opaque failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
@@ -280,15 +302,17 @@ module Sessions =
             (try timer.Dispose() with _ -> ())
             (try proc.Dispose() with _ -> ())
 
-    // Open a session: spawn `command` via bash -lc, stream coalesced output to her inbox (as Perceived), return the id.
-    // Unconfined, like sync `run` — there is no `Capability` to wrap until the OS-sandbox backend lands (same deferral).
-    let openSession (cwd: string) (command: string) : Outcome =
+    // Open a session: spawn `command` via the resolved shell (Sandbox.resolveShell — "" / [] = platform default),
+    // stream coalesced output to her inbox (as Perceived), return the id. Unconfined, like sync `run` — there is no
+    // `Capability` to wrap until the OS-sandbox backend lands (same deferral).
+    let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : Outcome =
         if not wired then Refused "sessions are not wired in this context (no Perceived channel) — its output would be lost"
         else
 
+        let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs
         try
-            let psi = ProcessStartInfo("/bin/bash", RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
-            psi.ArgumentList.Add "-lc"
+            let psi = ProcessStartInfo(shellProg, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
+            for a in shellArgv do psi.ArgumentList.Add a
             psi.ArgumentList.Add command
             if cwd <> "" then psi.WorkingDirectory <- cwd
             let id = Guid.NewGuid().ToString("N").Substring(0, 8)

@@ -28,6 +28,8 @@ type ToolGrant =
       command: string         // mcp: the server command to spawn
       commandArgs: string list // mcp: its arguments
       prefix: string          // mcp: the namespace for its tools ("<prefix>.<tool>")
+      shell: string           // run only: the shell to execute the command with ("" = platform default — $SHELL/bash on Unix, COMSPEC/cmd on Windows)
+      shellArgs: string list   // run only: the shell's flags before the command ([] = platform default — ["-lc"] on Unix, ["/c"] on Windows)
       unconfined: bool }      // run only: explicit opt-in to UNCONFINED execution (no OS sandbox yet). Default false → run is NOT registered
 
 module Config =
@@ -149,6 +151,8 @@ module Config =
                               command = str "command" ""
                               commandArgs = strList "args"
                               prefix = str "prefix" ""
+                              shell = str "shell" ""
+                              shellArgs = strList "shellArgs"
                               unconfined = boolField "unconfined" false } ]
                 |> List.filter (fun g -> g.kind <> "")
             | _ -> []
