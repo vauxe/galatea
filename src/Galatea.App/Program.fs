@@ -181,7 +181,7 @@ let main argv =
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
         Wiring.buildTools
-            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
+            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
               recentBound = recentBound; stallAfter = stallAfter; timeout = thinkTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
@@ -225,11 +225,11 @@ let main argv =
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-        let inbox = Channel.CreateUnbounded<Message>()
+        let inbox = Channel.CreateUnbounded<Sender * Block list>()
         // a run session's output reaches the loop as a Perceived through the SAME inbox a person uses — no new core path.
-        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite { source = Sender("session " + id); content = [ Text burst ] } |> ignore)
+        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite(Sender("session " + id), [ Text burst ]) |> ignore)
         // a backgrounded spawn's result likewise returns as a Perceived through the same inbox.
-        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite { source = Sender id; content = [ Text result ] } |> ignore)
+        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite(Sender id, [ Text result ]) |> ignore)
         let who =
             let u = Environment.UserName
             Sender(if String.IsNullOrWhiteSpace u then "you" else u)
@@ -241,7 +241,7 @@ let main argv =
                     match classifyInput (Console.ReadLine()) with
                     | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
                     | Blank -> ()
-                    | Say l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
+                    | Say l -> inbox.Writer.TryWrite(who, [ Text l ]) |> ignore
                     | ImageCmd(path, caption) ->
                         if not (File.Exists path) then
                             log ("no such image file: " + path)
@@ -254,7 +254,7 @@ let main argv =
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
-                                    inbox.Writer.TryWrite { source = who; content = parts } |> ignore
+                                    inbox.Writer.TryWrite(who, parts) |> ignore
                                 with ex -> log ("could not read image " + path + ": " + ex.Message)
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop

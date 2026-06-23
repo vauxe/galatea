@@ -32,6 +32,6 @@ module Genesis =
 
     // Load the constitution from the store as a single verbatim Text part (the standing frame assemble renders).
     // [] if absent — assemble then furnishes no frame, and renderSystem omits the constitution block honestly.
-    let loadConstitution (dir: string) : Part list =
+    let loadConstitution (dir: string) : Block list =
         let p = storeFile dir
         if File.Exists p then [ Text(File.ReadAllText p) ] else []

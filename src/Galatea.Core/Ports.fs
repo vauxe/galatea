@@ -6,7 +6,9 @@ open System.Threading.Tasks
 type Notice = MindUnreachable | NonAdvancing
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
-type Mind = { think: Prompt -> Task<Intent> }
+// Mind returns the model's Reply (text + tool calls + reasoning); the shell mints a CallId per call and folds it as a
+// Replied event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.
+type Mind = { think: Prompt -> Task<Reply> }
 
 type Memory =
     { remember: MemoryEdit -> Task<unit>

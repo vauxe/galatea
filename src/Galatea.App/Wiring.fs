@@ -17,6 +17,7 @@ module Wiring =
           memory: Memory
           spawnMind: Mind          // the mind a spawned child rents (the same model as the parent)
           clock: Clock
+          armWake: Instant -> unit // arm a durable own-time occasion (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
           budget: Budget
           recentBound: int
           stallAfter: int
@@ -38,6 +39,6 @@ module Wiring =
         let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.world
         let we = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) we else we
         spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h))
-        BuiltinTools.handlers t.memory t.status t.recall we
+        BuiltinTools.handlers t.memory t.clock t.armWake t.status t.recall we
         |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h)
         |> ToolRegistry.createDeferring t.deferred

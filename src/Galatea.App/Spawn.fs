@@ -84,13 +84,13 @@ module Spawn =
                 let childFaces: Faces =
                     { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
                       notify = (fun _ -> Task.FromResult()) }
-                let childTools = BuiltinTools.registry childMem None None d.world.Value // child: own recall over its own (empty) memory; no status / no history
+                let childTools = BuiltinTools.registry childMem d.clock (Store.armWake childDir) None None d.world.Value // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound; stallAfter = d.stallAfter
                       timeout = d.timeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
-                let! _ = Loop.drive childEnv State.initial 0 [ Perceived { source = Sender "spawn"; content = [ Text brief ] } ]
+                let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
                 return (if out = "" then "(the spawned task produced no output)" else out)
             finally

@@ -264,7 +264,7 @@ module Mcp =
                 match res.TryGetProperty "content" with
                 | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for b in arr.EnumerateArray() -> b ]
                 | _ -> []
-            let parts = ResizeArray<Part>()
+            let parts = ResizeArray<Block>()
             let mutable textLen = 0
             for block in blocks do
                 match block.TryGetProperty "type" with
@@ -342,7 +342,7 @@ module Mcp =
     let private contentsToOutcome (blobs: Blobs) (res: JsonElement) : Task<Outcome> =
         task {
             let items = match res.TryGetProperty "contents" with true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ] | _ -> []
-            let parts = ResizeArray<Part>()
+            let parts = ResizeArray<Block>()
             let mutable textLen = 0
             for it in items do
                 match it.TryGetProperty "text" with
