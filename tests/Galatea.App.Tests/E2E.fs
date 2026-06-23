@@ -53,19 +53,21 @@ type Being =
       mutable st: State
       mutable wm: int }
 
-// Wire the full body over a fresh store, exactly as Program does (minus the LLM, which is the scripted `mind`).
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+// Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
+// blobs + clock (the real provider adapter needs both — image blocks + the wake clock); a scripted mind ignores them.
+let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
     let blobs = FileBlobs.create dir
+    let mind = mkMind blobs clock
     let memory = FileMemory.create dir clock
     let said = ResizeArray<string>()
     let notices = ResizeArray<Notice>()
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); notify = (fun n -> notices.Add n; Task.FromResult()) }
     Store.init dir
     let budget: Budget = { chars = 24000 }
-    let recentBound, noSeize, timeout = 64, 6, TimeSpan.FromSeconds 30.0
+    let recentBound, noSeize, timeout = 64, 6, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
     let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
@@ -95,6 +97,9 @@ let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : 
           report = fun rs -> statusSnapshot.Value <- rs }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
     { dir = dir; env = env; said = said; notices = notices; time = time; st = State.initial; wm = 0 }
+
+// the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading her durable state forward
 let private drive (b: Being) (events: Event list) : Live =
@@ -323,3 +328,139 @@ let ``E2E (production loop): she answers over the real inbox and rests at EOF`` 
     inbox.Writer.Complete() // EOF after the one message
     (Loop.run b.env inbox.Reader b.st b.wm).Wait()
     Assert.Contains("I'm awake, Kai", b.said)
+
+// ---------------- cognition over a LOCAL fake provider (deterministic; exercises the REAL MindAdapter HTTP path) ----------------
+// These build her with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
+// OpenAI-shaped responses — so the real request-building / response-parsing / wire→Intent path runs end-to-end with no
+// key and no network, only the model's *reasoning* stubbed. (The opt-in tests below use the actual model.)
+
+let private freePort () =
+    let l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    l.Start()
+    let p = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    l.Stop()
+    p
+
+// an OpenAI chat-completion body whose message content is the `wire` JSON (the shape the model is asked to emit)
+let private openAiResp (wire: string) = sprintf """{"choices":[{"message":{"content":%s}}]}""" (System.Text.Json.JsonSerializer.Serialize wire)
+
+// serve `responses` (one per think, in order) from a localhost listener; the request body is drained and ignored
+let private withFakeOpenAi (responses: string list) (f: string -> unit) =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let q = System.Collections.Concurrent.ConcurrentQueue<string>(responses)
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore // drain the request
+                let body = match q.TryDequeue() with | true, r -> r | _ -> openAiResp """{"say":"(no scripted response)","continue":false}"""
+                let bytes = Text.Encoding.UTF8.GetBytes body
+                ctx.Response.ContentType <- "application/json"
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/'))
+    finally listener.Stop()
+
+let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs clock -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs clock
+
+[<Fact>]
+let ``E2E (real adapter, fake provider): she greets back through the actual request/response/wire path`` () =
+    withFakeOpenAi [ openAiResp """{"say":"hello, Kai","continue":false}""" ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        hears b "hi" |> ignore
+        Assert.Contains("hello, Kai", b.said))
+
+[<Fact>]
+let ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result`` () =
+    let ws = tmp ()
+    let path = Path.Combine(ws, "wire-note.txt")
+    let toolWire = sprintf """{"say":null,"continue":true,"tools":[{"tool":"fs_write","args":{"path":%s,"content":"WIRED"}}]}""" (System.Text.Json.JsonSerializer.Serialize path)
+    withFakeOpenAi [ openAiResp toolWire; openAiResp """{"say":"wrote it","continue":false}""" ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
+        hears b "write a note" |> ignore
+        Assert.True(File.Exists path) // the wire tool call really ran the fs tool
+        Assert.Equal("WIRED", File.ReadAllText path)
+        Assert.Contains("wrote it", b.said)) // and the next think (over the tool result) replied
+
+[<Fact>]
+let ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash`` () =
+    withFakeOpenAi [ openAiResp "just plain words, not the json shape" ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "hi"
+        Assert.Contains("just plain words, not the json shape", b.said) // fallback: the whole reply becomes one spoken line
+        Assert.False live.state.active)
+
+// ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
+// SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
+// test runner's cwd is the test bin dir, so give an absolute path) whose active provider's key env var is set — exactly
+// the config you run her with. They cost real tokens and are non-deterministic, so the assertions are BEHAVIOURAL
+// (she replied; the file got written; she recalled the fact), never exact wording. The key is read only from its env
+// var, never printed. Run e.g.:
+//   GALATEA_E2E_LLM=1 GALATEA_E2E_CONFIG="$PWD/galatea.config.json" ANTHROPIC_API_KEY=... \
+//     dotnet test tests/Galatea.App.Tests --filter "FullyQualifiedName~LIVE"
+
+let private liveCfg () : MindConfig option =
+    if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable "GALATEA_E2E_LLM") then
+        None
+    else
+        let path =
+            match Environment.GetEnvironmentVariable "GALATEA_E2E_CONFIG" with
+            | null | "" -> Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
+            | p -> p
+        if not (File.Exists path) then
+            None
+        else
+            let cfg = Config.load path
+            match Config.activeProvider cfg with
+            | Some p when List.contains cfg.active [ "openai"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
+            | _ -> None
+
+let private liveBeing cfg grants skills = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) grants skills
+let private noteSkipped () = eprintfn "LIVE e2e skipped — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
+
+[<Fact>]
+let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg ->
+        let b = liveBeing cfg [] ""
+        hears b "Hello — please greet me back in one short sentence." |> ignore
+        Assert.NotEmpty b.said // the real model actually produced words
+
+[<Fact>]
+let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg ->
+        let ws = tmp ()
+        let path = Path.Combine(ws, "live-note.txt")
+        let b = liveBeing cfg [ fsGrant ws ] ""
+        hears b (sprintf "Use your fs_write tool to write exactly the word BANANA into the file at %s, then tell me it's done." path) |> ignore
+        Assert.True(File.Exists path, "she should have written the file via fs_write")
+        Assert.Contains("BANANA", File.ReadAllText path)
+
+[<Fact>]
+let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg ->
+        let b = liveBeing cfg [] ""
+        hears b "Please remember this for later: my favorite number is 42. Just acknowledge briefly." |> ignore
+        hears b "What is my favorite number? Use your recall tool if you need to." |> ignore
+        Assert.Contains("42", String.concat " " (List.ofSeq b.said))
+
+[<Fact>]
+let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg ->
+        let b = liveBeing cfg [] ""
+        hears b "My name is Kai. Please remember it for this conversation." |> ignore
+        hears b "What is my name?" |> ignore
+        Assert.Contains("Kai", String.concat " " (List.ofSeq b.said))
