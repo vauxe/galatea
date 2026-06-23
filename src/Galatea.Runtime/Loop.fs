@@ -33,7 +33,7 @@ type Env =
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent moments to carry as the volatile tail
       noSeize: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
-      timeout: TimeSpan            // per-port deadline → an honest Faulted, never a frozen being
+      timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Invoked Refused), never a frozen being
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Part list // her seeded given (the standing frame), read fresh each think — immutable
       standingSelf: unit -> Part list // her reserved, self-authored standing self, furnished unconditionally by name (her who-I-am-now)
@@ -109,7 +109,8 @@ module Loop =
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
     // marked Done here — the loop does that once it's journaled); fire-and-forget effects run and settle now. A
-    // throwing/timing-out port becomes an honest Faulted, never a hang. The bool is the no-seize signal.
+    // throwing/timing-out port becomes an honest result (mind → Faulted; tool → an attributed Invoked Refused), never
+    // a hang. The bool is the no-seize signal.
     let private dispatchOne (env: Env) (live: Live) (e: OutboxEntry) : Task<Event option * bool> =
         task {
             let setStatus s = Store.updateOutbox env.dir { e with status = s }
@@ -149,7 +150,7 @@ module Loop =
                     try
                         // the cognition path is under the deadline: a hung mind surfaces as a Faulted — the being
                         // never freezes. (attend is pure: the standing frame is read in-memory, no port awaited —
-                        // a hung Memory read lives on the recall Invoke path, surfacing as an attributed Faulted.)
+                        // a hung Memory read lives on the recall Invoke path, surfacing as an attributed Invoked Refused.)
                         let! prompt = awaited (attend env live)
                         let! intent = awaited (env.mind.think prompt)
                         return Some(Resolved(p, Thought intent)), false
@@ -189,9 +190,9 @@ module Loop =
             return List.ofSeq results, stalled
         }
 
-    // Rebuild the live context after a (re)start: the in-flight invoke→tool map from the not-done outbox, and the
-    // recent tail by rendering the last `recentBound` ledger events (a restart's tail is thin — her own self-read,
-    // over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names).
+    // Rebuild the live context after a (re)start: the recent tail, by rendering the last `recentBound` ledger events
+    // (each self-renders — a tool result carries its ToolRef in the event). A restart's tail is thin — her own
+    // self-read, over the lossless record, restores depth; this is the dormancy ARCHITECTURE.md's Honest limits names.
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let recent =
             Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))

@@ -198,8 +198,8 @@ module Sandbox =
     let private killQuietly (p: Process) = try p.Kill true with _ -> ()
 
     // Run a program to completion, mapping its result to an honest Outcome. A timeout is no honest answer (raises →
-    // the shell folds it to Faulted); a launch failure is a Refused; a nonzero exit is the tool's own opaque
-    // failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
+    // the shell folds it to an attributed Invoked Refused); a launch failure is a Refused; a nonzero exit is the tool's
+    // own opaque failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
     let run (cap: Capability) (program: string) (argv: string list) (cwd: string) : Task<Outcome> =
         task {
             try
@@ -227,7 +227,7 @@ module Sandbox =
                     try
                         do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ -> ()
-                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to Faulted.
+                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to an Invoked Refused.
                     return raise (TimeoutException(sprintf "timed out after %gs" cap.timeout.TotalSeconds))
                 else
                     let! out = outT
@@ -236,7 +236,7 @@ module Sandbox =
                     elif looksDenied err then return Refused("not permitted: " + firstLine err)
                     else return Returned [ Text(bound (sprintf "exit %d: %s%s" proc.ExitCode out err)) ] // the tool's own failure, opaque
             with
-            | :? TimeoutException as ex -> return raise ex // no answer → Faulted, never a fabricated Refused/Returned
+            | :? TimeoutException as ex -> return raise ex // no answer → an attributed Invoked Refused, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
 
