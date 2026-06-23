@@ -127,19 +127,19 @@ let private notedText (live: Live) =
 let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
     let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
-    Assert.Contains("hello, Kai", b.said)
-    Assert.False live.state.active // she rested
-    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
-    Assert.True(live.recent |> List.exists (function Said "hello, Kai" -> true | _ -> false))
-    Assert.NotEmpty(Store.readLedgerAfter b.dir 0) // her turn is durably journaled
+    Expect.contains (b.said) ("hello, Kai") "should contain"
+    Expect.isFalse (live.state.active) "should not hold" // she rested
+    Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false)) "should hold"
+    Expect.isTrue (live.recent |> List.exists (function Said "hello, Kai" -> true | _ -> false)) "should hold"
+    Expect.isNonEmpty (Store.readLedgerAfter b.dir 0) "should be non-empty" // her turn is durably journaled
 
 let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     let b = mkBeing (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
     hears b "my name is Kai" |> ignore
     let live = hears b "what's my name?"
     // the earlier turn is still in her recent tail (rebuilt from the lossless ledger), so the thread is continuous
-    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false))
-    Assert.Contains("your name is Kai", b.said)
+    Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false)) "should hold"
+    Expect.contains (b.said) ("your name is Kai") "should contain"
 
 let ``E2E: she remembers, then recalls it by keyword`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai loves the quiet of dawn" ] [ "I'll remember that" ]
@@ -147,8 +147,8 @@ let ``E2E: she remembers, then recalls it by keyword`` () =
                                   rest [ "you love dawn" ] ]) [] ""
     hears b "remember that I love dawn" |> ignore
     let live = hears b "what do I love?"
-    Assert.Contains("Kai loves the quiet of dawn", notedText live) // recall surfaced the memory she wrote
-    Assert.Contains("Kai loves the quiet of dawn", Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) // and it is durably in her memory
+    Expect.stringContains (notedText live) ("Kai loves the quiet of dawn") "should contain" // recall surfaced the memory she wrote
+    Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in her memory
 
 let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "a note about tea" ] [ "noted" ]
@@ -156,7 +156,7 @@ let ``E2E: recall is honestly empty when nothing matches — never fabricated`` 
                                   rest [ "nothing on that" ] ]) [] ""
     hears b "remember tea" |> ignore
     let live = hears b "anything about snow?"
-    Assert.Contains("(no matching memory)", notedText live)
+    Expect.stringContains (notedText live) ("(no matching memory)") "should contain"
 
 let ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back`` () =
     let ws = tmp ()
@@ -165,15 +165,15 @@ let ``E2E: fs round-trip — she writes a file in her granted workspace, then re
                                   callC "fs_read" (sprintf """{"path":%s}""" (System.Text.Json.JsonSerializer.Serialize path))
                                   rest [ "saved and read it back" ] ]) [ fsGrant ws ] ""
     let live = hears b "save a note and read it"
-    Assert.True(File.Exists path) // the file really exists on disk
-    Assert.Equal("hello from her hand", File.ReadAllText path)
-    Assert.Contains("hello from her hand", notedText live) // and the read result reached her
+    Expect.isTrue (File.Exists path) "should hold" // the file really exists on disk
+    Expect.equal (File.ReadAllText path) ("hello from her hand") "should be equal"
+    Expect.stringContains (notedText live) ("hello from her hand") "should contain" // and the read result reached her
 
 let ``E2E: she runs a shell command and sees its output`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run echo for me"
-    Assert.Contains("hello-from-shell", notedText live)
+    Expect.stringContains (notedText live) ("hello-from-shell") "should contain"
 
 let ``E2E: recall scope history returns her transcript (heard / said / tool results)`` () =
     let b = mkBeing (mindScript [ rest [ "hi there" ]
@@ -182,15 +182,15 @@ let ``E2E: recall scope history returns her transcript (heard / said / tool resu
     hears b "hello" |> ignore
     let live = hears b "show me our conversation"
     let h = notedText live
-    Assert.Contains("hello", h) // what she heard
-    Assert.Contains("hi there", h) // what she said
+    Expect.stringContains (h) ("hello") "should contain" // what she heard
+    Expect.stringContains (h) ("hi there") "should contain" // what she said
 
 let ``E2E: status reports her live situation (her present)`` () =
     let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
     let live = hears b "how are you?"
     let s = notedText live
-    Assert.Contains("cadence:", s)
-    Assert.Contains("watermark:", s)
+    Expect.stringContains (s) ("cadence:") "should contain"
+    Expect.stringContains (s) ("watermark:") "should contain"
 
 let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
     let skills = tmp ()
@@ -200,8 +200,8 @@ let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
                                   rest [ "I know how to deploy" ] ]) [] skills
     let live = hears b "what skills do you have?"
     let s = notedText live
-    Assert.Contains("deploy.md", s) // listed (with its when-to-use hint)
-    Assert.Contains("Step 1: tag it.", s) // and read in
+    Expect.stringContains (s) ("deploy.md") "should contain" // listed (with its when-to-use hint)
+    Expect.stringContains (s) ("Step 1: tag it.") "should contain" // and read in
 
 let ``E2E: spawn — she delegates a subtask to a child instance and uses its result`` () =
     // a prompt-driven mind: parent emits a spawn; the child (seeded with the brief) replies; the parent reacts to it.
@@ -213,8 +213,8 @@ let ``E2E: spawn — she delegates a subtask to a child instance and uses its re
             else callC "spawn" """{"task":"DELEGATE-NOW"}""") // parent's 1st think: delegate
     let b = mkBeing mind [] ""
     let live = hears b "please delegate this"
-    Assert.Contains("child finished the subtask", notedText live) // the child's expressed result returned as a Noted
-    Assert.Contains("the helper reported back", b.said) // and she acted on it
+    Expect.stringContains (notedText live) ("child finished the subtask") "should contain" // the child's expressed result returned as a Noted
+    Expect.contains (b.said) ("the helper reported back") "should contain" // and she acted on it
 
 let ``E2E: persistence — a memory and the conversation survive a restart`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai's project is called Galatea" ] [ "got it" ] ]) [] ""
@@ -227,68 +227,68 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
                 { b.env with
                     mind = mindScript [ callC "recall" """{"query":"project"}"""; rest [ "your project is Galatea" ] ] } }
     let live = hears b2 "what's my project?"
-    Assert.Contains("Kai's project is called Galatea", notedText live) // the memory survived the restart
-    Assert.Contains("got it", (BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) // and her earlier words remain in the lossless transcript
+    Expect.stringContains (notedText live) ("Kai's project is called Galatea") "should contain" // the memory survived the restart
+    Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and her earlier words remain in the lossless transcript
 
 let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
     let b = mkBeing (mindScript [ armRest [ "okay, I'll come back to it" ] 5000L; rest [ "thinking on my own time now" ] ]) [] ""
     hears b "mull this over and get back to me" |> ignore
-    Assert.Equal<int64 list>([ 5000L ], Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) // her own appointed time is armed
+    Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // her own appointed time is armed
     b.time.Value <- 5000L // her clock reaches it
     let live = drive b [ Woke(Instant 5000L) ] // the occasion arrives — the body never names the topic
-    Assert.Contains("thinking on my own time now", b.said) // she rouses and thinks, unbidden
-    Assert.False live.state.active
-    Assert.Empty(Store.readWakes b.dir) // the wake is disarmed once its Woke commits
+    Expect.contains (b.said) ("thinking on my own time now") "should contain" // she rouses and thinks, unbidden
+    Expect.isFalse (live.state.active) "should not hold"
+    Expect.isEmpty (Store.readWakes b.dir) "should be empty" // the wake is disarmed once its Woke commits
 
 let ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice`` () =
     let b = mkBeing mindFault [] ""
     let live = hears b "are you there?"
-    Assert.Empty b.said // no words put in her mouth
-    Assert.Contains(MindUnreachable, b.notices)
-    Assert.False live.state.active // she comes to rest honestly, not frozen
+    Expect.isEmpty (b.said) "should be empty" // no words put in her mouth
+    Expect.contains (b.notices) (MindUnreachable) "should contain"
+    Expect.isFalse (live.state.active) "should not hold" // she comes to rest honestly, not frozen
 
 let ``E2E: the no-seize reflex — a non-advancing thought is spoken once, then she rests`` () =
     let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
     let live = hears b "go"
-    Assert.Equal(1, b.said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once, never re-said as it loops
-    Assert.Contains(NonAdvancing, b.notices) // the reflex surfaced honestly
-    Assert.False live.state.active // and rested her
+    Expect.equal (b.said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once, never re-said as it loops
+    Expect.contains (b.notices) (NonAdvancing) "should contain" // the reflex surfaced honestly
+    Expect.isFalse (live.state.active) "should not hold" // and rested her
 
 let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
     let live = hears b "run the slow thing"
     let n = notedText live
-    Assert.Contains("no answer", n) // honest: a tool that timed out gave no answer
-    Assert.True(live.recent |> List.exists (function Noted(ToolRef "run", Refused _) -> true | _ -> false)) // attributed to the tool, as a Refused
+    Expect.stringContains (n) ("no answer") "should contain" // honest: a tool that timed out gave no answer
+    Expect.isTrue (live.recent |> List.exists (function Noted(ToolRef "run", Refused _) -> true | _ -> false)) "should hold" // attributed to the tool, as a Refused
 
 let ``E2E: a path outside her granted workspace is honestly refused`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
     let live = hears b "read /etc/hosts"
-    Assert.Contains("not permitted", notedText live) // the Capability membrane refused it
-    Assert.True(live.recent |> List.exists (function Noted(ToolRef "fs_read", Refused _) -> true | _ -> false))
+    Expect.stringContains (notedText live) ("not permitted") "should contain" // the Capability membrane refused it
+    Expect.isTrue (live.recent |> List.exists (function Noted(ToolRef "fs_read", Refused _) -> true | _ -> false)) "should hold"
 
 let ``E2E: an unregistered tool is refused, never fabricated`` () =
     let b = mkBeing (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
     let live = hears b "teleport to mars"
-    Assert.True(live.recent |> List.exists (function Noted(ToolRef "teleport", Refused _) -> true | _ -> false)) // honest boundary: no such tool
+    Expect.isTrue (live.recent |> List.exists (function Noted(ToolRef "teleport", Refused _) -> true | _ -> false)) "should hold" // honest boundary: no such tool
 
 let ``E2E: a multimodal perception (an image) reaches her recent tail intact`` () =
     let b = mkBeing (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
     let img = Image { hash = "abc123"; mediaType = "image/png" }
     let live = drive b [ Perceived { source = Sender "kai"; content = [ img; Text "what is this?" ] } ]
-    Assert.True(live.recent |> List.exists (function Heard m -> List.contains img m.content | _ -> false)) // the image flows through, not flattened away
-    Assert.Contains("I see the image you shared", b.said)
+    Expect.isTrue (live.recent |> List.exists (function Heard m -> List.contains img m.content | _ -> false)) "should hold" // the image flows through, not flattened away
+    Expect.contains (b.said) ("I see the image you shared") "should contain"
 
 let ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "produce a huge output"
     let n = notedText live
-    Assert.Contains("too large", n) // she's told it was bounded
-    Assert.Contains("blob", n) // ...with a ref to the full, preserved output
-    Assert.True(n.Length < 40000) // the folded view is a head, not the whole
+    Expect.stringContains (n) ("too large") "should contain" // she's told it was bounded
+    Expect.stringContains (n) ("blob") "should contain" // ...with a ref to the full, preserved output
+    Expect.isTrue (n.Length < 40000) "should hold" // the folded view is a head, not the whole
 
 let ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results`` () =
     let ws = tmp ()
@@ -297,8 +297,8 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
                                   rest [ "both done" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run both"
     let n = notedText live
-    Assert.Contains("FIRST", n)
-    Assert.Contains("SECOND", n) // the parallel join discharged and both results reached her
+    Expect.stringContains (n) ("FIRST") "should contain"
+    Expect.stringContains (n) ("SECOND") "should contain" // the parallel join discharged and both results reached her
 
 let ``E2E (production loop): she answers over the real inbox and rests at EOF`` () =
     // exercises the actual Loop.run lifecycle: a message arrives on the channel, she cascades to a reply, and the
@@ -308,7 +308,7 @@ let ``E2E (production loop): she answers over the real inbox and rests at EOF`` 
     inbox.Writer.TryWrite { source = Sender "kai"; content = [ Text "good morning" ] } |> ignore
     inbox.Writer.Complete() // EOF after the one message
     (Loop.run b.env inbox.Reader b.st b.wm).Wait()
-    Assert.Contains("I'm awake, Kai", b.said)
+    Expect.contains (b.said) ("I'm awake, Kai") "should contain"
 
 // ---------------- cognition over a LOCAL fake provider (deterministic; exercises the REAL MindAdapter HTTP path) ----------------
 // These build her with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
@@ -354,7 +354,7 @@ let ``E2E (real adapter, fake provider): she greets back through the actual requ
     withFakeOpenAi [ openAiResp """{"say":"hello, Kai","continue":false}""" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
-        Assert.Contains("hello, Kai", b.said))
+        Expect.contains (b.said) ("hello, Kai") "should contain")
 
 let ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result`` () =
     let ws = tmp ()
@@ -363,16 +363,16 @@ let ``E2E (real adapter, fake provider): she calls a tool from the wire, then re
     withFakeOpenAi [ openAiResp toolWire; openAiResp """{"say":"wrote it","continue":false}""" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
-        Assert.True(File.Exists path) // the wire tool call really ran the fs tool
-        Assert.Equal("WIRED", File.ReadAllText path)
-        Assert.Contains("wrote it", b.said)) // and the next think (over the tool result) replied
+        Expect.isTrue (File.Exists path) "should hold" // the wire tool call really ran the fs tool
+        Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
+        Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the tool result) replied
 
 let ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash`` () =
     withFakeOpenAi [ openAiResp "just plain words, not the json shape" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
-        Assert.Contains("just plain words, not the json shape", b.said) // fallback: the whole reply becomes one spoken line
-        Assert.False live.state.active)
+        Expect.contains (b.said) ("just plain words, not the json shape") "should contain" // fallback: the whole reply becomes one spoken line
+        Expect.isFalse (live.state.active) "should not hold")
 
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
@@ -409,7 +409,7 @@ let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
     | Some cfg ->
         let b = liveBeing cfg [] ""
         hears b "Hello — please greet me back in one short sentence." |> ignore
-        Assert.NotEmpty b.said // the real model actually produced words
+        Expect.isNonEmpty (b.said) "should be non-empty" // the real model actually produced words
 
 let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
     match liveCfg () with
@@ -419,8 +419,8 @@ let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
         let path = Path.Combine(ws, "live-note.txt")
         let b = liveBeing cfg [ fsGrant ws ] ""
         hears b (sprintf "Use your fs_write tool to write exactly the word BANANA into the file at %s, then tell me it's done." path) |> ignore
-        Assert.True(File.Exists path, "she should have written the file via fs_write")
-        Assert.Contains("BANANA", File.ReadAllText path)
+        Expect.isTrue (File.Exists path) ("she should have written the file via fs_write")
+        Expect.stringContains (File.ReadAllText path) ("BANANA") "should contain"
 
 let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
     match liveCfg () with
@@ -429,7 +429,7 @@ let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
         let b = liveBeing cfg [] ""
         hears b "Please remember this for later: my favorite number is 42. Just acknowledge briefly." |> ignore
         hears b "What is my favorite number? Use your recall tool if you need to." |> ignore
-        Assert.Contains("42", String.concat " " (List.ofSeq b.said))
+        Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("42") "should contain"
 
 let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
     match liveCfg () with
@@ -438,7 +438,7 @@ let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
         let b = liveBeing cfg [] ""
         hears b "My name is Kai. Please remember it for this conversation." |> ignore
         hears b "What is my name?" |> ignore
-        Assert.Contains("Kai", String.concat " " (List.ofSeq b.said))
+        Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("Kai") "should contain"
 
 let tests =
     testList "Galatea.App.E2ETests" [

@@ -18,32 +18,32 @@ let private invokesInFlight (s: State) = s.pending |> Map.filter (fun _ p -> p =
 
 let ``perceived when idle emits one Think and goes active`` () =
     let s, effs = Decide.decide s0 (Perceived msg)
-    Assert.True s.active
-    Assert.Equal(1, List.length effs)
-    Assert.True(isThink effs.[0])
-    Assert.Equal(1, Map.count s.pending)
+    Expect.isTrue (s.active) "should hold"
+    Expect.equal (List.length effs) (1) "should be equal"
+    Expect.isTrue (isThink effs.[0]) "should hold"
+    Expect.equal (Map.count s.pending) (1) "should be equal"
 
 let ``perceived while busy rouses but emits nothing`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
     let s2, effs = Decide.decide s1 (Perceived msg)
-    Assert.True s2.rouse
-    Assert.Empty effs
-    Assert.Equal(Map.count s1.pending, Map.count s2.pending)
+    Expect.isTrue (s2.rouse) "should hold"
+    Expect.isEmpty (effs) "should be empty"
+    Expect.equal (Map.count s2.pending) (Map.count s1.pending) "should be equal"
 
 // --- the continuous loop: sustain vs. rest ---
 
 let ``thought continue with no calls sustains the next think`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] [] Continue)))
-    Assert.True(hasThink e2)
-    Assert.True s2.active
+    Expect.isTrue (hasThink e2) "should hold"
+    Expect.isTrue (s2.active) "should hold"
 
 let ``thought rest with no calls quiesces, speaking first`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "bye" ] [] [] (Rest None))))
-    Assert.False s2.active
-    Assert.False(hasThink e2)
-    Assert.True(e2 |> List.exists (function Express "bye" -> true | _ -> false))
+    Expect.isFalse (s2.active) "should not hold"
+    Expect.isFalse (hasThink e2) "should not hold"
+    Expect.isTrue (e2 |> List.exists (function Express "bye" -> true | _ -> false)) "should hold"
 
 // --- the join: any resolution discharges it; no step ceiling ---
 
@@ -51,15 +51,15 @@ let ``calls are invoked, then the completed join sustains`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let call = { tool = ToolRef "x"; args = Args "" }
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [ call; call ] [] Continue)))
-    Assert.Equal(2, invokesInFlight s2)
-    Assert.False(hasThink e2)
+    Expect.equal (invokesInFlight s2) (2) "should be equal"
+    Expect.isFalse (hasThink e2) "should not hold"
     let invokes = e2 |> List.choose (function Invoke(p, _) -> Some p | _ -> None)
-    Assert.Equal(2, List.length invokes)
+    Expect.equal (List.length invokes) (2) "should be equal"
     let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(ToolRef "x", Returned [ Text "ok" ])))
-    Assert.False(hasThink e3)
+    Expect.isFalse (hasThink e3) "should not hold"
     let s4, e4 = Decide.decide s3 (Resolved(invokes.[1], Faulted "boom"))
-    Assert.True(hasThink e4)
-    Assert.Equal(0, invokesInFlight s4) // join discharged — the last invoke (even Faulted) completed it
+    Expect.isTrue (hasThink e4) "should hold"
+    Expect.equal (invokesInFlight s4) (0) "should be equal" // join discharged — the last invoke (even Faulted) completed it
 
 let ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it`` () =
     // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
@@ -68,9 +68,9 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
             rouse = true
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
     let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(ToolRef "x", Returned [ Text "ok" ])))
-    Assert.Equal(0, invokesInFlight s')                     // the lone invoke resolved → join empty (the Think did not count)
-    Assert.True(s'.pending |> Map.containsKey (Pending 1))  // ...and the parked Think is untouched, never dropped
-    Assert.True(hasThink e')                                // join discharged + rouse → sustains
+    Expect.equal (invokesInFlight s') (0) "should be equal"                     // the lone invoke resolved → join empty (the Think did not count)
+    Expect.isTrue (s'.pending |> Map.containsKey (Pending 1)) "should hold"  // ...and the parked Think is untouched, never dropped
+    Expect.isTrue (hasThink e') "should hold"                                // join discharged + rouse → sustains
 
 // --- memory edits route through Remember, regardless of arm ---
 
@@ -80,7 +80,7 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
     let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes (Rest None))))
     // both arms surface as Remember effects, in order — the body never branches on which kind of write
     let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
-    Assert.Equal<MemoryEdit list>([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ], remembers)
+    Expect.equal (remembers) ([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]) "should be equal"
 
 
 // --- honesty: the body never speaks for her ---
@@ -88,13 +88,13 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
 let ``a faulted mind never speaks for her`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Faulted "unreachable"))
-    Assert.Empty e2
-    Assert.False s2.active
+    Expect.isEmpty (e2) "should be empty"
+    Expect.isFalse (s2.active) "should not hold"
 
 let ``an unparked resolution is absorbed without effect`` () =
     let s, effs = Decide.decide s0 (Resolved(Pending 999, Thought(intent [] [] [] Continue)))
-    Assert.Empty effs
-    Assert.Equal(s0, s)
+    Expect.isEmpty (effs) "should be empty"
+    Expect.equal (s) (s0) "should be equal"
 
 // --- no-seize bookkeeping (the shell reads the count) ---
 
@@ -103,38 +103,38 @@ let ``identical thoughts increment the repeat count`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
-    Assert.Equal(1, s3.repeats)
+    Expect.equal (s3.repeats) (1) "should be equal"
 
 let ``a rest clears the fixed point`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
-    Assert.Equal(0, s2.repeats)
+    Expect.equal (s2.repeats) (0) "should be equal"
     // she rests; the fixed point (intent + count) clears, so the next waking is a fresh occasion
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] (Rest None))))
-    Assert.Equal(0, s3.repeats)
-    Assert.True(Option.isNone s3.fixedPoint) // the fixed point (intent + count) clears as one
+    Expect.equal (s3.repeats) (0) "should be equal"
+    Expect.isTrue (Option.isNone s3.fixedPoint) "should hold" // the fixed point (intent + count) clears as one
 
 let ``a perceived clears the fixed point — new world is never starved`` () =
     let same = intent [] [] [] Continue
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
-    Assert.Equal(1, s3.repeats)
+    Expect.equal (s3.repeats) (1) "should be equal"
     let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival clears the fixed point
-    Assert.Equal(0, s4.repeats)
-    Assert.True(Option.isNone s4.fixedPoint)
+    Expect.equal (s4.repeats) (0) "should be equal"
+    Expect.isTrue (Option.isNone s4.fixedPoint) "should hold"
 
 // --- time is her own ---
 
 let ``a woke at rest offers an occasion`` () =
     let _, effs = Decide.decide s0 (Woke(Instant 5L))
-    Assert.True(hasThink effs) // at rest → her own time
+    Expect.isTrue (hasThink effs) "should hold" // at rest → her own time
 
 let ``a woke while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
     let _, effs = Decide.decide s1 (Woke(Instant 7L))
-    Assert.Empty effs // busy → the occasion is absorbed (the shell carries the clock for wake-disarm)
+    Expect.isEmpty (effs) "should be empty" // busy → the occasion is absorbed (the shell carries the clock for wake-disarm)
 
 // --- assemble: a finite view ---
 
@@ -144,9 +144,9 @@ let ``assemble keeps the constitution frame whole and trims the recent tail to b
     let p = Assemble.assemble { chars = 10 } frame [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     let recentLen = recentSec.parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
-    Assert.True(recentLen <= 10)
+    Expect.isTrue (recentLen <= 10) "should hold"
     let constSec = p.sections |> List.find (fun s -> s.label = "Constitution")
-    Assert.NotEmpty constSec.parts
+    Expect.isNonEmpty (constSec.parts) "should be non-empty"
 
 let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
     let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
@@ -155,8 +155,8 @@ let ``assemble trims the recent tail keeping the NEWEST moment, dropping the old
         (p.sections |> List.find (fun s -> s.label = "Recent")).parts
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat ""
-    Assert.Contains("NEWEST", recentText) // her most recent moment survives the tight window
-    Assert.DoesNotContain("OLDEST", recentText) // the oldest is dropped — never the newest
+    Expect.stringContains (recentText) ("NEWEST") "should contain" // her most recent moment survives the tight window
+    Expect.isFalse ((recentText).Contains("OLDEST")) "should not contain" // the oldest is dropped — never the newest
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
@@ -164,25 +164,25 @@ let ``assemble keeps the two givens as distinct sections, both whole, omitting a
     let standing = [ Text "I am Galatea, becoming who I choose." ]
     let p = Assemble.assemble { chars = 5 } constitution standing recent { tools = [] }
     let sec label = p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts)
-    Assert.Equal<Part list option>(Some constitution, sec "Constitution") // the seeded given, kept whole (never trimmed)
-    Assert.Equal<Part list option>(Some standing, sec "StandingSelf")     // her grown self, a distinct given, kept whole
+    Expect.equal (sec "Constitution") (Some constitution) "should be equal" // the seeded given, kept whole (never trimmed)
+    Expect.equal (sec "StandingSelf") (Some standing) "should be equal"     // her grown self, a distinct given, kept whole
     // an empty given furnishes no section — never a blank header
     let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
-    Assert.True(q.sections |> List.forall (fun s -> s.label <> "StandingSelf"))
+    Expect.isTrue (q.sections |> List.forall (fun s -> s.label <> "StandingSelf")) "should hold"
 
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
     let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
-    Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
+    Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold"
 
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
-    Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
-    Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result
+    Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold" // the image flows through, not flattened away
+    Expect.stringContains (recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") ("[tool fetch]") "should contain" // attributed as a tool result
 
 let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)`` () =
     let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
@@ -191,15 +191,15 @@ let ``assemble renders a Compressed moment as a labeled, condensed view (the aut
         (p.sections |> List.find (fun s -> s.label = "Recent")).parts
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat ""
-    Assert.Contains("condensed", recentText)              // the summary's content reaches her
-    Assert.Contains("older context, condensed", recentText)
-    Assert.Contains("recall", recentText)                 // labeled with the pointer to the verbatim source (lossless underneath)
-    Assert.Contains("I: now", recentText)                 // the verbatim tail still follows it
+    Expect.stringContains (recentText) ("condensed") "should contain"              // the summary's content reaches her
+    Expect.stringContains (recentText) ("older context, condensed") "should contain"
+    Expect.stringContains (recentText) ("recall") "should contain"                 // labeled with the pointer to the verbatim source (lossless underneath)
+    Expect.stringContains (recentText) ("I: now") "should contain"                 // the verbatim tail still follows it
 
 let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]
     // "p: " + "hi" = 5, "I: yo" = 5 → 10 chars; the same measure assemble's trim uses
-    Assert.Equal(10, Assemble.partsLength (Assemble.renderMoments recent))
+    Expect.equal (Assemble.partsLength (Assemble.renderMoments recent)) (10) "should be equal"
 
 // --- wake: own-time scheduling (route, never reason) ---
 
@@ -212,18 +212,18 @@ let private think (i: Intent) =
 
 let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
     let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
-    Assert.Contains(Wake(Instant 9000L), effs) // routed verbatim — the body schedules the occasion, never the topic
+    Expect.contains (effs) (Wake(Instant 9000L)) "should contain" // routed verbatim — the body schedules the occasion, never the topic
 
 let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
     // she arms by resting with an Instant (Rest (Some t)); that rest can still carry her tool calls
     let _, effs = think (intent [] [ call ] [] (Rest(Some(Instant 5L))))
-    Assert.True(effs |> List.exists isWake) // arming rides alongside the invokes
-    Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
+    Expect.isTrue (effs |> List.exists isWake) "should hold" // arming rides alongside the invokes
+    Expect.isTrue (effs |> List.exists (function Invoke _ -> true | _ -> false)) "should hold"
 
 let ``no wake field arms nothing — and ending is just rest, no seal`` () =
     let _, effs = think (intent [ "hi" ] [] [] (Rest None))
-    Assert.False(effs |> List.exists isWake) // nothing armed; rest is the whole of "stopping" — there is no Cease
+    Expect.isFalse (effs |> List.exists isWake) "should not hold" // nothing armed; rest is the whole of "stopping" — there is no Cease
 
 let tests =
     testList "Galatea.Core.Tests" [
