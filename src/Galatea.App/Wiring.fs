@@ -1,0 +1,43 @@
+namespace Galatea.App
+
+open System
+open System.Threading.Tasks
+open Galatea.Core
+
+// The ONE assembly of her tool surface — Program and the test harness both call this, so the wiring can't drift
+// between them. Given the owner's provisioned world tools (+ any mounted MCP, already merged by the caller), it
+// layers `spawn` and `skill` on, bounds every world-tool output exactly once, defers the MCP long tail from the
+// always-rendered frame, and puts the inward built-ins (recall / status / find_tool) on top. The variable edges —
+// the faces, the mind source, the status / recall readers, the Env record itself — stay with each caller (and the
+// Env's fields are compiler-checked, so they can't silently drift the way the assembly logic below could).
+module Wiring =
+
+    type Tooling =
+        { blobs: Blobs
+          memory: Memory
+          spawnMind: Mind          // the mind a spawned child rents (the same model as the parent)
+          clock: Clock
+          budget: Budget
+          recentBound: int
+          noSeize: int
+          timeout: TimeSpan
+          world: Map<string, ToolSchema * ToolRegistry.Handler>   // provisioned fs / run (+ mcp), merged by the caller
+          deferred: Set<string>                                   // MCP tool names kept out of the always-rendered frame
+          skillsDir: string                                       // "" = no skill tool
+          status: (unit -> Outcome) option                        // the live-situation reader (the status built-in)
+          recall: (BuiltinTools.RecallFilter -> Outcome) option } // the ledger-history reader (recall scope:history)
+
+    // `spawn` is always available — a fresh child instance of her body, given the same bounded world so it can act and
+    // itself spawn (recursion, depth-bounded in Spawn). `skill` only when a skills dir is configured. The UNWRAPPED
+    // `we` feeds the loop's own Oversized.wrap below, so each handler is bounded EXACTLY once — wrapping twice would
+    // re-blob an already-bounded result behind a truncated ref. The child world is bounded the same way.
+    let buildTools (t: Tooling) : Tools =
+        let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
+        let spawnDeps: Spawn.Deps =
+            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; noSeize = t.noSeize; timeout = t.timeout; world = spawnWorld }
+        let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.world
+        let we = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) we else we
+        spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h))
+        BuiltinTools.handlers t.memory t.status t.recall we
+        |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h)
+        |> ToolRegistry.createDeferring t.deferred

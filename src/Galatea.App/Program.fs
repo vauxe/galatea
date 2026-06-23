@@ -19,6 +19,20 @@ let parseImageCommand (line: string) : string * string =
     | i when i > 0 -> rest.Substring(0, i), rest.Substring(i + 1).Trim()
     | _ -> rest, ""
 
+// A console input line, classified. Pure — extracted from the read loop so the branching (EOF / blank / image /
+// speech) is testable without a console; the loop does the per-line IO for an ImageCmd.
+type InputLine =
+    | Eof                           // null = Ctrl-D / end of piped input
+    | Blank                         // whitespace-only → ignored
+    | ImageCmd of string * string   // @image <path> [caption]
+    | Say of string                 // a spoken line
+
+let classifyInput (line: string) : InputLine =
+    if isNull line then Eof
+    elif String.IsNullOrWhiteSpace line then Blank
+    elif line.StartsWith "@image " then ImageCmd(parseImageCommand line)
+    else Say line
+
 // Operational logging is the shell's, not hers: stderr, so her voice (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
 
@@ -112,24 +126,8 @@ let main argv =
                  m)
             else
                 Map.add k v m)
-    // spawn is always available — her delegation capability (a fresh child instance of her body). `spawnWorld` lets a
-    // child be built with the same world tools (incl. spawn → recursion), broken out of the registry cycle via a ref;
-    // wired to the final world map just below.
-    let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
-    let spawnDeps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout; world = spawnWorld }
-    let worldEntries = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) worldEntries
-
-    // `skill` — her procedure-documents under the configured skills directory (the logic lives in Skills.handle, pure
-    // over the filesystem). Registered only when a skills dir is configured (else it would be honest noise in the
-    // catalog). It needs no fs grant; she may also fs_read / fs_write the files directly if granted the directory.
-    let skillHandler: ToolRegistry.Handler = fun (Args raw) -> task { return Skills.handle skillsDir raw }
-    let worldEntries = if skillsDir <> "" then Map.add "skill" (Skills.schema, skillHandler) worldEntries else worldEntries
-
-    // `worldEntries` stays UNWRAPPED here; Oversized is applied exactly once per handler (the loop's tools below, and
-    // `boundedWorld` for children) — wrapping twice would re-blob an already-bounded result behind a truncated ref.
-    let boundedWorld = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // children get every world tool's output bounded
-    spawnWorld.Value <- boundedWorld
+    // spawn / skill, the bounded child world, and the inward built-ins are assembled by Wiring.buildTools below — the
+    // ONE wiring shared with the test harness, so they can't drift. `worldEntries` stays the unwrapped merged map.
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
     // together with the sources the App holds (open sessions, armed wakes, the clock, her model, substrate disk).
@@ -175,15 +173,18 @@ let main argv =
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
-    // The full handler map (inward built-ins on top of the unwrapped world tools), every output bounded by Oversized
-    // ONCE — including `recall`, whose large scope:history dump folds in as a head + ref like any tool. Mounted MCP
-    // tools are the long tail: kept out of the always-rendered catalog (deferred), still invokable + found via
-    // `find_tool` — so dozens of tools cost one round-trip, not every frame. Resident set: run / fs / spawn / skill + inward.
+    // The full tool surface: spawn / skill on the merged world, every output bounded by Oversized ONCE, the inward
+    // built-ins (recall / status / find_tool) on top — including `recall`, whose large scope:history dump folds in as
+    // a head + ref like any tool. Mounted MCP tools are the long tail: deferred from the always-rendered catalog,
+    // still invokable + found via `find_tool` (dozens of tools cost one round-trip, not every frame). Resident set:
+    // run / fs / spawn / skill + inward. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
-        BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) worldEntries
-        |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h)
-        |> ToolRegistry.createDeferring mcpDeferred
+        Wiring.buildTools
+            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
+              recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout
+              world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
+              status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then
         log (sprintf "tools — %d world tools available" worldCount)
@@ -237,11 +238,11 @@ let main argv =
             try
                 let mutable go = true
                 while go do
-                    match Console.ReadLine() with
-                    | null -> go <- false // EOF (Ctrl-D / end of piped input)
-                    | l when String.IsNullOrWhiteSpace l -> ()
-                    | l when l.StartsWith "@image " ->
-                        let path, caption = parseImageCommand l
+                    match classifyInput (Console.ReadLine()) with
+                    | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
+                    | Blank -> ()
+                    | Say l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
+                    | ImageCmd(path, caption) ->
                         if not (File.Exists path) then
                             log ("no such image file: " + path)
                         else
@@ -255,8 +256,7 @@ let main argv =
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
                                     inbox.Writer.TryWrite { source = who; content = parts } |> ignore
                                 with ex -> log ("could not read image " + path + ": " + ex.Message)
-                    | l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
-            with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the null path above)
+            with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
         // a background thread, so a blocking read can never keep the process alive after she rests.

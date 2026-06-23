@@ -1417,6 +1417,12 @@ let ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea`` () =
     Expect.isTrue ((Program.storeDir [||]).EndsWith ".galatea") "no arg → <cwd>/.galatea"
     Expect.isTrue ((Program.storeDir [| "   " |]).EndsWith ".galatea") "a blank arg → <cwd>/.galatea"
 
+let ``Program.classifyInput routes EOF / blank / image-command / speech`` () =
+    Expect.equal (Program.classifyInput null) (Program.Eof) "null is EOF"
+    Expect.equal (Program.classifyInput "   ") (Program.Blank) "whitespace-only is blank"
+    Expect.equal (Program.classifyInput "@image /a.png hi") (Program.ImageCmd("/a.png", "hi")) "an @image line"
+    Expect.equal (Program.classifyInput "hello there") (Program.Say "hello there") "a plain spoken line"
+
 let ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise`` () =
     Expect.equal (Format.imageMediaTypeOf "a.png") (Some "image/png") "png"
     Expect.equal (Format.imageMediaTypeOf "a.jpg") (Some "image/jpeg") "jpg"
@@ -1459,6 +1465,7 @@ let tests =
             testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
             testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
             testCase "Program.storeDir uses the first non-blank arg, else <cwd>/.galatea" ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea``
+            testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``
             testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
             testCase "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise" ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
             testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
