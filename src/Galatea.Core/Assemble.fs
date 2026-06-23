@@ -14,7 +14,7 @@ module Assemble =
             match outcome with
             | Returned ps -> Text ("[tool " + t + "] ") :: ps
             | Refused r -> [ Text ("[tool " + t + "] refused — " + r) ]
-        | Compressed parts -> Text "[earlier — condensed; recall to retrieve verbatim] " :: parts // the autonomic working-context summary
+        | Compressed parts -> Text "[earlier — condensed; recall to retrieve verbatim] " :: parts // the autonomic working-context condensation
 
     // Render moments to parts and measure their char cost — pure, exposed so the shell's compress reflex can size the
     // recent tail against the same budget assemble trims to (no second, drifting measure).

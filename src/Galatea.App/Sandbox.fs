@@ -76,7 +76,7 @@ module Capability =
         let p = canon path
         roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
 
-    // Reject a capability that would let a tool reach the being's own store — her ledger/seed/seal are never
+    // Reject a capability that would let a tool reach the being's own store — her ledger / seed / memory are never
     // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =

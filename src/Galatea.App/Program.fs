@@ -216,7 +216,7 @@ let main argv =
             let seedDir = Path.Combine(cwd, "seed")
             Genesis.copyConstitution seedDir dir // constitution required — fails loud if absent
             log "genesis — constitution copied into the store; memory starts empty"
-            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now sealed off
+            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now read once and never again
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
         let wm, state = Persistence.recover dir genesis

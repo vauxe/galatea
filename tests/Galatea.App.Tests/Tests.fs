@@ -113,7 +113,7 @@ let ``Genesis copies seed/constitution.md into the store once and is not re-read
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
-    // editing the seed between wakes must NOT rewrite an existing being: the store copy is sealed off after genesis.
+    // editing the seed between wakes must NOT rewrite an existing being: the store copy is fixed at genesis, never rewritten.
     File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "a different spine")
     Genesis.copyConstitution seedDir store // idempotent — the store file already exists, so it is never overwritten
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
@@ -754,7 +754,7 @@ let ``Capability.within fully resolves an intermediate symlink — a path throug
     let link = Path.Combine(work, "peek") // work/peek → store: a symlinked INTERMEDIATE dir inside the grant
     Directory.CreateSymbolicLink(link, store) |> ignore
     Expect.isTrue (Capability.within [ work ] (Path.Combine(work, "ok.txt"))) "should hold" // a real path in the grant is fine
-    Expect.isFalse (Capability.within [ work ] (Path.Combine(link, "seal.json"))) "should not hold" // through the link into the store: outside
+    Expect.isFalse (Capability.within [ work ] (Path.Combine(link, "ledger.jsonl"))) "should not hold" // through the link into the store: outside
 
 let ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem`` () =
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux) then

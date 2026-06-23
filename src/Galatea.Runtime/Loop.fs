@@ -88,19 +88,19 @@ module Loop =
         if len <= n then xs else xs |> List.skip (len - n)
 
     // The autonomic compress reflex, wired to this being: the char headroom assemble leaves for the recent tail, and a
-    // summarizer = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The mind
+    // condenser = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The mind
     // call here is autonomic and NEVER journaled — it shapes the view, not her record.
     let private compressRecent (env: Env) (recent: Moment list) : Task<Moment list> =
         let headroom = max 0 (env.budget.chars - Assemble.partsLength (env.constitution ()) - Assemble.partsLength (env.standingSelf ()))
-        let summarize (prefix: Moment list) : Task<Part list> =
+        let condense (prefix: Moment list) : Task<Part list> =
             task {
                 try
-                    let! intent = (env.mind.think (Compress.summaryPrompt prefix)).WaitAsync env.timeout
+                    let! intent = (env.mind.think (Compress.condensePrompt prefix)).WaitAsync env.timeout
                     let text = intent.express |> String.concat "\n"
                     return (if String.IsNullOrWhiteSpace text then [] else [ Text text ])
                 with _ -> return [] // mind unreachable/timeout → mechanical fallback in Compress.apply (still lossless)
             }
-        Compress.apply summarize headroom recent
+        Compress.apply condense headroom recent
 
 
     // Dispatch one outbox effect. Result-bearing effects (Think/Invoke) return the `Resolved` they fold to (NOT
