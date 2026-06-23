@@ -126,10 +126,9 @@ let main argv =
     let skillHandler: ToolRegistry.Handler = fun (Args raw) -> task { return Skills.handle skillsDir raw }
     let worldEntries = if skillsDir <> "" then Map.add "skill" (Skills.schema, skillHandler) worldEntries else worldEntries
 
-    // `worldEntries` stays UNWRAPPED here; output-bounding is applied exactly once per handler (the loop's tools below,
-    // and `boundedWorld` for children) — wrapping twice would re-blob an already-bounded result and hand her a ref to
-    // the truncated head instead of the full output, breaking the lossless-underneath guarantee.
-    let boundedWorld = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // children get every world tool's output bounded (oversized → blob + honest signal)
+    // `worldEntries` stays UNWRAPPED here; Oversized is applied exactly once per handler (the loop's tools below, and
+    // `boundedWorld` for children) — wrapping twice would re-blob an already-bounded result behind a truncated ref.
+    let boundedWorld = worldEntries |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h) // children get every world tool's output bounded
     spawnWorld.Value <- boundedWorld
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
@@ -176,14 +175,10 @@ let main argv =
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
-    // Build the full handler map (inward built-ins layered on top of the UNWRAPPED world tools) and bound EVERY
-    // handler's output through Oversized exactly once — including `recall`: a large scope:history dump is a tool output
-    // like any other and must fold in as a lossless head + ref + "refine" signal (here: narrow with limit/since/until/
-    // query), never flood the frame. Built from the unwrapped world map so nothing is wrapped twice (see boundedWorld).
-    // The mounted MCP tools (and their resource/prompt duals) are the long tail: kept out of the always-rendered frame
-    // catalog, but still invokable by name and discoverable through `find_tool` — so a server with dozens of tools
-    // costs one `find_tool` round-trip, not every frame's budget. The resident set is run / fs / spawn / skill + her
-    // inward built-ins. (No MCP mounted → the set is empty and the catalog is unchanged.)
+    // The full handler map (inward built-ins on top of the unwrapped world tools), every output bounded by Oversized
+    // ONCE — including `recall`, whose large scope:history dump folds in as a head + ref like any tool. Mounted MCP
+    // tools are the long tail: kept out of the always-rendered catalog (deferred), still invokable + found via
+    // `find_tool` — so dozens of tools cost one round-trip, not every frame. Resident set: run / fs / spawn / skill + inward.
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
         BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) worldEntries
@@ -253,9 +248,8 @@ let main argv =
                             match Format.imageMediaTypeOf path with
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
-                                // guard the read/put per-line: a TOCTOU removal, an unreadable file, or a blobs I/O fault
-                                // must skip THIS line, never escalate to the outer catch (which closes the inbox = EOF and
-                                // would silently end her whole session while stdin is still open).
+                                // guard the read/put per-line so a bad image (TOCTOU, unreadable, I/O fault) skips THIS
+                                // line, never escalating to the outer catch that closes the inbox (= EOF, ends her session).
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])

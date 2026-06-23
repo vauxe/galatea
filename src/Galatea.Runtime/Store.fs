@@ -63,9 +63,8 @@ module Store =
     let appendEvent (dir: string) (seq: int) (ts: int64) (event: Event) =
         let line = Json.serialize { seq = seq; ts = ts; event = event } + "\n"
         use fs = new FileStream(ledgerPath dir, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
-        // If the previous append was torn (a crash before its trailing newline flushed), its bytes carry no record
-        // separator. Write one first, so this committed record can never FUSE onto the torn debris — the debris then
-        // stands as its own incomplete-JSON line, which readLedgerAfter drops, while this record stays whole and safe.
+        // If the previous append was torn (crash before its trailing newline), write a separator first so this record
+        // can't FUSE onto the debris — the debris then stands as its own incomplete-JSON line that readLedgerAfter drops.
         if fs.Length > 0L then
             fs.Seek(-1L, SeekOrigin.End) |> ignore
             if fs.ReadByte() <> int '\n' then fs.WriteByte(byte '\n')
@@ -74,13 +73,10 @@ module Store =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // fsync
 
-    // Records with `seq > watermark`, oldest first. Tolerant of schema evolution: a pre-`ts` record (no ts field)
-    // folds with ts = 0, and a pre-P2 Cadence is handled by the Json converter — so a being that lived under an
-    // older format still recovers (the event-schema-versioning Honest limit). A torn FINAL line (incomplete JSON
-    // from a crash mid-append) is dropped; a COMPLETE but unparseable line is genuine corruption / an unknown future
-    // schema and FAILS LOUDLY — never silently dropped, which would lose a committed turn. (A committed record is
-    // always complete, fsync'd, valid JSON; only a torn partial write is incomplete JSON — so incomplete-JSON debris
-    // is dropped wherever it sits, while complete-JSON-but-unparseable stays loud.)
+    // Records with `seq > watermark`, oldest first. Schema-tolerant: a pre-`ts` record folds with ts = 0 and a pre-P2
+    // Cadence goes through the Json converter, so an older-format being still recovers. An incomplete-JSON line is torn
+    // debris from a crashed append (a committed record is always complete, fsync'd JSON) and is dropped wherever it
+    // sits; a COMPLETE but unparseable line is real corruption / an unknown schema → FAILS LOUDLY, never silently lost.
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
         if not (File.Exists(ledgerPath dir)) then
             []
@@ -130,10 +126,9 @@ module Store =
 
     let readSnapshot (dir: string) : Snapshot option =
         if File.Exists(snapshotPath dir) then
-            // A present snapshot that won't parse is genuine CORRUPTION, never first-boot: writeSnapshot is temp+fsync
-            // +rename, so a torn snapshot cannot occur. FAIL LOUDLY (as the ledger reader does), never degrade to None —
-            // a None here is read as "no snapshot yet" and triggers a from-zero replay that re-stages and REDRIVES every
-            // long-pruned effect (mass double-dispatch of her whole history). None means ONLY "absent" (legitimate first boot).
+            // A present snapshot that won't parse is CORRUPTION, not first-boot (writeSnapshot is temp+fsync+rename, so
+            // it can't be torn). FAIL LOUDLY: a None here reads as "no snapshot yet" → a from-zero replay that re-stages
+            // and REDRIVES every pruned effect. None means ONLY "absent" (legitimate first boot).
             try
                 Some(Json.deserialize<Snapshot>(File.ReadAllText(snapshotPath dir)))
             with ex ->

@@ -4,18 +4,11 @@ open System.Threading.Tasks
 open Galatea.Core
 
 // The body's autonomic working-context reflex (ARCHITECTURE § The derivation). When her recent tail outgrows the
-// attention window, `compress` condenses the OLDER overflow into one `Compressed` moment and keeps the newest tail
-// VERBATIM — her live working thread (the plan she is on, progress, an open task). It is honest by three bounds the
-// design forces, none of which this code may break:
-//   • lossless underneath — the ledger keeps every event and `recall` reaches the verbatim source past any summary;
-//     compress is ephemeral frame-prep, never journaled, rebuilt verbatim on restart, so it can never lose anything.
-//   • never overrides — it only prepares the view; it emits no effect, sets nothing, and leaves her cognition free.
-//   • neutral — the summarizer is asked only to condense faithfully, never toward a disposition (a biased summary
-//     would be a counterfeit self, the one thing the body must not grow).
-// It is a CONDITIONAL reflex (fires only when the window fills), not a per-turn step, and she never calls it — the
-// body runs it. The summarizer MAY be the rented Mind (autonomic, non-deliberative — distinct from her `Think`); a
-// smaller dedicated model is a later substrate choice. If the summarizer yields nothing (e.g. the Mind is
-// unreachable), compress falls back to a mechanical marker — still lossless, never a fabricated summary.
+// attention window, it condenses the OLDER overflow into one `Compressed` moment and keeps the newest tail VERBATIM
+// (her live working thread). Three bounds the design forces: lossless underneath (never journaled, rebuilt verbatim on
+// restart; `recall` reaches the source past any summary), never overrides (emits no effect, sets nothing), neutral
+// (the summarizer only condenses, never toward a disposition). A conditional reflex (fires only when the window
+// fills), never called by her; the summarizer is the rented Mind, and on no answer a mechanical marker (still lossless).
 module Compress =
 
     [<Literal>]
@@ -56,26 +49,21 @@ module Compress =
 
     let private len (moments: Moment list) = Assemble.partsLength (Assemble.renderMoments moments)
 
-    // Condense `recent` to fit `headroom` chars: keep the newest moments verbatim (always at least the newest one),
-    // fold the older prefix into one `Compressed` moment via `summarize`, clamped so the whole tail still fits. Fits
-    // already → returned unchanged (the reflex does not fire — no summarizer call). No room for a summary (the newest
-    // alone overflows, or the kept tail already fills the window) → returned as-is, assemble's trim being the final
-    // bound. `summarize` returning [] → a mechanical marker. Pure but for the injected `summarize` (unit-testable).
+    // Condense `recent` to fit `headroom`: keep the newest moments verbatim (always at least the newest one), fold the
+    // older prefix into one clamped `Compressed` moment. Already fits → unchanged (no summarizer call). No room for a
+    // summary → returned as-is (assemble's trim is the final bound). `summarize` []  → the mechanical marker.
     let apply (summarize: Moment list -> Task<Part list>) (headroom: int) (recent: Moment list) : Task<Moment list> =
         task {
             if len recent <= headroom then
-                return recent // it fits — the reflex does not fire (no summarizer call)
+                return recent
             else
-                // Keep the NEWEST moment verbatim unconditionally (her live working thread is never summarized away),
-                // plus older ones while they fit in two-thirds of the window — leaving room for the condensed prefix.
+                // always keep the newest moment verbatim (her live working thread); add older ones up to ~2/3, leaving room for the summary
                 let keptTail =
                     match List.rev recent with
                     | [] -> []
                     | newest :: older -> takeFit (headroom * 2 / 3) [ newest ] (len [ newest ]) older
                 let prefix = recent |> List.truncate (List.length recent - List.length keptTail)
-                // Room the summary may occupy so the WHOLE compressed tail still fits `headroom` — this keeps the reflex
-                // conditional (it cannot re-fire on static content) without losing anything (the verbatim stays in the
-                // ledger). No room (the kept tail already fills the window) → leave it to assemble's mechanical trim.
+                // clamp the summary so the whole compressed tail fits headroom → the reflex can't re-fire on static content
                 let summaryBudget = headroom - labelLen - len keptTail
                 if List.isEmpty prefix || summaryBudget <= 0 then
                     return recent

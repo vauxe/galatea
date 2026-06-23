@@ -42,9 +42,8 @@ module Mcp =
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
-        // The runtime dispatches a thought's several Invokes concurrently, so two calls to the same stdio server can
-        // hit `send` at once. StandardInput is a plain (non-thread-safe) StreamWriter, so serialize writes: without
-        // this, concurrent WriteLineAsync throws "stream in use" or interleaves two JSON-RPC lines and breaks framing.
+        // A thought's Invokes dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
+        // safe StreamWriter, so serialize the writes (else concurrent WriteLineAsync throws or interleaves, breaking framing).
         let sendGate = new System.Threading.SemaphoreSlim(1, 1)
         { send =
             fun line ->
@@ -196,10 +195,9 @@ module Mcp =
                 let id = Interlocked.Increment(&nextId)
                 let tcs = TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
                 pending.[id] <- tcs
-                // A deadline that EVICTS the pending entry if no response arrives — transport-request hygiene, not a
-                // cognition ceiling (the no-ceiling invariant governs her thinking, not a stuck IO request). Without it,
-                // a reachable-but-unresponsive server would orphan one `pending` tcs per call for the process's life
-                // (unbounded growth). Disposed when the call resolves, so a normal response cancels the timer.
+                // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not a cognition
+                // ceiling. Without it an unresponsive server would orphan one tcs per call for the process's life.
+                // Disposed when the call resolves, so a normal response cancels the timer.
                 use cts = new CancellationTokenSource()
                 use _evict =
                     cts.Token.Register(fun () ->

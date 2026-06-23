@@ -220,10 +220,8 @@ module Sandbox =
                     }
                 if timedOut then
                     killQuietly proc
-                    // Bound the post-kill drain: a detached grandchild that inherited the pipe survives Kill(true) and
-                    // holds the write end open, so ReadToEnd would never reach EOF. Wait it out under a short grace, then
-                    // raise regardless (the partial output is discarded on timeout anyway) — so `use proc` always disposes
-                    // and a stuck reader can never strand the Process handle / OS pipes.
+                    // Bound the post-kill drain: a detached grandchild can hold the pipe open so ReadToEnd never hits EOF.
+                    // Wait a short grace then raise regardless (output is discarded on timeout) — `use proc` always disposes.
                     try
                         do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ -> ()
@@ -312,24 +310,20 @@ module Sessions =
             proc.ErrorDataReceived.Add(fun e -> onData e.Data)
             proc.EnableRaisingEvents <- true
             proc.Exited.Add(fun _ ->
-                // Drain the async readers to EOF FIRST so the process's final output is flushed BEFORE the exit notice
-                // (honest ordering, no dropped tail). The PARAMETERLESS WaitForExit() — not the timed overload — is what
-                // waits for the output handlers to reach EOF; we run it on a task BOUNDED to a short grace so a child
-                // that backgrounded a grandchild holding the pipe open can't park us forever (its late tail just arrives
-                // later, as its own burst). The inner wait self-heals on close/shutdown (Kill closes the tree → EOF).
+                // Drain the readers to EOF first so the final output flushes BEFORE the exit notice (honest ordering).
+                // The PARAMETERLESS WaitForExit() waits for the output handlers; run it bounded so a grandchild holding
+                // the pipe open can't park us forever (its late tail just arrives later; self-heals on close → EOF).
                 (try (Task.Run(fun () -> proc.WaitForExit())).Wait 2000 |> ignore with _ -> ())
                 flush ()
                 if not closed.Value then
                     emitter id (sprintf "(session %s exited %d)" id (try proc.ExitCode with _ -> -1))
                 sessions.TryRemove id |> ignore
                 dispose proc timer guard)
-            // Register BEFORE Start: a fast-exiting command can fire Exited on a pool thread before the main thread gets
-            // here, so the handler must find the entry to remove (else a dead, disposed session would linger, and the
-            // exit notice could race ahead of the opened-reply). All fields exist pre-Start; only Begin* must follow Start.
+            // Register BEFORE Start: a fast-exiting command can fire Exited before we get here, and the handler must
+            // find the entry to remove (else a dead session lingers and the exit notice races the opened-reply).
             sessions.[id] <- { proc = proc; timer = timer; closed = closed; disposing = guard }
-            // If Start / BeginRead throws (e.g. an invalid cwd), the entry is already registered but Exited will never
-            // fire on a never-started process — so clean it up HERE, else it lingers forever (a leaked Process+Timer,
-            // and a dishonest closeSession that would fabricate a "closed" success). dispose is guard-idempotent.
+            // If Start / BeginRead throws (e.g. a bad cwd), Exited never fires on a never-started process — so clean up
+            // here, else the entry leaks (a stray Process+Timer, and a dishonest closeSession). dispose is guard-idempotent.
             try
                 proc.Start() |> ignore
                 proc.BeginOutputReadLine()
