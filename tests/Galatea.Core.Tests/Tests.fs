@@ -6,235 +6,203 @@ open Galatea.TestSupport
 open Galatea.Core
 
 let private s0 = State.initial
-let private msg = { source = Sender "p"; content = [ Text "hi" ] }
-let private intent express calls writes after =
-    { express = express; calls = calls; writes = writes; after = after }
-let private isThink = function Think _ -> true | _ -> false
+let private thinking = { s0 with thinking = true }   // a Think is in flight — the precondition for handling a Replied
+
+let private perceive = Perceived(Sender "p", [ Text "hi" ])
+let private textBlocks (say: string) = if say = "" then [] else [ Text say ]
+let private callBlock id name = Call(CallId id, ToolRef name, Args "")
+let private replied say calls = Replied(textBlocks say @ calls, None)
+
+let private isThink = function Think -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
-let private pendingOf = function Think p -> p | Invoke (p, _) -> p | _ -> failwith "no pending"
-let private invokesInFlight (s: State) = s.pending |> Map.filter (fun _ p -> p = AwaitingInvoke) |> Map.count // the join
+let private invokesOf effs = effs |> List.choose (function Invoke(id, t, a) -> Some(id, t, a) | _ -> None)
 
 // --- rousing ---
 
 let ``perceived when idle emits one Think and goes active`` () =
-    let s, effs = Decide.decide s0 (Perceived msg)
+    let s, effs = Decide.decide s0 perceive
     Expect.isTrue (s.active) "should hold"
+    Expect.isTrue (s.thinking) "should hold"
     Expect.equal (List.length effs) (1) "should be equal"
     Expect.isTrue (isThink effs.[0]) "should hold"
-    Expect.equal (Map.count s.pending) (1) "should be equal"
 
 let ``perceived while busy rouses but emits nothing`` () =
-    let s1, _ = Decide.decide s0 (Perceived msg)
-    let s2, effs = Decide.decide s1 (Perceived msg)
+    let s1, _ = Decide.decide s0 perceive
+    let s2, effs = Decide.decide s1 perceive
     Expect.isTrue (s2.rouse) "should hold"
     Expect.isEmpty (effs) "should be empty"
-    Expect.equal (Map.count s2.pending) (Map.count s1.pending) "should be equal"
+    Expect.equal (s2.thinking) (s1.thinking) "should be equal"
 
 // --- the continuous loop: sustain vs. rest ---
 
-let ``thought continue with no calls sustains the next think`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] [] Continue)))
-    Expect.isTrue (hasThink e2) "should hold"
-    Expect.isTrue (s2.active) "should hold"
+let ``a reply with no calls and nothing roused rests`` () =
+    let s, effs = Decide.decide thinking (replied "bye" [])
+    Expect.isFalse (s.active) "should not hold"
+    Expect.isFalse (hasThink effs) "should not hold"
 
-let ``thought rest with no calls quiesces, speaking first`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [ "bye" ] [] [] (Rest None))))
-    Expect.isFalse (s2.active) "should not hold"
-    Expect.isFalse (hasThink e2) "should not hold"
-    Expect.isTrue (e2 |> List.exists (function Express "bye" -> true | _ -> false)) "should hold"
+let ``a resting reply emits no effect — speech is the shell's, not an effect`` () =
+    let _, effs = Decide.decide thinking (replied "goodbye" [])
+    Expect.isEmpty (effs) "should be empty"   // no Express effect — the shell surfaces the Replied event's text itself
 
-// --- the join: any resolution discharges it; no step ceiling ---
+let ``a reply with no calls but a perception arrived mid-thought re-thinks`` () =
+    let s1, _ = Decide.decide s0 perceive          // Think in flight
+    let s2, _ = Decide.decide s1 perceive           // a perception arrives mid-thought → rouse
+    let s3, e3 = Decide.decide s2 (replied "" [])   // the reply rests, but rouse → address the perception
+    Expect.isTrue (hasThink e3) "should hold"
+    Expect.isTrue (s3.active) "should hold"
 
-let ``calls are invoked, then the completed join sustains`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let call = { tool = ToolRef "x"; args = Args "" }
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [ call; call ] [] Continue)))
-    Expect.equal (invokesInFlight s2) (2) "should be equal"
-    Expect.isFalse (hasThink e2) "should not hold"
-    let invokes = e2 |> List.choose (function Invoke(p, _) -> Some p | _ -> None)
-    Expect.equal (List.length invokes) (2) "should be equal"
-    let s3, e3 = Decide.decide s2 (Resolved(invokes.[0], Invoked(ToolRef "x", Returned [ Text "ok" ])))
-    Expect.isFalse (hasThink e3) "should not hold"
-    let s4, e4 = Decide.decide s3 (Resolved(invokes.[1], Faulted "boom"))
-    Expect.isTrue (hasThink e4) "should hold"
-    Expect.equal (invokesInFlight s4) (0) "should be equal" // join discharged — the last invoke (even Faulted) completed it
+// --- the join: any answer discharges it; no step ceiling ---
 
-let ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it`` () =
-    // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
-    let s =
-        { s0 with
-            rouse = true
-            pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
-    let s', e' = Decide.decide s (Resolved(Pending 2, Invoked(ToolRef "x", Returned [ Text "ok" ])))
-    Expect.equal (invokesInFlight s') (0) "should be equal"                     // the lone invoke resolved → join empty (the Think did not count)
-    Expect.isTrue (s'.pending |> Map.containsKey (Pending 1)) "should hold"  // ...and the parked Think is untouched, never dropped
-    Expect.isTrue (hasThink e') "should hold"                                // join discharged + rouse → sustains
+let ``calls are invoked, then the completed join re-thinks`` () =
+    let s1, e1 = Decide.decide thinking (replied "" [ callBlock 1 "x"; callBlock 2 "y" ])
+    Expect.equal (Set.count s1.awaiting) (2) "should be equal"
+    Expect.isFalse (hasThink e1) "should not hold"
+    Expect.equal (List.length (invokesOf e1)) (2) "should be equal"
+    Expect.isTrue (s1.rouse) "should hold"
+    let s2, e2 = Decide.decide s1 (Answered(CallId 1, Returned [ Text "ok" ]))
+    Expect.isFalse (hasThink e2) "should not hold"   // join still open
+    let s3, e3 = Decide.decide s2 (Answered(CallId 2, Refused "boom"))
+    Expect.isTrue (hasThink e3) "should hold"         // last answer (even a Refused) discharges the join → re-think
+    Expect.equal (Set.count s3.awaiting) (0) "should be equal"
 
-// --- memory edits route through Remember, regardless of arm ---
-
-let ``Revise routes through Remember like Write — decide maps every write arm uniformly`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let writes = [ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]
-    let _, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought(intent [] [] writes (Rest None))))
-    // both arms surface as Remember effects, in order — the body never branches on which kind of write
-    let remembers = e2 |> List.choose (function Remember edit -> Some edit | _ -> None)
-    Expect.equal (remembers) ([ Write [ Text "a grown memory" ]; Revise [ Text "who I am now" ] ]) "should be equal"
-
+let ``self-tool calls are Invoked like any other — decide never branches on the tool`` () =
+    let calls = [ callBlock 1 "wake"; callBlock 2 "remember"; callBlock 3 "fetch" ]
+    let s1, e1 = Decide.decide thinking (Replied(calls, None))
+    let invoked = invokesOf e1 |> List.map (fun (_, ToolRef t, _) -> t)
+    Expect.equal (invoked) ([ "wake"; "remember"; "fetch" ]) "should be equal" // every call → an Invoke, in order
+    Expect.equal (Set.count s1.awaiting) (3) "should be equal"
 
 // --- honesty: the body never speaks for the model ---
 
-let ``a faulted mind never speaks for the model`` () =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Faulted "unreachable"))
-    Expect.isEmpty (e2) "should be empty"
-    Expect.isFalse (s2.active) "should not hold"
+let ``a faulted mind rests and never speaks for the model`` () =
+    let s, effs = Decide.decide thinking (Faulted "unreachable")
+    Expect.isEmpty (effs) "should be empty"   // no fabricated reply; the shell surfaces a Notice (not an effect)
+    Expect.isFalse (s.active) "should not hold"
 
-let ``an unparked resolution is absorbed without effect`` () =
-    let s, effs = Decide.decide s0 (Resolved(Pending 999, Thought(intent [] [] [] Continue)))
+let ``a fault with no Think in flight is absorbed`` () =
+    let s, effs = Decide.decide s0 (Faulted "spurious")
     Expect.isEmpty (effs) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
+let ``a reply with no Think in flight is absorbed`` () =
+    let s, effs = Decide.decide s0 (replied "x" [])
+    Expect.isEmpty (effs) "should be empty"
+    Expect.equal (s) (s0) "should be equal"
+
+let ``an answer for an unknown call is absorbed without effect`` () =
+    let s, effs = Decide.decide s0 (Answered(CallId 999, Returned [ Text "ok" ]))
+    Expect.isEmpty (effs) "should be empty"
+    Expect.equal (s) (s0) "should be equal"
+
+let ``decide ignores the reasoning string — same routing with or without it`` () =
+    let withR = Decide.decide thinking (Replied([], Some "deep thoughts"))
+    let without = Decide.decide thinking (Replied([], None))
+    Expect.equal (withR) (without) "should be equal" // the body never reads the model's reasoning
+
 // --- stall bookkeeping (the shell reads the count) ---
 
-let ``identical thoughts increment the repeat count`` () =
-    let same = intent [] [] [] Continue
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
-    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
+let ``identical replies increment the repeat count`` () =
+    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ]) // fixed point set, repeats 0
+    Expect.equal (s1.repeats) (0) "should be equal"
+    let s2, _ = Decide.decide s1 (Answered(CallId 1, Returned [])) // join discharged → re-think
+    let s3, _ = Decide.decide s2 (replied "" [ callBlock 2 "x" ]) // identical key (CallId differs, excluded)
     Expect.equal (s3.repeats) (1) "should be equal"
 
 let ``a rest clears the fixed point`` () =
-    let same = intent [] [] [] Continue
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
-    Expect.equal (s2.repeats) (0) "should be equal"
-    // the loop rests; the fixed point (intent + count) clears, so the next wake is a fresh occasion
-    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought(intent [] [] [] (Rest None))))
-    Expect.equal (s3.repeats) (0) "should be equal"
-    Expect.isTrue (Option.isNone s3.fixedPoint) "should hold" // the fixed point (intent + count) clears as one
+    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ])
+    Expect.isTrue (Option.isSome s1.fixedPoint) "should hold"
+    let s2, _ = Decide.decide s1 (Answered(CallId 1, Returned [])) // re-think
+    let s3, _ = Decide.decide s2 (replied "done" []) // no calls, not roused → rest
+    Expect.isFalse (s3.active) "should not hold"
+    Expect.isTrue (Option.isNone s3.fixedPoint) "should hold"
 
 let ``a perceived clears the fixed point — new world is never starved`` () =
-    let same = intent [] [] [] Continue
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Thought same))
-    let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
-    Expect.equal (s3.repeats) (1) "should be equal"
-    let s4, _ = Decide.decide s3 (Perceived msg) // mid-cascade arrival clears the fixed point
-    Expect.equal (s4.repeats) (0) "should be equal"
-    Expect.isTrue (Option.isNone s4.fixedPoint) "should hold"
+    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ]) // fixed point set, still active (awaiting)
+    let s2, _ = Decide.decide s1 perceive // mid-cascade arrival clears the fixed point
+    Expect.isTrue (Option.isNone s2.fixedPoint) "should hold"
 
-// --- time is self-scheduled ---
+// --- own-time: a wake comes due as a Perceived from the clock (the core never branches on who) ---
 
-let ``a woke at rest offers an occasion`` () =
-    let _, effs = Decide.decide s0 (Woke(Instant 5L))
-    Expect.isTrue (hasThink effs) "should hold" // at rest → self-scheduled own-time
-
-let ``a woke while busy is absorbed — no effects`` () =
-    let s1, _ = Decide.decide s0 (Perceived msg)
-    let _, effs = Decide.decide s1 (Woke(Instant 7L))
-    Expect.isEmpty (effs) "should be empty" // busy → the occasion is absorbed (the shell carries the clock for wake-disarm)
+let ``the clock sender is perceived like any other — the core never branches on who`` () =
+    let sc, ec = Decide.decide s0 (Perceived(Sender "clock", [ Text "(an interval you set has elapsed)" ]))
+    let sp, ep = Decide.decide s0 perceive
+    Expect.equal (List.length ec) (List.length ep) "should be equal" // identical routing
+    Expect.isTrue (sc.thinking && sp.thinking) "should hold"
 
 // --- assemble: a finite view ---
 
-let private systemText (p: Prompt) = p.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
+let private user (s: string) : Turn = { role = User(Sender "p"); content = [ Text s ]; reasoning = None }
+let private asst (s: string) : Turn = { role = Assistant; content = [ Text s ]; reasoning = None }
+let private systemText (p: Prompt) = p.system |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
 
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
-    let recent = [ Said "OLD"; Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ] // oldest-first
+    let big: Turn = { role = User(Sender "p"); content = [ Text(String.replicate 100 "x") ]; reasoning = None }
+    let recent = [ asst "OLD"; big ] // oldest-first
     let p = Assemble.assemble { chars = 10 } [ Text "core" ] [] recent { tools = [] }
-    Expect.stringContains (systemText p) ("core") "should contain"                   // the constitution framed whole into the system
-    Expect.equal (List.length p.recent) (1) "should be equal"                        // the older moment dropped under the tight budget
-    Expect.isTrue (p.recent |> List.exists (function Heard _ -> true | _ -> false)) "should hold" // ...the newest survives whole
+    Expect.stringContains (systemText p) ("core") "should contain" // the constitution framed whole into system
+    Expect.equal (List.length p.recent) (1) "should be equal"      // the older turn dropped under the tight budget
+    Expect.equal (p.recent) ([ big ]) "should be equal"            // ...the newest survives whole
 
-let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
-    let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
-    let p = Assemble.assemble { chars = 9 } [] [] recent { tools = [] } // room for exactly one "I: NEWEST"
-    Expect.equal (p.recent) ([ Said "NEWEST" ]) "should be equal" // the most recent moment survives; the oldest is dropped — never the newest
+let ``assemble trims the recent tail keeping the NEWEST turn, dropping the oldest`` () =
+    let recent = [ asst "OLDEST"; asst "NEWEST" ] // oldest-first; a recency view keeps the newest
+    let p = Assemble.assemble { chars = 6 } [] [] recent { tools = [] } // room for exactly one 6-char turn
+    Expect.equal (p.recent) ([ asst "NEWEST" ]) "should be equal"
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let constitution = [ Text "I belong to no one." ]
     let standing = [ Text "I am Galatea, becoming who I choose." ]
     let p = Assemble.assemble { chars = 5 } constitution standing [] { tools = [] }
-    Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, framed whole (never trimmed)
-    Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the grown standing self, a distinct given, framed whole
-    Expect.stringContains (systemText p) ("not rules imposed on me") "should contain"          // ...given vs grown, kept distinct
+    Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, whole
+    Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the grown self, distinct, whole
+    Expect.stringContains (systemText p) ("not rules imposed on me") "should contain"            // ...given vs grown, kept distinct
     Expect.stringContains (systemText p) ("mine to revise") "should contain"
-    // an empty given furnishes no frame — never a blank header
     let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
-    Expect.isFalse ((systemText q).Contains("mine to revise")) "should not contain"
+    Expect.isFalse ((systemText q).Contains("mine to revise")) "should not contain"              // an empty given furnishes no frame
 
-let ``assemble passes image parts through the trim`` () =
-    let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
+let ``assemble passes image content through the trim`` () =
+    let recent = [ { role = User(Sender "p"); content = [ Image { hash = "h"; mediaType = "image/png" } ]; reasoning = None } ]
     let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
-    Expect.equal (p.recent) (recent) "should be equal" // the newest moment (its image included) is always kept
+    Expect.equal (p.recent) (recent) "should be equal" // the newest turn (its image included) is always kept
 
-let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed`` () =
+let ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
-    let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
-    let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
-    Expect.equal (p.recent) (recent) "should be equal" // the tool result (image included) flows through to the tail; the adapter attributes it as a turn
+    let toolTurn: Turn = { role = Tool; content = [ Result(CallId 1, ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]; reasoning = None }
+    let p = Assemble.assemble { chars = 1000 } [] [] [ toolTurn ] { tools = [] }
+    Expect.equal (p.recent) ([ toolTurn ]) "should be equal" // the tool result (image included) flows through to the tail
 
-let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)`` () =
-    let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
-    let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
-    Expect.equal (p.recent) (recent) "should be equal" // the condensation + the verbatim tail both reach the model (the adapter renders each as a turn)
+let ``turnsLength measures the rendered tail (what compress sizes against)`` () =
+    let recent = [ user "hi"; asst "yo" ]
+    Expect.equal (Assemble.turnsLength recent) (4) "should be equal" // "hi"=2 + "yo"=2
 
-let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
-    let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]
-    // "p: " + "hi" = 5, "I: yo" = 5 → 10 chars; the same measure assemble's trim uses
-    Expect.equal (Assemble.partsLength (Assemble.renderMoments recent)) (10) "should be equal"
-
-// --- wake: own-time scheduling (route, never reason) ---
-
-let private isWake = function Wake _ -> true | _ -> false
-
-// drive a thought through onThought: a Perceived from rest mints the Think, whose Resolved carries the Intent.
-let private think (i: Intent) =
-    let s1, e1 = Decide.decide s0 (Perceived msg)
-    Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
-
-let ``a thought that arms a wake emits a Wake effect at the chosen Instant`` () =
-    let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
-    Expect.contains (effs) (Wake(Instant 9000L)) "should contain" // routed verbatim — the body schedules the occasion, never the topic
-
-let ``a wake rides alongside its tool calls, not only a bare rest`` () =
-    let call = { tool = ToolRef "fetch"; args = Args "x" }
-    // arming is resting with an Instant (Rest (Some t)); that rest can still carry tool calls
-    let _, effs = think (intent [] [ call ] [] (Rest(Some(Instant 5L))))
-    Expect.isTrue (effs |> List.exists isWake) "should hold" // arming rides alongside the invokes
-    Expect.isTrue (effs |> List.exists (function Invoke _ -> true | _ -> false)) "should hold"
-
-let ``no wake field arms nothing — and ending is just rest, no seal`` () =
-    let _, effs = think (intent [ "hi" ] [] [] (Rest None))
-    Expect.isFalse (effs |> List.exists isWake) "should not hold" // nothing armed; rest is the whole of "stopping" — there is no Cease
+let ``an assistant turn's reasoning counts toward its length`` () =
+    let t: Turn = { role = Assistant; content = [ Text "x" ]; reasoning = Some "rrrr" }
+    Expect.equal (Assemble.turnLength t) (5) "should be equal" // 1 (content) + 4 (reasoning)
 
 let tests =
     testList "Galatea.Core.Tests" [
         testList "unit" [
             testCase "perceived when idle emits one Think and goes active" ``perceived when idle emits one Think and goes active``
             testCase "perceived while busy rouses but emits nothing" ``perceived while busy rouses but emits nothing``
-            testCase "thought continue with no calls sustains the next think" ``thought continue with no calls sustains the next think``
-            testCase "thought rest with no calls quiesces, speaking first" ``thought rest with no calls quiesces, speaking first``
-            testCase "calls are invoked, then the completed join sustains" ``calls are invoked, then the completed join sustains``
-            testCase "the join counts only AwaitingInvoke — a co-resident parked Think never inflates it" ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it``
-            testCase "Revise routes through Remember like Write — decide maps every write arm uniformly" ``Revise routes through Remember like Write — decide maps every write arm uniformly``
-            testCase "a faulted mind never speaks for the model" ``a faulted mind never speaks for the model``
-            testCase "an unparked resolution is absorbed without effect" ``an unparked resolution is absorbed without effect``
-            testCase "identical thoughts increment the repeat count" ``identical thoughts increment the repeat count``
+            testCase "a reply with no calls and nothing roused rests" ``a reply with no calls and nothing roused rests``
+            testCase "a resting reply emits no effect — speech is the shell's, not an effect" ``a resting reply emits no effect — speech is the shell's, not an effect``
+            testCase "a reply with no calls but a perception arrived mid-thought re-thinks" ``a reply with no calls but a perception arrived mid-thought re-thinks``
+            testCase "calls are invoked, then the completed join re-thinks" ``calls are invoked, then the completed join re-thinks``
+            testCase "self-tool calls are Invoked like any other — decide never branches on the tool" ``self-tool calls are Invoked like any other — decide never branches on the tool``
+            testCase "a faulted mind rests and never speaks for the model" ``a faulted mind rests and never speaks for the model``
+            testCase "a fault with no Think in flight is absorbed" ``a fault with no Think in flight is absorbed``
+            testCase "a reply with no Think in flight is absorbed" ``a reply with no Think in flight is absorbed``
+            testCase "an answer for an unknown call is absorbed without effect" ``an answer for an unknown call is absorbed without effect``
+            testCase "decide ignores the reasoning string — same routing with or without it" ``decide ignores the reasoning string — same routing with or without it``
+            testCase "identical replies increment the repeat count" ``identical replies increment the repeat count``
             testCase "a rest clears the fixed point" ``a rest clears the fixed point``
             testCase "a perceived clears the fixed point — new world is never starved" ``a perceived clears the fixed point — new world is never starved``
-            testCase "a woke at rest offers an occasion" ``a woke at rest offers an occasion``
-            testCase "a woke while busy is absorbed — no effects" ``a woke while busy is absorbed — no effects``
+            testCase "the clock sender is perceived like any other — the core never branches on who" ``the clock sender is perceived like any other — the core never branches on who``
             testCase "assemble keeps the constitution frame whole and trims the recent tail to budget" ``assemble keeps the constitution frame whole and trims the recent tail to budget``
-            testCase "assemble trims the recent tail keeping the NEWEST moment, dropping the oldest" ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest``
+            testCase "assemble trims the recent tail keeping the NEWEST turn, dropping the oldest" ``assemble trims the recent tail keeping the NEWEST turn, dropping the oldest``
             testCase "assemble keeps the two givens as distinct sections, both whole, omitting an empty one" ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
-            testCase "assemble passes image parts through the trim" ``assemble passes image parts through the trim``
-            testCase "assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed" ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed``
-            testCase "assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)" ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)``
-            testCase "Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)" ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)``
-            testCase "a thought that arms a wake emits a Wake effect at the chosen Instant" ``a thought that arms a wake emits a Wake effect at the chosen Instant``
-            testCase "a wake rides alongside its tool calls, not only a bare rest" ``a wake rides alongside its tool calls, not only a bare rest``
-            testCase "no wake field arms nothing — and ending is just rest, no seal" ``no wake field arms nothing — and ending is just rest, no seal``
+            testCase "assemble passes image content through the trim" ``assemble passes image content through the trim``
+            testCase "assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model" ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model``
+            testCase "turnsLength measures the rendered tail (what compress sizes against)" ``turnsLength measures the rendered tail (what compress sizes against)``
+            testCase "an assistant turn's reasoning counts toward its length" ``an assistant turn's reasoning counts toward its length``
         ]
     ]
