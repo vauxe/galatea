@@ -27,7 +27,7 @@ let tests =
                 // The reflex only ever condenses or leaves the tail untouched — it must not produce more than it was
                 // given, for any headroom (including zero / negative, where it returns the tail unchanged).
                 let rlen ms = Assemble.partsLength (Assemble.renderMoments ms)
-                let out = (Compress.apply (fun _ -> Task.FromResult [ Text "summary" ]) headroom recent).Result
+                let out = (Compress.apply (fun _ -> Task.FromResult [ Text "condensation" ]) headroom recent).Result
                 rlen out <= rlen recent)
         ]
     ]

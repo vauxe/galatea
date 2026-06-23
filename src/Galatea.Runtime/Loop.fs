@@ -32,7 +32,7 @@ type Env =
       clock: Clock
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent moments to carry as the volatile tail
-      stallAfter: int                 // fixed-point repeat threshold (trips only on a non-evolving thought)
+      stallAfter: int              // fixed-point repeat threshold (trips only on a non-evolving thought)
       timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Invoked Refused), never a frozen being-instance
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Part list // the seeded given (the standing frame), read fresh each think — immutable

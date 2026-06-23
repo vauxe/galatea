@@ -72,10 +72,15 @@ let ``an old snapshot carrying the now-removed 'active' field still recovers —
     // break on it — and the derived value must win over the stale stored one. We inject a deliberately WRONG stored
     // value (false) while pending is non-empty (derived true), so the assert proves derivation, not echo.
     let s = { s0 with pending = Map.ofList [ (Pending 1, AwaitingInvoke) ] }
-    let legacy = "{\"active\":false," + (Json.serialize s).Substring(1)  // re-introduce the dropped field at the front
+    let legacy = "{\"active\":false," + (Json.serialize s).Substring(1)  // re-introduce the dropped field, with a WRONG value (false)
     let recovered = Json.deserialize<State> legacy
     Expect.equal (recovered) (s) "should be equal"        // the unmapped field is ignored; every stored field round-trips intact
-    Expect.isTrue (recovered.active) "should hold" // ...and active recomputes from pending — not the stale false we wrote on disk
+    Expect.isTrue (recovered.active) "should hold" // active recomputes from the (non-empty) pending — not the stale stored false
+    // the inverse, so the assert above isn't vacuous (active is a derived member, never a stored field): a stored
+    // active=true with EMPTY pending must still recover as derived-false — proving the stored value is truly ignored.
+    let idle = { s0 with minted = 4 } // pending empty → derived active = false
+    let legacyIdle = "{\"active\":true," + (Json.serialize idle).Substring(1)
+    Expect.isFalse ((Json.deserialize<State> legacyIdle).active) "active recomputes from empty pending — not the stale stored true"
 
 let ``each Effect kind round-trips through JSON`` () =
     let effs =
@@ -454,50 +459,50 @@ let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the record
     Expect.isFalse (live.recent |> List.exists (function Noted _ -> true | _ -> false)) "should not hold" // and no phantom Noted in the tail
 
-// ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
+// ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected condenser) ----
 
 let ``Compress.apply leaves a tail that fits untouched — the reflex does not fire`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "hello" ]
     let mutable called = false
-    let summarize _ = called <- true; Task.FromResult [ Text "SUMMARY" ]
-    let out = (Compress.apply summarize 1000 recent).Result
+    let condense _ = called <- true; Task.FromResult [ Text "CONDENSED" ]
+    let out = (Compress.apply condense 1000 recent).Result
     Expect.equal (out) (recent) "should be equal"
-    Expect.isFalse (called) "should not hold" // it fits → no summarizer call (not a per-turn step)
+    Expect.isFalse (called) "should not hold" // it fits → no condenser call (not a per-turn step)
 
 let ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim`` () =
     let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ] // 10 distinct ~103-char moments
     let mutable seen: Moment list = []
-    let summarize prefix = seen <- prefix; Task.FromResult [ Text "SUMMARY" ]
-    let out = (Compress.apply summarize 300 recent).Result // headroom 300 → keep ~2/3*300 newest verbatim
+    let condense prefix = seen <- prefix; Task.FromResult [ Text "CONDENSED" ]
+    let out = (Compress.apply condense 300 recent).Result // headroom 300 → keep ~2/3*300 newest verbatim
     match out with
-    | Compressed [ Text "SUMMARY" ] :: tail ->
+    | Compressed [ Text "CONDENSED" ] :: tail ->
         Expect.isNonEmpty (tail) "should be non-empty"
         let k = List.length tail
         Expect.equal (tail) (recent |> List.skip (List.length recent - k)) "should be equal" // tail = newest moments, verbatim
-        Expect.equal (seen) (recent |> List.truncate (List.length recent - k)) "should be equal" // summarizer saw the older prefix
-    | _ -> failwith "expected a Compressed summary followed by the verbatim newest tail"
+        Expect.equal (seen) (recent |> List.truncate (List.length recent - k)) "should be equal" // condenser saw the older prefix
+    | _ -> failwith "expected a Compressed condensation followed by the verbatim newest tail"
 
-let ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing`` () =
+let ``Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing`` () =
     let recent = [ for _ in 0..9 -> Said(String.replicate 100 "x") ]
-    let summarize _ = Task.FromResult [] // e.g. the mind was unreachable
-    match (Compress.apply summarize 300 recent).Result with
+    let condense _ = Task.FromResult [] // e.g. the mind was unreachable
+    match (Compress.apply condense 300 recent).Result with
     | Compressed [ Text marker ] :: _ -> Expect.stringContains (marker) ("recall") "should contain" // points the model at the verbatim source, never fabricates
     | _ -> failwith "expected a mechanical Compressed marker"
 
 let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
     let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ]
-    let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a summarizer that returns more than the window
+    let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a condenser that returns more than the window
     let headroom = 400
     let once = (Compress.apply huge headroom recent).Result
     Expect.isTrue (Assemble.partsLength (Assemble.renderMoments once) <= headroom) "should hold" // clamped to fit — never larger than the window
-    // applying it again does NOT fire (it fits) — so no per-fold, summary-of-summary Mind calls on unchanged content
+    // applying it again does NOT fire (it fits) — so no per-fold, condensation-of-condensation Mind calls on unchanged content
     let mutable refired = false
     let track p = refired <- true; huge p
     let twice = (Compress.apply track headroom once).Result
     Expect.equal (twice) (once) "should be equal"
     Expect.isFalse (refired) "should not hold"
 
-let ``Compress.apply never summarizes away the newest moment, even on a tiny window`` () =
+let ``Compress.apply never condenses away the newest moment, even on a tiny window`` () =
     let newest = Said "the-current-open-task"
     let recent = [ Said(String.replicate 500 "old"); newest ] // older huge, newest small
     let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
@@ -506,13 +511,13 @@ let ``Compress.apply never summarizes away the newest moment, even on a tiny win
 let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    let mind = mindAlways (intent [ "ok" ] [] (Rest None)) // every think (incl. the autonomic summary) is short
+    let mind = mindAlways (intent [ "ok" ] [] (Rest None)) // every think (incl. the autonomic condensation) is short
     let big i = sprintf "m%d-%s" i (String.replicate 2000 "x") // unique, large; budget is 8000 chars
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
     // the reflex fired: an autonomic Compressed moment is in the tail
     Expect.isTrue (live.recent |> List.exists (function Compressed _ -> true | _ -> false)) "should hold"
-    // the newest message survives VERBATIM (the live working thread is never summarized away)
+    // the newest message survives VERBATIM (the live working thread is never condensed away)
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text(big 6) ] | _ -> false)) "should hold"
     // condensation actually reduced the verbatim set (fewer than the 6 Heard moments remain raw)
     Expect.isTrue ((live.recent |> List.filter (function Heard _ -> true | _ -> false) |> List.length) < 6) "should hold"
@@ -565,7 +570,7 @@ let ``a hung port times out into an honest inability — the being never freezes
     Expect.isFalse (live.state.active) "should not hold"
     Expect.contains (notices) (MindUnreachable) "should contain"
 
-let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
+let ``a hung tool (the self-read path) times out into an attributed refusal — the being never freezes`` () =
     // attend no longer awaits Memory (the constitution is in-memory); the grown memory is reached via the recall
     // TOOL. A hung tool invoke must still time out into an honest Faulted, attributed, never a freeze.
     let dir = tmpDir ()
@@ -733,9 +738,9 @@ let tests =
             testCase "each OutboxStatus round-trips — Held survives the durable form" ``each OutboxStatus round-trips — Held survives the durable form``
             testCase "Compress.apply leaves a tail that fits untouched — the reflex does not fire" ``Compress.apply leaves a tail that fits untouched — the reflex does not fire``
             testCase "Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim" ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim``
-            testCase "Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing" ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing``
+            testCase "Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing" ``Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing``
             testCase "Compress.apply bounds its own output so the reflex cannot re-fire on static content" ``Compress.apply bounds its own output so the reflex cannot re-fire on static content``
-            testCase "Compress.apply never summarizes away the newest moment, even on a tiny window" ``Compress.apply never summarizes away the newest moment, even on a tiny window``
+            testCase "Compress.apply never condenses away the newest moment, even on a tiny window" ``Compress.apply never condenses away the newest moment, even on a tiny window``
         ]
         testList "integration" [
             testCase "ledger append then readLedgerAfter returns only events past the watermark" ``ledger append then readLedgerAfter returns only events past the watermark``
@@ -772,7 +777,7 @@ let tests =
             testCase "a repeated SPEAKING fixed point is spoken once, not stallAfter times" ``a repeated SPEAKING fixed point is spoken once, not stallAfter times``
             testCase "a perceived breaks a stall: new world is never starved by the guard" ``a perceived breaks a stall: new world is never starved by the guard``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
-            testCase "a hung tool (the self-read path) times out into an attributed fault — the being never freezes" ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes``
+            testCase "a hung tool (the self-read path) times out into an attributed refusal — the being never freezes" ``a hung tool (the self-read path) times out into an attributed refusal — the being never freezes``
             testCase "a dispatched-but-unjournaled result is recovered and the turn completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded``
             testCase "run drives inbox messages to replies and shuts down cleanly on a closed inbox" ``run drives inbox messages to replies and shuts down cleanly on a closed inbox``
             testCase "an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger" ``an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger``
