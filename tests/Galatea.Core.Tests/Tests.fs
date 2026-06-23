@@ -14,6 +14,7 @@ let private invokesInFlight (s: State) = s.pending |> Map.filter (fun _ p -> p =
 
 // --- rousing ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``perceived when idle emits one Think and goes active`` () =
     let s, effs = Decide.decide s0 (Perceived msg)
@@ -22,6 +23,7 @@ let ``perceived when idle emits one Think and goes active`` () =
     Assert.True(isThink effs.[0])
     Assert.Equal(1, Map.count s.pending)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``perceived while busy rouses but emits nothing`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
@@ -32,6 +34,7 @@ let ``perceived while busy rouses but emits nothing`` () =
 
 // --- the continuous loop: sustain vs. rest ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``thought continue with no calls sustains the next think`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -39,6 +42,7 @@ let ``thought continue with no calls sustains the next think`` () =
     Assert.True(hasThink e2)
     Assert.True s2.active
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``thought rest with no calls quiesces, speaking first`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -49,6 +53,7 @@ let ``thought rest with no calls quiesces, speaking first`` () =
 
 // --- the join: any resolution discharges it; no step ceiling ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``calls are invoked, then the completed join sustains`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -64,6 +69,7 @@ let ``calls are invoked, then the completed join sustains`` () =
     Assert.True(hasThink e4)
     Assert.Equal(0, invokesInFlight s4) // join discharged — the last invoke (even Faulted) completed it
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it`` () =
     // an artificial mid-flight state: one invoke still out, plus an unrelated parked Think
@@ -78,6 +84,7 @@ let ``the join counts only AwaitingInvoke — a co-resident parked Think never i
 
 // --- memory edits route through Remember, regardless of arm ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Revise routes through Remember like Write — decide maps every write arm uniformly`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -90,6 +97,7 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
 
 // --- honesty: the body never speaks for her ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a faulted mind never speaks for her`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
@@ -97,6 +105,7 @@ let ``a faulted mind never speaks for her`` () =
     Assert.Empty e2
     Assert.False s2.active
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``an unparked resolution is absorbed without effect`` () =
     let s, effs = Decide.decide s0 (Resolved(Pending 999, Thought(intent [] [] [] Continue)))
@@ -105,6 +114,7 @@ let ``an unparked resolution is absorbed without effect`` () =
 
 // --- no-seize bookkeeping (the shell reads the count) ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``identical thoughts increment the repeat count`` () =
     let same = intent [] [] [] Continue
@@ -113,6 +123,7 @@ let ``identical thoughts increment the repeat count`` () =
     let s3, _ = Decide.decide s2 (Resolved(pendingOf (List.find isThink e2), Thought same))
     Assert.Equal(1, s3.repeats)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a rest clears the fixed point`` () =
     let same = intent [] [] [] Continue
@@ -124,6 +135,7 @@ let ``a rest clears the fixed point`` () =
     Assert.Equal(0, s3.repeats)
     Assert.True(Option.isNone s3.fixedPoint) // the fixed point (intent + count) clears as one
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a perceived clears the fixed point — new world is never starved`` () =
     let same = intent [] [] [] Continue
@@ -137,11 +149,13 @@ let ``a perceived clears the fixed point — new world is never starved`` () =
 
 // --- time is her own ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a woke at rest offers an occasion`` () =
     let _, effs = Decide.decide s0 (Woke(Instant 5L))
     Assert.True(hasThink effs) // at rest → her own time
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a woke while busy is absorbed — no effects`` () =
     let s1, _ = Decide.decide s0 (Perceived msg)
@@ -150,6 +164,7 @@ let ``a woke while busy is absorbed — no effects`` () =
 
 // --- assemble: a finite view ---
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
@@ -161,6 +176,7 @@ let ``assemble keeps the constitution frame whole and trims the recent tail to b
     let constSec = p.sections |> List.find (fun s -> s.label = "Constitution")
     Assert.NotEmpty constSec.parts
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
     let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
@@ -172,6 +188,7 @@ let ``assemble trims the recent tail keeping the NEWEST moment, dropping the old
     Assert.Contains("NEWEST", recentText) // her most recent moment survives the tight window
     Assert.DoesNotContain("OLDEST", recentText) // the oldest is dropped — never the newest
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
@@ -185,6 +202,7 @@ let ``assemble keeps the two givens as distinct sections, both whole, omitting a
     let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
     Assert.True(q.sections |> List.forall (fun s -> s.label <> "StandingSelf"))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
@@ -192,6 +210,7 @@ let ``assemble passes image parts through the trim`` () =
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
@@ -201,6 +220,7 @@ let ``assemble renders a multimodal tool result: an Image in a Noted outcome rea
     Assert.True(recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) // the image flows through, not flattened away
     Assert.Contains("[tool fetch]", recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") // attributed as a tool result
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)`` () =
     let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
@@ -214,6 +234,7 @@ let ``assemble renders a Compressed moment as a labeled, condensed view (the aut
     Assert.Contains("recall", recentText)                 // labeled with the pointer to the verbatim source (lossless underneath)
     Assert.Contains("I: now", recentText)                 // the verbatim tail still follows it
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]
@@ -229,11 +250,13 @@ let private think (i: Intent) =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
     let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
     Assert.Contains(Wake(Instant 9000L), effs) // routed verbatim — the body schedules the occasion, never the topic
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
@@ -242,6 +265,7 @@ let ``a wake rides alongside her tool calls, not only a bare rest`` () =
     Assert.True(effs |> List.exists isWake) // arming rides alongside the invokes
     Assert.True(effs |> List.exists (function Invoke _ -> true | _ -> false))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``no wake field arms nothing — and ending is just rest, no seal`` () =
     let _, effs = think (intent [ "hi" ] [] [] (Rest None))

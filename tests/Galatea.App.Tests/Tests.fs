@@ -38,6 +38,7 @@ let private waitUntil (pred: unit -> bool) =
 
 // ================= Format =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Format.partsText renders text and marks images`` () =
     Assert.Equal("hello", Format.partsText [ Text "hello" ])
@@ -45,6 +46,7 @@ let ``Format.partsText renders text and marks images`` () =
 
 // ================= Config (key only ever from an env var) =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config parses active + providers; null baseUrl is None; key lives only as an env var name`` () =
     let cfg =
@@ -58,6 +60,7 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Assert.Equal("FOO", cfg.providers.["openai"].keyEnv)
     Assert.Equal(None, cfg.providers.["anthropic"].baseUrl)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)`` () =
     // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
@@ -70,6 +73,7 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
     Assert.True(cfg.providers.ContainsKey "openai")
     Assert.False(cfg.providers.ContainsKey "broken")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
@@ -77,6 +81,7 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
     Assert.Equal(None, Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z" })
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","keyEnv":"K"},"junk":"not-an-object"}}}"""
@@ -84,6 +89,7 @@ let ``Config.parse skips a non-object provider entry without losing the whole co
     Assert.True(cfg.providers.ContainsKey "openai") // the valid provider is kept
     Assert.False(cfg.providers.ContainsKey "junk") // the non-object entry is skipped, never fatal
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes her wake)`` () =
     // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
@@ -91,6 +97,7 @@ let ``Config.load tolerates an unreadable path — degrades to the stub config, 
     Assert.Equal(None, Config.activeProvider cfg)
     Assert.Empty(Config.loadTools "/no/such/dir/definitely-absent.json") // same for the other load* wrappers
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)`` () =
     let toolWith t = Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t) |> List.head
@@ -98,6 +105,7 @@ let ``Config.parseTools rejects a non-positive timeout (falls back to the defaul
     Assert.Equal(30.0, (toolWith "0").timeoutSec)  // zero → default (a zero TimeSpan cancels instantly, faulting every run)
     Assert.Equal(12.0, (toolWith "12").timeoutSec) // a valid positive timeout is honored
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
     Assert.Equal(250L, Config.parsePaceMs """{"mind":{"active":"x","providers":{}},"paceMs":250}""")
@@ -106,12 +114,14 @@ let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` (
 
 // ================= Genesis (constitution as a seeded given) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
     let seedDir = tmpDir () // empty: no constitution.md
     let store = tmpDir ()
     Assert.ThrowsAny<exn>(fun () -> Genesis.copyConstitution seedDir store) |> ignore
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Genesis copies seed/constitution.md into the store once and is not re-read`` () =
     let seedDir = tmpDir ()
@@ -126,6 +136,7 @@ let ``Genesis copies seed/constitution.md into the store once and is not re-read
     Genesis.copyConstitution seedDir store // idempotent — the store file already exists, so it is never overwritten
     Assert.Equal("I tell the truth.", File.ReadAllText dest)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent`` () =
     let store = tmpDir ()
@@ -133,6 +144,7 @@ let ``Genesis.loadConstitution reads the store constitution as one verbatim Text
     File.WriteAllText(Path.Combine(store, "constitution.md"), "---\nI am free.\n---")
     Assert.Equal<Part list>([ Text "---\nI am free.\n---" ], Genesis.loadConstitution store) // verbatim, single part
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``memory/ starts empty at genesis — her character is unwritten, never seeded`` () =
     let seedDir = tmpDir ()
@@ -144,6 +156,7 @@ let ``memory/ starts empty at genesis — her character is unwritten, never seed
 
 // ================= MindAdapter: wire <-> Intent =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     let r =
@@ -156,6 +169,7 @@ let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
     Assert.Equal<MemoryEdit list>([ Write [ Text "ada likes cats" ] ], r.writes)
     Assert.Equal(Rest None, r.after) // continue:false, no end → Rest
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent disposition: continue -> Continue, default -> Rest`` () =
     Assert.Equal(Continue, (MindAdapter.parseIntent """{"say":null,"continue":true,"tools":[{"tool":"x","args":""}]}""").after)
@@ -164,6 +178,7 @@ let ``parseIntent disposition: continue -> Continue, default -> Rest`` () =
     Assert.Equal(Rest None, (MindAdapter.parseIntent """{"say":"hi","continue":false}""").after)
     Assert.Equal(Rest None, (MindAdapter.parseIntent """{"say":"hi","continue":"true"}""").after) // a string is not a bool → Rest
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest`` () =
     Assert.Equal<string list>([ "just talking, no json" ], (MindAdapter.parseIntent "just talking, no json").express)
@@ -171,6 +186,7 @@ let ``parseIntent falls back to a single spoken line on plain text; respects an 
     Assert.Empty silent.express
     Assert.Equal(Rest None, silent.after)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty`` () =
     let r = MindAdapter.parseIntent """{"say":"hi","tools":["oops"],"remember":[123]}"""
@@ -180,11 +196,13 @@ let ``parseIntent skips malformed tool/remember elements without losing the rest
     Assert.Empty (MindAdapter.parseIntent "").express
     Assert.Empty (MindAdapter.parseIntent null).express
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent maps retire to a memory edit (empty ids dropped)`` () =
     let r = MindAdapter.parseIntent """{"retire":["1:0",""]}"""
     Assert.Equal<MemoryEdit list>([ Retire(MemoryId "1:0") ], r.writes)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped`` () =
     let b = { hash = "abc"; mediaType = "image/png" }
@@ -196,6 +214,7 @@ let ``parseIntentWith resolves an image handle into a remembered image; an unkno
     let r2 = MindAdapter.parseIntentWith map (Instant 0L) """{"remember":[{"content":"x","images":["image 9"]}]}"""
     Assert.Equal<MemoryEdit list>([ Write [ Text "x" ] ], r2.writes) // hallucinated handle dropped
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``the model can never author the constitution — a remember is only ever a plain memory Write`` () =
     // the constitution is a seeded given, NOT a memory item: MemoryEdit has no constructor that can target it.
@@ -207,6 +226,7 @@ let ``the model can never author the constitution — a remember is only ever a 
     | [ Write _ ] -> ()
     | other -> failwithf "expected one plain Write, got %A" other
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standing write`` () =
     let r = MindAdapter.parseIntent """{"say":"hi","standing":"I am Galatea, becoming who I choose."}"""
@@ -218,6 +238,7 @@ let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standi
     let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
     Assert.Equal<MemoryEdit list>([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ], r2.writes)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Instant); null/absent/negative/non-number arm nothing`` () =
     let now = Instant 1000L // ms
@@ -238,6 +259,7 @@ let ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Ins
 
 // ================= MindAdapter: rendering, decoding, auth, stub =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderSystem carries the two givens + the tool catalog + the JSON instruction; renderUser carries Recent`` () =
     let p: Prompt =
@@ -258,6 +280,7 @@ let ``renderSystem carries the two givens + the tool catalog + the JSON instruct
     Assert.DoesNotContain("I am free.", user)         // the constitution is the system frame, not the user turn
     Assert.DoesNotContain("I am Galatea.", user)      // ...and so is the standing self
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
     let b = { hash = "abc"; mediaType = "image/png" }
@@ -266,6 +289,7 @@ let ``renderUser carries a native image through, dropping empty text and merging
     Assert.Contains(Image b, parts)
     Assert.True(parts |> List.forall (function Text "" -> false | _ -> true))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``withImageHandles labels each image [image N] and maps the handle to its ref`` () =
     let b1 = { hash = "h1"; mediaType = "image/png" }
@@ -276,6 +300,7 @@ let ``withImageHandles labels each image [image N] and maps the handle to its re
     Assert.Equal(Some b1, Map.tryFind "image 1" map)
     Assert.Equal(Some b2, Map.tryFind "image 2" map)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``extractOpenAi reads the assistant text; missing content yields "" (honest fallback)`` () =
     Assert.Equal("hello", MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant","content":"hello"}}]}""")
@@ -283,12 +308,14 @@ let ``extractOpenAi reads the assistant text; missing content yields "" (honest 
     Assert.Equal("", MindAdapter.extractOpenAi """{"choices":[]}""")
     Assert.Equal("", MindAdapter.extractOpenAi """{"choices":["oops"]}""")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``extractAnthropic concatenates text blocks, ignores non-text, missing yields ""`` () =
     Assert.Equal("ab", MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x"},{"type":"text","text":"b"}]}""")
     Assert.Equal("", MindAdapter.extractAnthropic """{"content":[]}""")
     Assert.Equal("", MindAdapter.extractAnthropic """{"content":[123]}""")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
@@ -300,6 +327,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     Assert.DoesNotContain("x-api-key", gateway)
     Assert.Contains("anthropic-version", official)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``stub mind echoes honestly and never pretends to think`` () =
     let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hello" ] } ] }
@@ -309,6 +337,7 @@ let ``stub mind echoes honestly and never pretends to think`` () =
     | other -> failwithf "expected one spoken line, got %A" other
     Assert.Equal(Rest None, r.after)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``fromConfig falls back to the stub when the active provider has no key`` () =
     let dir = tmpDir ()
@@ -322,6 +351,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
 
 // ================= multimodal blocks + blobs =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing -> None`` () =
     let blobs = FileBlobs.create (tmpDir ())
@@ -335,6 +365,7 @@ let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips,
     | None -> failwith "blob should round-trip"
     Assert.Equal(None, (blobs.get "deadbeefnotpresent").Result)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``anthropicBlock / openAiBlock render an image natively; a missing blob degrades to an honest marker`` () =
     let blobs = FileBlobs.create (tmpDir ())
@@ -350,6 +381,7 @@ let ``anthropicBlock / openAiBlock render an image natively; a missing blob degr
 
 // ================= FileMemory: lossless, legible =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``FileMemory markdown round-trips text + image refs and an inner --- fence`` () =
     let item: MemoryItem =
@@ -358,6 +390,7 @@ let ``FileMemory markdown round-trips text + image refs and an inner --- fence``
           createdAt = Instant 111L }
     Assert.Equal(item, FileMemory.ofMarkdown (FileMemory.toMarkdown item))
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)`` () =
     let item: MemoryItem =
@@ -367,6 +400,7 @@ let ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's ide
     let rt = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
     Assert.Equal(item, rt) // the \r is preserved — never silently normalized away
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact`` () =
     // a memory written before this simplification, carrying the now-removed `scope:` and `kind:` frontmatter
@@ -376,6 +410,7 @@ let ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field 
     Assert.Equal(MemoryId "9-1", it.id)
     Assert.Equal(Instant 42L, it.createdAt)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory.readAll orders same-millisecond memories deterministically (tiebreak by id)`` () =
     let dir = tmpDir ()
@@ -386,6 +421,7 @@ let ``FileMemory.readAll orders same-millisecond memories deterministically (tie
     let ids = (mem.readAll ()).Result |> List.map (fun i -> let (MemoryId id) = i.id in id)
     Assert.Equal<string list>(List.sort ids, ids) // same-ms items come back in deterministic id order, not fs-enumeration order
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory remember then readAll returns the written item — her full self`` () =
     let dir = tmpDir ()
@@ -395,6 +431,7 @@ let ``FileMemory remember then readAll returns the written item — her full sel
     Assert.Equal(1, List.length all)
     Assert.Equal("I noticed the rain.", Format.partsText all.[0].content)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let dir = tmpDir ()
@@ -409,6 +446,7 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let contents = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Assert.Equal<string list>([ "first"; "second"; "third" ], contents)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory Retire lets go of an item — the active set drops it (the ledger keeps the history)`` () =
     let dir = tmpDir ()
@@ -421,6 +459,7 @@ let ``FileMemory Retire lets go of an item — the active set drops it (the ledg
     let after = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Assert.Equal<string list>([ "keep me" ], after)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory does NOT evict — it is lossless; the body never deletes what she did not retire`` () =
     let dir = tmpDir ()
@@ -429,6 +468,7 @@ let ``FileMemory does NOT evict — it is lossless; the body never deletes what 
         (mem.remember (Write [ Text(sprintf "memory %d" i) ])).Wait()
     Assert.Equal(200, List.length (mem.readAll ()).Result) // all 200 kept — no cap, no forgetting bound
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory readAll skips a corrupt file — one bad memory never blinds her to the rest`` () =
     let dir = tmpDir ()
@@ -439,6 +479,7 @@ let ``FileMemory readAll skips a corrupt file — one bad memory never blinds he
     Assert.Equal(1, List.length all)
     Assert.Equal("a good memory", Format.partsText all.[0].content)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)`` () =
     let dir = tmpDir ()
@@ -453,6 +494,7 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
 
 // ================= FileMemory: the standing self (reserved, named, superseded in place) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Revise writes then supersedes the single named entry in place — one entry, latest content`` () =
     let dir = tmpDir ()
@@ -466,6 +508,7 @@ let ``Revise writes then supersedes the single named entry in place — one entr
     Assert.Equal("I am Galatea, and I choose my own becoming.", Format.partsText all.[0].content) // latest content wins
     Assert.Equal(Instant 200L, all.[0].createdAt) // createdAt re-stamped when the content changed
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt`` () =
     let dir = tmpDir ()
@@ -478,6 +521,7 @@ let ``Revise is idempotent on identical content — a redrive does not re-stamp 
     Assert.Equal(1, List.length all)
     Assert.Equal(Instant 100L, all.[0].createdAt) // the no-op truly skipped the rewrite — original timestamp preserved
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``readStanding returns the standing entry, [] when absent`` () =
     let dir = tmpDir ()
@@ -488,6 +532,7 @@ let ``readStanding returns the standing entry, [] when absent`` () =
 
 // ================= Tools: registry + builtins =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly`` () =
     let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args" }
@@ -499,6 +544,7 @@ let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one ho
     | Refused miss -> Assert.Contains("no such tool", miss) // honest, never a fabricated success
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``BuiltinTools.renderSelf renders a flat id-tagged list of her whole memory; empty says so`` () =
     Assert.Equal("(your memory is empty)", BuiltinTools.renderSelf [])
@@ -510,6 +556,7 @@ let ``BuiltinTools.renderSelf renders a flat id-tagged list of her whole memory;
     Assert.Contains("[b]", r)
     Assert.Contains("I like dawn.", r)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``the recall tool lists in the catalog and returns her whole memory`` () =
     let dir = tmpDir ()
@@ -539,12 +586,14 @@ let private record =
       memItem "b" 200L "I like the quiet of dawn."
       memItem "c" 300L "The rain stopped by noon." ]
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with empty args returns the whole self`` () =
     let r = recallOver record ""
     for s in [ "[a]"; "[b]"; "[c]"; "rain on the window"; "quiet of dawn"; "stopped by noon" ] do
         Assert.Contains(s, r) // unchanged from today's behavior: no filter → everything
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with a keyword filter returns only matching items (case-insensitive substring)`` () =
     let r = recallOver record """{"query":"RAIN"}""" // case-insensitive
@@ -552,6 +601,7 @@ let ``recall with a keyword filter returns only matching items (case-insensitive
     Assert.Contains("[c]", r) // "The rain stopped..."
     Assert.DoesNotContain("[b]", r) // dawn — no "rain"
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with an id returns the one item`` () =
     let r = recallOver record """{"id":"b"}"""
@@ -560,6 +610,7 @@ let ``recall with an id returns the one item`` () =
     Assert.DoesNotContain("[a]", r)
     Assert.DoesNotContain("[c]", r)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with a since/until range filters by createdAt (inclusive)`` () =
     Assert.Contains("[b]", recallOver record """{"since":200}""")          // b, c (>= 200)
@@ -572,17 +623,20 @@ let ``recall with a since/until range filters by createdAt (inclusive)`` () =
     Assert.DoesNotContain("[a]", mid)
     Assert.DoesNotContain("[c]", mid)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall combines provided filters with AND`` () =
     let r = recallOver record """{"query":"rain","since":300}""" // "rain" AND createdAt >= 300 → only c
     Assert.Contains("[c]", r)
     Assert.DoesNotContain("[a]", r) // matches "rain" but is before 300
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall is honestly empty when nothing matches`` () =
     let r = recallOver record """{"query":"snow"}"""
     Assert.Contains("(no matching memory)", r) // honest, never fabricated; distinct from the whole-self empty case
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with a limit returns only the most-recent N memories`` () =
     let r = recallOver record """{"limit":2}""" // most-recent 2 → b, c (not a)
@@ -607,6 +661,7 @@ let private hist (f: BuiltinTools.RecallFilter) =
     | Returned parts -> Format.partsText parts
     | Refused e -> failwith ("renderHistory must not refuse: " + e)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory renders the whole transcript: heard / said / noted / faulted`` () =
     let r = hist histAll
@@ -621,6 +676,7 @@ let ``renderHistory renders the whole transcript: heard / said / noted / faulted
     Assert.Contains("faulted]", r)
     Assert.Contains("no answer — mind unreachable", r)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: a fault is never attributed to a tool`` () =
     // kind:noted is tool results only — the mind fault must NOT appear there (else it fabricates a tool answer)
@@ -631,10 +687,12 @@ let ``renderHistory: a fault is never attributed to a tool`` () =
     Assert.Contains("mind unreachable", faulted)
     Assert.DoesNotContain("weather: rain", faulted)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: an id selects a memory, so it matches nothing in history (honest-empty)`` () =
     Assert.Contains("(no matching history)", hist { histAll with id = Some "anything" })
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: kind filters to one channel`` () =
     let said = hist { histAll with kind = Some "said" }
@@ -642,6 +700,7 @@ let ``renderHistory: kind filters to one channel`` () =
     Assert.DoesNotContain("is it raining?", said)
     Assert.DoesNotContain("weather: rain", said)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: source filters by who (case-insensitive substring)`` () =
     let kai = hist { histAll with kind = Some "heard"; source = Some "KAI" }
@@ -652,6 +711,7 @@ let ``renderHistory: source filters by who (case-insensitive substring)`` () =
     Assert.Contains("weather: rain", byTool)
     Assert.DoesNotContain("is it raining?", byTool)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: query matches across channels; limit keeps the most-recent N`` () =
     let rain = hist { histAll with query = Some "rain" } // "raining" + "weather: rain"
@@ -663,6 +723,7 @@ let ``renderHistory: query matches across channels; limit keeps the most-recent 
     Assert.Contains("no answer — mind unreachable", last2)
     Assert.DoesNotContain("is it raining?", last2)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``renderHistory: since/until bound the window (inclusive); honest-empty`` () =
     let mid = hist { histAll with since = Some 200L; until = Some 250L } // weather(200) + thanks(250)
@@ -674,6 +735,7 @@ let ``renderHistory: since/until bound the window (inclusive); honest-empty`` ()
     | Returned parts -> Assert.Contains("(no history yet)", Format.partsText parts)
     | Refused e -> failwith e
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories`` () =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult record) }
@@ -687,12 +749,14 @@ let ``recall scope:history routes to the wired reader; absent → unavailable; n
     let unwired = BuiltinTools.registry mem None None Map.empty
     Assert.Contains("history is unavailable", invoke unwired """{"scope":"history"}""")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``recall with a huge limit reads all (no int overflow to empty)`` () =
     let r = recallOver record """{"limit":3000000000}""" // > Int32.MaxValue: must clamp to "all", never wrap negative → empty
     for s in [ "[a]"; "[b]"; "[c]" ] do
         Assert.Contains(s, r)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``every inward built-in is un-gateable: a world tool of the same name cannot shadow it`` () =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult record) }
@@ -712,6 +776,7 @@ let ``every inward built-in is un-gateable: a world tool of the same name cannot
 
 // ---- skill: her procedure-documents — discovered, read, confined to the directory ----
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined`` () =
     let dir = tmpDir ()
@@ -737,6 +802,7 @@ let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly emp
     Assert.StartsWith("REFUSED:", text (Skills.handle skills "sub/x"))
     Assert.StartsWith("REFUSED:", text (Skills.handle skills ".."))
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Skills.handle never reads through a symlink dropped in the directory`` () =
     let dir = tmpDir ()
@@ -758,12 +824,14 @@ let ``Skills.handle never reads through a symlink dropped in the directory`` () 
     Assert.DoesNotContain("link.md", listed)
     Assert.DoesNotContain("TOPSECRET", listed)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Skills.schema names the skill tool`` () =
     Assert.Equal(ToolRef "skill", Skills.schema.tool)
 
 // ================= ConsoleFaces =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line`` () =
     Assert.Contains("unreachable", ConsoleFaces.render MindUnreachable)
@@ -773,6 +841,7 @@ let ``ConsoleFaces.render gives each not-her Notice a distinct, non-empty line``
 
 // ================= the membrane: NetPolicy + Capability + Sandbox (dormant) =================
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
     for blocked in [ "127.0.0.1"; "10.0.0.1"; "172.16.0.1"; "192.168.1.1"; "169.254.169.254"; "100.64.0.1"; "100.100.100.200"; "198.18.0.1"
@@ -783,6 +852,7 @@ let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes publi
     for ok in [ "8.8.8.8"; "1.1.1.1"; "2606:4700:4700::1111"; "100.128.0.1"; "198.20.0.1" ] do // CGNAT/benchmark upper bounds are public
         Assert.False(NetPolicy.isBlockedIp ok, ok)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``NetPolicy.check: allowlist + scheme + literal-IP block, fail-closed`` () =
     let allow = [ "api.anthropic.com"; "*.openai.com" ]
@@ -795,6 +865,7 @@ let ``NetPolicy.check: allowlist + scheme + literal-IP block, fail-closed`` () =
     match NetPolicy.check allow (Uri "http://[::1]/") with NetPolicy.Denied _ -> () | _ -> failwith "bracketed IPv6 loopback must be denied"
     match NetPolicy.check allow (Uri "http://2130706433/") with NetPolicy.Denied _ -> () | _ -> failwith "numeric IPv4 (127.0.0.1) must be denied"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable`` () =
     let dir = tmpDir ()
@@ -809,6 +880,7 @@ let ``Capability.validate rejects the being's store, its ancestors, and its chil
     Directory.CreateSymbolicLink(link, store) |> ignore
     match Capability.validate store { Capability.scratchOnly scratch with writes = [ link ] } with Error _ -> () | Ok _ -> failwith "a symlink into the store must be rejected"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant`` () =
     let dir = tmpDir ()
@@ -821,6 +893,7 @@ let ``Capability.within fully resolves an intermediate symlink — a path throug
     Assert.True(Capability.within [ work ] (Path.Combine(work, "ok.txt"))) // a real path in the grant is fine
     Assert.False(Capability.within [ work ] (Path.Combine(link, "seal.json"))) // through the link into the store: outside
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem`` () =
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux) then
@@ -832,6 +905,7 @@ let ``Capability.validate rejects a case-variant of the store on a case-insensit
         | Error _ -> () // same directory on macOS/Windows → must be rejected
         | Ok _ -> failwith "a case-variant of the store must be rejected on a case-insensitive filesystem"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Sandbox.run runs the program and returns its output`` () =
     let cap = { Capability.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
@@ -839,6 +913,7 @@ let ``Sandbox.run runs the program and returns its output`` () =
     | Returned parts -> Assert.Contains("hello-world", Format.partsText parts)
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Sandbox.run times out into an honest fault (no answer), never hangs`` () =
     // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a Faulted —
@@ -858,6 +933,7 @@ let private storeDir () =
     Directory.CreateDirectory s |> ignore
     s
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``WorldTools.provision builds the fs + run world set, rejects a grant touching the store, warns on an unknown kind`` () =
     let store = storeDir ()
@@ -877,6 +953,7 @@ let ``WorldTools.provision builds the fs + run world set, rejects a grant touchi
     Assert.True(warnings |> List.exists (fun w -> w.Contains "store"), "the store grant must be rejected")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "frobnicate"), "an unknown kind must be warned")
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
@@ -901,6 +978,7 @@ let ``fs tools round-trip within the granted workspace, refuse a path outside it
     | Returned [ Image _ ] -> ()
     | _ -> failwith "an image file must read back as an Image part"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``fs_edit replaces a unique snippet; refuses outside the grant; honest on not-found and non-unique`` () =
     let work = tmpDir ()
@@ -929,6 +1007,7 @@ let ``fs_edit replaces a unique snippet; refuses outside the grant; honest on no
     | Refused msg -> Assert.Contains("not permitted", msg)
     | Returned _ -> failwith "a path outside the granted writes must be refused"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole file`` () =
     let work = tmpDir ()
@@ -962,6 +1041,7 @@ let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole 
     | Returned parts -> Assert.Contains("binary file", Format.partsText parts)
     | Refused e -> failwith ("binary read should return an honest marker: " + e)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips through fs_edit`` () =
     // regression guard: normalizing CRLF→LF in a slice would make a snippet she reads fail to match on disk.
@@ -980,6 +1060,7 @@ let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips thr
     | Returned parts -> Assert.Contains("1 replacement", Format.partsText parts)
     | Refused e -> failwith ("edit of a just-read CRLF snippet should match: " + e)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``run executes a shell command via bash -lc (unconfined — sandbox set aside), sequences, and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
@@ -997,6 +1078,7 @@ let ``run executes a shell command via bash -lc (unconfined — sandbox set asid
     | Refused msg -> Assert.Contains("bad args", msg)
     | Returned _ -> failwith "run with no command must refuse"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``run is NOT registered without the unconfined opt-in`` () =
     let work = tmpDir ()
@@ -1006,6 +1088,7 @@ let ``run is NOT registered without the unconfined opt-in`` () =
 
 // ================= run sessions (non-blocking / interactive; output → Perceived) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``a run session streams output back (as Perceived), takes a verbatim write, lists while alive, and closes`` () =
     wireSessions ()
@@ -1023,12 +1106,14 @@ let ``a run session streams output back (as Perceived), takes a verbatim write, 
     match write "more\n" with
     | Refused _ -> () | Returned _ -> failwith "a write to a closed session must refuse"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``writeSession to an unknown session refuses honestly`` () =
     match (Sessions.writeSession (TimeSpan.FromSeconds 5.0) "deadbeef" "x").Result with
     | Refused m -> Assert.Contains("no such session", m)
     | Returned _ -> failwith "an unknown session must refuse, never fabricate a write"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``an exiting session flushes its output, reports the exit, and leaves the open set`` () =
     wireSessions ()
@@ -1040,6 +1125,7 @@ let ``an exiting session flushes its output, reports the exit, and leaves the op
     Assert.True(got.IndexOf "done-here" < got.IndexOf "exited", "the output must reach her BEFORE the exit notice (honest ordering)")
     Assert.DoesNotContain(id, Sessions.openSessions () |> List.map fst) // removed from the open set
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``a session that fails to start refuses honestly and leaves no phantom entry`` () =
     wireSessions ()
@@ -1053,6 +1139,7 @@ let ``a session that fails to start refuses honestly and leaves no phantom entry
 
 // ================= status (the inward live-situation built-in) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``status is an un-gateable inward built-in rendering the live situation; absent when no reader is wired`` () =
     let mem = FileMemory.create (tmpDir ()) clock
@@ -1092,6 +1179,7 @@ let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``joined spawn runs a child to rest on the brief and returns its expressed result`` () =
     let h = spawnWith echoMind
@@ -1103,6 +1191,7 @@ let ``joined spawn runs a child to rest on the brief and returns its expressed r
     | Refused m -> Assert.Contains("task", m)
     | Returned _ -> failwith "spawn with no task must refuse"
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``spawn passes the context she hands it into the child's brief`` () =
     let h = spawnWith echoMind
@@ -1110,6 +1199,7 @@ let ``spawn passes the context she hands it into the child's brief`` () =
     | Returned p -> Assert.Contains("plover", Format.partsText p) // context she gave is in the child's view
     | Refused e -> failwith e
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``spawn recursion is depth-bounded — an always-spawning child terminates, never fork-bombs`` () =
     let h = spawnWith alwaysSpawnsMind
@@ -1119,6 +1209,7 @@ let ``spawn recursion is depth-bounded — an always-spawning child terminates, 
     | Returned _ -> () // it bottomed out at the depth limit and unwound
     | Refused _ -> () // (the top itself could be refused if already deep — either way it terminated)
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``spawn session runs in the background and delivers its result as a Perceived`` () =
     let captured = System.Collections.Concurrent.ConcurrentQueue<string>()
@@ -1189,6 +1280,7 @@ let private mountFake prefix =
     | Some r -> r
     | None -> failwith "mount should succeed against the fake server"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)`` () =
     let entries, client = mountFake "test"
@@ -1204,6 +1296,7 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     | _ -> failwith "an image result must map to an Image part"
     client.dispose ()
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Mcp client matches concurrent calls to their own responses by id`` () =
     let entries, client = mountFake "t"
@@ -1216,6 +1309,7 @@ let ``Mcp client matches concurrent calls to their own responses by id`` () =
     Assert.Contains("\"n\":2", txt b.Result)
     client.dispose ()
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused`` () =
     let entries, client = mountFake "t"
@@ -1225,6 +1319,7 @@ let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own fai
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
     client.dispose ()
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.mount returns None (no hang) when the server never answers within the timeout`` () =
     // a transport whose server never responds — mount must time out to None, dispose the transport, and not hang.
@@ -1240,6 +1335,7 @@ let ``Mcp.mount returns None (no hang) when the server never answers within the 
     let r = (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent).Result
     Assert.True(Option.isNone r, "a silent server must time out to None, never hang or mount")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
     let entries, client = mountFake "t"
@@ -1253,6 +1349,7 @@ let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
         with _ -> true
     Assert.True(faulted, "a call after the transport closed must fault, never hang")
 
+[<Trait("kind", "unit")>]
 [<Fact>]
 let ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
@@ -1316,6 +1413,7 @@ let private sseResult (resp: System.Net.HttpListenerResponse) (id: int) (text: s
     resp.ContentType <- "text/event-stream"
     resp.OutputStream.Write(bytes, 0, bytes.Length)
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call`` () =
     withHttpMcp
@@ -1331,6 +1429,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
                 client.dispose ()
             | None -> failwith "http mount should succeed")
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)`` () =
     withHttpMcp
@@ -1348,6 +1447,7 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
                 client.dispose () // cancels the still-open read — no leaked connection
             | None -> failwith "http mount should succeed")
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stall`` () =
     withHttpMcp
@@ -1368,6 +1468,7 @@ let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stal
                 client.dispose ()
             | None -> failwith "http mount should succeed")
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design`` () =
     // the runtime overlaps a thought's several Invokes, so two calls to one stdio server hit `send` at once. The
@@ -1382,6 +1483,7 @@ let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under t
 
 // ================= find_tool (the inward catalog search) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``find_tool searches the world tools by keyword — exact substring, honest-empty`` () =
     let mem = FileMemory.create (tmpDir ()) clock
@@ -1398,6 +1500,7 @@ let ``find_tool searches the world tools by keyword — exact substring, honest-
     Assert.DoesNotContain("weather", find "{\"query\":\"file\"}")  // only the match
     Assert.Contains("no tool matches", find "{\"query\":\"zzzznope\"}") // honest-empty
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)`` () =
     let h (tag: string) : ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text tag ])
@@ -1425,6 +1528,7 @@ let ``deferred tools stay out of the frame catalog yet remain invokable and find
 
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal`` () =
     let blobs = blobsIn ()
@@ -1444,6 +1548,7 @@ let ``Oversized.bound preserves a too-large output in a blob, returning head + r
     | Returned [ Text "small" ] -> ()
     | _ -> failwith "a small output must pass through unchanged"
 
+[<Trait("kind", "integration")>]
 [<Fact>]
 let ``Oversized.bound is idempotent — bounding an already-bounded output changes nothing`` () =
     // a bounded result is itself <= threshold, so wrapping twice is a true no-op: she is never handed a ref to a
