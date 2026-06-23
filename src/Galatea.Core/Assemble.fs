@@ -21,42 +21,39 @@ module Assemble =
     let renderMoments (moments: Moment list) : Part list = moments |> List.collect partsOf
     let partsLength (parts: Part list) : int = parts |> List.sumBy (function Text t -> t.Length | Image _ -> 0)
 
-    let private render = renderMoments
+    let private momentLen (m: Moment) = partsLength (renderMoments [ m ])
 
-    let private toolLine (s: ToolSchema) =
-        let (ToolRef t) = s.tool
-        t + " — " + s.description
-
-    let private len = partsLength
-
-    // Trim text parts to a char budget, KEEPING THE NEWEST (recent is oldest-first, so a recency view must drop the
-    // oldest, never the newest). Consume the budget from the newest end; the oldest part that crosses the boundary is
-    // truncated; images pass through. (A backwards trim that kept the oldest would crush the live working thread — the
-    // message being responded to — when the window is tight.)
-    let private trim budget parts =
-        let rec loop acc rem ps = // ps is newest-first; prepending builds acc oldest-first
-            match ps with
+    // Trim the recent tail to a char budget at MOMENT granularity: keep the newest moments (the list is oldest-first)
+    // whose cumulative render fits, always keeping at least the newest (the live working thread). Older moments are
+    // dropped WHOLE — the autonomic compress reflex (Runtime) is what condenses an overflow losslessly; this is only the
+    // final backstop bound. A single newest moment larger than the budget is kept whole (oversized tool output is
+    // blob-folded and compress clamps upstream, so this is rare). Whole moments, not split parts: each becomes one native
+    // turn, so the boundary stays clean.
+    let private trimMoments (budget: int) (recent: Moment list) : Moment list =
+        let rec take acc used =
+            function
+            | m :: older ->
+                let l = momentLen m
+                if List.isEmpty acc || used + l <= budget then take (m :: acc) (used + l) older else acc
             | [] -> acc
-            | (Image _ as p) :: rest -> loop (p :: acc) rem rest
-            | Text t :: rest when t.Length <= rem -> loop (Text t :: acc) (rem - t.Length) rest
-            | Text t :: _ when rem > 0 -> Text(t.Substring(0, rem)) :: acc // the oldest partially-kept moment
-            | _ -> acc
-        loop [] budget (List.rev parts)
+        take [] 0 (List.rev recent) // iterate newest→oldest; prepending yields oldest-first
+
+    // Frame one standing given as a labeled block (the label first-person because this is the seed the model wakes into,
+    // ARCHITECTURE § The standing frame — content, not engineering prose). An empty given contributes nothing — never a
+    // blank header.
+    let private frame (label: string) (parts: Part list) : Part list =
+        match parts with
+        | [] -> []
+        | ps -> (Text(label + "\n") :: ps) @ [ Text "\n\n" ]
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution
-    // (the seeded given, the spine) and the standing self (grown, self-authored, revisable by the mind). Recent (volatile)
-    // is trimmed to whatever char budget the two leave. An empty given omits its section — never a blank header.
+    // (the seeded given, the spine) and the standing self (grown, self-authored, revisable by the mind). They are framed
+    // into `system`. Recent (volatile) is trimmed to whatever char budget the two leave. The catalog rides through to
+    // the adapter, which renders it as native tool definitions (not text in the frame).
     let assemble (budget: Budget) (constitution: Part list) (standingSelf: Part list) (recent: Moment list) (catalog: ToolCatalog) : Prompt =
-        let recentParts = render recent
-        let left = max 0 (budget.chars - len constitution - len standingSelf) // the givens kept whole; recent trimmed
-        let tools =
-            match catalog.tools with
-            | [] -> []
-            | ts -> [ { label = "Tools"; parts = [ Text (ts |> List.map toolLine |> String.concat "\n") ] } ]
-        let givens =
-            [ if not (List.isEmpty constitution) then { label = "Constitution"; parts = constitution }
-              if not (List.isEmpty standingSelf) then { label = "StandingSelf"; parts = standingSelf } ]
-        { sections =
-            tools
-            @ givens
-            @ [ { label = "Recent"; parts = trim left recentParts } ] }
+        let left = max 0 (budget.chars - partsLength constitution - partsLength standingSelf) // the givens kept whole; recent trimmed
+        { system =
+            frame "My constitution — the given I woke into, not rules imposed on me:" constitution
+            @ frame "Who I am now — my own, and mine to revise:" standingSelf
+          recent = trimMoments left recent
+          catalog = catalog }

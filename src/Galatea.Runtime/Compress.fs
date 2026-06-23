@@ -34,9 +34,11 @@ module Compress =
             "Condense the transcript below into a faithful, neutral condensation that preserves the active thread "
             + "(the current plan, progress, and any open task). Keep it brief. Add nothing that is not present; "
             + "do not advise, judge, or editorialize. Output only the condensation."
-        { sections =
-            [ { label = "Task"; parts = [ Text instruction ] }
-              { label = "Transcript"; parts = Assemble.renderMoments moments } ] }
+        // system = the directive; recent = the transcript span to condense (the adapter lays it out as native turns);
+        // catalog empty so the adapter offers NO tools — the autonomic condensation only produces text, never acts.
+        { system = [ Text instruction ]
+          recent = moments
+          catalog = { tools = [] } }
 
     // Take the newest moments (iterate newest→older) whose render fits `budget`; prepending yields oldest-first order.
     // Module-level (not inside the task CE) so the recursion stays statically compilable.

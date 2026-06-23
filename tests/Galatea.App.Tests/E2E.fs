@@ -37,7 +37,7 @@ let private mindScript (intents: Intent list) : Mind =
     let q = System.Collections.Generic.Queue<Intent>(intents)
     { think = fun _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else rest []) } // exhausted → rest (never loops)
 
-let private promptText (p: Prompt) = p.sections |> List.collect (fun s -> s.parts) |> Format.partsText
+let private promptText (p: Prompt) = Format.partsText p.system + "\n" + Format.partsText (Assemble.renderMoments p.recent)
 let private mindFn (f: Prompt -> Intent) : Mind = { think = fun p -> Task.FromResult(f p) }
 let private mindFault: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "the mind is unreachable") }
 
@@ -320,8 +320,12 @@ let private freePort () =
     l.Stop()
     p
 
-// an OpenAI chat-completion body whose message content is the `wire` JSON (the shape the model is asked to emit)
-let private openAiResp (wire: string) = sprintf """{"choices":[{"message":{"content":%s}}]}""" (System.Text.Json.JsonSerializer.Serialize wire)
+// native OpenAI chat-completion responses: a plain spoken reply (assistant text), or a native tool call. `arguments`
+// is a JSON *string* (the OpenAI convention), so the opaque args the handler parses is carried verbatim.
+let private jstr (s: string) = System.Text.Json.JsonSerializer.Serialize s
+let private openAiSay (text: string) = sprintf """{"choices":[{"message":{"content":%s}}]}""" (jstr text)
+let private openAiToolCall (tool: string) (argsJson: string) =
+    sprintf """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)
 
 // serve `responses` (one per think, in order) from a localhost listener; the request body is drained and ignored
 let private withFakeOpenAi (responses: string list) (f: string -> unit) =
@@ -336,7 +340,7 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
             while listener.IsListening do
                 let ctx = listener.GetContext()
                 (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore // drain the request
-                let body = match q.TryDequeue() with | true, r -> r | _ -> openAiResp """{"say":"(no scripted response)","continue":false}"""
+                let body = match q.TryDequeue() with | true, r -> r | _ -> openAiSay "(no scripted response)"
                 let bytes = Text.Encoding.UTF8.GetBytes body
                 ctx.Response.ContentType <- "application/json"
                 ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
@@ -348,28 +352,28 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
 
 let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs clock -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs clock
 
-let ``E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path`` () =
-    withFakeOpenAi [ openAiResp """{"say":"hello, Kai","continue":false}""" ] (fun baseUrl ->
+let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
+    withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello, Kai") "should contain")
 
-let ``E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result`` () =
+let ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "wire-note.txt")
-    let toolWire = sprintf """{"say":null,"continue":true,"tools":[{"tool":"fs_write","args":{"path":%s,"content":"WIRED"}}]}""" (System.Text.Json.JsonSerializer.Serialize path)
-    withFakeOpenAi [ openAiResp toolWire; openAiResp """{"say":"wrote it","continue":false}""" ] (fun baseUrl ->
+    let argsJson = sprintf """{"path":%s,"content":"WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
+    withFakeOpenAi [ openAiToolCall "fs_write" argsJson; openAiSay "wrote it" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
-        Expect.isTrue (File.Exists path) "should hold" // the wire tool call really ran the fs tool
+        Expect.isTrue (File.Exists path) "should hold" // the native tool call really ran the fs tool
         Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the tool result) replied
 
-let ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash`` () =
-    withFakeOpenAi [ openAiResp "just plain words, not the json shape" ] (fun baseUrl ->
+let ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech`` () =
+    withFakeOpenAi [ openAiSay "just talking, no tool" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
-        Expect.contains (b.said) ("just plain words, not the json shape") "should contain" // fallback: the whole reply becomes one spoken line
+        Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
         Expect.isFalse (live.state.active) "should not hold")
 
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
@@ -462,9 +466,9 @@ let tests =
             unixCase "E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation" ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation``
             unixCase "E2E: several tool calls in one thought are dispatched as a joined set — all results are seen" ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen``
             testCase "E2E (production loop): the loop answers over the real inbox and rests at EOF" ``E2E (production loop): the loop answers over the real inbox and rests at EOF``
-            testCase "E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path" ``E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path``
-            testCase "E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result``
-            testCase "E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash" ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash``
+            testCase "E2E (real adapter, fake provider): the model greets back through the actual request/response path" ``E2E (real adapter, fake provider): the model greets back through the actual request/response path``
+            testCase "E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result``
+            testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
         ]
         testList "live" [
             testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``

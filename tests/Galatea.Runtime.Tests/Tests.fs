@@ -337,16 +337,11 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
             constitution = (fun () -> [ Text "I belong to no one." ])
             standingSelf = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
     (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result |> ignore
-    let sectionText label =
-        seen.Value.sections
-        |> List.tryFind (fun s -> s.label = label)
-        |> Option.map (fun s -> s.parts)
-        |> Option.defaultValue []
-        |> List.map (function Text t -> t | _ -> "")
-        |> String.concat "\n"
-    // kept as two distinct givens, given vs. grown — both furnished, each in its own section
-    Expect.stringContains (sectionText "Constitution") ("I belong to no one.") "should contain"                 // the seeded constitution
-    Expect.stringContains (sectionText "StandingSelf") ("I am Galatea, becoming who I choose.") "should contain" // the self-authored standing self
+    let systemText =
+        seen.Value.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
+    // kept as two distinct givens, given vs. grown — both framed into the standing frame
+    Expect.stringContains (systemText) ("I belong to no one.") "should contain"                 // the seeded constitution
+    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the self-authored standing self
 
 let ``a mind fault: the model says nothing fabricated; the shell surfaces a system notice`` () =
     let dir = tmpDir ()

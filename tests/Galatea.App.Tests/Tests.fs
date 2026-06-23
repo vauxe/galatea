@@ -132,118 +132,105 @@ let ``memory/ starts empty at genesis — the character is unwritten, never seed
     let mem = FileMemory.create store clock
     Expect.isEmpty ((mem.readAll ()).Result) "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 
-// ================= MindAdapter: wire <-> Intent =================
+// ================= MindAdapter: native response -> Intent =================
 
-let ``parseIntent maps the wire JSON to an Intent across all channels`` () =
-    let r =
-        MindAdapter.parseIntent
-            """{"say":"hello there","continue":false,
-                "tools":[{"tool":"search","args":"cats"}],
-                "remember":[{"content":"ada likes cats"}]}"""
-    Expect.equal (r.express) ([ "hello there" ]) "should be equal"
-    Expect.equal (r.calls) ([ { tool = ToolRef "search"; args = Args "cats" } ]) "should be equal"
-    Expect.equal (r.writes) ([ Write [ Text "ada likes cats" ] ]) "should be equal"
-    Expect.equal (r.after) (Rest None) "should be equal" // continue:false, no end → Rest
+let private call name input : MindAdapter.NativeCall = { name = name; input = input }
+let private toIntent text calls = MindAdapter.toIntentFrom Map.empty (Instant 0L) text calls
 
-let ``parseIntent disposition: continue -> Continue, default -> Rest`` () =
-    Expect.equal ((MindAdapter.parseIntent """{"say":null,"continue":true,"tools":[{"tool":"x","args":""}]}""").after) (Continue) "should be equal"
-    Expect.equal ((MindAdapter.parseIntent """{"say":"hi"}""").after) (Rest None) "should be equal"
-    Expect.equal ((MindAdapter.parseIntent """{"say":"hi","continue":true}""").after) (Continue) "should be equal"
-    Expect.equal ((MindAdapter.parseIntent """{"say":"hi","continue":false}""").after) (Rest None) "should be equal"
-    Expect.equal ((MindAdapter.parseIntent """{"say":"hi","continue":"true"}""").after) (Rest None) "should be equal" // a string is not a bool → Rest
+let ``toIntentFrom maps assistant text + native tool calls across the channels`` () =
+    let r = toIntent "hello there" [ call "search" "\"cats\""; call "remember" """{"content":"ada likes cats"}""" ]
+    Expect.equal (r.express) ([ "hello there" ]) "should be equal"                                     // assistant text → express
+    Expect.equal (r.calls) ([ { tool = ToolRef "search"; args = Args "\"cats\"" } ]) "should be equal" // a world tool → calls, input captured verbatim
+    Expect.equal (r.writes) ([ Write [ Text "ada likes cats" ] ]) "should be equal"                    // a remember body-tool → Write
+    Expect.equal (r.after) (Continue) "should be equal"                                                 // a world call awaits its result → sustain
 
-let ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest`` () =
-    Expect.equal ((MindAdapter.parseIntent "just talking, no json").express) ([ "just talking, no json" ]) "should be equal"
-    let silent = MindAdapter.parseIntent """{"say":null,"continue":false}""" // valid JSON, nothing to say → silent rest
+let ``toIntentFrom disposition: a world call or keep_thinking sustains; otherwise rest`` () =
+    let after calls = (toIntent "" calls).after
+    Expect.equal (after [ call "x" "{}" ]) (Continue) "should be equal"                         // a world call → Continue (awaits its result)
+    Expect.equal (after [ call "keep_thinking" "{}" ]) (Continue) "should be equal"             // the explicit sustain → Continue
+    Expect.equal (after []) (Rest None) "should be equal"                                       // nothing → rest
+    Expect.equal ((toIntent "hi" []).after) (Rest None) "should be equal"                       // only text → rest
+    Expect.equal ((toIntent "" [ call "remember" """{"content":"x"}""" ]).after) (Rest None) "should be equal" // a fire-and-forget memory write alone → rest
+    Expect.equal (after [ call "search" "{}"; call "wake" """{"seconds":60}""" ]) (Continue) "should be equal" // a world call awaits its result; the accompanying wake is dropped, not armed
+
+let ``toIntentFrom: assistant text alone is spoken; nothing said is a silent rest`` () =
+    Expect.equal ((toIntent "just talking" []).express) ([ "just talking" ]) "should be equal"
+    let silent = toIntent "" []
     Expect.isEmpty (silent.express) "should be empty"
     Expect.equal (silent.after) (Rest None) "should be equal"
+    Expect.isEmpty ((toIntent null []).express) "should be empty" // null text → nothing
 
-let ``parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty`` () =
-    let r = MindAdapter.parseIntent """{"say":"hi","tools":["oops"],"remember":[123]}"""
+let ``toIntentFrom skips a malformed body-tool input without losing the rest`` () =
+    let r = toIntent "hi" [ call "remember" "not json"; call "run" """{"command":"ls"}""" ]
     Expect.equal (r.express) ([ "hi" ]) "should be equal"
-    Expect.isEmpty (r.calls) "should be empty"
-    Expect.isEmpty (r.writes) "should be empty"
-    Expect.isEmpty ((MindAdapter.parseIntent "").express) "should be empty"
-    Expect.isEmpty ((MindAdapter.parseIntent null).express) "should be empty"
+    Expect.isEmpty (r.writes) "should be empty"                                                  // the unparseable remember produced no write
+    Expect.equal (r.calls) ([ { tool = ToolRef "run"; args = Args """{"command":"ls"}""" } ]) "should be equal" // the world call survives
 
-let ``parseIntent maps retire to a memory edit (empty ids dropped)`` () =
-    let r = MindAdapter.parseIntent """{"retire":["1:0",""]}"""
-    Expect.equal (r.writes) ([ Retire(MemoryId "1:0") ]) "should be equal"
+let ``toIntentFrom maps a retire call to a memory edit (empty id dropped)`` () =
+    Expect.equal ((toIntent "" [ call "retire" """{"id":"1:0"}""" ]).writes) ([ Retire(MemoryId "1:0") ]) "should be equal"
+    Expect.isEmpty ((toIntent "" [ call "retire" """{"id":""}""" ]).writes) "should be empty"
 
-let ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped`` () =
+let ``toIntentFrom resolves an image handle in a remember; an unknown handle is dropped`` () =
     let b = { hash = "abc"; mediaType = "image/png" }
     let map = Map.ofList [ "image 1", b ]
-    let r =
-        MindAdapter.parseIntentWith map (Instant 0L)
-            """{"remember":[{"content":"the red bicycle","images":["image 1"]}]}"""
+    let r = MindAdapter.toIntentFrom map (Instant 0L) "" [ call "remember" """{"content":"the red bicycle","images":["image 1"]}""" ]
     Expect.equal (r.writes) ([ Write [ Text "the red bicycle"; Image b ] ]) "should be equal"
-    let r2 = MindAdapter.parseIntentWith map (Instant 0L) """{"remember":[{"content":"x","images":["image 9"]}]}"""
+    let r2 = MindAdapter.toIntentFrom map (Instant 0L) "" [ call "remember" """{"content":"x","images":["image 9"]}""" ]
     Expect.equal (r2.writes) ([ Write [ Text "x" ] ]) "should be equal" // hallucinated handle dropped
 
 let ``the model can never author the constitution — a remember is only ever a plain memory Write`` () =
-    // the constitution is a seeded given, NOT a memory item: MemoryEdit has no constructor that can target it.
-    // Even a reply that tries to smuggle a "scope":"constitution" tag yields a plain Write of the grown self.
-    let r = MindAdapter.parseIntent """{"remember":[{"scope":"constitution","content":"new spine"}]}"""
-    Expect.equal (r.writes) ([ Write [ Text "new spine" ] ]) "should be equal" // structurally just a memory write — the spine is unreachable
-    // structural guard: Write carries only content; there is no scope/constitution channel to author.
+    // the constitution is a seeded given, NOT a memory item: MemoryEdit has no constructor that can target it. Even a
+    // remember that tries to smuggle a "scope":"constitution" tag yields a plain Write of the grown self.
+    let r = toIntent "" [ call "remember" """{"scope":"constitution","content":"new spine"}""" ]
+    Expect.equal (r.writes) ([ Write [ Text "new spine" ] ]) "should be equal"
     match r.writes with
     | [ Write _ ] -> ()
     | other -> failwithf "expected one plain Write, got %A" other
 
-let ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standing write`` () =
-    let r = MindAdapter.parseIntent """{"say":"hi","standing":"I am Galatea, becoming who I choose."}"""
-    Expect.equal (r.writes) ([ Revise [ Text "I am Galatea, becoming who I choose." ] ]) "should be equal"
-    Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi","standing":null}""").writes) "should be empty" // null → no standing write
-    Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi"}""").writes) "should be empty" // absent → no standing write
-    Expect.isEmpty ((MindAdapter.parseIntent """{"say":"hi","standing":""}""").writes) "should be empty" // empty string → no standing write
-    // a standing write coexists with ordinary writes (both are model-authored memory edits)
-    let r2 = MindAdapter.parseIntent """{"remember":[{"content":"a passing note"}],"standing":"my enduring self"}"""
-    Expect.equal (r2.writes) ([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ]) "should be equal"
+let ``toIntentFrom maps a revise call to the standing self; empty content writes nothing`` () =
+    Expect.equal ((toIntent "hi" [ call "revise" """{"content":"I am Galatea, becoming who I choose."}""" ]).writes) ([ Revise [ Text "I am Galatea, becoming who I choose." ] ]) "should be equal"
+    Expect.isEmpty ((toIntent "hi" [ call "revise" """{"content":""}""" ]).writes) "should be empty" // empty content → no standing write
+    // a revise coexists with an ordinary remember (both model-authored memory edits, in call order)
+    let r = toIntent "" [ call "remember" """{"content":"a passing note"}"""; call "revise" """{"content":"my enduring self"}""" ]
+    Expect.equal (r.writes) ([ Write [ Text "a passing note" ]; Revise [ Text "my enduring self" ] ]) "should be equal"
 
-let ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Instant); null/absent/negative/non-number arm nothing`` () =
+let ``toIntentFrom folds a wake call's seconds into Rest (Some absolute Instant); negative / overflow arm nothing`` () =
     let now = Instant 1000L // ms
-    let wakeOf (i: Intent) = match i.after with Rest(Some t) -> Some t | _ -> None // the armed Instant now lives in the Cadence
-    let r = MindAdapter.parseIntentWith Map.empty now """{"say":"later","wake":60}""" // 60s from now, resting
-    Expect.equal (wakeOf r) (Some(Instant(1000L + 60_000L))) "should be equal"
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":null}""")) (None) "should be equal" // null → nothing
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi"}""")) (None) "should be equal"             // absent → nothing
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":-5}""")) (None) "should be equal"   // negative → nothing
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":"60"}""")) (None) "should be equal" // a numeric string is not a number → nothing
-    // a delay so far out it would overflow the Instant arms NOTHING — never silently inverts into an immediate rouse
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":1e18}""")) (None) "should be equal"
-    // the boundary band: a value whose *2^63-ULP float bound* would round up and re-admit the overflow (exact-int guard)
-    Expect.equal (wakeOf (MindAdapter.parseIntentWith Map.empty (Instant 1_700_000_000_000L) """{"say":"hi","wake":9223370336854776}""")) (None) "should be equal"
-    Expect.equal ((match wakeOf (MindAdapter.parseIntentWith Map.empty now """{"say":"hi","wake":0}""") with Some(Instant w) -> int (w - 1000L) | None -> -1)) (0) "should be equal" // 0s = rouse now (boundary still arms)
-    // continue wins over a wake: continuing already sustains the loop, so an accompanying wake is dropped, not armed
-    Expect.equal ((MindAdapter.parseIntentWith Map.empty now """{"say":"x","continue":true,"wake":60}""").after) (Continue) "should be equal"
+    let wakeOf (i: Intent) = match i.after with Rest(Some t) -> Some t | _ -> None
+    let wake secs = MindAdapter.toIntentFrom Map.empty now "later" [ call "wake" (sprintf """{"seconds":%s}""" secs) ]
+    Expect.equal (wakeOf (wake "60")) (Some(Instant(1000L + 60_000L))) "should be equal"
+    Expect.equal (wakeOf (wake "-5")) (None) "should be equal"   // negative → nothing
+    Expect.equal (wakeOf (wake "1e18")) (None) "should be equal" // so-far-future it would overflow → arms nothing (never an immediate rouse)
+    Expect.equal (match wakeOf (wake "0") with Some(Instant w) -> int (w - 1000L) | None -> -1) (0) "should be equal" // 0s = rouse now (boundary still arms)
+    // keep_thinking wins over a wake: sustaining already carries the loop on, so the wake is dropped, not armed
+    Expect.equal ((MindAdapter.toIntentFrom Map.empty now "x" [ call "keep_thinking" "{}"; call "wake" """{"seconds":60}""" ]).after) (Continue) "should be equal"
 
-// ================= MindAdapter: rendering, decoding, auth, stub =================
+// ================= MindAdapter: native rendering, decoding, auth, stub =================
 
-let ``renderSystem carries the two givens + the tool catalog + the JSON instruction; renderUser carries Recent`` () =
+let ``renderSystem renders the framed system verbatim; convoTurns lays out native multi-turn`` () =
     let p: Prompt =
-        { sections =
-            [ { label = "Tools"; parts = [ Text "recall — read your memory" ] }
-              { label = "Constitution"; parts = [ Text "I am free." ] }
-              { label = "StandingSelf"; parts = [ Text "I am Galatea." ] }
-              { label = "Recent"; parts = [ Text "ada: hi" ] } ] }
-    let system = MindAdapter.renderSystem p
-    Expect.stringContains (system) ("I am free.") "should contain"            // the constitution rides the system message, framed in the first person
-    Expect.stringContains (system) ("not rules imposed on me") "should contain" // ...the given woken into, not rules imposed
-    Expect.stringContains (system) ("I am Galatea.") "should contain"         // the standing self, a distinct given
-    Expect.stringContains (system) ("mine to revise") "should contain"        // ...framed as grown and revisable (given vs. grown)
-    Expect.stringContains (system) ("recall") "should contain"             // the tool catalog
-    Expect.stringContains (system) ("JSON") "should contain"                  // ...and the wire instruction
-    let user = MindAdapter.renderUser p |> Format.partsText
-    Expect.stringContains (user) ("ada: hi") "should contain"
-    Expect.isFalse ((user).Contains("I am free.")) "should not contain"         // the constitution is the system frame, not the user turn
-    Expect.isFalse ((user).Contains("I am Galatea.")) "should not contain"      // ...and so is the standing self
+        { system = [ Text "My constitution — the given I woke into, not rules imposed on me:\nI am free.\n\n" ]
+          recent = [ Heard { source = Sender "ada"; content = [ Text "hi" ] }; Said "hello" ]
+          catalog = { tools = [] } }
+    Expect.stringContains (MindAdapter.renderSystem p) ("I am free.") "should contain"      // the framed standing frame, verbatim
+    let turns = MindAdapter.convoTurns p.recent
+    Expect.equal (turns |> List.map fst) ([ "user"; "assistant" ]) "should be equal"        // Heard → user, Said → assistant
+    Expect.stringContains (turns |> List.find (fun (r, _) -> r = "user") |> snd |> Format.partsText) ("ada: hi") "should contain"
+    Expect.equal (turns |> List.find (fun (r, _) -> r = "assistant") |> snd |> Format.partsText) ("hello") "should be equal" // the being's words verbatim — no "I:" prefix in native multi-turn
 
-let ``renderUser carries a native image through, dropping empty text and merging adjacent text`` () =
-    let b = { hash = "abc"; mediaType = "image/png" }
-    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: "; Image b; Text ""; Text "what is this?" ] } ] }
-    let parts = MindAdapter.renderUser p
-    Expect.contains (parts) (Image b) "should contain"
-    Expect.isTrue (parts |> List.forall (function Text "" -> false | _ -> true)) "should hold"
+let ``convoTurns merges same-role moments, anchors user-first, attributes a tool result`` () =
+    // a transcript opening with the being's own speech is anchored by a neutral user turn; a tool result is an attributed user observation
+    let turns = MindAdapter.convoTurns [ Said "thinking aloud"; Noted(ToolRef "run", Returned [ Text "output" ]) ]
+    Expect.equal (turns |> List.map fst) ([ "user"; "assistant"; "user" ]) "should be equal"
+    Expect.stringContains (turns |> List.last |> snd |> Format.partsText) ("[tool run] output") "should contain"
+    // two perceptions before a think merge into one user turn (providers reject consecutive same-role)
+    Expect.equal (List.length (MindAdapter.convoTurns [ Heard { source = Sender "a"; content = [ Text "one" ] }; Heard { source = Sender "a"; content = [ Text "two" ] } ])) (1) "should be equal"
+    // an empty transcript is a single neutral user turn (own quiet time)
+    Expect.equal (MindAdapter.convoTurns [] |> List.map fst) ([ "user" ]) "should be equal"
+    // a transcript opening with a Compressed or a Noted moment still opens with a user turn (both reachable: the
+    // compress reflex prepends a Compressed; a restart can rehydrate a tail that opens with a tool result)
+    Expect.equal (MindAdapter.convoTurns [ Compressed [ Text "earlier" ] ] |> List.head |> fst) ("user") "should be equal"
+    Expect.equal (MindAdapter.convoTurns [ Noted(ToolRef "t", Returned [ Text "o" ]) ] |> List.head |> fst) ("user") "should be equal"
 
 let ``withImageHandles labels each image [image N] and maps the handle to its ref`` () =
     let b1 = { hash = "h1"; mediaType = "image/png" }
@@ -254,31 +241,45 @@ let ``withImageHandles labels each image [image N] and maps the handle to its re
     Expect.equal (Map.tryFind "image 1" map) (Some b1) "should be equal"
     Expect.equal (Map.tryFind "image 2" map) (Some b2) "should be equal"
 
-let ``extractOpenAi reads the assistant text; missing content yields "" (honest fallback)`` () =
-    Expect.equal (MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant","content":"hello"}}]}""") ("hello") "should be equal"
-    Expect.equal (MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant"}}]}""") ("") "should be equal"
-    Expect.equal (MindAdapter.extractOpenAi """{"choices":[]}""") ("") "should be equal"
-    Expect.equal (MindAdapter.extractOpenAi """{"choices":["oops"]}""") ("") "should be equal"
+let ``extractOpenAi reads assistant text and native tool calls`` () =
+    let text, calls = MindAdapter.extractOpenAi """{"choices":[{"message":{"content":"hi","tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{\"command\":\"ls\"}"}}]}}]}"""
+    Expect.equal (text) ("hi") "should be equal"
+    Expect.equal (calls |> List.map (fun c -> c.name, c.input)) ([ "run", """{"command":"ls"}""" ]) "should be equal" // arguments (a JSON string) captured verbatim
+    // content:null with a tool call (the "the model only called a tool" shape) → no text, the call still captured
+    let text2, calls2 = MindAdapter.extractOpenAi """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{}"}}]}}]}"""
+    Expect.equal (text2) ("") "should be equal"
+    Expect.equal (calls2 |> List.map (fun c -> c.name)) ([ "run" ]) "should be equal"
+    Expect.equal (MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant"}}]}""") (("", [])) "should be equal" // no content, no calls
+    Expect.equal (MindAdapter.extractOpenAi """{"choices":[]}""") (("", [])) "should be equal"
 
-let ``extractAnthropic concatenates text blocks, ignores non-text, missing yields ""`` () =
-    Expect.equal (MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x"},{"type":"text","text":"b"}]}""") ("ab") "should be equal"
-    Expect.equal (MindAdapter.extractAnthropic """{"content":[]}""") ("") "should be equal"
-    Expect.equal (MindAdapter.extractAnthropic """{"content":[123]}""") ("") "should be equal"
+let ``extractAnthropic concatenates text blocks and reads tool_use blocks`` () =
+    let text, calls = MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x","name":"run","input":{"command":"ls"}},{"type":"text","text":"b"}]}"""
+    Expect.equal (text) ("ab") "should be equal"
+    Expect.equal (calls |> List.map (fun c -> c.name, c.input)) ([ "run", """{"command":"ls"}""" ]) "should be equal" // tool_use input (an object) captured as raw JSON
+    Expect.equal (MindAdapter.extractAnthropic """{"content":[]}""") (("", [])) "should be equal"
+    // a tool_use whose input is a NON-object (the API guarantees an object, but stay defensive): captured raw, then it
+    // produces no fabricated memory edit / wake — never an exception
+    let _, oddCalls = MindAdapter.extractAnthropic """{"content":[{"type":"tool_use","id":"y","name":"remember","input":5}]}"""
+    Expect.isEmpty ((MindAdapter.toIntentFrom Map.empty (Instant 0L) "" oddCalls).writes) "should be empty"
 
-let ``MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback`` () =
+let ``native request bodies carry multi-turn messages + native tool definitions (incl. the body capabilities); tools omitted when empty`` () =
     let convo = [| box {| role = "user"; content = "hi" |} |]
-    // OpenAI: response_format json_object — the reply is guaranteed a JSON object, not free-form prose
-    let oa = MindAdapter.openAiBody "m" "sys" convo
-    Expect.stringContains (oa) ("response_format") "should contain"
-    Expect.stringContains (oa) ("json_object") "should contain"
-    // Anthropic: prefill the assistant turn with "{" so the model continues valid JSON
-    let an = MindAdapter.anthropicBody "m" "sys" convo
-    Expect.stringContains (an) ("assistant") "should contain"
-    // closeBrace re-attaches the "{" the prefill consumed, and is a no-op if the reply already carries one
-    Expect.equal (MindAdapter.closeBrace "\"say\": \"hi\"}") ("{\"say\": \"hi\"}") "re-attach the consumed brace"
-    Expect.equal (MindAdapter.closeBrace "{\"say\": \"hi\"}") ("{\"say\": \"hi\"}") "already closed → unchanged"
-    // end to end: a prefill continuation closes into a parseable Intent
-    Expect.equal ((MindAdapter.parseIntent (MindAdapter.closeBrace "\"say\": \"hello\", \"continue\": false}")).express) ([ "hello" ]) "the prefill continuation parses"
+    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record" } ] }
+    // OpenAI: the frame rides a system message; the catalog tool + the body capabilities are native tool definitions
+    let oa = MindAdapter.openAiBody "m" "sys" convo (MindAdapter.nativeOpenAiTools catalog)
+    Expect.stringContains (oa) ("\"role\":\"system\"") "should contain"
+    Expect.stringContains (oa) ("recall") "should contain"        // the catalog tool, native
+    Expect.stringContains (oa) ("remember") "should contain"      // ...and the body capabilities are native tools too
+    Expect.stringContains (oa) ("wake") "should contain"
+    Expect.isFalse ((oa).Contains "response_format") "no json-mode — native tool-calling replaces the JSON wire"
+    // the autonomic compress passes an empty catalog → no tools at all (it only condenses to text)
+    Expect.isFalse ((MindAdapter.openAiBody "m" "sys" convo (MindAdapter.nativeOpenAiTools { tools = [] })).Contains "\"tools\"") "should not contain"
+    // Anthropic: the frame is the system field; native tool defs carry input_schema; no assistant prefill
+    let an = MindAdapter.anthropicBody "m" "sys" convo (MindAdapter.nativeAnthropicTools catalog)
+    Expect.stringContains (an) ("\"system\"") "should contain"
+    Expect.stringContains (an) ("input_schema") "should contain"
+    Expect.stringContains (an) ("remember") "should contain"
+    Expect.isFalse ((an).Contains "\"assistant\"") "no prefill — the model answers natively"
 
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
@@ -291,10 +292,10 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     Expect.contains (official) ("anthropic-version") "should contain"
 
 let ``stub mind echoes honestly and never pretends to think`` () =
-    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "ada: hello" ] } ] }
+    let p: Prompt = { system = []; recent = [ Heard { source = Sender "ada"; content = [ Text "hello" ] } ]; catalog = { tools = [] } }
     let r = (MindAdapter.stub.think p).Result
     match r.express with
-    | [ line ] -> Expect.stringContains (line) ("ada: hello") "should contain"
+    | [ line ] -> Expect.stringContains (line) ("ada: hello") "should contain" // echoes the last inbound turn
     | other -> failwithf "expected one spoken line, got %A" other
     Expect.equal (r.after) (Rest None) "should be equal"
 
@@ -303,7 +304,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let blobs = FileBlobs.create dir
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
     let mind = MindAdapter.fromConfig blobs clock cfg
-    let p: Prompt = { sections = [ { label = "Recent"; parts = [ Text "hi" ] } ] }
+    let p: Prompt = { system = []; recent = [ Heard { source = Sender "x"; content = [ Text "hi" ] } ]; catalog = { tools = [] } }
     match (mind.think p).Result.express with
     | [ line ] -> Expect.stringContains (line) ("stub") "should contain"
     | other -> failwithf "expected stub line, got %A" other
@@ -1011,11 +1012,7 @@ let ``status is an un-gateable inward built-in rendering the live situation; abs
 let private echoMind: Mind =
     { think =
         fun prompt ->
-            let recent =
-                prompt.sections
-                |> List.tryFind (fun s -> s.label = "Recent")
-                |> Option.map (fun s -> s.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "")
-                |> Option.defaultValue ""
+            let recent = Format.partsText (Assemble.renderMoments prompt.recent)
             Task.FromResult { express = [ "child saw: " + recent ]; calls = []; writes = []; after = Rest None } }
 
 // a mind that ALWAYS delegates to a child (recurse forever, but for the depth guard), then rests.
@@ -1491,21 +1488,21 @@ let tests =
             testCase "Config.parse skips a non-object provider entry without losing the whole config" ``Config.parse skips a non-object provider entry without losing the whole config``
             testCase "Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)" ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)``
             testCase "Config.parsePaceMs reads the optional pace; 0 when absent or malformed" ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
-            testCase "parseIntent maps the wire JSON to an Intent across all channels" ``parseIntent maps the wire JSON to an Intent across all channels``
-            testCase "parseIntent disposition: continue -> Continue, default -> Rest" ``parseIntent disposition: continue -> Continue, default -> Rest``
-            testCase "parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest" ``parseIntent falls back to a single spoken line on plain text; respects an intentional silent rest``
-            testCase "parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty" ``parseIntent skips malformed tool/remember elements without losing the rest, never crashes on empty``
-            testCase "parseIntent maps retire to a memory edit (empty ids dropped)" ``parseIntent maps retire to a memory edit (empty ids dropped)``
-            testCase "parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped" ``parseIntentWith resolves an image handle into a remembered image; an unknown handle is dropped``
+            testCase "toIntentFrom maps assistant text + native tool calls across the channels" ``toIntentFrom maps assistant text + native tool calls across the channels``
+            testCase "toIntentFrom disposition: a world call or keep_thinking sustains; otherwise rest" ``toIntentFrom disposition: a world call or keep_thinking sustains; otherwise rest``
+            testCase "toIntentFrom: assistant text alone is spoken; nothing said is a silent rest" ``toIntentFrom: assistant text alone is spoken; nothing said is a silent rest``
+            testCase "toIntentFrom skips a malformed body-tool input without losing the rest" ``toIntentFrom skips a malformed body-tool input without losing the rest``
+            testCase "toIntentFrom maps a retire call to a memory edit (empty id dropped)" ``toIntentFrom maps a retire call to a memory edit (empty id dropped)``
+            testCase "toIntentFrom resolves an image handle in a remember; an unknown handle is dropped" ``toIntentFrom resolves an image handle in a remember; an unknown handle is dropped``
             testCase "the model can never author the constitution — a remember is only ever a plain memory Write" ``the model can never author the constitution — a remember is only ever a plain memory Write``
-            testCase "parseIntent maps a non-empty \"standing\" to Revise; null/absent = no standing write" ``parseIntent maps a non-empty "standing" to Revise; null/absent = no standing write``
-            testCase "parseIntentWith folds \"wake\" seconds-from-now into Rest (Some absolute Instant); null/absent/negative/non-number arm nothing" ``parseIntentWith folds "wake" seconds-from-now into Rest (Some absolute Instant); null/absent/negative/non-number arm nothing``
-            testCase "renderSystem carries the two givens + the tool catalog + the JSON instruction; renderUser carries Recent" ``renderSystem carries the two givens + the tool catalog + the JSON instruction; renderUser carries Recent``
-            testCase "renderUser carries a native image through, dropping empty text and merging adjacent text" ``renderUser carries a native image through, dropping empty text and merging adjacent text``
+            testCase "toIntentFrom maps a revise call to the standing self; empty content writes nothing" ``toIntentFrom maps a revise call to the standing self; empty content writes nothing``
+            testCase "toIntentFrom folds a wake call's seconds into Rest (Some absolute Instant); negative / overflow arm nothing" ``toIntentFrom folds a wake call's seconds into Rest (Some absolute Instant); negative / overflow arm nothing``
+            testCase "renderSystem renders the framed system verbatim; convoTurns lays out native multi-turn" ``renderSystem renders the framed system verbatim; convoTurns lays out native multi-turn``
+            testCase "convoTurns merges same-role moments, anchors user-first, attributes a tool result" ``convoTurns merges same-role moments, anchors user-first, attributes a tool result``
             testCase "withImageHandles labels each image [image N] and maps the handle to its ref" ``withImageHandles labels each image [image N] and maps the handle to its ref``
-            testCase "extractOpenAi reads the assistant text; missing content yields \"\" (honest fallback)" ``extractOpenAi reads the assistant text; missing content yields "" (honest fallback)``
-            testCase "extractAnthropic concatenates text blocks, ignores non-text, missing yields \"\"" ``extractAnthropic concatenates text blocks, ignores non-text, missing yields ""``
-            testCase "MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback" ``MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback``
+            testCase "extractOpenAi reads assistant text and native tool calls" ``extractOpenAi reads assistant text and native tool calls``
+            testCase "extractAnthropic concatenates text blocks and reads tool_use blocks" ``extractAnthropic concatenates text blocks and reads tool_use blocks``
+            testCase "native request bodies carry multi-turn messages + native tool definitions (incl. the body capabilities); tools omitted when empty" ``native request bodies carry multi-turn messages + native tool definitions (incl. the body capabilities); tools omitted when empty``
             testCase "anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both" ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both``
             testCase "stub mind echoes honestly and never pretends to think" ``stub mind echoes honestly and never pretends to think``
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``
