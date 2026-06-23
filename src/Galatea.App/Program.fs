@@ -87,7 +87,7 @@ let main argv =
 
     // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
     // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
-    let recentBound, noSeize, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
+    let recentBound, stallAfter, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang her wake; a failed mount kills its process and costs only that server). Their tools join
@@ -182,7 +182,7 @@ let main argv =
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
-              recentBound = recentBound; noSeize = noSeize; timeout = thinkTimeout
+              recentBound = recentBound; stallAfter = stallAfter; timeout = thinkTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
@@ -198,7 +198,7 @@ let main argv =
           clock = clock
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
-          noSeize = noSeize          // rest only after this many byte-identical sustained thoughts (a fixed point)
+          stallAfter = stallAfter          // rest only after this many byte-identical sustained thoughts (a fixed point)
           timeout = thinkTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)

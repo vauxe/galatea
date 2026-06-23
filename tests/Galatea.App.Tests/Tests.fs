@@ -1011,7 +1011,7 @@ let private alwaysSpawnsMind: Mind =
 let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
     let deps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; noSeize = 6; timeout = TimeSpan.FromSeconds 5.0; world = world }
+        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; stallAfter = 6; timeout = TimeSpan.FromSeconds 5.0; world = world }
     let h = Spawn.handler deps
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h

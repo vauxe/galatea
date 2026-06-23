@@ -13,7 +13,7 @@ module Decide =
         let p, s = mint s
         { s with pending = Map.add p AwaitingThink s.pending; rouse = false }, [ Think p ]
 
-    // rest: a rest clears the fixed point, so the next waking is a fresh occasion (the shell's no-seize
+    // rest: a rest clears the fixed point, so the next waking is a fresh occasion (the shell's stall
     // guard counts only consecutive identical thoughts within one uninterrupted sustain cascade). With pending now
     // empty (the resolved Think is gone, no new effect minted), she is at-rest by derivation.
     let private quiesce (s: State) =
@@ -21,7 +21,7 @@ module Decide =
 
     let private onThought (s: State) (intent: Intent) : State * Effect list =
         // a byte-identical sustained thought is a fixed point: speak her words ONCE, then stay silent as it loops
-        // (the no-seize reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
+        // (the stall reflex then rests her) — never re-speak the same line. "Non-advancing speaks nothing."
         // n = how many times this exact Intent has repeated in a row (0 = first seen); isRepeat ⟺ n > 0.
         let n = match s.fixedPoint with Some(i, k) when i = intent -> k + 1 | _ -> 0
         let isRepeat = n > 0
@@ -67,7 +67,7 @@ module Decide =
             else state, []
 
         | Perceived _ ->
-            // new world clears the fixed point — so a Perceived is never starved by the no-seize guard.
+            // new world clears the fixed point — so a Perceived is never starved by the stall guard.
             let state = { state with fixedPoint = None }
             if Map.isEmpty state.pending then think state   // idle → respond
             else { state with rouse = true }, []            // busy → seen at the next think

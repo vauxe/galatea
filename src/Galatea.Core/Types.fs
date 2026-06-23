@@ -41,7 +41,7 @@ type Pending = Pending of int            // correlation token for a result-beari
 type Resolution =
     | Thought of Intent                  // the mind answered
     | Invoked of ToolRef * Outcome       // a tool answered — carries WHICH tool, so the ledger self-attributes the result (no out-of-band map); a tool that gives no answer is an Invoked Refused, never a Faulted
-    | Faulted of string                  // her MIND gave no honest answer (unreachable / timeout, or the no-seize reflex on a byte-identical loop) — never a tool
+    | Faulted of string                  // her MIND gave no honest answer (unreachable / timeout, or the stall reflex on a byte-identical loop) — never a tool
 
 type Event =
     | Perceived of Message
@@ -72,12 +72,12 @@ type Parked = AwaitingThink | AwaitingInvoke
 type State =
     { pending: Map<Pending, Parked>      // in-flight result-bearing effects; the join is the count of AwaitingInvoke here
       rouse: bool                        // think again once current work settles (sustain, or a perception arrived mid-thought)
-      fixedPoint: (Intent * int) option  // the cognition's fixed point: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the no-seize guard reads .repeats.
+      fixedPoint: (Intent * int) option  // the cognition's fixed point: her last sustained Intent + its in-a-row repeat count (None = none); one field, so they can't drift. decide compares it (speak-once); the stall guard reads .repeats.
       minted: int }                      // monotonic Pending source — how many have been minted
     // wall-clock is the shell's (the Woke carries it for wake-disarm); decide never reads it, so it is not stored.
     // at-rest ⟺ nothing in flight — derived, never stored (one truth, so the two can't drift out of sync).
     member this.active = not (Map.isEmpty this.pending)
-    // the no-seize count: extra consecutive repeats of her current sustained thought (0 = seen once / no fixed point).
+    // the stall count: extra consecutive repeats of her current sustained thought (0 = seen once / no fixed point).
     member this.repeats = match this.fixedPoint with Some(_, k) -> k | None -> 0
 
 module State =
