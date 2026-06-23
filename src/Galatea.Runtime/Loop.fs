@@ -68,11 +68,9 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    // the non-Said moment(s) an event contributes to her recent tail. A tool result is SELF-ATTRIBUTED by its event
-    // (Invoked carries the ToolRef). Her `Said` is NOT rendered here: whether a thought's words were actually expressed
-    // is `decide`'s call (a byte-identical sustained repeat is suppressed — spoken once), so `Said` is derived from the
-    // `Express` effects `decide` emitted, not from the raw intent (else a suppressed repeat would add phantom Saids she
-    // never spoke). A Faulted is a MIND fault — not her words and not a tool result — so it contributes nothing.
+    // the non-Said moment(s) an event contributes to her recent tail. A tool result self-attributes (Invoked carries
+    // its ToolRef). `Said` is NOT rendered here: whether a thought's words were spoken is decide's call (a sustained
+    // repeat is suppressed), so saidOf derives it from the Express effects decide emitted. A Faulted is a mind fault — no moment.
     let private momentsOf (ev: Event) : Moment list =
         match ev with
         | Perceived m -> [ Heard m ]
@@ -89,11 +87,9 @@ module Loop =
         let len = List.length xs
         if len <= n then xs else xs |> List.skip (len - n)
 
-    // The autonomic compress reflex (Compress.apply), wired to this being's substrate: the char headroom assemble
-    // leaves for the recent tail (the givens kept whole), and a summarizer that is the rented Mind under the per-port
-    // deadline — a hung/unreachable mind yields no summary, so compress falls back to its mechanical marker and the
-    // loop never freezes. Fires only when the tail outgrows the window (else returns it untouched). The mind call here
-    // is autonomic (the body's, non-deliberative) and is NEVER journaled — it shapes the view, not her record.
+    // The autonomic compress reflex, wired to this being: the char headroom assemble leaves for the recent tail, and a
+    // summarizer = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The mind
+    // call here is autonomic and NEVER journaled — it shapes the view, not her record.
     let private compressRecent (env: Env) (recent: Moment list) : Task<Moment list> =
         let headroom = max 0 (env.budget.chars - Assemble.partsLength (env.constitution ()) - Assemble.partsLength (env.standingSelf ()))
         let summarize (prefix: Moment list) : Task<Part list> =
@@ -191,11 +187,10 @@ module Loop =
             return List.ofSeq results, stalled
         }
 
-    // Rebuild the live context after a (re)start: the recent tail, by rendering the last `recentBound` ledger events.
-    // A tool result self-renders (Invoked carries its ToolRef). Her `Said` is rendered here from the raw expressed
-    // words — best-effort, since the live path's source (decide's Express effects) isn't journaled; for the common
-    // case it is identical, and only a no-seize stall that SPANS a restart could echo a repeated line, a bounded
-    // thin-tail artifact `recall` corrects. A restart's tail is thin anyway — the dormancy ARCHITECTURE.md names.
+    // Rebuild the live context after a (re)start: the recent tail, from the last `recentBound` ledger events. A tool
+    // result self-renders (Invoked carries its ToolRef); `Said` is taken best-effort from the raw expressed words
+    // (decide's Express effects aren't journaled) — only a stall spanning a restart could echo, which `recall` corrects.
+    // A restart's tail is thin anyway — the dormancy ARCHITECTURE.md names.
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let recent =
             Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
@@ -222,11 +217,9 @@ module Loop =
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
             let state', effs = Decide.decide live.state ev
-            // A NO-OP fold is never journaled and contributes no moment: an idle-beat Woke (folded while she's busy),
-            // OR an ABSORBED duplicate Resolved from at-least-once redrive — decide drops a Pending it already
-            // discharged (None branch), so no effects and no state change. Journaling that would append a SECOND copy
-            // of a tool result to her record (a fabricated duplicate moment in the ledger AND the recent tail); the
-            // duplicate is still absorbed and its outbox entry still settled (markDone below), just never re-written.
+            // A NO-OP fold is never journaled and adds no moment: an idle-beat Woke, or an ABSORBED duplicate Resolved
+            // from at-least-once redrive (decide drops an already-discharged Pending → no effects, no state change).
+            // Journaling it would append a second copy of a tool result to her record; it's still settled (markDone), just not re-written.
             let noop =
                 List.isEmpty effs
                 && (match ev with

@@ -271,10 +271,8 @@ module Oversized =
                     let fullText = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
                     let images = parts |> List.filter (function Image _ -> true | _ -> false)
                     let! ref = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes fullText)
-                    // Reserve room for the signal so the bounded result is ITSELF ≤ threshold — then bounding it again is
-                    // a true no-op (bound is idempotent), and double-wrapping can never hand her a ref to a truncated head.
-                    // 256 comfortably covers the signal (fixed prose + Int32-bounded length digits + a 64-char blob hash);
-                    // revisit it if the blob hash scheme grows.
+                    // Reserve room for the signal so the bounded result is ITSELF ≤ threshold — then bound is idempotent
+                    // (double-wrapping can't hand her a ref to a truncated head). 256 covers the signal + 64-char hash.
                     let headBudget = threshold - 256
                     let cut = if Char.IsHighSurrogate fullText.[headBudget - 1] then headBudget - 1 else headBudget // never split a surrogate pair
                     let head = fullText.Substring(0, cut)
@@ -366,13 +364,10 @@ module BuiltinTools =
         | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
         | None -> xs
 
-    // recall scope:history — fold the ledger (ts, event) into a transcript, apply the directed filter (query/since/
-    // until/kind/source AND-combined; limit = the most-recent N, listed oldest-first). Channels: `heard` (who = the
-    // sender), `said` (I), `noted` (a tool result — who = the tool's name, which `Invoked` carries in the event). A
-    // `Faulted` is its own `faulted` channel (who = "—"): it is a MIND fault, the ABSENCE of an answer — never a tool
-    // result (a tool that gave no answer is an `Invoked` Refused, attributed like any other). `id` selects a memory, so
-    // it has no match in history → an id-scoped history read is honestly empty. Pure (unit-testable); Program supplies
-    // the ledger, and a SQLite FTS index is the at-scale perf layer.
+    // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
+    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `noted` (a tool result — who = the
+    // tool name `Invoked` carries), `faulted` (a MIND fault, who = "—"; a tool's no-answer is an Invoked Refused, not
+    // this). `id` selects a memory, so it has no match here → honestly empty. Pure; Program supplies the ledger.
     let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : Outcome =
         let whoOf (Sender s) = s
         let entries =
@@ -470,12 +465,10 @@ module BuiltinTools =
     let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
         ToolRegistry.create (handlers memory statusReader recallHistory extra)
 
-// `skill` — her procedure-documents (one file each) under a configured directory: discover (no args → list with a
-// when-to-use hint) and read one in ({"name":"<file>"}). Skills are reference she CHOOSES to follow — furnished on
-// demand, never injected, never an override of her judgement. The owner provisions them (drop files); she may also
-// author/read them via fs_* if granted the directory — this needs no grant. A skill is a SINGLE FILE in the directory:
-// a name with any path separator, "." / "..", or that resolves to a symlink is refused, so the no-grant reader can
-// never read outside the directory. Pure over the filesystem so it is unit-testable; Program supplies the directory.
+// `skill` — her procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
+// → read one in. Reference she CHOOSES to follow, never injected, never an override. Owner-provisioned (or fs_*-
+// authored if granted the dir; the reader needs no grant). A skill is a SINGLE FILE: a name with a path separator,
+// "."/"..", or that resolves to a symlink is refused, so the no-grant reader can't read outside the directory.
 module Skills =
 
     let skillRef = ToolRef "skill"

@@ -32,10 +32,9 @@ type ToolGrant =
 
 module Config =
 
-    // Parse a mind config from JSON text (hand-parsed so null baseUrl → None cleanly). TOLERANT like its sibling
-    // parsers (parsePaceMs / parseSkillsDir / parseTools): malformed JSON, a missing `mind`/`active`, or a provider
-    // entry lacking `model`/`keyEnv` degrades to a stub-running config ({ active = ""; providers = Map.empty } → the
-    // stub mind) rather than throwing — a bad config costs her her mind CONFIG, never her wake.
+    // Parse a mind config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
+    // missing mind/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
+    // config costs her her mind CONFIG, never her wake.
     let parse (json: string) : MindConfig =
         let empty = { active = ""; providers = Map.empty }
         try
@@ -68,9 +67,8 @@ module Config =
             | _ -> empty
         with _ -> empty
 
-    // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' empty
-    // defaults), so a read fault costs her her mind CONFIG, never her wake — the same tolerance the parsers give bad
-    // content. (Program guards File.Exists, but a permission/lock/TOCTOU read failure would otherwise throw past it.)
+    // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' defaults),
+    // so a read fault (past Program's File.Exists guard) costs her her mind CONFIG, never her wake.
     let private readOrEmpty (path: string) = try File.ReadAllText path with _ -> ""
 
     let load (path: string) : MindConfig = parse (readOrEmpty path)

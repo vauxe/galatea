@@ -116,9 +116,8 @@ module Spawn =
                             let work () : Task =
                                 task {
                                     depth.Value <- lvl + 1
-                                    // Honest at the (async) boundary: if child genesis/drive throws, the promised result
-                                    // must still reach her — surface the failure down the SAME Perceived path the success
-                                    // uses, never let an unobserved Task fault silently swallow the delivery she was told to expect.
+                                    // Honest at the (async) boundary: if child genesis/drive throws, surface the failure
+                                    // down the SAME Perceived path as the success — never let an unobserved Task fault swallow the promised delivery.
                                     try
                                         let! result = runChild d brief
                                         emitter ("spawn " + id) result
