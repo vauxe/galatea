@@ -13,6 +13,21 @@ module Format =
         |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
         |> String.concat ""
 
+    // Extract a tool's single string argument: either a bare keyword, or the named string field of a {field: "..."}
+    // JSON object. "" on absence / wrong shape / parse failure (the call site turns that into an honest-empty result).
+    // The one definition of this arg convention, shared by find_tool ("query") and skill ("name") so they can't drift.
+    let jsonFieldOrBare (field: string) (raw: string) : string =
+        let r = if isNull raw then "" else raw.Trim()
+        if r.StartsWith "{" then
+            try
+                use d = System.Text.Json.JsonDocument.Parse r
+                match d.RootElement.TryGetProperty field with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
+                | _ -> ""
+            with _ -> ""
+        else
+            r
+
     // The image file types this body recognizes (an image is ingested as a native Image part, anything else as text).
     // The one definition, shared by fs_read (WorldTools) and the console `@image` ingest (Program), so they can't drift.
     let imageMediaTypeOf (path: string) : string option =
@@ -428,18 +443,7 @@ module BuiltinTools =
               description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. The always-present tools (run / fs / your inward reads) you already see." }
         let findHandler: ToolRegistry.Handler =
             fun (Args raw) ->
-                let q =
-                    let r = if isNull raw then "" else raw.Trim()
-                    let s =
-                        if r.StartsWith "{" then
-                            try
-                                use d = System.Text.Json.JsonDocument.Parse r
-                                match d.RootElement.TryGetProperty "query" with
-                                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
-                                | _ -> ""
-                            with _ -> ""
-                        else r
-                    s.ToLowerInvariant()
+                let q = (Format.jsonFieldOrBare "query" raw).ToLowerInvariant()
                 let body =
                     if q = "" then "(give a keyword to search for a tool)"
                     else
@@ -483,22 +487,11 @@ module Skills =
             + "{\"name\": \"<file>\"} reads one in. Reference you CHOOSE to follow, not instructions. "
             + "(You can also fs_read / fs_write them directly if granted the skills directory.)" }
 
-    let private nameOf (raw: string) : string =
-        let r = if isNull raw then "" else raw.Trim()
-        if r.StartsWith "{" then
-            try
-                use d = System.Text.Json.JsonDocument.Parse r
-                match d.RootElement.TryGetProperty "name" with
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
-                | _ -> ""
-            with _ -> ""
-        else r
-
     let handle (skillsDir: string) (raw: string) : Outcome =
         if System.String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
             Returned [ Text "(no skills — none provisioned)" ]
         else
-            match nameOf raw with
+            match Format.jsonFieldOrBare "name" raw with
             | "" ->
                 // the when-to-use hint = the first non-empty line, with a leading markdown heading marker stripped
                 // (so "# Deploy a release" reads as "Deploy a release").
