@@ -14,6 +14,7 @@
     <Compile Include="Mind.fs" />
     <Compile Include="Genesis.fs" />
     <Compile Include="Spawn.fs" />
+    <Compile Include="Wiring.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -72,12 +72,6 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
     let recentBound, noSeize, timeout = 64, 6, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
-    let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
-    let spawnDeps: Spawn.Deps = { mind = mind; clock = clock; budget = budget; recentBound = recentBound; noSeize = noSeize; timeout = timeout; world = spawnWorld }
-    let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) provisioned
-    let we = if skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle skillsDir raw })) we else we
-    spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h))
-
     let statusSnapshot = ref RuntimeStatus.empty
     let renderStatus () : Outcome =
         let rs = statusSnapshot.Value
@@ -85,10 +79,14 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
         Returned [ Text(sprintf "cadence: %s\nin-flight: %d\nwatermark: %d\nnear-stall: %b\narmed wakes: %s" (if rs.atRest then "at rest" else "thinking") rs.inFlight rs.watermark rs.stalled wakes) ]
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
+    // the SAME tool wiring Program uses (spawn + skill on the provisioned world, bounded once, inward built-ins on
+    // top) — via Wiring.buildTools, so the harness can't drift from production.
     let tools =
-        BuiltinTools.handlers memory (Some renderStatus) (Some recallHistory) we
-        |> Map.map (fun _ (s, h) -> s, Oversized.wrap blobs h)
-        |> ToolRegistry.create
+        Wiring.buildTools
+            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
+              recentBound = recentBound; noSeize = noSeize; timeout = timeout
+              world = provisioned; deferred = Set.empty; skillsDir = skillsDir
+              status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
