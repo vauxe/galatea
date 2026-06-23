@@ -789,10 +789,10 @@ let ``WorldTools.provision builds the fs + run world set, rejects a grant touchi
     let store = storeDir ()
     let work = tmpDir ()
     let grants: ToolGrant list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = true }
-          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } // touches the store → rejected
-          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ] // unknown → warned
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
+          { kind = "fs"; reads = [ store ]; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ] // unknown → warned
     let tools, warnings = WorldTools.provision store (blobsIn ()) grants
     // the complete local world set: structured / multimodal file I/O + the shell. (search / net / sequencing are run.)
     for name in [ "fs_read"; "fs_write"; "fs_edit"; "run" ] do
@@ -805,7 +805,7 @@ let ``WorldTools.provision builds the fs + run world set, rejects a grant touchi
 
 let ``fs tools round-trip within the granted workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     // write then read back, within the grant
@@ -828,7 +828,7 @@ let ``fs tools round-trip within the granted workspace, refuse a path outside it
 
 let ``fs_edit replaces a unique snippet; refuses outside the grant; honest on not-found and non-unique`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     let f = Path.Combine(work, "code.txt")
@@ -855,7 +855,7 @@ let ``fs_edit replaces a unique snippet; refuses outside the grant; honest on no
 
 let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole file`` () =
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     let f = Path.Combine(work, "lines.txt")
@@ -888,7 +888,7 @@ let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole 
 let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips through fs_edit`` () =
     // regression guard: normalizing CRLF→LF in a slice would make a snippet she reads fail to match on disk.
     let work = tmpDir ()
-    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+    let tools, _ = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let invoke name (args: string) = (reg.invoke { tool = ToolRef name; args = Args args }).Result
     let f = Path.Combine(work, "crlf.txt")
@@ -904,7 +904,7 @@ let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips thr
 
 let ``run executes a shell command via bash -lc (unconfined — sandbox set aside), sequences, and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
-    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = true } ]
+    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
     Assert.True(warnings |> List.exists (fun w -> w.Contains "UNCONFINED"), "the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
     // a shell command runs, with sequencing (a && b) in ONE call
@@ -920,7 +920,7 @@ let ``run executes a shell command via bash -lc (unconfined — sandbox set asid
 
 let ``run is NOT registered without the unconfined opt-in`` () =
     let work = tmpDir ()
-    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false } ]
+    let tools, warnings = WorldTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 5.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     Assert.False(Map.containsKey "run" tools, "run must not register without unconfined: true")
     Assert.True(warnings |> List.exists (fun w -> w.Contains "skipped"), "the owner must be told run was skipped")
 
@@ -929,7 +929,7 @@ let ``run is NOT registered without the unconfined opt-in`` () =
 let ``a run session streams output back (as Perceived), takes a verbatim write, lists while alive, and closes`` () =
     wireSessions ()
     // a `cat` session echoes its stdin: open it, write, and watch the echo arrive through the emitter (her inbox)
-    let id = sessionIdOf (Sessions.openSession "" "cat")
+    let id = sessionIdOf (Sessions.openSession "" [] "" "cat")
     let write input = (Sessions.writeSession (TimeSpan.FromSeconds 5.0) id input).Result
     Assert.Contains(id, Sessions.openSessions () |> List.map fst) // listed while alive (this is what status reads)
     match write "ping\n" with
@@ -949,7 +949,7 @@ let ``writeSession to an unknown session refuses honestly`` () =
 
 let ``an exiting session flushes its output, reports the exit, and leaves the open set`` () =
     wireSessions ()
-    let id = sessionIdOf (Sessions.openSession "" "echo done-here")
+    let id = sessionIdOf (Sessions.openSession "" [] "" "echo done-here")
     waitUntil (fun () -> (capturedFor id).Contains "done-here" && (capturedFor id).Contains "exited")
     let got = capturedFor id
     Assert.Contains("done-here", got) // its output, coalesced
@@ -962,7 +962,7 @@ let ``a session that fails to start refuses honestly and leaves no phantom entry
     let before = Sessions.openSessions () |> List.length
     // an invalid working directory makes proc.Start() throw — the entry is registered before Start, so the failure
     // path must clean it up (else a leaked Process/Timer lingers and closeSession would fabricate a "closed" success).
-    match Sessions.openSession "/no/such/dir/definitely-absent-xyz" "echo hi" with
+    match Sessions.openSession "" [] "/no/such/dir/definitely-absent-xyz" "echo hi" with
     | Refused _ -> () // honest boundary
     | Returned _ -> failwith "an invalid working directory must refuse, never fabricate an opened session"
     Assert.Equal(before, Sessions.openSessions () |> List.length) // no phantom entry lingered
@@ -1351,9 +1351,31 @@ let ``Oversized.bound is idempotent — bounding an already-bounded output chang
     let twice = (Oversized.bound blobs once).Result
     Assert.Equal(once, twice)
 
+let ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent`` () =
+    // an explicit shell + flags win, verbatim
+    Assert.Equal(("/opt/fish", [ "-c" ]), Sandbox.resolveShell "/opt/fish" [ "-c" ])
+    // platform default: some shell + a command flag, and resolving the result again is a no-op (idempotent)
+    let prog, argv = Sandbox.resolveShell "" []
+    Assert.True(prog <> "", "a default shell must be chosen")
+    Assert.NotEmpty argv
+    Assert.Equal((prog, argv), Sandbox.resolveShell prog argv)
+    // the suite runs on Unix → the default is a POSIX/bash-style shell invoked with -lc
+    if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Windows) then
+        Assert.Equal([ "-lc" ], argv)
+
+let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)`` () =
+    let withShell = Config.parseTools """{"tools":[{"kind":"run","unconfined":true,"shell":"/opt/fish","shellArgs":["-c"]}]}""" |> List.head
+    Assert.Equal("/opt/fish", withShell.shell)
+    Assert.Equal([ "-c" ], withShell.shellArgs)
+    let bare = Config.parseTools """{"tools":[{"kind":"run","unconfined":true}]}""" |> List.head
+    Assert.Equal("", bare.shell) // "" → Sandbox.resolveShell picks the platform default at run time
+    Assert.Empty bare.shellArgs
+
 let tests =
     testList "Galatea.App.Tests" [
         testList "unit" [
+            testCase "Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent``
+            testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
             testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes her wake)``

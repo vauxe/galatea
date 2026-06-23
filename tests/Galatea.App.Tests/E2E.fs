@@ -42,9 +42,9 @@ let private mindFn (f: Prompt -> Intent) : Mind = { think = fun p -> Task.FromRe
 let private mindFault: Mind = { think = fun _ -> Task.FromException<Intent>(Exception "the mind is unreachable") }
 
 let private fsGrant ws : ToolGrant =
-    { kind = "fs"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = 30.0; command = ""; commandArgs = []; prefix = ""; unconfined = false }
+    { kind = "fs"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = 30.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
 let private runGrant ws sec : ToolGrant =
-    { kind = "run"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = sec; command = ""; commandArgs = []; prefix = ""; unconfined = true }
+    { kind = "run"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = sec; command = ""; commandArgs = []; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
 
 type Being =
     { dir: string
