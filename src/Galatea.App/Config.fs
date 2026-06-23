@@ -67,7 +67,12 @@ module Config =
             | _ -> empty
         with _ -> empty
 
-    let load (path: string) : MindConfig = parse (File.ReadAllText path)
+    // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' empty
+    // defaults), so a read fault costs her her mind CONFIG, never her wake — the same tolerance the parsers give bad
+    // content. (Program guards File.Exists, but a permission/lock/TOCTOU read failure would otherwise throw past it.)
+    let private readOrEmpty (path: string) = try File.ReadAllText path with _ -> ""
+
+    let load (path: string) : MindConfig = parse (readOrEmpty path)
 
     // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
     // now an exact-match (keyword / id / time) reader over her memory and the ledger, never a relevance ranking.
@@ -92,7 +97,7 @@ module Config =
             | _ -> 0L
         with _ -> 0L
 
-    let loadPaceMs (path: string) : int64 = parsePaceMs (File.ReadAllText path)
+    let loadPaceMs (path: string) : int64 = parsePaceMs (readOrEmpty path)
 
     // An optional top-level `skills` directory holding her procedure-documents (one file each). "" = none.
     let parseSkillsDir (json: string) : string =
@@ -103,7 +108,7 @@ module Config =
             | _ -> ""
         with _ -> ""
 
-    let loadSkillsDir (path: string) : string = parseSkillsDir (File.ReadAllText path)
+    let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
     // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
     // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
@@ -150,4 +155,4 @@ module Config =
             | _ -> []
         with _ -> []
 
-    let loadTools (path: string) : ToolGrant list = parseTools (File.ReadAllText path)
+    let loadTools (path: string) : ToolGrant list = parseTools (readOrEmpty path)
