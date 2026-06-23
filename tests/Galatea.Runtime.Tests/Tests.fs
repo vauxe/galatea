@@ -26,13 +26,13 @@ let tmpDir () =
 
 let ``an Event round-trips through JSON`` () =
     let ev = Perceived(msg "hi")
-    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+    Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"
 
 let ``a Resolved Invoked round-trips through JSON carrying its ToolRef (self-attributed result)`` () =
     let ev = Resolved(Pending 5, Invoked(ToolRef "search", Returned [ Text "hit" ]))
-    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+    Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"
     let faulted = Resolved(Pending 6, Faulted "mind unreachable") // a MIND fault still carries no tool
-    Assert.Equal(faulted, Json.deserialize<Event>(Json.serialize faulted))
+    Expect.equal (Json.deserialize<Event>(Json.serialize faulted)) (faulted) "should be equal"
 
 let ``a pre-change 1-field Invoked still loads — migrated to a generic tool attribution`` () =
     // reproduce a legacy ledger line (Invoked carried only the Outcome, no ToolRef) by serializing the current shape
@@ -40,7 +40,7 @@ let ``a pre-change 1-field Invoked still loads — migrated to a generic tool at
     let node = System.Text.Json.Nodes.JsonNode.Parse(Json.serialize (Resolved(Pending 5, Invoked(ToolRef "search", Returned [ Text "hit" ]))))
     node.["Fields"].[1].["Fields"].AsArray().RemoveAt 0 // Resolved.Fields=[Pending, Resolution]; Invoked.Fields=[ToolRef, Outcome] → drop ToolRef
     match Json.deserialize<Event>(node.ToJsonString()) with
-    | Resolved(Pending 5, Invoked(ToolRef t, Returned [ Text "hit" ])) -> Assert.Equal("tool", t) // migrated to the generic attribution
+    | Resolved(Pending 5, Invoked(ToolRef t, Returned [ Text "hit" ])) -> Expect.equal (t) ("tool") "should be equal" // migrated to the generic attribution
     | other -> failwithf "expected a migrated Invoked, got %A" other
 
 let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` () =
@@ -49,7 +49,7 @@ let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` (
         Perceived
             { source = Sender "ada"
               content = [ Image { hash = "abc123"; mediaType = "image/png" }; Text "what is this?" ] }
-    Assert.Equal(ev, Json.deserialize<Event>(Json.serialize ev))
+    Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"
 
 let ``a rich State round-trips through JSON — DU-keyed pending map included`` () =
     let s =
@@ -64,7 +64,7 @@ let ``a rich State round-trips through JSON — DU-keyed pending map included`` 
                        after = Continue },
                      1)
             pending = Map.ofList [ (Pending 1, AwaitingThink); (Pending 2, AwaitingInvoke) ] }
-    Assert.Equal(s, Json.deserialize<State>(Json.serialize s))
+    Expect.equal (Json.deserialize<State>(Json.serialize s)) (s) "should be equal"
 
 let ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe`` () =
     // `active` used to be a stored field; it is now derived from `pending`. A being already running across this
@@ -74,8 +74,8 @@ let ``an old snapshot carrying the now-removed 'active' field still recovers —
     let s = { s0 with pending = Map.ofList [ (Pending 1, AwaitingInvoke) ] }
     let legacy = "{\"active\":false," + (Json.serialize s).Substring(1)  // re-introduce the dropped field at the front
     let recovered = Json.deserialize<State> legacy
-    Assert.Equal(s, recovered)        // the unmapped field is ignored; every stored field round-trips intact
-    Assert.True recovered.active      // ...and active recomputes from pending — not the stale false we wrote on disk
+    Expect.equal (recovered) (s) "should be equal"        // the unmapped field is ignored; every stored field round-trips intact
+    Expect.isTrue (recovered.active) "should hold" // ...and active recomputes from pending — not the stale false we wrote on disk
 
 let ``each Effect kind round-trips through JSON`` () =
     let effs =
@@ -86,12 +86,12 @@ let ``each Effect kind round-trips through JSON`` () =
           Remember(Revise [ Text "I am who I have become" ]) // the standing-self (Revise) arm survives the durable form
           Wake(Instant 9000L) ] // an armed own-time occasion survives the durable form
     for e in effs do
-        Assert.Equal(e, Json.deserialize<Effect>(Json.serialize e))
+        Expect.equal (Json.deserialize<Effect>(Json.serialize e)) (e) "should be equal"
 
 let ``each OutboxStatus round-trips — Held survives the durable form`` () =
     for status in [ Queued; Held; Started; Done ] do
         let e = { id = "1:0"; effect = Express "hi"; status = status }
-        Assert.Equal(e, Json.deserialize<OutboxEntry>(Json.serialize e))
+        Expect.equal (Json.deserialize<OutboxEntry>(Json.serialize e)) (e) "should be equal"
 
 // ================= Store =================
 
@@ -99,16 +99,16 @@ let ``ledger append then readLedgerAfter returns only events past the watermark`
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Woke(Instant 1L))
     Store.appendEvent dir 2 0L (Perceived(msg "a"))
-    Assert.Equal(2, (Store.readLedgerAfter dir 0).Length)
-    Assert.Equal<int list>([ 2 ], Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq))
+    Expect.equal ((Store.readLedgerAfter dir 0).Length) (2) "should be equal"
+    Expect.equal (Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq)) ([ 2 ]) "should be equal"
 
 let ``snapshot writes and reads back with its watermark`` () =
     let dir = tmpDir ()
     Store.writeSnapshot dir 5 { s0 with minted = 9 }
     match Store.readSnapshot dir with
     | Some s ->
-        Assert.Equal(5, s.watermark)
-        Assert.Equal(9, s.state.minted)
+        Expect.equal (s.watermark) (5) "should be equal"
+        Expect.equal (s.state.minted) (9) "should be equal"
     | None -> failwith "no snapshot"
 
 let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
@@ -121,7 +121,7 @@ let ``a present-but-corrupt snapshot fails loudly — never a silent None that w
             Store.readSnapshot dir |> ignore
             false
         with _ -> true
-    Assert.True(threw, "a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned effect)")
+    Expect.isTrue (threw) ("a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned effect)")
 
 let ``a loud ledger-corruption error reports the true file line, counting blank lines`` () =
     let dir = tmpDir ()
@@ -132,7 +132,7 @@ let ``a loud ledger-corruption error reports the true file line, counting blank 
             Store.readLedgerAfter dir 0 |> ignore
             ""
         with ex -> ex.Message
-    Assert.Contains("line 4", m) // the bad record's TRUE file line, not the post-blank-filter index
+    Expect.stringContains (m) ("line 4") "should contain" // the bad record's TRUE file line, not the post-blank-filter index
 
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
@@ -140,20 +140,20 @@ let ``outbox insert is idempotent — never resets an existing entry's status`` 
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
-    Assert.Equal(Done, (Store.readOutbox dir |> List.head).status)
+    Expect.equal ((Store.readOutbox dir |> List.head).status) (Done) "should be equal"
 
 let ``readOutbox returns entries in (seq, index) emission order, not filesystem order`` () =
     let dir = tmpDir ()
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
     for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
         Store.putOutboxIfAbsent dir { id = id; effect = Express id; status = Queued }
-    Assert.Equal<string list>([ "1:0"; "1:1"; "2:0"; "10:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
+    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0"; "1:1"; "2:0"; "10:0" ]) "should be equal"
 
 let ``a torn final ledger line is dropped; the good record survives`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Woke(Instant 1L))
     File.AppendAllText(Store.ledgerPath dir, "{ half-written torn record")
-    Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
+    Expect.equal ((Store.readLedgerAfter dir 0).Length) (1) "should be equal"
 
 let ``a torn append followed by a normal append: the committed records survive, the torn debris is dropped, no fusion`` () =
     // the crash-during-append window: a torn (no trailing newline) tail must NOT fuse onto the next committed record,
@@ -164,7 +164,7 @@ let ``a torn append followed by a normal append: the committed records survive, 
     Store.appendEvent dir 2 0L (Perceived(msg "two")) // the next normal commit must separate, not fuse
     Store.appendEvent dir 3 0L (Perceived(msg "three"))
     let seqs = Store.readLedgerAfter dir 0 |> List.map (fun r -> r.seq)
-    Assert.Equal<int list>([ 1; 2; 3 ], seqs) // every committed record preserved; the torn debris dropped; never a throw
+    Expect.equal (seqs) ([ 1; 2; 3 ]) "should be equal" // every committed record preserved; the torn debris dropped; never a throw
 
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
@@ -174,7 +174,7 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.updateOutbox dir { mk "1:0" with status = Done }
     Store.updateOutbox dir { mk "2:0" with status = Done }
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
-    Assert.Equal<string list>([ "2:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
+    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "2:0" ]) "should be equal"
 
 let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — never throws on in-progress debris`` () =
     let dir = tmpDir ()
@@ -183,25 +183,25 @@ let ``readOutbox ignores a stray .tmp left by an interrupted atomic write — ne
     // a crash mid atomic-write leaves a torn ".json.tmp" (the temp), never a torn ".json" — readOutbox's *.json glob
     // skips it, so the half-written file can never block recovery the way an in-place File.WriteAllText could.
     File.WriteAllText(Path.Combine(dir, "outbox", "9%3A0.json.tmp"), "{ torn half-written entry")
-    Assert.Equal<string list>([ "1:0" ], Store.readOutbox dir |> List.map (fun e -> e.id))
+    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0" ]) "should be equal"
 
 // ================= armed wakes (her own-time occasions) =================
 
 let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
     let dir = tmpDir ()
-    Assert.Empty(Store.readWakes dir) // none armed
+    Expect.isEmpty (Store.readWakes dir) "should be empty" // none armed
     Store.armWake dir (Instant 3000L)
     Store.armWake dir (Instant 1000L)
     Store.armWake dir (Instant 3000L) // same Instant again — must not duplicate
-    Assert.Equal<Instant list>([ Instant 1000L; Instant 3000L ], Store.readWakes dir)
+    Expect.equal (Store.readWakes dir) ([ Instant 1000L; Instant 3000L ]) "should be equal"
 
 let ``disarmWake removes one occasion, others remain; an absent disarm is a no-op`` () =
     let dir = tmpDir ()
     for ms in [ 1L; 2L; 3L ] do Store.armWake dir (Instant ms)
     Store.disarmWake dir (Instant 2L)
-    Assert.Equal<Instant list>([ Instant 1L; Instant 3L ], Store.readWakes dir)
+    Expect.equal (Store.readWakes dir) ([ Instant 1L; Instant 3L ]) "should be equal"
     Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
-    Assert.Equal<Instant list>([ Instant 1L; Instant 3L ], Store.readWakes dir)
+    Expect.equal (Store.readWakes dir) ([ Instant 1L; Instant 3L ]) "should be equal"
 
 // ================= commit =================
 
@@ -210,10 +210,10 @@ let ``commit appends the event, snapshots state', and stages every effect to the
     let ev = Perceived(msg "hello")
     let state', effs = Decide.decide s0 ev // effs = [ Think _ ]
     let seq = Persistence.commit dir 0 0L ev state' effs
-    Assert.Equal(1, seq)
-    Assert.Equal(1, (Store.readLedgerAfter dir 0).Length)
-    Assert.Equal(Some 1, Store.readSnapshot dir |> Option.map (fun s -> s.watermark))
-    Assert.Equal(effs.Length, (Store.readOutbox dir).Length)
+    Expect.equal (seq) (1) "should be equal"
+    Expect.equal ((Store.readLedgerAfter dir 0).Length) (1) "should be equal"
+    Expect.equal (Store.readSnapshot dir |> Option.map (fun s -> s.watermark)) (Some 1) "should be equal"
+    Expect.equal ((Store.readOutbox dir).Length) (effs.Length) "should be equal"
 
 let ``commit stages a Remember to the outbox like any other effect (at-least-once, not committed-with-the-fold)`` () =
     let dir = tmpDir ()
@@ -224,8 +224,8 @@ let ``commit stages a Remember to the outbox like any other effect (at-least-onc
     let s2, e2 = Decide.decide s1 (Resolved(p, Thought intent))
     Persistence.commit dir 1 0L (Resolved(p, Thought intent)) s2 e2 |> ignore
     let outbox = Store.readOutbox dir
-    Assert.Equal(1, outbox.Length)
-    Assert.True(outbox |> List.exists (fun e -> match e.effect with Remember _ -> true | _ -> false))
+    Expect.equal (outbox.Length) (1) "should be equal"
+    Expect.isTrue (outbox |> List.exists (fun e -> match e.effect with Remember _ -> true | _ -> false)) "should hold"
 
 // ================= recovery (the kill -9 story) =================
 
@@ -234,8 +234,8 @@ let private genesis () = s0
 let ``recover on genesis returns the genesis state at watermark 0`` () =
     let dir = tmpDir ()
     let wm, st = Persistence.recover dir genesis
-    Assert.Equal(0, wm)
-    Assert.Equal(s0, st)
+    Expect.equal (wm) (0) "should be equal"
+    Expect.equal (st) (s0) "should be equal"
 
 let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
     let dir = tmpDir ()
@@ -247,8 +247,8 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
     let s2, _ = Decide.decide s1 ev2
     Store.appendEvent dir 2 0L ev2 // event durable; snapshot still at 1
     let wm, st = Persistence.recover dir genesis
-    Assert.Equal(2, wm) // tail re-folded
-    Assert.Equal(s2, st) // state rebuilt to include fold 2 — nothing lost
+    Expect.equal (wm) (2) "should be equal" // tail re-folded
+    Expect.equal (st) (s2) "should be equal" // state rebuilt to include fold 2 — nothing lost
 
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
@@ -258,7 +258,7 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Assert.Equal(Started, (Store.readOutbox dir |> List.head).status) // re-staging never resets it
+    Expect.equal ((Store.readOutbox dir |> List.head).status) (Started) "should be equal" // re-staging never resets it
 
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
@@ -268,7 +268,7 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done } // the dispatcher ran it
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Assert.Equal(Done, (Store.readOutbox dir |> List.head).status) // re-emitting on replay preserves Done
+    Expect.equal ((Store.readOutbox dir |> List.head).status) (Done) "should be equal" // re-emitting on replay preserves Done
 
 let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
@@ -278,7 +278,7 @@ let ``deterministic Pending minting: a re-folded tail re-emits the SAME effect i
     let before = Store.readOutbox dir |> List.length
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Assert.Equal(before, Store.readOutbox dir |> List.length) // same id re-staged → idempotent, count unchanged
+    Expect.equal (Store.readOutbox dir |> List.length) (before) "should be equal" // same id re-staged → idempotent, count unchanged
 
 // ================= the loop (the "she lives" cycle): interpret · dispatch · pace · no-seize =================
 
@@ -316,10 +316,10 @@ let ``she lives: a perceived stimulus drives a full turn to an expressed reply, 
     let said, _, faces = recordingFaces ()
     let mind = mindReturning [ intent [ "hello, ada" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
-    Assert.Contains("hello, ada", said)
-    Assert.False live.state.active // she rested
-    Assert.True(Map.isEmpty live.state.pending) // nothing left in flight
-    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done))
+    Expect.contains (said) ("hello, ada") "should contain"
+    Expect.isFalse (live.state.active) "should not hold" // she rested
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold" // nothing left in flight
+    Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold"
 
 let ``the standing self is furnished into the frame, unconditionally, beside the constitution`` () =
     let dir = tmpDir ()
@@ -340,16 +340,16 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
         |> List.map (function Text t -> t | _ -> "")
         |> String.concat "\n"
     // kept as two distinct givens, given vs. grown — both furnished, each in its own section
-    Assert.Contains("I belong to no one.", sectionText "Constitution")                 // her seeded constitution
-    Assert.Contains("I am Galatea, becoming who I choose.", sectionText "StandingSelf") // her self-authored standing self
+    Expect.stringContains (sectionText "Constitution") ("I belong to no one.") "should contain"                 // her seeded constitution
+    Expect.stringContains (sectionText "StandingSelf") ("I am Galatea, becoming who I choose.") "should contain" // her self-authored standing self
 
 let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let live = (Loop.drive (env dir mindFaulting faces (tools "ok")) s0 0 [ Perceived(msg "are you there?") ]).Result
-    Assert.Empty said // no reply fabricated in her voice
-    Assert.False live.state.active
-    Assert.Contains(MindUnreachable, notices) // the body said so, as a not-her notice
+    Expect.isEmpty (said) "should be empty" // no reply fabricated in her voice
+    Expect.isFalse (live.state.active) "should not hold"
+    Expect.contains (notices) (MindUnreachable) "should contain" // the body said so, as a not-her notice
 
 let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result`` () =
     let dir = tmpDir ()
@@ -359,11 +359,11 @@ let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, 
             [ intent [] [ { tool = ToolRef "search"; args = Args "cats" } ] Continue
               intent [ "found it" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "a cat result")) s0 0 [ Perceived(msg "look it up") ]).Result
-    Assert.Contains("found it", said)
-    Assert.True(Map.isEmpty live.state.pending)
+    Expect.contains (said) ("found it") "should contain"
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
     // the tool outcome entered her recent tail as an attributed Noted moment
     let noted = live.recent |> List.choose (function Noted(ToolRef t, o) -> Some(t, o) | _ -> None)
-    Assert.Contains((("search"), Returned [ Text "a cat result" ]), noted)
+    Expect.contains (noted) ((("search"), Returned [ Text "a cat result" ])) "should contain"
 
 let ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)`` () =
     let dir = tmpDir ()
@@ -373,13 +373,13 @@ let ``a resolved tool result survives a restart in the recent tail (rehydrate re
             [ intent [] [ { tool = ToolRef "search"; args = Args "cats" } ] Continue
               intent [ "found it" ] [] (Rest None) ]
     let before = (Loop.drive (env dir mind faces (tools "a cat result")) s0 0 [ Perceived(msg "look it up") ]).Result
-    Assert.True(before.recent |> List.exists (function Noted(ToolRef "search", _) -> true | _ -> false)) // present before the restart
+    Expect.isTrue (before.recent |> List.exists (function Noted(ToolRef "search", _) -> true | _ -> false)) "should hold" // present before the restart
     // restart: recover State from disk, then drive nothing — rehydrate rebuilds the recent tail from the ledger.
     let wm, state = Persistence.recover dir (fun () -> s0)
     let after = (Loop.drive (env dir (mindReturning []) faces (tools "x")) state wm []).Result
     // the Noted must STILL be there: a tool result self-attributes in the ledger (Invoked carries its ToolRef), so it
     // re-renders on rehydrate exactly as Heard/Said do — no dependence on the (pruned) outbox.
-    Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "a cat result" ]) -> true | _ -> false))
+    Expect.isTrue (after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "a cat result" ]) -> true | _ -> false)) "should hold"
 
 let ``a tool Noted survives a restart even when prune has fired (the recentBound boundary case)`` () =
     let dir = tmpDir ()
@@ -394,7 +394,7 @@ let ``a tool Noted survives a restart even when prune has fired (the recentBound
     (Loop.drive small s0 0 [ Perceived(msg "look") ]).Result |> ignore
     let wm, state = Persistence.recover dir (fun () -> s0)
     let after = (Loop.drive { env dir (mindReturning []) faces (tools "x") with recentBound = 2 } state wm []).Result
-    Assert.True(after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "CAT-RESULT" ]) -> true | _ -> false))
+    Expect.isTrue (after.recent |> List.exists (function Noted(ToolRef "search", Returned [ Text "CAT-RESULT" ]) -> true | _ -> false)) "should hold"
 
 let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let dir = tmpDir ()
@@ -410,21 +410,21 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let live = (Loop.drive (env dir mind faces toolsDelaying) s0 0 [ Perceived(msg "go") ]).Result
     sw.Stop()
-    Assert.Contains("done", said) // the parallel join discharged, the next thought ran, she replied
-    Assert.True(Map.isEmpty live.state.pending)
-    Assert.True(Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) // every concurrent invoke settled
+    Expect.contains (said) ("done") "should contain" // the parallel join discharged, the next thought ran, she replied
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
+    Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold" // every concurrent invoke settled
     // 4 × 400ms serial = 1600ms; concurrent ≈ 400ms + the loop's fixed per-effect commit cost (ledger/snapshot/outbox
     // fsyncs, identical in serial or concurrent). A 1100ms threshold proves the tool IO OVERLAPPED — well under the
     // ~1600ms+ a serialized dispatch would take, with margin for the durable-write overhead.
-    Assert.True(sw.ElapsedMilliseconds < 1100L, sprintf "expected concurrent dispatch (~%dms + commit cost), took %dms" delayMs sw.ElapsedMilliseconds)
+    Expect.isTrue (sw.ElapsedMilliseconds < 1100L) (sprintf "expected concurrent dispatch (~%dms + commit cost), took %dms" delayMs sw.ElapsedMilliseconds)
 
 let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     let mind = mindReturning [ intent [ "hi back" ] [] (Rest None) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
-    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false))
-    Assert.True(live.recent |> List.exists (function Said "hi back" -> true | _ -> false))
+    Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false)) "should hold"
+    Expect.isTrue (live.recent |> List.exists (function Said "hi back" -> true | _ -> false)) "should hold"
 
 let ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once`` () =
     let dir = tmpDir ()
@@ -434,8 +434,8 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     // expressed, not the raw intent of every (suppressed) repeat.
     let mind = mindAlways (intent [ "the same line" ] [] Continue)
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "go") ]).Result
-    Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once
-    Assert.Equal(1, live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) // and her tail shows it once — no phantoms
+    Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once
+    Expect.equal (live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) (1) "should be equal" // and her tail shows it once — no phantoms
 
 let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record`` () =
     let dir = tmpDir ()
@@ -444,8 +444,8 @@ let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-
     // Resolved was committed but its outbox entry wasn't marked Done. decide absorbs it (no effects, no state change);
     // the loop must NOT re-commit it (a second copy of the result in her ledger) nor add a phantom Noted to her tail.
     let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s0 0 [ Resolved(Pending 99, Invoked(ToolRef "search", Returned [ Text "dup" ])) ]).Result
-    Assert.Empty(Store.readLedgerAfter dir 0) // the no-op fold was not journaled — no duplicate in her record
-    Assert.False(live.recent |> List.exists (function Noted _ -> true | _ -> false)) // and no phantom Noted in her tail
+    Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in her record
+    Expect.isFalse (live.recent |> List.exists (function Noted _ -> true | _ -> false)) "should not hold" // and no phantom Noted in her tail
 
 // ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
 
@@ -454,8 +454,8 @@ let ``Compress.apply leaves a tail that fits untouched — the reflex does not f
     let mutable called = false
     let summarize _ = called <- true; Task.FromResult [ Text "SUMMARY" ]
     let out = (Compress.apply summarize 1000 recent).Result
-    Assert.Equal<Moment list>(recent, out)
-    Assert.False called // it fits → no summarizer call (not a per-turn step)
+    Expect.equal (out) (recent) "should be equal"
+    Expect.isFalse (called) "should not hold" // it fits → no summarizer call (not a per-turn step)
 
 let ``Compress.apply condenses the older prefix into a Compressed moment, keeping the newest tail verbatim`` () =
     let recent = [ for i in 0..9 -> Said(string i + String.replicate 100 "x") ] // 10 distinct ~103-char moments
@@ -464,17 +464,17 @@ let ``Compress.apply condenses the older prefix into a Compressed moment, keepin
     let out = (Compress.apply summarize 300 recent).Result // headroom 300 → keep ~2/3*300 newest verbatim
     match out with
     | Compressed [ Text "SUMMARY" ] :: tail ->
-        Assert.NotEmpty tail
+        Expect.isNonEmpty (tail) "should be non-empty"
         let k = List.length tail
-        Assert.Equal<Moment list>(recent |> List.skip (List.length recent - k), tail) // tail = newest moments, verbatim
-        Assert.Equal<Moment list>(recent |> List.truncate (List.length recent - k), seen) // summarizer saw the older prefix
+        Expect.equal (tail) (recent |> List.skip (List.length recent - k)) "should be equal" // tail = newest moments, verbatim
+        Expect.equal (seen) (recent |> List.truncate (List.length recent - k)) "should be equal" // summarizer saw the older prefix
     | _ -> failwith "expected a Compressed summary followed by the verbatim newest tail"
 
 let ``Compress.apply falls back to a mechanical, lossless marker when the summarizer yields nothing`` () =
     let recent = [ for _ in 0..9 -> Said(String.replicate 100 "x") ]
     let summarize _ = Task.FromResult [] // e.g. the mind was unreachable
     match (Compress.apply summarize 300 recent).Result with
-    | Compressed [ Text marker ] :: _ -> Assert.Contains("recall", marker) // points her at the verbatim source, never fabricates
+    | Compressed [ Text marker ] :: _ -> Expect.stringContains (marker) ("recall") "should contain" // points her at the verbatim source, never fabricates
     | _ -> failwith "expected a mechanical Compressed marker"
 
 let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
@@ -482,19 +482,19 @@ let ``Compress.apply bounds its own output so the reflex cannot re-fire on stati
     let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a summarizer that returns more than the window
     let headroom = 400
     let once = (Compress.apply huge headroom recent).Result
-    Assert.True(Assemble.partsLength (Assemble.renderMoments once) <= headroom) // clamped to fit — never larger than the window
+    Expect.isTrue (Assemble.partsLength (Assemble.renderMoments once) <= headroom) "should hold" // clamped to fit — never larger than the window
     // applying it again does NOT fire (it fits) — so no per-fold, summary-of-summary Mind calls on unchanged content
     let mutable refired = false
     let track p = refired <- true; huge p
     let twice = (Compress.apply track headroom once).Result
-    Assert.Equal<Moment list>(once, twice)
-    Assert.False refired
+    Expect.equal (twice) (once) "should be equal"
+    Expect.isFalse (refired) "should not hold"
 
 let ``Compress.apply never summarizes away the newest moment, even on a tiny window`` () =
     let newest = Said "the-current-open-task"
     let recent = [ Said(String.replicate 500 "old"); newest ] // older huge, newest small
     let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
-    Assert.True(out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) // her live thread survives verbatim
+    Expect.isTrue (out |> List.exists (function Said "the-current-open-task" -> true | _ -> false)) "should hold" // her live thread survives verbatim
 
 let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
     let dir = tmpDir ()
@@ -504,13 +504,13 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
     // the reflex fired: an autonomic Compressed moment is in her tail
-    Assert.True(live.recent |> List.exists (function Compressed _ -> true | _ -> false))
+    Expect.isTrue (live.recent |> List.exists (function Compressed _ -> true | _ -> false)) "should hold"
     // the newest message survives VERBATIM (her live working thread is never summarized away)
-    Assert.True(live.recent |> List.exists (function Heard m -> m.content = [ Text(big 6) ] | _ -> false))
+    Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text(big 6) ] | _ -> false)) "should hold"
     // condensation actually reduced the verbatim set (fewer than the 6 Heard moments remain raw)
-    Assert.True((live.recent |> List.filter (function Heard _ -> true | _ -> false) |> List.length) < 6)
+    Expect.isTrue ((live.recent |> List.filter (function Heard _ -> true | _ -> false) |> List.length) < 6) "should hold"
     // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
-    Assert.True(Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false))
+    Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false)) "should hold"
 
 let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
     let dir = tmpDir ()
@@ -518,11 +518,11 @@ let ``the no-seize reflex: a fixed point rests her and surfaces NonAdvancing —
     let mind = mindAlways (intent [] [] Continue) // a degenerate loop: the identical thought, forever
     let e = { env dir mind faces (tools "ok") with noSeize = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Assert.True live.stalled // she stalled on the fixed point (own-time paused until new world)...
-    Assert.False live.state.active // ...and rested rather than spinning
-    Assert.True(Map.isEmpty live.state.pending) // the short-circuited Think left no Pending stranded
-    Assert.Contains(NonAdvancing, notices)
-    Assert.Empty said // a non-advancing thought speaks nothing
+    Expect.isTrue (live.stalled) "should hold" // she stalled on the fixed point (own-time paused until new world)...
+    Expect.isFalse (live.state.active) "should not hold" // ...and rested rather than spinning
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold" // the short-circuited Think left no Pending stranded
+    Expect.contains (notices) (NonAdvancing) "should contain"
+    Expect.isEmpty (said) "should be empty" // a non-advancing thought speaks nothing
 
 let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
     let dir = tmpDir ()
@@ -530,10 +530,10 @@ let ``a repeated SPEAKING fixed point is spoken once, not noSeize times`` () =
     let mind = mindAlways (intent [ "the same line" ] [] Continue) // the identical *speaking* thought, forever
     let e = { env dir mind faces (tools "ok") with noSeize = 3 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // said once — never re-spoken while looping
-    Assert.Equal(1, said.Count) // ...and no stray utterance leaked
-    Assert.Contains(NonAdvancing, notices) // the reflex still rests her
-    Assert.False live.state.active
+    Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // said once — never re-spoken while looping
+    Expect.equal (said.Count) (1) "should be equal" // ...and no stray utterance leaked
+    Expect.contains (notices) (NonAdvancing) "should contain" // the reflex still rests her
+    Expect.isFalse (live.state.active) "should not hold"
 
 let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let dir = tmpDir ()
@@ -542,8 +542,8 @@ let ``a perceived breaks a stall: new world is never starved by the guard`` () =
     let mind = mindReturning [ intent [] [] Continue; intent [] [] Continue; intent [ "I'm here" ] [] (Rest None) ]
     let e = { env dir mind faces (tools "ok") with noSeize = 2 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
-    Assert.Contains("I'm here", said) // the second perception got a real, non-short-circuited think
-    Assert.False live.stalled         // a perceived clears the stall
+    Expect.contains (said) ("I'm here") "should contain" // the second perception got a real, non-short-circuited think
+    Expect.isFalse (live.stalled) "should not hold" // a perceived clears the stall
 
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
@@ -554,9 +554,9 @@ let ``a hung port times out into an honest inability — the being never freezes
             return intent [ "too late" ] [] (Rest None) } }
     let e = { env dir hangingMind faces (tools "ok") with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result // returns ~100ms, not 30s
-    Assert.Empty said // timed out → Faulted → rest, no fabricated reply
-    Assert.False live.state.active
-    Assert.Contains(MindUnreachable, notices)
+    Expect.isEmpty (said) "should be empty" // timed out → Faulted → rest, no fabricated reply
+    Expect.isFalse (live.state.active) "should not hold"
+    Expect.contains (notices) (MindUnreachable) "should contain"
 
 let ``a hung tool (the self-read path) times out into an attributed fault — the being never freezes`` () =
     // attend no longer awaits Memory (the constitution is in-memory); her grown memory is reached via the recall
@@ -574,12 +574,12 @@ let ``a hung tool (the self-read path) times out into an attributed fault — th
               intent [ "I'll manage without it" ] [] (Rest None) ]
     let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
     let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
-    Assert.Contains("I'll manage without it", said) // she thought on past the fault, never frozen
-    Assert.True(Map.isEmpty live.state.pending)
+    Expect.contains (said) ("I'll manage without it") "should contain" // she thought on past the fault, never frozen
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
     // the hung tool surfaced as an attributed Noted fault, never a fabricated success
     let faulted =
         live.recent |> List.exists (function Noted(ToolRef "recall", Refused _) -> true | _ -> false)
-    Assert.True faulted
+    Expect.isTrue (faulted) "should hold"
 
 let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =
     let dir = tmpDir ()
@@ -591,11 +591,11 @@ let ``a dispatched-but-unjournaled result is recovered and the turn completes, n
     // crash window: the Think was dispatched (Started) but died before its Resolved was journaled
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
     let wm, st = Persistence.recover dir (fun () -> s0)
-    Assert.False(Map.isEmpty st.pending) // the Pending is parked...
+    Expect.isFalse (Map.isEmpty st.pending) "should not hold" // the Pending is parked...
     let redriven = (Loop.redrive e st wm).Result // re-runs the Started effect (at-least-once)
     let live = (Loop.drive e st wm redriven).Result
-    Assert.Contains("back", said) // ...and now resolves
-    Assert.True(Map.isEmpty live.state.pending)
+    Expect.contains (said) ("back") "should contain" // ...and now resolves
+    Expect.isTrue (Map.isEmpty live.state.pending) "should hold"
 
 let ``run drives inbox messages to replies and shuts down cleanly on a closed inbox`` () =
     let dir = tmpDir ()
@@ -605,7 +605,7 @@ let ``run drives inbox messages to replies and shuts down cleanly on a closed in
     inbox.Writer.TryWrite(msg "hello") |> ignore
     inbox.Writer.Complete() // close after one message → run processes it, then shuts down
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // completes, does not hang
-    Assert.Contains("hi there", said)
+    Expect.contains (said) ("hi there") "should contain"
 
 let ``an effect-less Woke (folded while busy) is not journaled — idle occasions never bloat the ledger`` () =
     let dir = tmpDir ()
@@ -618,15 +618,15 @@ let ``an effect-less Woke (folded while busy) is not journaled — idle occasion
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started } // in flight, not re-dispatchable
     let before = (Store.readLedgerAfter dir 0).Length
     let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 2L) ]).Result
-    Assert.Equal(1, live.wm) // the watermark did not move — the Woke was not journaled
-    Assert.Equal(before, (Store.readLedgerAfter dir 0).Length)
+    Expect.equal (live.wm) (1) "should be equal" // the watermark did not move — the Woke was not journaled
+    Expect.equal ((Store.readLedgerAfter dir 0).Length) (before) "should be equal"
 
 let ``a thought that arms a wake durably records the occasion`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     let mind = mindReturning [ intent [ "I'll get back to this" ] [] (Rest(Some(Instant 9000L))) ]
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result |> ignore
-    Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // the Wake effect armed it, durably
+    Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // the Wake effect armed it, durably
 
 
 let ``a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed`` () =
@@ -636,7 +636,7 @@ let ``a committed Woke disarms the now-due wakes (post-commit), leaving future o
     Store.armWake dir (Instant 9000L) // still in the future
     let mind = mindReturning [ intent [] [] (Rest None) ] // her (silent) response to the Woke-roused think
     (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Woke(Instant 1000L) ]).Result |> ignore
-    Assert.Equal<Instant list>([ Instant 9000L ], Store.readWakes dir) // only the due occasion was discharged
+    Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // only the due occasion was discharged
 
 let ``an effectless Woke (folded while busy) earns no commit, so it disarms nothing`` () =
     let dir = tmpDir ()
@@ -648,7 +648,7 @@ let ``an effectless Woke (folded while busy) earns no commit, so it disarms noth
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started } // in flight, not re-dispatchable
     (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 1000L) ]).Result |> ignore
-    Assert.Equal<Instant list>([ Instant 1L ], Store.readWakes dir) // the busy Woke roused nothing → the wake still waits
+    Expect.equal (Store.readWakes dir) ([ Instant 1L ]) "should be equal" // the busy Woke roused nothing → the wake still waits
 
 let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it`` () =
     let dir = tmpDir ()
@@ -659,8 +659,8 @@ let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarm
     let inbox = Channel.CreateUnbounded<Message>()
     inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse her here is the due wake
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
-    Assert.Contains("back, as I meant to be", said) // the armed occasion roused her, unbidden
-    Assert.Empty(Store.readWakes dir)              // ...and it fired exactly once (disarmed)
+    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed occasion roused her, unbidden
+    Expect.isEmpty (Store.readWakes dir) "should be empty"              // ...and it fired exactly once (disarmed)
 
 let ``the loop reports a live status snapshot for the status built-in`` () =
     let dir = tmpDir ()
@@ -668,8 +668,8 @@ let ``the loop reports a live status snapshot for the status built-in`` () =
     let _, _, f = recordingFaces ()
     let e = { env dir (mindReturning [ intent [ "hi" ] [] (Rest None) ]) f (tools "ok") with report = (fun rs -> captured.Value <- rs) }
     (Loop.drive e s0 0 [ Perceived(msg "hello") ]).Result |> ignore
-    Assert.True(captured.Value.watermark > 0) // a turn committed (the perceived + her thought)
-    Assert.True(captured.Value.atRest)        // she rested at the end — nothing in flight
+    Expect.isTrue (captured.Value.watermark > 0) "should hold" // a turn committed (the perceived + her thought)
+    Expect.isTrue (captured.Value.atRest) "should hold"        // she rested at the end — nothing in flight
 
 // ================= persistence gaps (P6): store lock · per-event ts · schema-tolerant recovery =================
 
@@ -678,7 +678,7 @@ let ``the store lock allows one holder, refuses a second, and frees on release``
     match Store.acquireLock dir with
     | None -> failwith "the first lock must succeed"
     | Some l1 ->
-        Assert.True(Option.isNone (Store.acquireLock dir), "a second process must be refused while the first holds it")
+        Expect.isTrue (Option.isNone (Store.acquireLock dir)) ("a second process must be refused while the first holds it")
         l1.Dispose()
         match Store.acquireLock dir with
         | Some l2 -> l2.Dispose() // freed → re-acquirable
@@ -688,7 +688,7 @@ let ``a ledger record carries the per-event timestamp`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 1_700_000_000_000L (Perceived(msg "hi"))
     match Store.readLedgerAfter dir 0 with
-    | [ r ] -> Assert.Equal(1_700_000_000_000L, r.ts)
+    | [ r ] -> Expect.equal (r.ts) (1_700_000_000_000L) "should be equal"
     | other -> failwithf "expected one record, got %d" (List.length other)
 
 let ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and missing ts, no loss`` () =
@@ -702,16 +702,16 @@ let ``recovery folds a pre-P2 / pre-ts ledger line — bare-Rest Cadence and mis
     File.WriteAllText(Store.ledgerPath dir, degraded + "\n")
     match Store.readLedgerAfter dir 0 with
     | [ r ] ->
-        Assert.Equal(0L, r.ts) // missing ts → 0
+        Expect.equal (r.ts) (0L) "should be equal" // missing ts → 0
         match r.event with
-        | Resolved(_, Thought i) -> Assert.Equal(Rest None, i.after) // bare Rest → Rest None (no crash, no drop)
+        | Resolved(_, Thought i) -> Expect.equal (i.after) (Rest None) "should be equal" // bare Rest → Rest None (no crash, no drop)
         | other -> failwithf "expected a Resolved Thought, got %A" other
     | other -> failwithf "the pre-P2 line must fold to one record, got %d" (List.length other)
 
 let ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)`` () =
     let dir = tmpDir ()
     File.WriteAllText(Store.ledgerPath dir, "{\"seq\":1,\"event\":{\"Case\":\"Nonsense\"}}\n") // valid JSON, unknown event
-    Assert.ThrowsAny<exn>(fun () -> Store.readLedgerAfter dir 0 |> ignore) |> ignore
+    Expect.throws (fun () -> Store.readLedgerAfter dir 0 |> ignore) "an unknown event case must fail loudly, never be silently dropped"
 
 let tests =
     testList "Galatea.Runtime.Tests" [
