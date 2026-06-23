@@ -26,7 +26,7 @@ module Genesis =
         if not (File.Exists dest) then
             let src = Path.Combine(seedDir, "constitution.md")
             if not (File.Exists src) then
-                failwithf "no %s — her constitution (spine) is required to wake a being" src
+                failwithf "no %s — the constitution (spine) is required to wake a being" src
             Directory.CreateDirectory dir |> ignore
             writeDurable dest (File.ReadAllText src)
 

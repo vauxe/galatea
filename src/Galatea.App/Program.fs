@@ -75,7 +75,7 @@ let main argv =
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
             MindAdapter.fromConfig blobs clock cfg
         | None ->
-            log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let her think)"
+            log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
 
     // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
@@ -110,7 +110,7 @@ let main argv =
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
                 // Symmetric honesty with `run`: a mounted server is an external process with this process's full
                 // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
-                log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach her store) and its results are untrusted input; mount only servers you trust" g.command)
+                log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
                 es
             | None ->
                 log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
@@ -220,7 +220,7 @@ let main argv =
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
         let wm, state = Persistence.recover dir genesis
-        log (sprintf "awake — %s (watermark %d). Talk to her; Ctrl-D to let her rest." dir wm)
+        log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
@@ -268,7 +268,7 @@ let main argv =
         do! loop
         for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive the loop
         Sessions.shutdownAll () // kill any surviving run session — a session never outlives the loop either
-        log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
+        log "at rest." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()
         .GetResult()

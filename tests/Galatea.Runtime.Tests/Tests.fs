@@ -311,7 +311,7 @@ let env dir mind faces tools : Env =
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
-let ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
+let ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     let mind = mindReturning [ intent [ "hello, ada" ] [] (Rest None) ]
@@ -343,7 +343,7 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
     Expect.stringContains (sectionText "Constitution") ("I belong to no one.") "should contain"                 // the seeded constitution
     Expect.stringContains (sectionText "StandingSelf") ("I am Galatea, becoming who I choose.") "should contain" // the self-authored standing self
 
-let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice`` () =
+let ``a mind fault: the model says nothing fabricated; the shell surfaces a system notice`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let live = (Loop.drive (env dir mindFaulting faces (tools "ok")) s0 0 [ Perceived(msg "are you there?") ]).Result
@@ -351,7 +351,7 @@ let ``a mind fault: she says nothing fabricated; the shell surfaces a not-her no
     Expect.isFalse (live.state.active) "should not hold"
     Expect.contains (notices) (MindUnreachable) "should contain" // the body said so, as a not-the-model notice
 
-let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result`` () =
+let ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and the model sees the Noted result`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     let mind =
@@ -425,7 +425,7 @@ let ``a thought's several tool calls dispatch concurrently, not serially`` () =
     let latestStart, earliestEnd = w |> List.map fst |> List.max, w |> List.map snd |> List.min
     Expect.isTrue (latestStart < earliestEnd) (sprintf "expected overlapping execution (latest start %dms < earliest end %dms); windows %A" latestStart earliestEnd w)
 
-let ``the recent tail carries the conversation she just had (Heard then Said)`` () =
+let ``the recent tail carries the conversation just had (Heard then Said)`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     let mind = mindReturning [ intent [ "hi back" ] [] (Rest None) ]
@@ -433,7 +433,7 @@ let ``the recent tail carries the conversation she just had (Heard then Said)`` 
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "hi" ] | _ -> false)) "should hold"
     Expect.isTrue (live.recent |> List.exists (function Said "hi back" -> true | _ -> false)) "should hold"
 
-let ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once`` () =
+let ``a suppressed repeat adds no phantom Said: the model speaks once and the tail shows it once`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // the mind sustains the SAME thought; decide speaks it once (the rest are byte-identical repeats it suppresses),
@@ -444,7 +444,7 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once
     Expect.equal (live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) (1) "should be equal" // and the tail shows it once — no phantoms
 
-let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record`` () =
+let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate the record`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     // a Resolved for a Pending not in flight — exactly what an at-least-once redrive produces after a crash where the
@@ -519,7 +519,7 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
     Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived m -> m.content = [ Text(big 1) ] | _ -> false)) "should hold"
 
-let ``the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth`` () =
+let ``the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let mind = mindAlways (intent [] [] Continue) // a degenerate loop: the identical thought, forever
@@ -657,7 +657,7 @@ let ``an effectless Woke (folded while busy) earns no commit, so it disarms noth
     (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s1 1 [ Woke(Instant 1000L) ]).Result |> ignore
     Expect.equal (Store.readWakes dir) ([ Instant 1L ]) "should be equal" // the busy Woke roused nothing → the wake still waits
 
-let ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it`` () =
+let ``run fires a due armed wake as a Woke (fire-late), rousing it, then disarms it`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // a wake armed in the PAST relative to the loop's clock (now0 = 1000) → due immediately (the fire-late case).
@@ -757,18 +757,18 @@ let tests =
             testCase "recover preserves a Started outbox entry — re-staging never resets it" ``recover preserves a Started outbox entry — re-staging never resets it``
             testCase "recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)" ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)``
             testCase "deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries" ``deterministic Pending minting: a re-folded tail re-emits the SAME effect ids — no duplicate outbox entries``
-            testCase "she lives: a perceived stimulus drives a full turn to an expressed reply, then rest" ``she lives: a perceived stimulus drives a full turn to an expressed reply, then rest``
+            testCase "the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest" ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest``
             testCase "the standing self is furnished into the frame, unconditionally, beside the constitution" ``the standing self is furnished into the frame, unconditionally, beside the constitution``
-            testCase "a mind fault: she says nothing fabricated; the shell surfaces a not-her notice" ``a mind fault: she says nothing fabricated; the shell surfaces a not-her notice``
-            testCase "a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result" ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and she sees the Noted result``
+            testCase "a mind fault: the model says nothing fabricated; the shell surfaces a system notice" ``a mind fault: the model says nothing fabricated; the shell surfaces a system notice``
+            testCase "a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and the model sees the Noted result" ``a tool call round-trips: think -> Invoke -> Invoked -> re-think -> reply, and the model sees the Noted result``
             testCase "a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)" ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the Noted)``
             testCase "a tool Noted survives a restart even when prune has fired (the recentBound boundary case)" ``a tool Noted survives a restart even when prune has fired (the recentBound boundary case)``
             testCase "a thought's several tool calls dispatch concurrently, not serially" ``a thought's several tool calls dispatch concurrently, not serially``
-            testCase "the recent tail carries the conversation she just had (Heard then Said)" ``the recent tail carries the conversation she just had (Heard then Said)``
-            testCase "a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once" ``a suppressed repeat adds no phantom Said: she speaks once and her tail shows it once``
-            testCase "an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record" ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record``
+            testCase "the recent tail carries the conversation just had (Heard then Said)" ``the recent tail carries the conversation just had (Heard then Said)``
+            testCase "a suppressed repeat adds no phantom Said: the model speaks once and the tail shows it once" ``a suppressed repeat adds no phantom Said: the model speaks once and the tail shows it once``
+            testCase "an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
             testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
-            testCase "the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth" ``the stall reflex: a fixed point rests her and surfaces NonAdvancing — never starving her depth``
+            testCase "the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth" ``the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth``
             testCase "a repeated SPEAKING fixed point is spoken once, not stallAfter times" ``a repeated SPEAKING fixed point is spoken once, not stallAfter times``
             testCase "a perceived breaks a stall: new world is never starved by the guard" ``a perceived breaks a stall: new world is never starved by the guard``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
@@ -779,7 +779,7 @@ let tests =
             testCase "a thought that arms a wake durably records the occasion" ``a thought that arms a wake durably records the occasion``
             testCase "a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed" ``a committed Woke disarms the now-due wakes (post-commit), leaving future ones armed``
             testCase "an effectless Woke (folded while busy) earns no commit, so it disarms nothing" ``an effectless Woke (folded while busy) earns no commit, so it disarms nothing``
-            testCase "run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it" ``run fires a due armed wake as a Woke (fire-late), rousing her, then disarms it``
+            testCase "run fires a due armed wake as a Woke (fire-late), rousing it, then disarms it" ``run fires a due armed wake as a Woke (fire-late), rousing it, then disarms it``
             testCase "the loop reports a live status snapshot for the status built-in" ``the loop reports a live status snapshot for the status built-in``
             testCase "the store lock allows one holder, refuses a second, and frees on release" ``the store lock allows one holder, refuses a second, and frees on release``
             testCase "a ledger record carries the per-event timestamp" ``a ledger record carries the per-event timestamp``

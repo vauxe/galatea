@@ -122,7 +122,7 @@ let private notedText (live: Live) =
 
 // ---------------- scenarios ----------------
 
-let ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
+let ``E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
     let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
     Expect.contains (b.said) ("hello, Kai") "should contain"
@@ -139,7 +139,7 @@ let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     Expect.isTrue (live.recent |> List.exists (function Heard m -> m.content = [ Text "my name is Kai" ] | _ -> false)) "should hold"
     Expect.contains (b.said) ("your name is Kai") "should contain"
 
-let ``E2E: she remembers, then recalls it by keyword`` () =
+let ``E2E: the model remembers, then recalls it by keyword`` () =
     let b = mkBeing (mindScript [ rememberRest [ Text "Kai loves the quiet of dawn" ] [ "I'll remember that" ]
                                   callC "recall" """{"query":"dawn"}"""
                                   rest [ "you love dawn" ] ]) [] ""
@@ -156,24 +156,24 @@ let ``E2E: recall is honestly empty when nothing matches — never fabricated`` 
     let live = hears b "anything about snow?"
     Expect.stringContains (notedText live) ("(no matching memory)") "should contain"
 
-let ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back`` () =
+let ``E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "note.txt")
-    let b = mkBeing (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from her hand"}""" (System.Text.Json.JsonSerializer.Serialize path))
+    let b = mkBeing (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from the model"}""" (System.Text.Json.JsonSerializer.Serialize path))
                                   callC "fs_read" (sprintf """{"path":%s}""" (System.Text.Json.JsonSerializer.Serialize path))
                                   rest [ "saved and read it back" ] ]) [ fsGrant ws ] ""
     let live = hears b "save a note and read it"
     Expect.isTrue (File.Exists path) "should hold" // the file really exists on disk
-    Expect.equal (File.ReadAllText path) ("hello from her hand") "should be equal"
-    Expect.stringContains (notedText live) ("hello from her hand") "should contain" // and the read result reached the model
+    Expect.equal (File.ReadAllText path) ("hello from the model") "should be equal"
+    Expect.stringContains (notedText live) ("hello from the model") "should contain" // and the read result reached the model
 
-let ``E2E: she runs a shell command and sees its output`` () =
+let ``E2E: the model runs a shell command and sees its output`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run echo for me"
     Expect.stringContains (notedText live) ("hello-from-shell") "should contain"
 
-let ``E2E: recall scope history returns her transcript (heard / said / tool results)`` () =
+let ``E2E: recall scope history returns the transcript (heard / said / tool results)`` () =
     let b = mkBeing (mindScript [ rest [ "hi there" ]
                                   callC "recall" """{"scope":"history"}"""
                                   rest [ "that's our chat so far" ] ]) [] ""
@@ -183,14 +183,14 @@ let ``E2E: recall scope history returns her transcript (heard / said / tool resu
     Expect.stringContains (h) ("hello") "should contain" // what was heard
     Expect.stringContains (h) ("hi there") "should contain" // what was said
 
-let ``E2E: status reports her live situation (her present)`` () =
+let ``E2E: status reports the live situation (the present)`` () =
     let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
     let live = hears b "how are you?"
     let s = notedText live
     Expect.stringContains (s) ("cadence:") "should contain"
     Expect.stringContains (s) ("watermark:") "should contain"
 
-let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
+let ``E2E: skill — the model lists the procedure-documents and reads one in`` () =
     let skills = tmp ()
     File.WriteAllText(Path.Combine(skills, "deploy.md"), "Use when shipping a release.\nStep 1: tag it.")
     let b = mkBeing (mindScript [ callC "skill" ""
@@ -201,7 +201,7 @@ let ``E2E: skill — she lists her procedure-documents and reads one in`` () =
     Expect.stringContains (s) ("deploy.md") "should contain" // listed (with its when-to-use hint)
     Expect.stringContains (s) ("Step 1: tag it.") "should contain" // and read in
 
-let ``E2E: spawn — she delegates a subtask to a child instance and uses its result`` () =
+let ``E2E: spawn — the model delegates a subtask to a child instance and uses its result`` () =
     // a prompt-driven mind: parent emits a spawn; the child (seeded with the brief) replies; the parent reacts to it.
     let mind =
         mindFn (fun p ->
@@ -228,7 +228,7 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
     Expect.stringContains (notedText live) ("Kai's project is called Galatea") "should contain" // the memory survived the restart
     Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and the earlier words remain in the lossless transcript
 
-let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
+let ``E2E: own-time — the loop arms a wake and later rouses on its own clock`` () =
     let b = mkBeing (mindScript [ armRest [ "okay, I'll come back to it" ] 5000L; rest [ "thinking on my own time now" ] ]) [] ""
     hears b "mull this over and get back to me" |> ignore
     Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // the self-scheduled own-time is armed
@@ -238,14 +238,14 @@ let ``E2E: own-time — she arms a wake and later rouses on her own clock`` () =
     Expect.isFalse (live.state.active) "should not hold"
     Expect.isEmpty (Store.readWakes b.dir) "should be empty" // the wake is disarmed once its Woke commits
 
-let ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice`` () =
+let ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice`` () =
     let b = mkBeing mindFault [] ""
     let live = hears b "are you there?"
     Expect.isEmpty (b.said) "should be empty" // no words fabricated as the expressed output
     Expect.contains (b.notices) (MindUnreachable) "should contain"
     Expect.isFalse (live.state.active) "should not hold" // the loop comes to rest honestly, not frozen
 
-let ``E2E: the stall reflex — a non-advancing thought is spoken once, then she rests`` () =
+let ``E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests`` () =
     let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
     let live = hears b "go"
     Expect.equal (b.said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once, never re-said as it loops
@@ -260,7 +260,7 @@ let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, ne
     Expect.stringContains (n) ("no answer") "should contain" // honest: a tool that timed out gave no answer
     Expect.isTrue (live.recent |> List.exists (function Noted(ToolRef "run", Refused _) -> true | _ -> false)) "should hold" // attributed to the tool, as a Refused
 
-let ``E2E: a path outside her granted workspace is honestly refused`` () =
+let ``E2E: a path outside the granted workspace is honestly refused`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
     let live = hears b "read /etc/hosts"
@@ -272,7 +272,7 @@ let ``E2E: an unregistered tool is refused, never fabricated`` () =
     let live = hears b "teleport to mars"
     Expect.isTrue (live.recent |> List.exists (function Noted(ToolRef "teleport", Refused _) -> true | _ -> false)) "should hold" // honest boundary: no such tool
 
-let ``E2E: a multimodal perception (an image) reaches her recent tail intact`` () =
+let ``E2E: a multimodal perception (an image) reaches the recent tail intact`` () =
     let b = mkBeing (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
     let img = Image { hash = "abc123"; mediaType = "image/png" }
     let live = drive b [ Perceived { source = Sender "kai"; content = [ img; Text "what is this?" ] } ]
@@ -288,7 +288,7 @@ let ``E2E: oversized tool output is preserved losslessly — a head + blob ref f
     Expect.stringContains (n) ("blob") "should contain" // ...with a ref to the full, preserved output
     Expect.isTrue (n.Length < 40000) "should hold" // the folded view is a head, not the whole
 
-let ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results`` () =
+let ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen`` () =
     let ws = tmp ()
     let b = mkBeing (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" }
                                            { tool = ToolRef "run"; args = Args """{"command":"echo SECOND"}""" } ]
@@ -298,7 +298,7 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
     Expect.stringContains (n) ("FIRST") "should contain"
     Expect.stringContains (n) ("SECOND") "should contain" // the parallel join discharged and both results reached the model
 
-let ``E2E (production loop): she answers over the real inbox and rests at EOF`` () =
+let ``E2E (production loop): the loop answers over the real inbox and rests at EOF`` () =
     // exercises the actual Loop.run lifecycle: a message arrives on the channel, the loop cascades to a reply, and the
     // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
     let b = mkBeing (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
@@ -348,13 +348,13 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
 
 let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs clock -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs clock
 
-let ``E2E (real adapter, fake provider): she greets back through the actual request/response/wire path`` () =
+let ``E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path`` () =
     withFakeOpenAi [ openAiResp """{"say":"hello, Kai","continue":false}""" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello, Kai") "should contain")
 
-let ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result`` () =
+let ``E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "wire-note.txt")
     let toolWire = sprintf """{"say":null,"continue":true,"tools":[{"tool":"fs_write","args":{"path":%s,"content":"WIRED"}}]}""" (System.Text.Json.JsonSerializer.Serialize path)
@@ -401,7 +401,7 @@ let private liveBeing cfg grants skills = mkBeingF (fun blobs clock -> MindAdapt
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
-let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
+let ``LIVE (opt-in): the model produces a spoken reply to a greeting`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
@@ -409,7 +409,7 @@ let ``LIVE (opt-in): she produces a spoken reply to a greeting`` () =
         hears b "Hello — please greet me back in one short sentence." |> ignore
         Expect.isNonEmpty (b.said) "should be non-empty" // the real model actually produced words
 
-let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
+let ``LIVE (opt-in): the model writes a file when asked, using the fs tool`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
@@ -417,10 +417,10 @@ let ``LIVE (opt-in): she writes a file when asked, using her fs tool`` () =
         let path = Path.Combine(ws, "live-note.txt")
         let b = liveBeing cfg [ fsGrant ws ] ""
         hears b (sprintf "Use your fs_write tool to write exactly the word BANANA into the file at %s, then tell me it's done." path) |> ignore
-        Expect.isTrue (File.Exists path) ("she should have written the file via fs_write")
+        Expect.isTrue (File.Exists path) ("the model should have written the file via fs_write")
         Expect.stringContains (File.ReadAllText path) ("BANANA") "should contain"
 
-let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
+let ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
@@ -429,7 +429,7 @@ let ``LIVE (opt-in): she remembers a fact and recalls it on a later turn`` () =
         hears b "What is my favorite number? Use your recall tool if you need to." |> ignore
         Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("42") "should contain"
 
-let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
+let ``LIVE (opt-in): the model keeps the conversation thread across turns`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
@@ -441,35 +441,35 @@ let ``LIVE (opt-in): she keeps the conversation thread across turns`` () =
 let tests =
     testList "Galatea.App.E2ETests" [
         testList "e2e" [
-            testCase "E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)" ``E2E: she lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)``
+            testCase "E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)" ``E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)``
             testCase "E2E: a multi-turn conversation keeps its thread across turns" ``E2E: a multi-turn conversation keeps its thread across turns``
-            testCase "E2E: she remembers, then recalls it by keyword" ``E2E: she remembers, then recalls it by keyword``
+            testCase "E2E: the model remembers, then recalls it by keyword" ``E2E: the model remembers, then recalls it by keyword``
             testCase "E2E: recall is honestly empty when nothing matches — never fabricated" ``E2E: recall is honestly empty when nothing matches — never fabricated``
-            testCase "E2E: fs round-trip — she writes a file in her granted workspace, then reads it back" ``E2E: fs round-trip — she writes a file in her granted workspace, then reads it back``
-            unixCase "E2E: she runs a shell command and sees its output" ``E2E: she runs a shell command and sees its output``
-            testCase "E2E: recall scope history returns her transcript (heard / said / tool results)" ``E2E: recall scope history returns her transcript (heard / said / tool results)``
-            testCase "E2E: status reports her live situation (her present)" ``E2E: status reports her live situation (her present)``
-            testCase "E2E: skill — she lists her procedure-documents and reads one in" ``E2E: skill — she lists her procedure-documents and reads one in``
-            testCase "E2E: spawn — she delegates a subtask to a child instance and uses its result" ``E2E: spawn — she delegates a subtask to a child instance and uses its result``
+            testCase "E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back" ``E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back``
+            unixCase "E2E: the model runs a shell command and sees its output" ``E2E: the model runs a shell command and sees its output``
+            testCase "E2E: recall scope history returns the transcript (heard / said / tool results)" ``E2E: recall scope history returns the transcript (heard / said / tool results)``
+            testCase "E2E: status reports the live situation (the present)" ``E2E: status reports the live situation (the present)``
+            testCase "E2E: skill — the model lists the procedure-documents and reads one in" ``E2E: skill — the model lists the procedure-documents and reads one in``
+            testCase "E2E: spawn — the model delegates a subtask to a child instance and uses its result" ``E2E: spawn — the model delegates a subtask to a child instance and uses its result``
             testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
-            testCase "E2E: own-time — she arms a wake and later rouses on her own clock" ``E2E: own-time — she arms a wake and later rouses on her own clock``
-            testCase "E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice" ``E2E: an unreachable mind — she says nothing fabricated; the body surfaces a not-her notice``
-            testCase "E2E: the stall reflex — a non-advancing thought is spoken once, then she rests" ``E2E: the stall reflex — a non-advancing thought is spoken once, then she rests``
+            testCase "E2E: own-time — the loop arms a wake and later rouses on its own clock" ``E2E: own-time — the loop arms a wake and later rouses on its own clock``
+            testCase "E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice" ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice``
+            testCase "E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests" ``E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests``
             unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
-            testCase "E2E: a path outside her granted workspace is honestly refused" ``E2E: a path outside her granted workspace is honestly refused``
+            testCase "E2E: a path outside the granted workspace is honestly refused" ``E2E: a path outside the granted workspace is honestly refused``
             testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``
-            testCase "E2E: a multimodal perception (an image) reaches her recent tail intact" ``E2E: a multimodal perception (an image) reaches her recent tail intact``
+            testCase "E2E: a multimodal perception (an image) reaches the recent tail intact" ``E2E: a multimodal perception (an image) reaches the recent tail intact``
             unixCase "E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation" ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation``
-            unixCase "E2E: several tool calls in one thought are dispatched as a joined set — she sees all results" ``E2E: several tool calls in one thought are dispatched as a joined set — she sees all results``
-            testCase "E2E (production loop): she answers over the real inbox and rests at EOF" ``E2E (production loop): she answers over the real inbox and rests at EOF``
-            testCase "E2E (real adapter, fake provider): she greets back through the actual request/response/wire path" ``E2E (real adapter, fake provider): she greets back through the actual request/response/wire path``
-            testCase "E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result" ``E2E (real adapter, fake provider): she calls a tool from the wire, then replies with its result``
+            unixCase "E2E: several tool calls in one thought are dispatched as a joined set — all results are seen" ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen``
+            testCase "E2E (production loop): the loop answers over the real inbox and rests at EOF" ``E2E (production loop): the loop answers over the real inbox and rests at EOF``
+            testCase "E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path" ``E2E (real adapter, fake provider): the model greets back through the actual request/response/wire path``
+            testCase "E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool from the wire, then replies with its result``
             testCase "E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash" ``E2E (real adapter, fake provider): a non-JSON reply degrades to honest speech, never a crash``
         ]
         testList "live" [
-            testCase "LIVE (opt-in): she produces a spoken reply to a greeting" ``LIVE (opt-in): she produces a spoken reply to a greeting``
-            testCase "LIVE (opt-in): she writes a file when asked, using her fs tool" ``LIVE (opt-in): she writes a file when asked, using her fs tool``
-            testCase "LIVE (opt-in): she remembers a fact and recalls it on a later turn" ``LIVE (opt-in): she remembers a fact and recalls it on a later turn``
-            testCase "LIVE (opt-in): she keeps the conversation thread across turns" ``LIVE (opt-in): she keeps the conversation thread across turns``
+            testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``
+            testCase "LIVE (opt-in): the model writes a file when asked, using the fs tool" ``LIVE (opt-in): the model writes a file when asked, using the fs tool``
+            testCase "LIVE (opt-in): the model remembers a fact and recalls it on a later turn" ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``
+            testCase "LIVE (opt-in): the model keeps the conversation thread across turns" ``LIVE (opt-in): the model keeps the conversation thread across turns``
         ]
     ]
