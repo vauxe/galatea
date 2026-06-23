@@ -78,6 +78,13 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 [<Fact>]
+let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
+    let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","keyEnv":"K"},"junk":"not-an-object"}}}"""
+    Assert.Equal("openai", cfg.active) // the config survives — not dropped to the stub
+    Assert.True(cfg.providers.ContainsKey "openai") // the valid provider is kept
+    Assert.False(cfg.providers.ContainsKey "junk") // the non-object entry is skipped, never fatal
+
+[<Fact>]
 let ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes her wake)`` () =
     // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
     let cfg = Config.load "/no/such/dir/definitely-absent-galatea-config.json"
@@ -368,6 +375,16 @@ let ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field 
     Assert.Equal("ada likes tea", Format.partsText it.content) // dropped fields simply ignored, content intact
     Assert.Equal(MemoryId "9-1", it.id)
     Assert.Equal(Instant 42L, it.createdAt)
+
+[<Fact>]
+let ``FileMemory.readAll orders same-millisecond memories deterministically (tiebreak by id)`` () =
+    let dir = tmpDir ()
+    let clk: Clock = { now = fun () -> Instant 500L } // several writes share a millisecond (one Intent can carry many Write edits)
+    let mem = FileMemory.create dir clk
+    for w in [ "alpha"; "beta"; "gamma"; "delta" ] do
+        (mem.remember (Write [ Text w ])).Wait()
+    let ids = (mem.readAll ()).Result |> List.map (fun i -> let (MemoryId id) = i.id in id)
+    Assert.Equal<string list>(List.sort ids, ids) // same-ms items come back in deterministic id order, not fs-enumeration order
 
 [<Fact>]
 let ``FileMemory remember then readAll returns the written item — her full self`` () =

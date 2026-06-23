@@ -174,7 +174,7 @@ module FileMemory =
                 with ex ->
                     eprintfn "galatea: skipping unreadable memory %s (%s)" (Path.GetFileName f) ex.Message
                     None)
-            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in c)
+            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id)) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
             |> List.ofArray
 
     let private writeDurable (path: string) (text: string) =

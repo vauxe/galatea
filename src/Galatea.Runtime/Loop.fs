@@ -222,10 +222,20 @@ module Loop =
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
             let state', effs = Decide.decide live.state ev
-            let moments = momentsOf ev @ saidOf effs // Said comes from what decide emitted (speak-once applied), never the raw intent
-            let effectlessWoke = List.isEmpty effs && (match ev with Woke _ -> true | _ -> false)
+            // A NO-OP fold is never journaled and contributes no moment: an idle-beat Woke (folded while she's busy),
+            // OR an ABSORBED duplicate Resolved from at-least-once redrive — decide drops a Pending it already
+            // discharged (None branch), so no effects and no state change. Journaling that would append a SECOND copy
+            // of a tool result to her record (a fabricated duplicate moment in the ledger AND the recent tail); the
+            // duplicate is still absorbed and its outbox entry still settled (markDone below), just never re-written.
+            let noop =
+                List.isEmpty effs
+                && (match ev with
+                    | Woke _ -> true
+                    | Resolved(p, _) -> not (Map.containsKey p live.state.pending)
+                    | _ -> false)
+            let moments = if noop then [] else momentsOf ev @ saidOf effs // Said comes from what decide emitted (speak-once applied), never the raw intent
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
-            let wm' = if effectlessWoke then live.wm else Persistence.commit env.dir live.wm ts ev state' effs
+            let wm' = if noop then live.wm else Persistence.commit env.dir live.wm ts ev state' effs
             match ack with
             | AckOutbox id -> Store.markDone env.dir id
             | AckNone -> ()
@@ -235,7 +245,7 @@ module Loop =
             // policy: at-least-once, never a silent drop). An effectless Woke (folded while she's already busy) earns
             // no commit and no disarm: the wake waits for an idle occasion that actually rouses her.
             match ev with
-            | Woke now when not effectlessWoke ->
+            | Woke now when not noop ->
                 let (Instant n) = now
                 Store.readWakes env.dir |> List.filter (fun (Instant w) -> w <= n) |> List.iter (Store.disarmWake env.dir)
             | _ -> ()

@@ -471,6 +471,17 @@ let ``a suppressed repeat adds no phantom Said: she speaks once and her tail sho
     Assert.Equal(1, said |> Seq.filter ((=) "the same line") |> Seq.length) // spoken exactly once
     Assert.Equal(1, live.recent |> List.filter (function Said "the same line" -> true | _ -> false) |> List.length) // and her tail shows it once — no phantoms
 
+[<Fact>]
+let ``an absorbed (duplicate) Resolved is neither journaled nor rendered — at-least-once redrive can't duplicate her record`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    // a Resolved for a Pending not in flight — exactly what an at-least-once redrive produces after a crash where the
+    // Resolved was committed but its outbox entry wasn't marked Done. decide absorbs it (no effects, no state change);
+    // the loop must NOT re-commit it (a second copy of the result in her ledger) nor add a phantom Noted to her tail.
+    let live = (Loop.drive (env dir (mindReturning []) faces (tools "ok")) s0 0 [ Resolved(Pending 99, Invoked(ToolRef "search", Returned [ Text "dup" ])) ]).Result
+    Assert.Empty(Store.readLedgerAfter dir 0) // the no-op fold was not journaled — no duplicate in her record
+    Assert.False(live.recent |> List.exists (function Noted _ -> true | _ -> false)) // and no phantom Noted in her tail
+
 // ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected summarizer) ----
 
 [<Fact>]
