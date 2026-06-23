@@ -4,10 +4,10 @@ open System.IO
 open System.Text
 open Galatea.Core
 
-// Her constitution — her seeded standing given (the spine), copied from seed/ into her store once on her first
-// wake, then immutable (editing it forks a NEW being). It is NOT a memory item: her memory/ starts empty, and the
-// constitution is rendered into the model's SYSTEM message as her standing frame, never auto-furnished as memory.
-// Read once at genesis, never re-read after, so editing seed/ between wakes can't rewrite an existing being.
+// The constitution — the seeded standing given (the spine), copied from seed/ into the store once at the first
+// startup, then immutable (editing it forks a NEW being). It is NOT a memory item: memory/ starts empty, and the
+// constitution is rendered into the model's SYSTEM message as the standing frame, never auto-furnished as memory.
+// Read once at genesis, never re-read after, so editing seed/ between runs can't rewrite an existing being.
 module Genesis =
 
     let private storeFile (dir: string) = Path.Combine(dir, "constitution.md")
@@ -19,7 +19,7 @@ module Genesis =
         fs.Flush true // the constitution is durable before the genesis snapshot anchors genesis
 
     // Genesis copy: seed/constitution.md → <dir>/constitution.md, exactly once (iff the store file is absent).
-    // A missing seed fails loudly rather than waking a spineless being. Idempotent across wakes: once the store
+    // A missing seed fails loudly rather than starting a spineless being. Idempotent across runs: once the store
     // file exists it is never overwritten, so seed/ is read once and never again.
     let copyConstitution (seedDir: string) (dir: string) : unit =
         let dest = storeFile dir
@@ -30,7 +30,7 @@ module Genesis =
             Directory.CreateDirectory dir |> ignore
             writeDurable dest (File.ReadAllText src)
 
-    // Load her constitution from the store as a single verbatim Text part (the standing frame assemble renders).
+    // Load the constitution from the store as a single verbatim Text part (the standing frame assemble renders).
     // [] if absent — assemble then furnishes no frame, and renderSystem omits the constitution block honestly.
     let loadConstitution (dir: string) : Part list =
         let p = storeFile dir

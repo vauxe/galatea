@@ -3,12 +3,12 @@ namespace Galatea.Runtime
 open System.Threading.Tasks
 open Galatea.Core
 
-// The body's autonomic working-context reflex (ARCHITECTURE § The derivation). When her recent tail outgrows the
+// The body's autonomic working-context reflex (ARCHITECTURE § The derivation). When the recent tail outgrows the
 // attention window, it condenses the OLDER overflow into one `Compressed` moment and keeps the newest tail VERBATIM
-// (her live working thread). Three bounds the design forces: lossless underneath (never journaled, rebuilt verbatim on
+// (the live working thread). Three bounds the design forces: lossless underneath (never journaled, rebuilt verbatim on
 // restart; `recall` reaches the source past any condensation), never overrides (emits no effect, sets nothing), neutral
 // (the condenser only condenses, never toward a disposition). A conditional reflex (fires only when the window
-// fills), never called by her; the condenser is the rented Mind, and on no answer a mechanical marker (still lossless).
+// fills), never invoked by the mind; the condenser is the rented Mind, and on no answer a mechanical marker (still lossless).
 module Compress =
 
     [<Literal>]
@@ -27,8 +27,8 @@ module Compress =
         | Text _ :: _ when budget <= 0 -> List.rev acc
         | Text t :: _ -> List.rev (Text(t.Substring(0, budget)) :: acc) // may end on a lone surrogate — cosmetic only; the bound holds and the verbatim source stays in the ledger
 
-    // The neutral prompt that asks the autonomic mind to condense a span of her transcript. It steers nothing about
-    // her: it requests a faithful, brief, additive-free condensation that preserves the active thread — and nothing more.
+    // The neutral prompt that asks the autonomic mind to condense a span of the transcript. It steers nothing about
+    // the mind: it requests a faithful, brief, additive-free condensation that preserves the active thread — and nothing more.
     let condensePrompt (moments: Moment list) : Prompt =
         let instruction =
             "Condense the transcript below into a faithful, neutral condensation that preserves the active thread "
@@ -57,7 +57,7 @@ module Compress =
             if len recent <= headroom then
                 return recent
             else
-                // always keep the newest moment verbatim (her live working thread); add older ones up to ~2/3, leaving room for the condensation
+                // always keep the newest moment verbatim (the live working thread); add older ones up to ~2/3, leaving room for the condensation
                 let keptTail =
                     match List.rev recent with
                     | [] -> []

@@ -29,7 +29,7 @@ let tests =
 
             testPropertyWithConfig fsConfig "assemble trims Recent within the budget the givens leave" (fun (recent: Moment list) (chars: int) ->
                 // With no constitution / standing self, the whole budget is the Recent section's; images are free, so
-                // only text counts — and assemble must keep the Recent text within it (the trim that keeps her newest thread).
+                // only text counts — and assemble must keep the Recent text within it (the trim that keeps the newest thread).
                 let prompt = Assemble.assemble { chars = chars } [] [] recent { tools = [] }
                 let recentLen =
                     prompt.sections

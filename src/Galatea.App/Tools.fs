@@ -7,10 +7,10 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-// The body's provisionable world-reach: a minimal set of world-effect primitives — fs (structured / multimodal file
+// The runtime's provisionable world-reach: a minimal set of world-effect primitives — fs (structured / multimodal file
 // I/O over a granted workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
-// behind the one Invoke verb, bounded by a Capability membrane (Sandbox.fs). Owner-provisioned; default none, so she
-// reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
+// behind the one Invoke verb, bounded by a Capability membrane (Sandbox.fs). Owner-provisioned; default none, so the
+// being-instance reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
 // (timeout / unreachable) raises → the shell folds it to an attributed Invoked Refused (a tool gave no answer; Faulted
 // is reserved for MIND faults), never a fabricated success. A multimodal result
 // (an image file) comes back as an Image part through the Blobs port — the reason Outcome carries Part list.
@@ -63,7 +63,7 @@ module WorldTools =
             with _ -> None
         else None
 
-    // ---- fs: a granted workspace (NOT her store — Capability.validate excludes it) ----
+    // ---- fs: a granted workspace (NOT the store — Capability.validate excludes it) ----
 
     [<Literal>]
     let private maxRead = 262144 // 256 KiB — bound one file read into one attention window
@@ -97,7 +97,7 @@ module WorldTools =
                                 let text = Encoding.UTF8.GetString bytes
                                 // an optional line slice: offset is 1-based, limit caps the count; absent = the whole file.
                                 // Split on '\n' only (never normalize CRLF) so a slice stays byte-faithful to the file —
-                                // a multi-line snippet she reads then hands to fs_edit must still match on disk.
+                                // a multi-line snippet read then handed to fs_edit must still match on disk.
                                 let sliced =
                                     match offset, limit with
                                     | None, None -> text
@@ -197,7 +197,7 @@ module WorldTools =
     // ---- provisioning: owner grants → registry entries, each validated against the store ----
 
     // Build the registry entries for the owner's grants. Each grant's Capability is validated (the store is never
-    // grantable); an invalid or unknown grant is skipped with a warning rather than failing her wake. A duplicate
+    // grantable); an invalid or unknown grant is skipped with a warning rather than failing the loop's startup. A duplicate
     // tool name keeps the first. Returns (entries, warnings).
     let provision
         (storeDir: string)
@@ -227,7 +227,7 @@ module WorldTools =
                       entry "fs_edit" "Replace an exact, unique snippet in a file in your granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (fsEdit cap) ]
                 | "run" ->
                     // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned command has
-                    // this process's full privileges and can reach her store, voiding the whole membrane. So it is
+                    // this process's full privileges and can reach the store, voiding the whole membrane. So it is
                     // OFF by default and registers ONLY on an explicit `unconfined: true` opt-in (the owner, on
                     // their own hardware, accepting arbitrary code execution). Default: skipped, never a silent gun.
                     if not g.unconfined then

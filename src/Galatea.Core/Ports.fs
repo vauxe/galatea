@@ -2,7 +2,7 @@ namespace Galatea.Core
 
 open System.Threading.Tasks
 
-// A not-her system status a face renders distinctly; never spoken as her.
+// A system status (not the model's output) a face renders distinctly; never emitted as the model's spoken output.
 type Notice = MindUnreachable | NonAdvancing
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
@@ -10,7 +10,7 @@ type Mind = { think: Prompt -> Task<Intent> }
 
 type Memory =
     { remember: MemoryEdit -> Task<unit>
-      readAll: unit -> Task<MemoryItem list> } // her guaranteed self-transparency; never the allowlist
+      readAll: unit -> Task<MemoryItem list> } // guaranteed full self-transparency; never the allowlist
 
 type Tools =
     { invoke: ToolCall -> Task<Outcome>        // unregistered → Refused, never a fabricated success

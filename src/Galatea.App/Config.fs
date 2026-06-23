@@ -18,7 +18,7 @@ type MindConfig =
 
 // One owner-provisioned world tool, as plain config data. The Capability membrane is built from this in WorldTools
 // (which is compiled after Sandbox, where Capability lives). egress = [] means no network; the store is never
-// grantable (validated where the Capability is built). Default: no tools — she reaches nothing until provisioned.
+// grantable (validated where the Capability is built). Default: no tools — the being-instance reaches nothing until provisioned.
 type ToolGrant =
     { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
@@ -36,7 +36,7 @@ module Config =
 
     // Parse a mind config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
     // missing mind/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
-    // config costs her her mind CONFIG, never her wake.
+    // config costs the mind CONFIG, never the loop's startup.
     let parse (json: string) : MindConfig =
         let empty = { active = ""; providers = Map.empty }
         try
@@ -70,13 +70,13 @@ module Config =
         with _ -> empty
 
     // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' defaults),
-    // so a read fault (past Program's File.Exists guard) costs her her mind CONFIG, never her wake.
+    // so a read fault (past Program's File.Exists guard) costs the mind CONFIG, never the loop's startup.
     let private readOrEmpty (path: string) = try File.ReadAllText path with _ -> ""
 
     let load (path: string) : MindConfig = parse (readOrEmpty path)
 
     // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
-    // now an exact-match (keyword / id / time) reader over her memory and the ledger, never a relevance ranking.
+    // now an exact-match (keyword / id / time) reader over the memory and the ledger, never a relevance ranking.
 
     // The active provider profile (None if `active` names no configured provider).
     let activeProvider (cfg: MindConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
@@ -88,7 +88,7 @@ module Config =
         | "" -> None
         | k -> Some k
 
-    // The compute-pacing interval (ms between Think dispatches): slows her own-time cognition, never forbids it.
+    // The compute-pacing interval (ms between Think dispatches): slows self-scheduled own-time cognition, never forbids it.
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try
@@ -100,7 +100,7 @@ module Config =
 
     let loadPaceMs (path: string) : int64 = parsePaceMs (readOrEmpty path)
 
-    // An optional top-level `skills` directory holding her procedure-documents (one file each). "" = none.
+    // An optional top-level `skills` directory holding the procedure-documents (one file each). "" = none.
     let parseSkillsDir (json: string) : string =
         try
             use doc = JsonDocument.Parse json
@@ -112,8 +112,8 @@ module Config =
     let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
     // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
-    // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes her
-    // wake, so a bad config line costs one tool, not her life.
+    // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes the loop's
+    // startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolGrant list =
         try
             use doc = JsonDocument.Parse json

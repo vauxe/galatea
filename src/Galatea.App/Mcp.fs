@@ -15,7 +15,7 @@ open Galatea.Core
 
 // A Model Context Protocol (MCP) client: mounts an external MCP server's tools as registry entries behind the one
 // `Invoke` verb, so the whole open universe of MCP tools — and other agents, including Claude Code itself — becomes
-// data she can reach, with ZERO core change. The server is external code the OWNER configures and trusts; its tool
+// data the model can reach, with ZERO core change. The server is external code the OWNER configures and trusts; its tool
 // results are untrusted text/media, quarantined as a `Returned` Outcome exactly like any other tool. Transport is
 // stdio (a spawned process, one JSON-RPC 2.0 message per line); concurrent calls are matched to responses by id.
 module Mcp =
@@ -42,7 +42,7 @@ module Mcp =
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
-        // A thought's Invokes dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
+        // A think step's Invokes dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
         // safe StreamWriter, so serialize the writes (else concurrent WriteLineAsync throws or interleaves, breaking framing).
         let sendGate = new System.Threading.SemaphoreSlim(1, 1)
         { send =
@@ -247,8 +247,8 @@ module Mcp =
             fallback ()
 
     // The server is owner-trusted to run, but its bytes are untrusted: bound what one result can ingest so a buggy
-    // or compromised server can't OOM her or fill her disk. (Assemble trims what reaches the PROMPT, but not what
-    // lands in State/ledger/blobs — so the cap belongs here, at ingest.)
+    // or compromised server can't OOM the process or fill the disk. (Assemble trims what reaches the PROMPT, but not
+    // what lands in State/ledger/blobs — so the cap belongs here, at ingest.)
     [<Literal>]
     let private maxText = 262144 // 256 KiB of text per result
     [<Literal>]
@@ -257,7 +257,7 @@ module Mcp =
     // result.content is an array of blocks: {type:"text",text} | {type:"image",data(base64),mimeType} | … . Text
     // becomes a Text part; an image becomes a native Image part via the Blobs port (the reason Outcome is Part
     // list). Unknown block types are dropped. An MCP `isError:true` is the tool's OWN failure → still an opaque
-    // Returned (she sees it, attributed/untrusted), never a fabricated success and never a boundary Refused.
+    // Returned (the model sees it, attributed/untrusted), never a fabricated success and never a boundary Refused.
     let private resultToOutcome (blobs: Blobs) (res: JsonElement) : Task<Outcome> =
         task {
             let blocks =
@@ -356,7 +356,7 @@ module Mcp =
                     | (true, b), (true, mt) when b.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String ->
                         try
                             let s = b.GetString()
-                            if s.Length > maxImageBytes / 3 * 4 + 8 then // bound the base64 STRING before decoding, so an oversized blob can't OOM her
+                            if s.Length > maxImageBytes / 3 * 4 + 8 then // bound the base64 STRING before decoding, so an oversized blob can't OOM the process
                                 parts.Add(Text(sprintf "(oversized binary resource — ~%d bytes, %s)" (s.Length / 4 * 3) (mt.GetString())))
                             else
                                 let bytes = Convert.FromBase64String s
@@ -411,7 +411,7 @@ module Mcp =
 
     // Initialize the connection, list the server's tools, and return one registry entry per tool — its name
     // namespaced as "<prefix>.<tool>" (so two servers' tools never collide), each proxying tools/call. The whole
-    // handshake is bounded by `timeout` (so a broken server can't hang her wake); on timeout OR any failure the
+    // handshake is bounded by `timeout` (so a broken server can't hang startup); on timeout OR any failure the
     // transport is disposed (which kills the process, ends the reader, and faults the abandoned handshake — which
     // we observe so it isn't an unobserved exception), and None is returned. The Client is returned (and kept
     // alive) ONLY on success — so there is no leaked process or orphaned Client.

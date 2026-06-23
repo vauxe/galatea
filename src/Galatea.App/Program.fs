@@ -6,7 +6,7 @@ open System.Threading.Channels
 open Galatea.Core
 open Galatea.Runtime
 
-// Where this being lives on disk: the first arg, else <cwd>/.galatea. One directory holds her whole durable self
+// Where this being lives on disk: the first arg, else <cwd>/.galatea. One directory holds the whole durable self
 // (ledger, snapshot, memory, outbox, blobs) — self-hosted, on hardware the person keeps.
 let storeDir (argv: string[]) =
     if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
@@ -33,7 +33,7 @@ let classifyInput (line: string) : InputLine =
     elif line.StartsWith "@image " then ImageCmd(parseImageCommand line)
     else Say line
 
-// Operational logging is the shell's, not hers: stderr, so her voice (stdout) stays clean.
+// Operational logging is the shell's, not the model's: stderr, so the expressed output (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
 
 [<EntryPoint>]
@@ -47,7 +47,7 @@ let main argv =
     let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
-    let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on her reach)
+    let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
     Store.init dir
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
@@ -79,9 +79,9 @@ let main argv =
             MindAdapter.stub
 
     // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
-    // (default none — she reaches nothing in the world until granted).
+    // (default none — the model reaches nothing in the world until granted).
     let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
-    let skillsDir = if File.Exists cfgPath then Config.loadSkillsDir cfgPath else "" // her procedure-documents live here ("" = none)
+    let skillsDir = if File.Exists cfgPath then Config.loadSkillsDir cfgPath else "" // the procedure-documents live here ("" = none)
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
@@ -90,7 +90,7 @@ let main argv =
     let recentBound, stallAfter, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
-    // server can't hang her wake; a failed mount kills its process and costs only that server). Their tools join
+    // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
     // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
     let mcpClients = ResizeArray<Mcp.Client>()
     let mcpEntries =
@@ -109,7 +109,7 @@ let main argv =
                 mcpClients.Add c
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
                 // Symmetric honesty with `run`: a mounted server is an external process with this process's full
-                // privileges and can reach her store; its results are untrusted input. Mount only servers you trust.
+                // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
                 log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach her store) and its results are untrusted input; mount only servers you trust" g.command)
                 es
             | None ->
@@ -130,10 +130,10 @@ let main argv =
     // ONE wiring shared with the test harness, so they can't drift. `worldEntries` stays the unwrapped merged map.
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
-    // together with the sources the App holds (open sessions, armed wakes, the clock, her model, substrate disk).
+    // together with the sources the App holds (open sessions, armed wakes, the clock, the model, substrate disk).
     let statusSnapshot = ref RuntimeStatus.empty
-    // Report the model she is ACTUALLY running on — mirror the mind's own fallback (stub unless a recognized provider
-    // has a resolvable key), so status never claims a provider while she is in fact thinking through the stub.
+    // Report the model the runtime is ACTUALLY running on — mirror the mind's own fallback (stub unless a recognized
+    // provider has a resolvable key), so status never claims a provider while the mind is in fact thinking through the stub.
     let modelDesc =
         match resolvedMind with
         | Some(cfg, known, keyed) when keyed && known -> Config.activeProvider cfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub"
@@ -168,8 +168,8 @@ let main argv =
                       "near-stall: " + nearStall
                       "substrate: disk " + disk ]) ]
 
-    // recall scope:history — the ledger transcript (what was heard / she said / tool results), by recency + the exact
-    // filter she directs. A linear ledger scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
+    // recall scope:history — the ledger transcript (what was heard / the model said / tool results), by recency + the exact
+    // filter the model directs. A linear ledger scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
@@ -200,17 +200,17 @@ let main argv =
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
           stallAfter = stallAfter          // rest only after this many byte-identical sustained thoughts (a fixed point)
           timeout = thinkTimeout
-          pace = Pace.minInterval clock paceMs // compute pacing: slows her own-time cognition, never forbids it
-          constitution = fun () -> Genesis.loadConstitution dir // her standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
-          standingSelf = fun () -> FileMemory.readStanding dir // her self-authored who-I-am-now, furnished unconditionally by its reserved name, read fresh each think
+          pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
+          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
+          standingSelf = fun () -> FileMemory.readStanding dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think
           report = fun rs -> statusSnapshot.Value <- rs } // the loop's live snapshot for the status built-in
 
     let genesis () = State.initial
 
     (task {
-        // Genesis (first wake only = no snapshot yet): copy her constitution from the editable seed file into her
-        // store, exactly once (loadConstitution then reads it as her standing frame). Her memory/ starts empty —
-        // her character is unwritten, hers to grow by living. Then anchor a genesis snapshot so later wakes hydrate
+        // Genesis (first startup only = no snapshot yet): copy the constitution from the editable seed file into the
+        // store, exactly once (loadConstitution then reads it as the standing frame). memory/ starts empty —
+        // no character is seeded; it is grown at runtime. Then anchor a genesis snapshot so later runs hydrate
         // from snapshot + store and the seed file is never re-read.
         if Store.readSnapshot dir |> Option.isNone then
             let seedDir = Path.Combine(cwd, "seed")
@@ -226,7 +226,7 @@ let main argv =
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
         let inbox = Channel.CreateUnbounded<Message>()
-        // a run session's output reaches her as a Perceived through the SAME inbox a person uses — no new core path.
+        // a run session's output reaches the loop as a Perceived through the SAME inbox a person uses — no new core path.
         Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite { source = Sender("session " + id); content = [ Text burst ] } |> ignore)
         // a backgrounded spawn's result likewise returns as a Perceived through the same inbox.
         Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite { source = Sender id; content = [ Text result ] } |> ignore)
@@ -250,7 +250,7 @@ let main argv =
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
                                 // guard the read/put per-line so a bad image (TOCTOU, unreadable, I/O fault) skips THIS
-                                // line, never escalating to the outer catch that closes the inbox (= EOF, ends her session).
+                                // line, never escalating to the outer catch that closes the inbox (= EOF, ends the session).
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
@@ -259,15 +259,15 @@ let main argv =
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
 
-        // a background thread, so a blocking read can never keep the process alive after she rests.
+        // a background thread, so a blocking read can never keep the process alive after the loop rests.
         System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()
 
-        // The loop is the lifecycle owner; it ends on a closed inbox (EOF). She governs her cognition (rest / own
-        // time); the process lifecycle is the runner's — there is no self-seal.
+        // The loop is the lifecycle owner; it ends on a closed inbox (EOF). The model governs its own cognition (rest /
+        // own-time); the process lifecycle is the runner's — there is no self-seal.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
-        for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive her
-        Sessions.shutdownAll () // kill any surviving run session — a session never outlives her either
+        for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive the loop
+        Sessions.shutdownAll () // kill any surviving run session — a session never outlives the loop either
         log "she rests." // EOF closed the inbox (via the read thread), which ended the loop
     })
         .GetAwaiter()

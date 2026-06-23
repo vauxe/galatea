@@ -1,6 +1,6 @@
 namespace Galatea.Core
 
-// Pure: furnish a finite attention view from her two standing givens (the seeded constitution + her grown standing
+// Pure: furnish a finite attention view from the two standing givens (the seeded constitution + the grown standing
 // self) + the recent tail + the catalog, trimmed to the real window. Reads no State; the shell supplies the inputs.
 module Assemble =
 
@@ -31,8 +31,8 @@ module Assemble =
 
     // Trim text parts to a char budget, KEEPING THE NEWEST (recent is oldest-first, so a recency view must drop the
     // oldest, never the newest). Consume the budget from the newest end; the oldest part that crosses the boundary is
-    // truncated; images pass through. (A backwards trim that kept the oldest would crush her live working thread — the
-    // message she is responding to — when the window is tight.)
+    // truncated; images pass through. (A backwards trim that kept the oldest would crush the live working thread — the
+    // message being responded to — when the window is tight.)
     let private trim budget parts =
         let rec loop acc rem ps = // ps is newest-first; prepending builds acc oldest-first
             match ps with
@@ -43,8 +43,8 @@ module Assemble =
             | _ -> acc
         loop [] budget (List.rev parts)
 
-    // Her standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution
-    // (her seeded given, the spine) and her standing self (grown, self-authored, hers to revise). Recent (volatile)
+    // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution
+    // (the seeded given, the spine) and the standing self (grown, self-authored, revisable by the mind). Recent (volatile)
     // is trimmed to whatever char budget the two leave. An empty given omits its section — never a blank header.
     let assemble (budget: Budget) (constitution: Part list) (standingSelf: Part list) (recent: Moment list) (catalog: ToolCatalog) : Prompt =
         let recentParts = render recent

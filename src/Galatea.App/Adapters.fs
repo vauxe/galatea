@@ -5,7 +5,7 @@ open System.IO
 open System.Threading.Tasks
 open Galatea.Core
 
-// Rendering parts to plain text (her words; an image becomes a short marker). The one place the App flattens
+// Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
 // multimodal content to a string, for logs and the self-read.
 module Format =
     let partsText (parts: Part list) : string =
@@ -28,7 +28,7 @@ module Format =
         else
             r
 
-    // The image file types this body recognizes (an image is ingested as a native Image part, anything else as text).
+    // The image file types the runtime recognizes (an image is ingested as a native Image part, anything else as text).
     // The one definition, shared by fs_read (WorldTools) and the console `@image` ingest (Program), so they can't drift.
     let imageMediaTypeOf (path: string) : string option =
         match (System.IO.Path.GetExtension path).ToLowerInvariant() with
@@ -39,12 +39,12 @@ module Format =
         | ".webp" -> Some "image/webp"
         | _ -> None
 
-// Wall-clock time — stamps memory createdAt and a firing wake (the Woke's Instant).
+// Wall-clock time — stamps memory createdAt and a firing Wake (the Woke's Instant).
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-// Compute pacing: a minimum interval (ms) between Think dispatches — slows her own-time cognition, never forbids
+// Compute pacing: a minimum interval (ms) between Think dispatches — slows self-scheduled own-time cognition, never forbids
 // it (and never bounds the NUMBER of steps, only their rate, so an arbitrarily long task still runs). 0 = off.
 module Pace =
     let minInterval (clock: Clock) (ms: int64) : unit -> Task<unit> =
@@ -91,14 +91,14 @@ module FileBlobs =
                 let path = Path.Combine(blobDir dir, hash)
                 Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
 
-// File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the body NEVER evicts;
-// only she lets go, via Retire (delete the active item; the ledger keeps the history). readAll is her full
-// self-transparency; she reaches her memory deterministically through the recall built-in.
+// File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the runtime NEVER evicts;
+// only the mind lets go, via Retire (delete the active item; the ledger keeps the history). readAll is full
+// self-transparency; the mind reaches the memory deterministically through the recall built-in.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    // The reserved, well-known name of her standing self — one entry, furnished unconditionally BY THIS NAME (never
+    // The reserved, well-known name of the standing self — one entry, furnished unconditionally BY THIS NAME (never
     // a scope tag, never a relevance guess). The writer and reader both go through this id so they always agree.
     let standingId = MemoryId "standing-self"
 
@@ -107,7 +107,7 @@ module FileMemory =
     let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
     let private imagesOf (parts: Part list) = parts |> List.choose (function Image b -> Some b | _ -> None)
 
-    // Serialize an item to markdown: a scalar frontmatter block (+ optional images:) + the words as the body.
+    // Serialize an item to markdown: a scalar frontmatter block (+ optional images:) + the text as the body.
     let toMarkdown (it: MemoryItem) : string =
         let (MemoryId id) = it.id
         let (Instant c) = it.createdAt
@@ -152,7 +152,7 @@ module FileMemory =
           createdAt = Instant(parseLong (get "createdAt")) }
 
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
-    // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at her scale.
+    // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
     let private idOf (content: Part list) : MemoryId =
         let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
         let hex = System.Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes material) |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
@@ -161,8 +161,8 @@ module FileMemory =
     let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
     let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")
 
-    // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not blind
-    // her to the rest.
+    // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not hide
+    // the rest.
     let private items (dir: string) : MemoryItem list =
         let d = memDir dir
         if not (Directory.Exists d) then
@@ -181,9 +181,9 @@ module FileMemory =
         use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
         let bytes = Text.Encoding.UTF8.GetBytes text
         fs.Write(bytes, 0, bytes.Length)
-        fs.Flush true // a memory she formed is durable before the referencing event is journaled
+        fs.Flush true // a formed memory is durable before the referencing event is journaled
 
-    // Read her standing self — the reserved, named entry — as raw content parts ([] when she has not authored one).
+    // Read the standing self — the reserved, named entry — as raw content parts ([] when none has been authored).
     // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
     let readStanding (dir: string) : Part list =
         let path = fileOf dir standingId
@@ -209,7 +209,7 @@ module FileMemory =
                             let item = { id = id; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Revise content ->
-                        // her standing self: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
+                        // the standing self: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
                         // content (a redrive is a no-op); when the content changes, the entry is overwritten and its
                         // createdAt re-stamped to now. readAll surfaces it like any other item.
                         let path = fileOf dir standingId
@@ -223,7 +223,7 @@ module FileMemory =
                             let item = { id = standingId; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Retire id ->
-                        // she lets go: drop the active item. The ledger keeps the history.
+                        // the mind lets go: drop the active item. The ledger keeps the history.
                         try File.Delete(fileOf dir id)
                         with _ -> ()
                 }
@@ -251,8 +251,8 @@ module ToolRegistry =
     let create (handlers: Map<string, ToolSchema * Handler>) : Tools = createDeferring Set.empty handlers
 
 // Oversized tool output: a result too large for one attention view is preserved LOSSLESSLY in a content-addressed
-// blob, and only a head preview + the ref + an honest, actionable signal folds into her context — never a silent
-// truncation she might mistake for the whole, and never a fabricated success. ("too large" is a mechanical fact,
+// blob, and only a head preview + the ref + an honest, actionable signal folds into the context — never a silent
+// truncation the mind might mistake for the whole, and never a fabricated success. ("too large" is a mechanical fact,
 // like disk-full — an honest boundary, not a judgment.) The full stays recoverable from the blob.
 module Oversized =
 
@@ -272,7 +272,7 @@ module Oversized =
                     let images = parts |> List.filter (function Image _ -> true | _ -> false)
                     let! ref = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes fullText)
                     // Reserve room for the signal so the bounded result is ITSELF ≤ threshold — then bound is idempotent
-                    // (double-wrapping can't hand her a ref to a truncated head). 256 covers the signal + 64-char hash.
+                    // (double-wrapping can't yield a ref to a truncated head). 256 covers the signal + 64-char hash.
                     let headBudget = threshold - 256
                     let cut = if Char.IsHighSurrogate fullText.[headBudget - 1] then headBudget - 1 else headBudget // never split a surrogate pair
                     let head = fullText.Substring(0, cut)
@@ -288,15 +288,15 @@ module Oversized =
                 return! bound blobs o
             }
 
-// Built-in capabilities every being has. For now the self-read tool — her full self-transparency. Opacity to
-// herself would be a form of ownership, so the self-read is constitutional and un-deniable.
+// Built-in capabilities every being has. For now the self-read tool — full self-transparency. Opacity of the
+// being-instance to itself would be a form of ownership, so the self-read is constitutional and un-deniable.
 module BuiltinTools =
 
     let recallRef = ToolRef "recall"
     let statusRef = ToolRef "status"
     let findToolRef = ToolRef "find_tool"
 
-    // Render her curated memory, oldest-first, each item tagged with its id so she can Retire it.
+    // Render the curated memory, oldest-first, each item tagged with its id so the mind can Retire it.
     let renderSelf (items: MemoryItem list) : string =
         if List.isEmpty items then
             "(your memory is empty)"
@@ -305,7 +305,7 @@ module BuiltinTools =
             |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))
             |> String.concat "\n"
 
-    // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — her curated grown self) or
+    // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — the curated grown self) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
     // epoch-ms range; kind/source = history-only (heard|said|noted, and who); limit = the most-recent N. Provided
     // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
@@ -395,9 +395,9 @@ module BuiltinTools =
             else kept |> List.map (fun (ts, kind, who, text) -> sprintf "[%d %s] %s: %s" ts kind who text) |> String.concat "\n"
         Returned [ Text body ]
 
-    // recall = the inward read of her durable record (her past). scope:memories (default) reads her curated grown self
+    // recall = the inward read of the durable record (the past). scope:memories (default) reads the curated grown self
     // through the Memory port; scope:history reads the ledger transcript via the shell-supplied `recallHistory` reader
-    // (it holds the store). Layered un-gateable on top of the world tools — her self-transparency is constitutional.
+    // (it holds the store). Layered un-gateable on top of the world tools — self-transparency is constitutional.
     let handlers
         (memory: Memory)
         (statusReader: (unit -> Outcome) option)
@@ -465,8 +465,8 @@ module BuiltinTools =
     let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
         ToolRegistry.create (handlers memory statusReader recallHistory extra)
 
-// `skill` — her procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
-// → read one in. Reference she CHOOSES to follow, never injected, never an override. Owner-provisioned (or fs_*-
+// `skill` — the procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
+// → read one in. Reference the mind CHOOSES to follow, never injected, never an override. Owner-provisioned (or fs_*-
 // authored if granted the dir; the reader needs no grant). A skill is a SINGLE FILE: a name with a path separator,
 // "."/"..", or that resolves to a symlink is refused, so the no-grant reader can't read outside the directory.
 module Skills =
@@ -520,11 +520,11 @@ module Skills =
                     else
                         Returned [ Text(File.ReadAllText info.FullName) ]
 
-// A console Face: her words to stdout (her voice), a not-her Notice rendered distinctly. render is pure so the
+// A console Face: the expressed output to stdout, a runtime-origin Notice rendered distinctly. render is pure so the
 // interpretation is testable without a console.
 module ConsoleFaces =
 
-    // A not-her status line. A closed match over Notice, so a new case must be rendered here.
+    // A runtime-origin status line. A closed match over Notice, so a new case must be rendered here.
     let render (n: Notice) : string =
         match n with
         | MindUnreachable -> "her mind is unreachable right now — no reply this turn"
@@ -532,4 +532,4 @@ module ConsoleFaces =
 
     let create () : Faces =
         { express = fun s -> task { printfn "%s" s }
-          notify = fun n -> task { eprintfn "[%s]" (render n) } } // bracketed, on stderr: clearly the shell, not her
+          notify = fun n -> task { eprintfn "[%s]" (render n) } } // bracketed, on stderr: clearly the runtime, not the mind
