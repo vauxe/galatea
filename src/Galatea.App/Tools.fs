@@ -11,7 +11,8 @@ open Galatea.Core
 // I/O over a granted workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
 // behind the one Invoke verb, bounded by a Capability membrane (Sandbox.fs). Owner-provisioned; default none, so she
 // reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
-// (timeout / unreachable) raises → the shell folds it to Faulted, never a fabricated success. A multimodal result
+// (timeout / unreachable) raises → the shell folds it to an attributed Invoked Refused (a tool gave no answer; Faulted
+// is reserved for MIND faults), never a fabricated success. A multimodal result
 // (an image file) comes back as an Image part through the Blobs port — the reason Outcome carries Part list.
 // (Search / network / sequencing are `run` — `a && b | c` via bash -lc; an external service is `mcp`.)
 module WorldTools =
