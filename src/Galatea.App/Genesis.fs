@@ -16,7 +16,7 @@ module Genesis =
         use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
         let bytes = Encoding.UTF8.GetBytes text
         fs.Write(bytes, 0, bytes.Length)
-        fs.Flush true // the constitution is durable before the genesis snapshot seals genesis off
+        fs.Flush true // the constitution is durable before the genesis snapshot anchors genesis
 
     // Genesis copy: seed/constitution.md → <dir>/constitution.md, exactly once (iff the store file is absent).
     // A missing seed fails loudly rather than waking a spineless being. Idempotent across wakes: once the store

@@ -6,9 +6,9 @@ open Galatea.Core
 // The body's autonomic working-context reflex (ARCHITECTURE § The derivation). When her recent tail outgrows the
 // attention window, it condenses the OLDER overflow into one `Compressed` moment and keeps the newest tail VERBATIM
 // (her live working thread). Three bounds the design forces: lossless underneath (never journaled, rebuilt verbatim on
-// restart; `recall` reaches the source past any summary), never overrides (emits no effect, sets nothing), neutral
-// (the summarizer only condenses, never toward a disposition). A conditional reflex (fires only when the window
-// fills), never called by her; the summarizer is the rented Mind, and on no answer a mechanical marker (still lossless).
+// restart; `recall` reaches the source past any condensation), never overrides (emits no effect, sets nothing), neutral
+// (the condenser only condenses, never toward a disposition). A conditional reflex (fires only when the window
+// fills), never called by her; the condenser is the rented Mind, and on no answer a mechanical marker (still lossless).
 module Compress =
 
     [<Literal>]
@@ -17,7 +17,7 @@ module Compress =
     // the fixed render cost of a Compressed moment's label (computed from assemble, so it never drifts)
     let private labelLen = Assemble.partsLength (Assemble.renderMoments [ Compressed [] ])
 
-    // clamp a part list's text to `budget` chars (truncate the overflow; images pass through) — bounds the summary
+    // clamp a part list's text to `budget` chars (truncate the overflow; images pass through) — bounds the condensation
     // itself, lossless underneath (the verbatim source stays in the ledger; recall reaches it).
     let rec private clampParts budget acc parts =
         match parts with
@@ -28,12 +28,12 @@ module Compress =
         | Text t :: _ -> List.rev (Text(t.Substring(0, budget)) :: acc) // may end on a lone surrogate — cosmetic only; the bound holds and the verbatim source stays in the ledger
 
     // The neutral prompt that asks the autonomic mind to condense a span of her transcript. It steers nothing about
-    // her: it requests a faithful, brief, additive-free summary that preserves the active thread — and nothing more.
-    let summaryPrompt (moments: Moment list) : Prompt =
+    // her: it requests a faithful, brief, additive-free condensation that preserves the active thread — and nothing more.
+    let condensePrompt (moments: Moment list) : Prompt =
         let instruction =
-            "Condense the transcript below into a faithful, neutral summary that preserves the active thread "
+            "Condense the transcript below into a faithful, neutral condensation that preserves the active thread "
             + "(the current plan, progress, and any open task). Keep it brief. Add nothing that is not present; "
-            + "do not advise, judge, or editorialize. Output only the summary."
+            + "do not advise, judge, or editorialize. Output only the condensation."
         { sections =
             [ { label = "Task"; parts = [ Text instruction ] }
               { label = "Transcript"; parts = Assemble.renderMoments moments } ] }
@@ -50,25 +50,25 @@ module Compress =
     let private len (moments: Moment list) = Assemble.partsLength (Assemble.renderMoments moments)
 
     // Condense `recent` to fit `headroom`: keep the newest moments verbatim (always at least the newest one), fold the
-    // older prefix into one clamped `Compressed` moment. Already fits → unchanged (no summarizer call). No room for a
-    // summary → returned as-is (assemble's trim is the final bound). `summarize` []  → the mechanical marker.
-    let apply (summarize: Moment list -> Task<Part list>) (headroom: int) (recent: Moment list) : Task<Moment list> =
+    // older prefix into one clamped `Compressed` moment. Already fits → unchanged (no condenser call). No room for a
+    // condensation → returned as-is (assemble's trim is the final bound). `condense` []  → the mechanical marker.
+    let apply (condense: Moment list -> Task<Part list>) (headroom: int) (recent: Moment list) : Task<Moment list> =
         task {
             if len recent <= headroom then
                 return recent
             else
-                // always keep the newest moment verbatim (her live working thread); add older ones up to ~2/3, leaving room for the summary
+                // always keep the newest moment verbatim (her live working thread); add older ones up to ~2/3, leaving room for the condensation
                 let keptTail =
                     match List.rev recent with
                     | [] -> []
                     | newest :: older -> takeFit (headroom * 2 / 3) [ newest ] (len [ newest ]) older
                 let prefix = recent |> List.truncate (List.length recent - List.length keptTail)
-                // clamp the summary so the whole compressed tail fits headroom → the reflex can't re-fire on static content
-                let summaryBudget = headroom - labelLen - len keptTail
-                if List.isEmpty prefix || summaryBudget <= 0 then
+                // clamp the condensation so the whole compressed tail fits headroom → the reflex can't re-fire on static content
+                let condensedBudget = headroom - labelLen - len keptTail
+                if List.isEmpty prefix || condensedBudget <= 0 then
                     return recent
                 else
-                    let! produced = summarize prefix
+                    let! produced = condense prefix
                     let produced = if List.isEmpty produced then [ Text fallbackMarker ] else produced
-                    return Compressed(clampParts summaryBudget [] produced) :: keptTail
+                    return Compressed(clampParts condensedBudget [] produced) :: keptTail
         }

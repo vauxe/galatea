@@ -49,7 +49,7 @@ type Event =
     | Resolved of Pending * Resolution
 
 type Effect =
-    | Think of Pending                   // the autonomic engine: call the model (result-bearing)
+    | Think of Pending                   // the engine: call the model — her deliberative cognition (result-bearing)
     | Invoke of Pending * ToolCall       // the one opaque world door (result-bearing)
     | Express of string                  // her voice (fire-and-forget)
     | Remember of MemoryEdit             // author her self (fire-and-forget)
