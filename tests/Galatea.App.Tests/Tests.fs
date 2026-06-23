@@ -78,6 +78,13 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 [<Fact>]
+let ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes her wake)`` () =
+    // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
+    let cfg = Config.load "/no/such/dir/definitely-absent-galatea-config.json"
+    Assert.Equal(None, Config.activeProvider cfg)
+    Assert.Empty(Config.loadTools "/no/such/dir/definitely-absent.json") // same for the other load* wrappers
+
+[<Fact>]
 let ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)`` () =
     let toolWith t = Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t) |> List.head
     Assert.Equal(30.0, (toolWith "-1").timeoutSec) // negative → default (a negative TimeSpan throws in CancellationTokenSource)
@@ -1015,6 +1022,17 @@ let ``an exiting session flushes its output, reports the exit, and leaves the op
     Assert.Contains("exited", got)    // and an honest exit notice — she learns it ended
     Assert.True(got.IndexOf "done-here" < got.IndexOf "exited", "the output must reach her BEFORE the exit notice (honest ordering)")
     Assert.DoesNotContain(id, Sessions.openSessions () |> List.map fst) // removed from the open set
+
+[<Fact>]
+let ``a session that fails to start refuses honestly and leaves no phantom entry`` () =
+    wireSessions ()
+    let before = Sessions.openSessions () |> List.length
+    // an invalid working directory makes proc.Start() throw — the entry is registered before Start, so the failure
+    // path must clean it up (else a leaked Process/Timer lingers and closeSession would fabricate a "closed" success).
+    match Sessions.openSession "/no/such/dir/definitely-absent-xyz" "echo hi" with
+    | Refused _ -> () // honest boundary
+    | Returned _ -> failwith "an invalid working directory must refuse, never fabricate an opened session"
+    Assert.Equal(before, Sessions.openSessions () |> List.length) // no phantom entry lingered
 
 // ================= status (the inward live-situation built-in) =================
 

@@ -327,9 +327,17 @@ module Sessions =
             // here, so the handler must find the entry to remove (else a dead, disposed session would linger, and the
             // exit notice could race ahead of the opened-reply). All fields exist pre-Start; only Begin* must follow Start.
             sessions.[id] <- { proc = proc; timer = timer; closed = closed; disposing = guard }
-            proc.Start() |> ignore
-            proc.BeginOutputReadLine()
-            proc.BeginErrorReadLine()
+            // If Start / BeginRead throws (e.g. an invalid cwd), the entry is already registered but Exited will never
+            // fire on a never-started process — so clean it up HERE, else it lingers forever (a leaked Process+Timer,
+            // and a dishonest closeSession that would fabricate a "closed" success). dispose is guard-idempotent.
+            try
+                proc.Start() |> ignore
+                proc.BeginOutputReadLine()
+                proc.BeginErrorReadLine()
+            with _ ->
+                sessions.TryRemove id |> ignore
+                dispose proc timer guard
+                reraise ()
             Returned [ Text(sprintf "session %s opened — its output reaches you as it arrives. Write to it with {\"session\":\"%s\",\"input\":\"...\"}; close it with {\"session\":\"%s\",\"close\":true}." id id id) ]
         with ex ->
             Refused("could not open session: " + ex.Message)
