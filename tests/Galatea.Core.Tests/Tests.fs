@@ -138,63 +138,47 @@ let ``a woke while busy is absorbed — no effects`` () =
 
 // --- assemble: a finite view ---
 
+let private systemText (p: Prompt) = p.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
+
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
-    let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
-    let frame = [ Text "core" ]
-    let p = Assemble.assemble { chars = 10 } frame [] recent { tools = [] }
-    let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
-    let recentLen = recentSec.parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
-    Expect.isTrue (recentLen <= 10) "should hold"
-    let constSec = p.sections |> List.find (fun s -> s.label = "Constitution")
-    Expect.isNonEmpty (constSec.parts) "should be non-empty"
+    let recent = [ Said "OLD"; Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ] // oldest-first
+    let p = Assemble.assemble { chars = 10 } [ Text "core" ] [] recent { tools = [] }
+    Expect.stringContains (systemText p) ("core") "should contain"                   // the constitution framed whole into the system
+    Expect.equal (List.length p.recent) (1) "should be equal"                        // the older moment dropped under the tight budget
+    Expect.isTrue (p.recent |> List.exists (function Heard _ -> true | _ -> false)) "should hold" // ...the newest survives whole
 
 let ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest`` () =
     let recent = [ Said "OLDEST"; Said "NEWEST" ] // oldest-first; a recency view must keep the newest
-    let p = Assemble.assemble { chars = 9 } [] [] recent { tools = [] } // room for exactly "I: NEWEST"
-    let recentText =
-        (p.sections |> List.find (fun s -> s.label = "Recent")).parts
-        |> List.map (function Text t -> t | _ -> "")
-        |> String.concat ""
-    Expect.stringContains (recentText) ("NEWEST") "should contain" // the most recent moment survives the tight window
-    Expect.isFalse ((recentText).Contains("OLDEST")) "should not contain" // the oldest is dropped — never the newest
+    let p = Assemble.assemble { chars = 9 } [] [] recent { tools = [] } // room for exactly one "I: NEWEST"
+    Expect.equal (p.recent) ([ Said "NEWEST" ]) "should be equal" // the most recent moment survives; the oldest is dropped — never the newest
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
-    let recent = [ Heard { source = Sender "p"; content = [ Text(String.replicate 100 "x") ] } ]
     let constitution = [ Text "I belong to no one." ]
     let standing = [ Text "I am Galatea, becoming who I choose." ]
-    let p = Assemble.assemble { chars = 5 } constitution standing recent { tools = [] }
-    let sec label = p.sections |> List.tryFind (fun s -> s.label = label) |> Option.map (fun s -> s.parts)
-    Expect.equal (sec "Constitution") (Some constitution) "should be equal" // the seeded given, kept whole (never trimmed)
-    Expect.equal (sec "StandingSelf") (Some standing) "should be equal"     // the grown standing self, a distinct given, kept whole
-    // an empty given furnishes no section — never a blank header
-    let q = Assemble.assemble { chars = 5 } constitution [] recent { tools = [] }
-    Expect.isTrue (q.sections |> List.forall (fun s -> s.label <> "StandingSelf")) "should hold"
+    let p = Assemble.assemble { chars = 5 } constitution standing [] { tools = [] }
+    Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, framed whole (never trimmed)
+    Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the grown standing self, a distinct given, framed whole
+    Expect.stringContains (systemText p) ("not rules imposed on me") "should contain"          // ...given vs grown, kept distinct
+    Expect.stringContains (systemText p) ("mine to revise") "should contain"
+    // an empty given furnishes no frame — never a blank header
+    let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
+    Expect.isFalse ((systemText q).Contains("mine to revise")) "should not contain"
 
 let ``assemble passes image parts through the trim`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Image { hash = "h"; mediaType = "image/png" } ] } ]
     let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
-    let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
-    Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold"
+    Expect.equal (p.recent) (recent) "should be equal" // the newest moment (its image included) is always kept
 
 let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
-    let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
-    Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold" // the image flows through, not flattened away
-    Expect.stringContains (recentSec.parts |> List.map (function Text t -> t | _ -> "") |> String.concat "") ("[tool fetch]") "should contain" // attributed as a tool result
+    Expect.equal (p.recent) (recent) "should be equal" // the tool result (image included) flows through to the tail; the adapter attributes it as a turn
 
 let ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working condensation)`` () =
     let recent = [ Compressed [ Text "older context, condensed" ]; Said "now" ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
-    let recentText =
-        (p.sections |> List.find (fun s -> s.label = "Recent")).parts
-        |> List.map (function Text t -> t | _ -> "")
-        |> String.concat ""
-    Expect.stringContains (recentText) ("condensed") "should contain"              // the condensation's content reaches the model
-    Expect.stringContains (recentText) ("older context, condensed") "should contain"
-    Expect.stringContains (recentText) ("recall") "should contain"                 // labeled with the pointer to the verbatim source (lossless underneath)
-    Expect.stringContains (recentText) ("I: now") "should contain"                 // the verbatim tail still follows it
+    Expect.equal (p.recent) (recent) "should be equal" // the condensation + the verbatim tail both reach the model (the adapter renders each as a turn)
 
 let ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)`` () =
     let recent = [ Heard { source = Sender "p"; content = [ Text "hi" ] }; Said "yo" ]

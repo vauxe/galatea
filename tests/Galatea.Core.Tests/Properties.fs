@@ -27,15 +27,13 @@ let tests =
                 // State.initial has no pending, so any Pending is unknown → the resolution is inert.
                 Decide.decide State.initial (Resolved(Pending n, r)) = (State.initial, []))
 
-            testPropertyWithConfig fsConfig "assemble trims Recent within the budget the givens leave" (fun (recent: Moment list) (chars: int) ->
-                // With no constitution / standing self, the whole budget is the Recent section's; images are free, so
-                // only text counts — and assemble must keep the Recent text within it (the trim that keeps the newest thread).
-                let prompt = Assemble.assemble { chars = chars } [] [] recent { tools = [] }
-                let recentLen =
-                    prompt.sections
-                    |> List.filter (fun s -> s.label = "Recent")
-                    |> List.collect (fun s -> s.parts)
-                    |> Assemble.partsLength
-                recentLen <= max 0 chars)
+            testPropertyWithConfig fsConfig "assemble trims Recent to the budget the givens leave, keeping the newest" (fun (recent: Moment list) (chars: int) ->
+                // Moment-granularity trim: the kept tail is a SUFFIX of recent (the newest moments), and it either fits
+                // the budget or is a single moment kept whole (the live working thread is never dropped). With no
+                // constitution / standing self, the whole budget is the recent's; images are free, so only text counts.
+                let kept = (Assemble.assemble { chars = chars } [] [] recent { tools = [] }).recent
+                let isSuffix = (recent |> List.skip (List.length recent - List.length kept)) = kept
+                let bounded = Assemble.partsLength (Assemble.renderMoments kept) <= max 0 chars || List.length kept <= 1
+                isSuffix && bounded)
         ]
     ]

@@ -63,8 +63,15 @@ type Moment =
     | Compressed of Part list      // older tail the body autonomically condensed when the window filled — lossless underneath (recall reaches the verbatim source); never produced by decide, only by the shell's compress reflex
 
 type Budget = { chars: int }
-type PromptSection = { label: string; parts: Part list }
-type Prompt = { sections: PromptSection list }
+// The view assemble furnishes for one model call. Structured, not a flattened text blob: the adapter renders `system`
+// verbatim into the provider's system field, `recent` into native multi-turn messages, and `catalog` into native tool
+// definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
+// is the derivation's "one interpreter table" (ARCHITECTURE § One interpreter table) made faithful: the model emits a
+// native typed token-structure (text + tool calls); the adapter interprets it back into an Intent.
+type Prompt =
+    { system: Part list      // the complete, already-framed standing frame (constitution + standing self), or the autonomic-compress directive — rendered verbatim into the system field
+      recent: Moment list    // the budget-trimmed recent tail; the adapter lays it out as native turns (Heard→user, Said→assistant, Noted/Compressed→an attributed observation, since the neutral record holds no provider tool-call id)
+      catalog: ToolCatalog } // the tools offerable this turn → native tool definitions; empty for the autonomic compress (which only condenses to text)
 
 // What a parked Pending awaits.
 type Parked = AwaitingThink | AwaitingInvoke
