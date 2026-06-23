@@ -231,10 +231,10 @@ module WorldTools =
                     // OFF by default and registers ONLY on an explicit `unconfined: true` opt-in (the owner, on
                     // their own hardware, accepting arbitrary code execution). Default: skipped, never a silent gun.
                     if not g.unconfined then
-                        warnings.Add "tool 'run' skipped — it cannot be confined in-process (no OS sandbox yet); set \"unconfined\": true to register it anyway, only on a machine where you accept arbitrary code execution that can reach her store"
+                        warnings.Add "tool 'run' skipped — it cannot be confined in-process (no OS sandbox yet); set \"unconfined\": true to register it anyway, only on a machine where you accept arbitrary code execution that can reach the store"
                         []
                     else
-                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach her store"
+                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach the store"
                         [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (run cap g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)

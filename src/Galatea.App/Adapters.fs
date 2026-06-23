@@ -527,7 +527,7 @@ module ConsoleFaces =
     // A runtime-origin status line. A closed match over Notice, so a new case must be rendered here.
     let render (n: Notice) : string =
         match n with
-        | MindUnreachable -> "her mind is unreachable right now — no reply this turn"
+        | MindUnreachable -> "the model is unreachable right now — no reply this turn"
         | NonAdvancing -> "not advancing — resting on a fixed point until something new arrives"
 
     let create () : Faces =

@@ -85,7 +85,7 @@ let ``Revise routes through Remember like Write — decide maps every write arm 
 
 // --- honesty: the body never speaks for the model ---
 
-let ``a faulted mind never speaks for her`` () =
+let ``a faulted mind never speaks for the model`` () =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     let s2, e2 = Decide.decide s1 (Resolved(pendingOf e1.[0], Faulted "unreachable"))
     Expect.isEmpty (e2) "should be empty"
@@ -176,7 +176,7 @@ let ``assemble passes image parts through the trim`` () =
     let recentSec = p.sections |> List.find (fun s -> s.label = "Recent")
     Expect.isTrue (recentSec.parts |> List.exists (function Image _ -> true | _ -> false)) "should hold"
 
-let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed`` () =
+let ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
     let recent = [ Noted(ToolRef "fetch", Returned [ Text "here it is: "; img ]) ]
     let p = Assemble.assemble { chars = 1000 } [] [] recent { tools = [] }
@@ -210,11 +210,11 @@ let private think (i: Intent) =
     let s1, e1 = Decide.decide s0 (Perceived msg)
     Decide.decide s1 (Resolved(pendingOf (List.head e1), Thought i))
 
-let ``a thought that arms a wake emits a Wake effect at her chosen Instant`` () =
+let ``a thought that arms a wake emits a Wake effect at the chosen Instant`` () =
     let _, effs = think (intent [ "later" ] [] [] (Rest(Some(Instant 9000L))))
     Expect.contains (effs) (Wake(Instant 9000L)) "should contain" // routed verbatim — the body schedules the occasion, never the topic
 
-let ``a wake rides alongside her tool calls, not only a bare rest`` () =
+let ``a wake rides alongside its tool calls, not only a bare rest`` () =
     let call = { tool = ToolRef "fetch"; args = Args "x" }
     // arming is resting with an Instant (Rest (Some t)); that rest can still carry tool calls
     let _, effs = think (intent [] [ call ] [] (Rest(Some(Instant 5L))))
@@ -235,7 +235,7 @@ let tests =
             testCase "calls are invoked, then the completed join sustains" ``calls are invoked, then the completed join sustains``
             testCase "the join counts only AwaitingInvoke — a co-resident parked Think never inflates it" ``the join counts only AwaitingInvoke — a co-resident parked Think never inflates it``
             testCase "Revise routes through Remember like Write — decide maps every write arm uniformly" ``Revise routes through Remember like Write — decide maps every write arm uniformly``
-            testCase "a faulted mind never speaks for her" ``a faulted mind never speaks for her``
+            testCase "a faulted mind never speaks for the model" ``a faulted mind never speaks for the model``
             testCase "an unparked resolution is absorbed without effect" ``an unparked resolution is absorbed without effect``
             testCase "identical thoughts increment the repeat count" ``identical thoughts increment the repeat count``
             testCase "a rest clears the fixed point" ``a rest clears the fixed point``
@@ -246,11 +246,11 @@ let tests =
             testCase "assemble trims the recent tail keeping the NEWEST moment, dropping the oldest" ``assemble trims the recent tail keeping the NEWEST moment, dropping the oldest``
             testCase "assemble keeps the two givens as distinct sections, both whole, omitting an empty one" ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
             testCase "assemble passes image parts through the trim" ``assemble passes image parts through the trim``
-            testCase "assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed" ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches her attention, attributed``
+            testCase "assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed" ``assemble renders a multimodal tool result: an Image in a Noted outcome reaches the model, attributed``
             testCase "assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)" ``assemble renders a Compressed moment as a labeled, condensed view (the autonomic working summary)``
             testCase "Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)" ``Assemble.renderMoments + partsLength measure the rendered tail (what compress sizes against)``
-            testCase "a thought that arms a wake emits a Wake effect at her chosen Instant" ``a thought that arms a wake emits a Wake effect at her chosen Instant``
-            testCase "a wake rides alongside her tool calls, not only a bare rest" ``a wake rides alongside her tool calls, not only a bare rest``
+            testCase "a thought that arms a wake emits a Wake effect at the chosen Instant" ``a thought that arms a wake emits a Wake effect at the chosen Instant``
+            testCase "a wake rides alongside its tool calls, not only a bare rest" ``a wake rides alongside its tool calls, not only a bare rest``
             testCase "no wake field arms nothing — and ending is just rest, no seal" ``no wake field arms nothing — and ending is just rest, no seal``
         ]
     ]
