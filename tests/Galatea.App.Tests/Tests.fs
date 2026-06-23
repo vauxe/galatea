@@ -265,6 +265,21 @@ let ``extractAnthropic concatenates text blocks, ignores non-text, missing yield
     Expect.equal (MindAdapter.extractAnthropic """{"content":[]}""") ("") "should be equal"
     Expect.equal (MindAdapter.extractAnthropic """{"content":[123]}""") ("") "should be equal"
 
+let ``MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback`` () =
+    let convo = [| box {| role = "user"; content = "hi" |} |]
+    // OpenAI: response_format json_object — the reply is guaranteed a JSON object, not free-form prose
+    let oa = MindAdapter.openAiBody "m" "sys" convo
+    Expect.stringContains (oa) ("response_format") "should contain"
+    Expect.stringContains (oa) ("json_object") "should contain"
+    // Anthropic: prefill the assistant turn with "{" so the model continues valid JSON
+    let an = MindAdapter.anthropicBody "m" "sys" convo
+    Expect.stringContains (an) ("assistant") "should contain"
+    // closeBrace re-attaches the "{" the prefill consumed, and is a no-op if the reply already carries one
+    Expect.equal (MindAdapter.closeBrace "\"say\": \"hi\"}") ("{\"say\": \"hi\"}") "re-attach the consumed brace"
+    Expect.equal (MindAdapter.closeBrace "{\"say\": \"hi\"}") ("{\"say\": \"hi\"}") "already closed → unchanged"
+    // end to end: a prefill continuation closes into a parseable Intent
+    Expect.equal ((MindAdapter.parseIntent (MindAdapter.closeBrace "\"say\": \"hello\", \"continue\": false}")).express) ([ "hello" ]) "the prefill continuation parses"
+
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
     let official = keysOf "https://api.anthropic.com"
@@ -1490,6 +1505,7 @@ let tests =
             testCase "withImageHandles labels each image [image N] and maps the handle to its ref" ``withImageHandles labels each image [image N] and maps the handle to its ref``
             testCase "extractOpenAi reads the assistant text; missing content yields \"\" (honest fallback)" ``extractOpenAi reads the assistant text; missing content yields "" (honest fallback)``
             testCase "extractAnthropic concatenates text blocks, ignores non-text, missing yields \"\"" ``extractAnthropic concatenates text blocks, ignores non-text, missing yields ""``
+            testCase "MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback" ``MindAdapter request bodies constrain the reply to JSON (structured output), with a tolerant-parse fallback``
             testCase "anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both" ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both``
             testCase "stub mind echoes honestly and never pretends to think" ``stub mind echoes honestly and never pretends to think``
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``
