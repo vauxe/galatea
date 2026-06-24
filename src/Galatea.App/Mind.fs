@@ -233,17 +233,57 @@ module MindAdapter =
         catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = anyObj |}) |> List.toArray
 
     // ---- HTTP ----
+    [<Literal>]
+    let private maxAttempts = 4
+    let private baseDelayMs = 500.0
+    let private maxDelayMs = 20000.0
+
+    // POST with bounded transient-failure retry. A 429 / 408 / 5xx (incl. 529 overloaded) or a network / timeout fault is
+    // NOT "the mind is unreachable" — the model is reachable, just busy — so the adapter retries with exponential backoff
+    // + jitter, honoring `Retry-After` when the server gives it. Only after exhausting honest retries does it throw → the
+    // shell folds a Faulted (rest, honest). Retrying is faithful invocation, never steering: the model and its output are
+    // unchanged. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
     let private postJson (url: string) (headers: (string * string) list) (body: string) : Task<string> =
-        task {
-            use req = new HttpRequestMessage(HttpMethod.Post, url)
-            for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
-            req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
-            let! resp = http.SendAsync req
-            let! txt = resp.Content.ReadAsStringAsync()
-            if not resp.IsSuccessStatusCode then
-                failwithf "provider HTTP %d: %s" (int resp.StatusCode) (if txt.Length > 300 then txt.Substring(0, 300) else txt)
-            return txt
-        }
+        let backoffMs (n: int) (after: TimeSpan option) =
+            match after with
+            | Some d when d > TimeSpan.Zero -> int (min d.TotalMilliseconds maxDelayMs)
+            | _ ->
+                let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
+                int (exp * (0.75 + 0.5 * System.Random.Shared.NextDouble())) // ±25% jitter
+        let rec attempt (n: int) : Task<string> =
+            task {
+                let! outcome =
+                    task {
+                        try
+                            use req = new HttpRequestMessage(HttpMethod.Post, url)
+                            for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
+                            req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
+                            let! resp = http.SendAsync req
+                            let! txt = resp.Content.ReadAsStringAsync()
+                            if resp.IsSuccessStatusCode then
+                                return Ok txt
+                            else
+                                let code = int resp.StatusCode
+                                let retryable = code = 408 || code = 429 || code >= 500
+                                let after =
+                                    match resp.Headers.RetryAfter with
+                                    | null -> None
+                                    | ra when ra.Delta.HasValue -> Some ra.Delta.Value
+                                    | ra when ra.Date.HasValue -> Some(ra.Date.Value - DateTimeOffset.UtcNow)
+                                    | _ -> None
+                                return Error(code, retryable, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
+                        with
+                        | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message) // network — transient
+                        | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message) // per-request timeout — transient
+                    }
+                match outcome with
+                | Ok txt -> return txt
+                | Error(_, retryable, after, _) when retryable && n < maxAttempts ->
+                    do! Task.Delay(backoffMs n after)
+                    return! attempt (n + 1)
+                | Error(code, _, _, msg) -> return failwithf "provider HTTP %d: %s" code msg
+            }
+        attempt 1
 
     // ---- response → Reply (text + calls + reasoning; malformed → throws → Faulted) ----
     let extractOpenAi (txt: string) : Reply =
@@ -279,34 +319,56 @@ module MindAdapter =
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
-    // OpenAI: `max_tokens` is OPTIONAL — omit it when None so the server applies the model's own max (no body ceiling,
-    // and the body need not know any model's limit). Send it only when the owner provisioned a cap.
+    // A stable per-being key derived from the standing frame (constitution + standing self): OpenAI uses it to route
+    // identical-prefix requests to the same automatic prompt cache. Changes only when the standing self is revised.
+    let private cacheKeyOf (s: string) =
+        System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
+        |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> fun h -> h.Substring(0, 32)
+
+    // The bodies are built as a Map<string,obj> so each provider-conditional field (an omitted max_tokens / system /
+    // tools, an optional thinking, a cache breakpoint) is simply present-or-absent — no combinatorial record matrix.
+    // OpenAI: `max_tokens` is OPTIONAL — omit it (None) so the server applies the model's own max (no body ceiling, and
+    // the body need not know any model's limit). `prompt_cache_key` rides on every request (free automatic prefix caching).
     let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int option) : string =
         let messages = (if system = "" then msgs else box {| role = "system"; content = system |} :: msgs) |> List.toArray
-        match maxTokens, tools.Length > 0 with
-        | Some n, true -> Json.serialize {| model = model; max_tokens = n; messages = messages; tools = tools; tool_choice = "auto" |}
-        | Some n, false -> Json.serialize {| model = model; max_tokens = n; messages = messages |}
-        | None, true -> Json.serialize {| model = model; messages = messages; tools = tools; tool_choice = "auto" |}
-        | None, false -> Json.serialize {| model = model; messages = messages |}
+        [ "model", box model
+          "messages", box messages
+          "prompt_cache_key", box (cacheKeyOf system) ]
+        @ (match maxTokens with Some n -> [ "max_tokens", box n ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        |> Map.ofList
+        |> Json.serialize
 
-    // Anthropic: `max_tokens` is REQUIRED — the caller (fromConfig) only builds this provider when the owner provisioned
-    // one, so it is always present here. Also omit `system` when empty (Anthropic rejects an empty system string) and
-    // `tools` when none.
-    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) : string =
-        let messages = List.toArray msgs
-        match system <> "", tools.Length > 0 with
-        | true, true -> Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = messages; tools = tools |}
-        | true, false -> Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = messages |}
-        | false, true -> Json.serialize {| model = model; max_tokens = maxTokens; messages = messages; tools = tools |}
-        | false, false -> Json.serialize {| model = model; max_tokens = maxTokens; messages = messages |}
+    // Anthropic: `max_tokens` is REQUIRED (the caller only builds this provider when the owner provisioned one). `system`
+    // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
+    // the stable frame is sent as a cache_control:ephemeral block so it is cached across turns; a gateway gets the plain
+    // string. `thinkingBudget` (owner-provisioned) enables extended thinking (clamped below max_tokens) — which is what
+    // produces the thinking blocks the replay path preserves.
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (thinkingBudget: int option) (cacheSystem: bool) : string =
+        let systemVal: obj =
+            if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
+            else box system
+        [ "model", box model
+          "max_tokens", box maxTokens
+          "messages", box (List.toArray msgs) ]
+        @ (if system <> "" then [ "system", systemVal ] else [])
+        @ (if tools.Length > 0 then [ "tools", box tools ] else [])
+        @ (match thinkingBudget with
+           | Some n -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min n (maxTokens - 1)) |} ]
+           | None -> [])
+        |> Map.ofList
+        |> Json.serialize
+
+    // Is this the official Anthropic API host (vs a compatible gateway)? Used for auth AND for prompt caching: the
+    // official API supports cache_control / the block-array system; a gateway may only accept the plain string form.
+    let isOfficialAnthropic (baseUrl: string) : bool =
+        match Uri.TryCreate(baseUrl, UriKind.Absolute) with
+        | true, u -> u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase) || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
+        | _ -> false
 
     // Anthropic auth, chosen by host: the official API uses x-api-key, gateways use a Bearer token (never both).
     let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
-        let isOfficial =
-            match Uri.TryCreate(baseUrl, UriKind.Absolute) with
-            | true, u -> u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase) || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
-            | _ -> false
-        [ (if isOfficial then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
+        [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
     let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) : Mind =
@@ -319,12 +381,13 @@ module MindAdapter =
                     return extractOpenAi txt
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) : Mind =
+        let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
-                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens thinkingBudget cacheSystem
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                     let reply = extractAnthropic txt
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
@@ -366,6 +429,6 @@ module MindAdapter =
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
                 | "anthropic" ->
                     match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt
+                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget
                     | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub

@@ -406,6 +406,41 @@ let ``E2E (real adapter, fake provider): the model calls a tool natively, then r
         Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the tool result) replied
 
+let ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds`` () =
+    // a flaky provider: the first request gets a 503 (overloaded), the next succeeds. The adapter must retry (a transient
+    // failure is not "the mind is unreachable") and surface the eventual reply, not fault on the first blip.
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let count = ref 0
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let n = System.Threading.Interlocked.Increment count
+                let resp = ctx.Response
+                let bytes =
+                    if n = 1 then
+                        resp.StatusCode <- 503
+                        Text.Encoding.UTF8.GetBytes "{\"error\":\"overloaded\"}"
+                    else
+                        resp.ContentType <- "application/json"
+                        Text.Encoding.UTF8.GetBytes(openAiSay "hello after retry")
+                resp.OutputStream.Write(bytes, 0, bytes.Length)
+                resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let b = mkBeingF (openAiMind (prefix.TrimEnd('/'))) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("hello after retry") "the transient 503 was retried and then succeeded"
+        Expect.isTrue (count.Value >= 2) "the request was retried (the server saw at least two attempts)"
+    finally
+        listener.Stop()
+
 let ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech`` () =
     withFakeOpenAi [ openAiSay "just talking, no tool" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
@@ -505,6 +540,7 @@ let tests =
             testCase "E2E (production loop): the loop answers over the real inbox and rests at EOF" ``E2E (production loop): the loop answers over the real inbox and rests at EOF``
             testCase "E2E (real adapter, fake provider): the model greets back through the actual request/response path" ``E2E (real adapter, fake provider): the model greets back through the actual request/response path``
             testCase "E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result``
+            testCase "E2E (real adapter): a transient 503 is retried with backoff, then succeeds" ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds``
             testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
         ]
         testList "live" [
