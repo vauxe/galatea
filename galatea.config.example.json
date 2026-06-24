@@ -54,6 +54,20 @@
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
       "prefix": "files"
+    },
+    {
+      "_comment": "mcp (a Galatea-shipped server, see mcp/README.md): the Claude Code CLI as delegable tools — claude (one-shot) and claude_reply (resume a session by its returned session_id). She dispatches a coding task to a Claude Code agent and freely interprets the result; it is a world tool, not her mind. It runs whatever your local `claude` is logged into (subscription or API key) — it neither logs in nor impersonates, it just runs the official binary. GALATEA_CLAUDE_BIN overrides the binary path; GALATEA_CLAUDE_TIMEOUT_SECONDS (default 600) bounds one call. Like all world reach this is unconfined — mount only what you trust.",
+      "kind": "mcp",
+      "command": "dotnet",
+      "args": ["run", "--project", "mcp/Galatea.Mcp.ClaudeCode", "-c", "Release"],
+      "prefix": "claude"
+    },
+    {
+      "_comment": "mcp: the Codex CLI ships its OWN MCP server (codex mcp), exposing codex (start a task) and codex-reply (continue by conversationId) — no Galatea-side shim needed. It runs whatever your local `codex` is logged into.",
+      "kind": "mcp",
+      "command": "codex",
+      "args": ["mcp"],
+      "prefix": "codex"
     }
   ]
 }
