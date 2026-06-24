@@ -44,13 +44,19 @@ type ToolGrant =
 
 module Config =
 
+    // The owner-edited config is JSONC: tolerate // and /* */ comments and trailing commas (the .NET / VS Code norm —
+    // appsettings.json, tsconfig.json, devcontainer.json). This leniency is ONLY for the human-authored config; machine
+    // data (the ledger, blobs, the MCP wire) is parsed strictly elsewhere, where a stray comment would be corruption.
+    let private jsoncOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
+    let private parseConfig (json: string) : JsonDocument = JsonDocument.Parse(json, jsoncOptions)
+
     // Parse a mind config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
     // missing mind/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
     // config costs the mind CONFIG, never the loop's startup.
     let parse (json: string) : MindConfig =
         let empty = { active = ""; providers = Map.empty }
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "mind" with
             | true, mind ->
                 let active =
@@ -115,7 +121,7 @@ module Config =
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "paceMs" with
             | true, v when v.ValueKind = JsonValueKind.Number -> v.GetInt64()
             | _ -> 0L
@@ -129,7 +135,7 @@ module Config =
     // minutes. Optional top-level `mcpTimeoutSec`; default 600. A non-positive value falls back to the default.
     let parseMcpTimeoutSec (json: string) : float =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "mcpTimeoutSec" with
             | true, v when v.ValueKind = JsonValueKind.Number ->
                 // Must be finite and clamped: TimeSpan.FromSeconds throws on Infinity/NaN and CancelAfter rejects
@@ -145,7 +151,7 @@ module Config =
     // An optional top-level `skills` directory holding the procedure-documents (one file each). "" = none.
     let parseSkillsDir (json: string) : string =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "skills" with
             | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
             | _ -> ""
@@ -158,7 +164,7 @@ module Config =
     // startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolGrant list =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "tools" with
             | true, arr when arr.ValueKind = JsonValueKind.Array ->
                 [ for t in arr.EnumerateArray() do
