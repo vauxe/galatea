@@ -805,18 +805,15 @@ let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (mult
             try
                 // one-shot: start a fresh session and have it hold a fact
                 let first = callText entries "cc.claude" "{\"prompt\":\"Remember the word BANANA for later. Reply with exactly: OK\"}"
-                printfn "LIVE claude #1 (start) >>>\n%s\n<<<" first
                 Expect.isFalse (first.Contains "claude failed") "claude should answer, not fail"
                 let sid = rx "session_id:\\s*([0-9a-fA-F-]+)" first
                 Expect.isSome sid "a session id should come back from the first call"
                 // multi-turn: resume the SAME session — it must remember BANANA
                 let second =
                     callText entries "cc.claude_reply" (sprintf "{\"session_id\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" sid.Value)
-                printfn "LIVE claude #2 (resume) >>>\n%s\n<<<" second
                 Expect.stringContains second "BANANA" "claude_reply must continue the SAME conversation (remember BANANA)"
                 // failure scenario: resuming a nonexistent session is surfaced honestly, never a fabricated success
                 let bad = callText entries "cc.claude_reply" "{\"session_id\":\"00000000-0000-0000-0000-000000000000\",\"prompt\":\"hi\"}"
-                printfn "LIVE claude #3 (bad resume) >>>\n%s\n<<<" bad
                 Expect.stringContains bad "claude failed" "resuming a nonexistent session must surface an honest failure"
             finally
                 client.dispose ()
@@ -837,13 +834,11 @@ let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-
                 Expect.isSome replyTool "a codex reply/continue tool should be listed"
                 // one-shot: start a session; the threadId comes back in structuredContent (surfaced by the client)
                 let first = callText entries "cx.codex" "{\"prompt\":\"Remember the word BANANA for later. Reply with exactly: OK\",\"approval-policy\":\"never\",\"cwd\":\"/tmp\"}"
-                printfn "LIVE codex #1 (start) >>>\n%s\n<<<" first
                 let tid = rx "\"threadId\"\\s*:\\s*\"([^\"]+)\"" first
                 Expect.isSome tid "codex's threadId must reach the client via structuredContent (else multi-turn is impossible)"
                 // multi-turn: continue the SAME thread — it must remember BANANA
                 let second =
                     callText entries replyTool.Value (sprintf "{\"threadId\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" tid.Value)
-                printfn "LIVE codex #2 (reply) >>>\n%s\n<<<" second
                 Expect.stringContains second "BANANA" "codex-reply must continue the SAME thread (remember BANANA)"
             finally
                 client.dispose ()
