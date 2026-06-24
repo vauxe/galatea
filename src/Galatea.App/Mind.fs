@@ -390,12 +390,6 @@ module MindAdapter =
             }
         attempt 1
 
-    let private postJson (url: string) (headers: (string * string) list) (body: string) : Task<string> =
-        task {
-            use! resp = sendWithRetry url headers body
-            return! resp.Content.ReadAsStringAsync()
-        }
-
     // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
     // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
     // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
@@ -508,6 +502,86 @@ module MindAdapter =
             | None -> return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," items))
         }
 
+    // Stream the OpenAI Chat Completions SSE. Unlike Responses (whole items), Chat delivers FRAGMENTS: `delta.content`
+    // accrues the spoken text (surfaced live), `delta.tool_calls[]` fragments accrue per `index` (name early, arguments
+    // across chunks), `delta.reasoning_content` accrues the reasoning (captured for recall, never spoken). The terminal
+    // `[DONE]` is skipped by readSse. Assembled into one atomic Reply.
+    let openAiStreamReply (stream: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let say = StringBuilder()
+            let reasoning = StringBuilder()
+            let calls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>() // index → (name, args)
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    match arrProp d.RootElement "choices" with
+                    | first :: _ ->
+                        match tryProp first "delta" with
+                        | Some delta ->
+                            (match strProp delta "content" "" with "" -> () | c -> say.Append c |> ignore; stream c)
+                            reasoning.Append(strProp delta "reasoning_content" "") |> ignore
+                            for tc in arrProp delta "tool_calls" do
+                                let idx = match tryProp tc "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                                let nameB, argsB = match calls.TryGetValue idx with | true, e -> e | _ -> (let e = StringBuilder(), StringBuilder() in calls.[idx] <- e; e)
+                                match tryProp tc "function" with
+                                | Some fn -> nameB.Append(strProp fn "name" "") |> ignore; argsB.Append(strProp fn "arguments" "") |> ignore
+                                | None -> ()
+                        | None -> ()
+                    | [] -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
+            return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
+        }
+
+    // Stream the Anthropic Messages SSE. Blocks arrive by `index`: content_block_start names the block's kind (text /
+    // tool_use / thinking / redacted_thinking) and a tool_use's id+name; content_block_delta accrues it (text_delta → the
+    // spoken text, surfaced live; input_json_delta → the tool args; thinking_delta / signature_delta → the reasoning block,
+    // reconstructed verbatim with its signature for replay). Assembled into one atomic Reply; `reasoning` is the
+    // re-emittable thinking-blocks array (same shape extractAnthropic captures), enveloped with the model by the provider.
+    let anthropicStreamReply (stream: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let say = StringBuilder()
+            // index → (kind, toolName, toolId, accumulator: text/json, thinkingSig)
+            let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
+            let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    let root = d.RootElement
+                    let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                    match strProp root "type" "" with
+                    | "content_block_start" ->
+                        match tryProp root "content_block" with
+                        | Some cb ->
+                            let (_, _, _, acc, _) = ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
+                            if strProp cb "type" "" = "redacted_thinking" then acc.Append(strProp cb "data" "") |> ignore // redacted blocks carry `data` at start, no deltas
+                        | None -> ()
+                    | "content_block_delta" ->
+                        match tryProp root "delta" with
+                        | Some delta ->
+                            let (_, _, _, acc, sg) = ensure idx "" "" ""
+                            match strProp delta "type" "" with
+                            | "text_delta" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
+                            | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
+                            | "input_json_delta" -> acc.Append(strProp delta "partial_json" "") |> ignore
+                            | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
+                            | _ -> ()
+                        | None -> ()
+                    | _ -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+            let thinking =
+                [ for kv in blocks do
+                    let (k, _, _, acc, sg) = kv.Value
+                    match k with
+                    | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
+                    | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString())) // parity with extractAnthropic
+                    | _ -> () ]
+            return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
+        }
+
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
@@ -525,6 +599,7 @@ module MindAdapter =
         let messages = (if system = "" then msgs else box {| role = "system"; content = system |} :: msgs) |> List.toArray
         [ "model", box model
           "messages", box messages
+          "stream", box true // SSE: content/tool_call fragments assemble in openAiStreamReply, deltas surface live
           "prompt_cache_key", box (cacheKeyOf system) ]
         @ (match maxTokens with Some n -> [ "max_tokens", box n ] | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
@@ -579,6 +654,7 @@ module MindAdapter =
             else box system
         [ "model", box model
           "max_tokens", box maxTokens
+          "stream", box true // SSE: content_block deltas assemble in anthropicStreamReply, text surfaces live
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
         @ (match thinkingBudget with Some b -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min b (maxTokens - 1)) |} ] | None -> [])
@@ -618,25 +694,23 @@ module MindAdapter =
         [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
-    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) : Mind =
+    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) : Mind =
         { think =
             fun prompt ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
                     let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
-                    let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
-                    return extractOpenAi txt
+                    return! openAiStreamReply stream (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) (stream: string -> unit) : Mind =
         let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
-                    let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    let reply = extractAnthropic txt
+                    let! reply = anthropicStreamReply stream (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
                     return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
@@ -674,8 +748,8 @@ module MindAdapter =
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
-    // `stream` is the live-token sink (the shell's faces.stream): the Responses adapter surfaces text deltas through it as
-    // they arrive; the others (and the stub) don't stream, so they never call it.
+    // `stream` is the live-token sink (the shell's faces.stream): every adapter surfaces its spoken text deltas through it
+    // as they arrive over SSE; the stub doesn't stream, so it never calls it.
     let fromConfig (blobs: Blobs) (clock: Clock) (stream: string -> unit) (cfg: MindConfig) : Mind =
         ignore clock
         match Config.activeProvider cfg with
@@ -686,10 +760,10 @@ module MindAdapter =
             | Some key ->
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
-                | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
-                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream // Responses API; SSE streaming via `stream`; reasoning enabled iff reasoningEffort set
+                | "openai" -> openAi p.model baseUrl key blobs p.maxTokens stream // Chat Completions; None → the field is omitted (the server's own max)
+                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream // Responses API; reasoning enabled iff reasoningEffort set
                 | "anthropic" ->
                     match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget // thinking enabled iff thinkingBudget set
+                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget stream // thinking enabled iff thinkingBudget set
                     | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub

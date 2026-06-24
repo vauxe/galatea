@@ -349,18 +349,19 @@ let private freePort () =
     l.Stop()
     p
 
-// native OpenAI chat-completion responses: a plain spoken reply (assistant text), or a native tool call. `arguments`
-// is a JSON *string* (the OpenAI convention), so the opaque args the handler parses is carried verbatim.
+// native OpenAI Chat Completions responses are now an SSE stream (the adapter assembles delta fragments): a text reply
+// is a content delta + [DONE]; a tool call is a tool_calls[index] fragment + [DONE]. `arguments` is a JSON *string*.
 let private jstr (s: string) = System.Text.Json.JsonSerializer.Serialize s
-let private openAiSay (text: string) = sprintf """{"choices":[{"message":{"content":%s}}]}""" (jstr text)
+let private sse (json: string) = sprintf "data: %s\n\n" json
+let private chatDone = sse "[DONE]"
+let private openAiSay (text: string) = sse (sprintf """{"choices":[{"delta":{"content":%s}}]}""" (jstr text)) + chatDone
 let private openAiToolCall (tool: string) (argsJson: string) =
-    sprintf """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)
+    sse (sprintf """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)) + chatDone
 
 // native OpenAI Responses-API responses are an SSE stream (the adapter reads `data:` event lines): a text reply streams
 // an output_text.delta (the live preview) then a message output_item.done; a tool call is a function_call
 // output_item.done; every stream ends on response.completed. The adapter assembles the done items (reusing the
 // non-streaming parser) and surfaces the deltas live.
-let private sse (json: string) = sprintf "data: %s\n\n" json
 let private responsesSay (text: string) =
     sse (sprintf """{"type":"response.output_text.delta","delta":%s}""" (jstr text))
     + sse (sprintf """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}}""" (jstr text))
@@ -368,6 +369,17 @@ let private responsesSay (text: string) =
 let private responsesToolCall (tool: string) (argsJson: string) =
     sse (sprintf """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":%s,"arguments":%s}}""" (jstr tool) (jstr argsJson))
     + sse """{"type":"response.completed","response":{}}"""
+
+// native Anthropic Messages SSE (the adapter assembles content_block deltas): a text reply opens a text block and
+// streams a text_delta; a tool use opens a tool_use block and streams an input_json_delta.
+let private anthropicSay (text: string) =
+    sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
+    + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jstr text))
+    + sse """{"type":"content_block_stop","index":0}""" + sse """{"type":"message_stop"}"""
+let private anthropicToolUse (tool: string) (argsJson: string) =
+    sse (sprintf """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":%s}}""" (jstr tool))
+    + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%s}}""" (jstr argsJson))
+    + sse """{"type":"content_block_stop","index":0}""" + sse """{"type":"message_stop"}"""
 
 // serve canned `responses` (one per think, in order) from a localhost listener; the request body is drained and
 // ignored. `fallback` is returned (provider-shaped) once the queue is exhausted, so a stray think can't deadlock.
@@ -395,6 +407,7 @@ let private withFakeProvider (fallback: string) (responses: string list) (f: str
 
 let private withFakeOpenAi (responses: string list) (f: string -> unit) = withFakeProvider (openAiSay "(no scripted response)") responses f
 let private withFakeResponses (responses: string list) (f: string -> unit) = withFakeProvider (responsesSay "(no scripted response)") responses f
+let private withFakeAnthropic (responses: string list) (f: string -> unit) = withFakeProvider (anthropicSay "(no scripted response)") responses f
 
 // like withFakeResponses, but hands the callback the list of REQUEST bodies seen (in order) so a test can assert what
 // the adapter actually put on the wire (e.g. that a continuation replays the encrypted reasoning item).
@@ -423,9 +436,10 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
+let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream
 let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream
 let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream
+let private anthropicMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -485,6 +499,28 @@ let ``E2E (real adapter, fake provider): a reply with only text (no tool call) b
         let live = hears b "hi"
         Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
         Expect.isFalse (live.state.active) "should not hold")
+
+let ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks`` () =
+    // the central streaming risk: per-index fragment accumulation must NOT reset each chunk. Split the spoken text across
+    // two content deltas, and a tool_call's arguments across two chunks (name only in the first) — the assembler must
+    // concatenate both correctly.
+    let ws = tmp ()
+    let path = Path.Combine(ws, "split.txt")
+    let argsFull = sprintf """{"path":%s,"content":"SPLIT"}""" (jstr path)
+    let mid = argsFull.Length / 2
+    let frag1, frag2 = argsFull.Substring(0, mid), argsFull.Substring(mid)
+    let stream =
+        sse """{"choices":[{"delta":{"content":"multi-"}}]}"""
+        + sse """{"choices":[{"delta":{"content":"chunk"}}]}"""
+        + sse (sprintf """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"fs_write","arguments":%s}}]}}]}""" (jstr frag1))
+        + sse (sprintf """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":%s}}]}}]}""" (jstr frag2))
+        + chatDone
+    withFakeOpenAi [ stream; openAiSay "done" ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
+        hears b "go" |> ignore
+        Expect.contains (b.said) ("multi-chunk") "the content fragments accumulated into the spoken text"
+        Expect.isTrue (File.Exists path) "the tool ran — its arguments accumulated across chunks into valid JSON"
+        Expect.equal (File.ReadAllText path) ("SPLIT") "the split arguments assembled correctly")
 
 let ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path`` () =
     withFakeResponses [ responsesSay "hello from Responses" ] (fun baseUrl ->
@@ -549,6 +585,24 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
         hears b "hi" |> ignore
         Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
+
+let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live`` () =
+    withFakeAnthropic [ anthropicSay "hello from Anthropic" ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("hello from Anthropic") "the assembled reply surfaces" // anthropicStreamReply assembled the content_block deltas
+        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic")) "the text_delta surfaced live through faces.stream")
+
+let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies`` () =
+    let ws = tmp ()
+    let path = Path.Combine(ws, "anthro-note.txt")
+    let argsJson = sprintf """{"path":%s,"content":"ANTHRO"}""" (System.Text.Json.JsonSerializer.Serialize path)
+    withFakeAnthropic [ anthropicToolUse "fs_write" argsJson; anthropicSay "wrote it" ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [ fsGrant ws ] ""
+        hears b "write a note" |> ignore
+        Expect.isTrue (File.Exists path) "the assembled tool_use (input_json_delta) ran the fs tool"
+        Expect.equal (File.ReadAllText path) ("ANTHRO") "should be equal"
+        Expect.contains (b.said) ("wrote it") "and the next think (over the tool result) replied")
 
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
@@ -643,12 +697,15 @@ let tests =
             testCase "E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result``
             testCase "E2E (real adapter): a transient 503 is retried with backoff, then succeeds" ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds``
             testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
+            testCase "E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks" ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks``
             testCase "E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path" ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path``
             testCase "E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face" ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face``
             testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
             testCase "E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply``
             testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
+            testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
+            testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
         ]
         testList "live" [
             testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``
