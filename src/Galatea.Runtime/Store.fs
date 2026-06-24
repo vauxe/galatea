@@ -34,8 +34,8 @@ module Store =
     let private safe (id: string) = id.Replace(":", "%3A") // ids are "seq:index"; %-encoding is injective, never collides
     let private seqOf (id: string) = id.Split(':').[0] |> int
 
-    // `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. an `Express` (index 0)
-    // precedes a `Wake` (index 1) it shares a fold with. Ids are always minted as "seq:index"
+    // `(seq, index)` = `decide`'s effect-emission order; dispatch must follow it, so e.g. the several `Invoke`s one
+    // reply emits (parallel tool calls) dispatch in their emitted order. Ids are always minted as "seq:index"
     // (Persistence.stage), so any other shape is genuine corruption — fail loudly rather than mis-order.
     let private orderOf (id: string) =
         match id.Split(':') with
@@ -73,8 +73,8 @@ module Store =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // fsync
 
-    // Records with `seq > watermark`, oldest first. Schema-tolerant: a pre-`ts` record folds with ts = 0 and a pre-P2
-    // Cadence goes through the Json converter, so an older-format being-instance still recovers. An incomplete-JSON line is torn
+    // Records with `seq > watermark`, oldest first. Schema-tolerant: a pre-`ts` record (no `ts` field) folds with
+    // ts = 0, so an older-format instance still recovers. An incomplete-JSON line is torn
     // debris from a crashed append (a committed record is always complete, fsync'd JSON) and is dropped wherever it
     // sits; a COMPLETE but unparseable line is real corruption / an unknown schema → FAILS LOUDLY, never silently lost.
     let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
@@ -86,7 +86,7 @@ module Store =
                 try
                     Some(Json.deserialize<LedgerRecord> line)
                 with _ ->
-                    try // a pre-ts record: {seq, event} with no `ts` → ts = 0 (the Cadence converter handles old events)
+                    try // a pre-ts record: {seq, event} with no `ts` → ts = 0
                         use d = JsonDocument.Parse line
                         let root = d.RootElement
                         Some
@@ -166,7 +166,7 @@ module Store =
             writeOutboxAtomic f { e with status = Done }
 
     // All outbox entries in emission order. `Directory.GetFiles` is filesystem-ordered, so we sort by
-    // `(seq, index)` to recover `decide`'s effect order (e.g. an `Express` before a same-fold `Wake`).
+    // `(seq, index)` to recover `decide`'s effect order (e.g. the parallel `Invoke`s one reply emits).
     let readOutbox (dir: string) : OutboxEntry list =
         let d = outboxDir dir
         if Directory.Exists d then

@@ -8,8 +8,8 @@ open Galatea.Core
 module Persistence =
 
     // Stage a fold's effects in the durable outbox (idempotent on `id` = "seq:index"). Every effect goes here —
-    // result-bearing (Think/Invoke) and fire-and-forget (Express/Remember/Wake) alike — so dispatch is
-    // at-least-once and survives a crash. Does NOT append the ledger or write the snapshot; the caller frames those.
+    // both Think and Invoke, the only two — so dispatch is at-least-once and survives a crash. Does NOT append
+    // the ledger or write the snapshot; the caller frames those.
     let private stage (dir: string) (seq: int) (effs: Effect list) =
         effs
         |> List.iteri (fun i eff ->
