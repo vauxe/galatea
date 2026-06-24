@@ -531,15 +531,49 @@ module MindAdapter =
         |> Map.ofList
         |> Json.serialize
 
+    // The conversation-prefix cache breakpoint (cc's addCacheBreakpoints): mark the LAST message's LAST content block with
+    // cache_control:ephemeral, so the turn-so-far is cached for the next request (the system breakpoint already caches the
+    // stable [tools → system] prefix; this extends caching across the growing transcript). A serialize→augment round-trip
+    // keeps it generic over the block's shape (text / tool_use / tool_result / image); a trailing thinking block is skipped
+    // (cc — a signed thinking block takes no breakpoint). Official host only (the caller gates on cacheSystem).
+    let private cacheLastBlock (msgs: obj list) : obj list =
+        match List.rev msgs with
+        | last :: rest ->
+            let augmented =
+                try
+                    use d = JsonDocument.Parse(Json.serialize last)
+                    let root = d.RootElement
+                    let content = arrProp root "content" |> List.toArray
+                    if content.Length = 0 then last
+                    else
+                        let i = content.Length - 1
+                        let blocks =
+                            content
+                            |> Array.mapi (fun j (el: JsonElement) ->
+                                if j <> i then box (el.Clone())
+                                else
+                                    match strProp el "type" "" with
+                                    | "thinking" | "redacted_thinking" -> box (el.Clone()) // a signed thinking block takes no breakpoint
+                                    | _ ->
+                                        let m = System.Collections.Generic.Dictionary<string, obj>()
+                                        for p in el.EnumerateObject() do m.[p.Name] <- box (p.Value.Clone())
+                                        m.["cache_control"] <- box {| ``type`` = "ephemeral" |}
+                                        box m)
+                        box {| role = strProp root "role" ""; content = blocks |}
+                with _ -> last // caching is an optimization — on any round-trip failure, send the message unmarked (still valid)
+            List.rev (augmented :: rest)
+        | [] -> msgs
+
     // Anthropic: `max_tokens` is REQUIRED (the caller only builds this provider when the owner provisioned one). `system`
     // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
-    // the stable frame is sent as a cache_control:ephemeral block, which caches the whole stable prefix (Anthropic caches
-    // [tools → system] up to the breakpoint); a gateway gets the plain string. `thinkingBudget` is OWNER-PROVISIONED (a
-    // resource knob like maxTokens, never a disposition): when set, extended thinking is enabled at that budget (clamped
-    // below max_tokens), and the signed thinking blocks it returns are replayed across a tool-use continuation
-    // (replayReasoning); when None, thinking is not requested (the body never guesses a model's capability — dormant
-    // without a Claude host).
+    // the stable frame is sent as a cache_control:ephemeral block (caching the [tools → system] prefix), AND the last
+    // message's last block gets a breakpoint (caching the transcript-so-far, cc's addCacheBreakpoints) — two breakpoints,
+    // under Anthropic's max of four; a gateway gets the plain string and no message breakpoint. `thinkingBudget` is
+    // OWNER-PROVISIONED (a resource knob like maxTokens, never a disposition): when set, extended thinking is enabled at
+    // that budget (clamped below max_tokens), and the signed thinking blocks it returns are replayed across a tool-use
+    // continuation (replayReasoning); when None, thinking is not requested (the body never guesses a model's capability).
     let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (thinkingBudget: int option) : string =
+        let msgs = if cacheSystem then cacheLastBlock msgs else msgs // the conversation-prefix breakpoint, official host only
         let systemVal: obj =
             if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
             else box system

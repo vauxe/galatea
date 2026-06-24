@@ -303,6 +303,23 @@ let ``the Anthropic body caches the standing frame on the official host, plain s
     Expect.isFalse ((plain).Contains "cache_control") "a gateway gets the plain string system (no cache_control)"
     Expect.stringContains (plain) ("\"system\":\"the frame\"") "plain string system"
 
+let ``the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway`` () =
+    let blobs = blobsTmp ()
+    let recent = [ uTurn "ada" "first"; { role = Assistant; content = [ Text "a reply" ]; reasoning = None }; uTurn "ada" "second" ]
+    let msgs = (MindAdapter.anthropicMessages blobs "m" recent).Result
+    let lastBlockHasCacheControl (body: string) =
+        use d = System.Text.Json.JsonDocument.Parse body
+        let lastMsg = d.RootElement.GetProperty("messages").EnumerateArray() |> Seq.last
+        let lastBlock = lastMsg.GetProperty("content").EnumerateArray() |> Seq.last
+        fst (lastBlock.TryGetProperty "cache_control")
+    // official host → the LAST message's LAST content block carries cache_control (the transcript-so-far is cached) — cc's addCacheBreakpoints
+    let cached = MindAdapter.anthropicBody "m" "frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 true None
+    Expect.isTrue (lastBlockHasCacheControl cached) "the official host marks the conversation prefix (last message's last block)"
+    Expect.stringContains (cached) ("ada: second") "the block's original content survives the cache round-trip"
+    // gateway → no message-level breakpoint
+    let plain = MindAdapter.anthropicBody "m" "frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
+    Expect.isFalse (lastBlockHasCacheControl plain) "a gateway gets no message cache breakpoint"
+
 let ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result
@@ -1801,6 +1818,7 @@ let tests =
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
             testCase "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it" ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
             testCase "the Anthropic body caches the standing frame on the official host, plain string on a gateway" ``the Anthropic body caches the standing frame on the official host, plain string on a gateway``
+            testCase "the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway" ``the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway``
             testCase "the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set" ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set``
             testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
