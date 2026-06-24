@@ -475,11 +475,13 @@ module MindAdapter =
 
     // Anthropic: `max_tokens` is REQUIRED (the caller only builds this provider when the owner provisioned one). `system`
     // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
-    // the stable frame is sent as a cache_control:ephemeral block so it is cached across turns; a gateway gets the plain
-    // string. (Extended thinking is NOT enabled here — its request shape is model-version-specific (enabled+budget vs
-    // adaptive) and couldn't be verified against any available endpoint; the replay path stays correct but dormant,
-    // activating only if a provider returns thinking blocks. Re-add model-aware, once verifiable.)
-    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) : string =
+    // the stable frame is sent as a cache_control:ephemeral block, which caches the whole stable prefix (Anthropic caches
+    // [tools → system] up to the breakpoint); a gateway gets the plain string. `thinkingBudget` is OWNER-PROVISIONED (a
+    // resource knob like maxTokens, never a disposition): when set, extended thinking is enabled at that budget (clamped
+    // below max_tokens), and the signed thinking blocks it returns are replayed across a tool-use continuation
+    // (replayReasoning); when None, thinking is not requested (the body never guesses a model's capability — dormant
+    // without a Claude host).
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (thinkingBudget: int option) : string =
         let systemVal: obj =
             if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
             else box system
@@ -487,6 +489,7 @@ module MindAdapter =
           "max_tokens", box maxTokens
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
+        @ (match thinkingBudget with Some b -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min b (maxTokens - 1)) |} ] | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools ] else [])
         |> Map.ofList
         |> Json.serialize
@@ -532,13 +535,13 @@ module MindAdapter =
                     return extractOpenAi txt
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) : Mind =
         let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
-                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                     let reply = extractAnthropic txt
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
@@ -593,6 +596,6 @@ module MindAdapter =
                 | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort // Responses API; max_output_tokens omitted when None; reasoning enabled iff reasoningEffort set
                 | "anthropic" ->
                     match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt
+                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget // thinking enabled iff thinkingBudget set
                     | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub
