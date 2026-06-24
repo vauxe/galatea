@@ -25,9 +25,12 @@ open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bo
 // deferred because no in-production store crosses that boundary yet. ARCHITECTURE § The dialect each adapter speaks.
 module MindAdapter =
 
-    // A static singleton (no per-call socket churn). Its timeout mirrors the shell's env.timeout (the shell also wraps
-    // the think under its own deadline, so this is the provider-side backstop).
-    let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
+    // A static singleton (no per-call socket churn) over a SocketsHttpHandler with a bounded PooledConnectionLifetime,
+    // so pooled connections recycle and DNS RE-RESOLVES periodically — a process-lifetime HttpClient otherwise pins its
+    // connections and never picks up a provider/gateway IP change, exactly the long-uptime failure a continuous-life
+    // being would hit. Its timeout mirrors the shell's env.timeout (the provider-side backstop).
+    let private http =
+        new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0), Timeout = TimeSpan.FromSeconds 120.0)
     // No body-imposed output ceiling: the cap is owner-provisioned (ProviderConfig.maxTokens). The body knows no model's
     // limit (some endpoints are self-deployed behind the same wire), so it never guesses one — see openAiBody / anthropicBody.
 
@@ -42,7 +45,13 @@ module MindAdapter =
     let private strProp (el: JsonElement) (name: string) (dflt: string) =
         match tryProp el name with Some v when v.ValueKind = JsonValueKind.String -> v.GetString() | _ -> dflt
     let private intProp (el: JsonElement) (name: string) : int =
-        match tryProp el name with Some v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetInt32() with true, n -> n | _ -> 0) | _ -> 0
+        // a usage count that overflows int32 must not silently read 0 — fall through to int64 and clamp (display-only).
+        match tryProp el name with
+        | Some v when v.ValueKind = JsonValueKind.Number ->
+            match v.TryGetInt32() with
+            | true, n -> n
+            | _ -> (match v.TryGetInt64() with true, m -> int (min m (int64 System.Int32.MaxValue)) | _ -> 0)
+        | _ -> 0
     let private arrProp (el: JsonElement) (name: string) =
         match tryProp el name with Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq | _ -> []
 
