@@ -18,8 +18,9 @@ open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bo
 // tools in the catalog now (BuiltinTools.selfTools) — the adapter no longer special-cases them.
 //
 // Robustness is to the OFFICIAL contracts, not the lenient gateway: verbatim reasoning REPLAY (Anthropic extended
-// thinking — the signed thinking block leads a continued tool-use turn) with drop-on-model/credential change
-// (replayThinking), and defensive repair of an orphaned tool-use/result pair the bounded/condensed window can leave
+// thinking — the signed thinking block leads a continued tool-use turn; OpenAI Responses — the encrypted_content
+// reasoning item leads it, owner-enabled) with drop-on-model/credential change (replayReasoning), and defensive repair
+// of an orphaned tool-use/result pair the bounded/condensed window can leave
 // (repairPairs). The only remaining cross-version concern is the OLD-kernel ledger migration reader (Serialization.fs),
 // deferred because no in-production store crosses that boundary yet. ARCHITECTURE § The dialect each adapter speaks.
 module MindAdapter =
@@ -56,7 +57,10 @@ module MindAdapter =
         | Tool, Tool -> true
         | _ -> false
 
-    // Merge consecutive same-class turns into one message. Reasoning is kept from the first turn that carries it.
+    // Merge consecutive same-class turns into one message. Reasoning is kept from the first turn that carries it — safe
+    // because consecutive ASSISTANT turns never arise (the loop drains a turn's tool results before perceiving, so a Tool
+    // turn always separates two assistant turns), so a merged assistant message never carries one sub-turn's calls under
+    // another's reasoning. If that loop invariant ever changes, the reasoning-replay pairing here must be revisited.
     let private mergeTurns (recent: Turn list) : Turn list =
         ([], recent)
         ||> List.fold (fun acc t ->
@@ -220,13 +224,15 @@ module MindAdapter =
 
     // Anthropic Messages from the recent Turns. Content is always an array of blocks; a tool result is a tool_result
     // block in a USER message (paired by tool_use_id), and (strict ordering) must lead its content.
-    // Replay the assistant's verbatim thinking block(s) on a tool-use turn — Anthropic requires them (with their
-    // signature) when continuing a thinking turn that called a tool — but ONLY to the same model that produced them: the
-    // signature is model/credential-bound, so a different model / provider won't validate. Stored as {model, blocks:[...]}
-    // so a turn knows its origin model; a different provider's raw reasoning won't parse → also dropped (the safe default).
-    let private replayThinking (model: string) (t: Turn) : obj[] =
+    // Replay the assistant's verbatim model-bound reasoning block(s) on a tool-use turn — BOTH providers require them when
+    // continuing a reasoning turn that called a tool (Anthropic: the signed thinking block; OpenAI Responses: the
+    // reasoning item carrying encrypted_content, which a store:false continuation needs), and BOTH bind it to the issuing
+    // model/credential, so it is replayed ONLY to the same model. Stored as {model, blocks:[...]} so a turn knows its
+    // origin model; a different provider's raw reasoning won't parse → also dropped (the safe default). Gated on a tool
+    // turn: only the continuation requires the reasoning block; a plain answer (the end of a cycle) does not.
+    let private replayReasoning (model: string) (t: Turn) : obj[] =
         let hasTools = t.content |> List.exists (function Call _ -> true | _ -> false)
-        if not hasTools then [||] // only the tool-use continuation requires the thinking block; a plain answer does not
+        if not hasTools then [||]
         else
             match t.reasoning with
             | Some env ->
@@ -237,7 +243,7 @@ module MindAdapter =
                         match root.TryGetProperty "blocks" with
                         | true, b when b.ValueKind = JsonValueKind.Array -> [| for e in b.EnumerateArray() -> box (e.Clone()) |]
                         | _ -> [||]
-                    else [||] // a different model / provider / credential produced it → drop (the signature would 400)
+                    else [||] // a different model / provider / credential produced it → drop (the signature / encrypted state would 400)
                 with _ -> [||]
             | None -> [||]
 
@@ -254,7 +260,7 @@ module MindAdapter =
                 | Assistant ->
                     let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
-                    entries.Add("assistant", false, Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ])
+                    entries.Add("assistant", false, Array.concat [ replayReasoning model t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
                     let trs = System.Collections.Generic.List<obj>()
                     for (id, _, o) in resultsOf t.content do
@@ -291,18 +297,21 @@ module MindAdapter =
         }
 
     // OpenAI Responses API `input` items from the recent Turns. Flatter than the others: a turn is NOT a single message
-    // but a run of sibling items — an assistant turn becomes an `output_text` message item (when it spoke) followed by a
-    // `function_call` item per tool call (arguments = the opaque JSON STRING), a tool turn becomes a `function_call_output`
-    // item per result (paired by `call_id`, the output rendered to a STRING with hashed image handles), and a user turn
-    // a `message` of `input_text` / `input_image` parts. No tool_result hoisting / role coalescing / lead-ordering is
-    // needed — the items are flat siblings. The system prompt is NOT a message here; it rides the top-level `instructions`.
-    let responsesInput (blobs: Blobs) (recent: Turn list) : Task<obj list> =
+    // but a run of sibling items — an assistant turn becomes its replayed `reasoning` item(s) (leading, when it called a
+    // tool — a store:false continuation needs the encrypted reasoning, model-bound so dropped on a model change), then an
+    // `output_text` message item (when it spoke), then a `function_call` item per tool call (arguments = the opaque JSON
+    // STRING); a tool turn becomes a `function_call_output` item per result (paired by `call_id`, the output rendered to a
+    // STRING with hashed image handles); a user turn a `message` of `input_text` / `input_image` parts. No tool_result
+    // hoisting / role coalescing / lead-ordering is needed — the items are flat siblings. The system prompt is NOT a
+    // message here; it rides the top-level `instructions`.
+    let responsesInput (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
             let userPart = blockPart inputTextBlock (responsesImg blobs)
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
+                    for r in replayReasoning model t do out.Add r // the reasoning item(s) lead the turn's items (before the function_call they produced)
                     let say = textOf t.content
                     if say <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = say |} |] |})
                     for (id, name, a) in callsOf t.content do
@@ -412,17 +421,19 @@ module MindAdapter =
 
     // OpenAI Responses: the (non-streaming) response is a single object whose `output` is an array of items. Assistant
     // text lives in `message` items' `output_text` content parts; tool calls are `function_call` items (arguments = a
-    // JSON string, as in Chat); reasoning is the `reasoning` items' `summary_text` (captured for recall — like Chat's
-    // reasoning_content, NOT replayed: encrypted_content continuity is the deferred-until-verifiable enablement).
+    // JSON string, as in Chat); reasoning is captured as the verbatim `reasoning` items WITH their `encrypted_content`
+    // (only when present — i.e. when the body enabled reasoning + include), as a re-emittable JSON array for replay,
+    // dropping the server item `id` (a store:false continuation has no persisted item, and codex strips ids likewise).
     let extractResponses (txt: string) : Reply =
         use doc = JsonDocument.Parse txt
         let output = arrProp doc.RootElement "output"
-        let textOfItem pred field its = its |> List.filter (fun e -> pred e) |> List.map (fun e -> strProp e field "") |> String.concat ""
         let say =
             output
             |> List.filter (fun it -> strProp it "type" "" = "message")
             |> List.collect (fun it -> arrProp it "content")
-            |> textOfItem (fun c -> strProp c "type" "" = "output_text") "text"
+            |> List.filter (fun c -> strProp c "type" "" = "output_text")
+            |> List.map (fun c -> strProp c "text" "")
+            |> String.concat ""
         let calls =
             output
             |> List.filter (fun it -> strProp it "type" "" = "function_call")
@@ -430,9 +441,13 @@ module MindAdapter =
         let reasoning =
             output
             |> List.filter (fun it -> strProp it "type" "" = "reasoning")
-            |> List.collect (fun it -> arrProp it "summary")
-            |> textOfItem (fun s -> strProp s "type" "" = "summary_text") "text"
-            |> function "" -> None | r -> Some r
+            |> List.choose (fun it ->
+                match tryProp it "encrypted_content" with
+                | Some ec when ec.ValueKind = JsonValueKind.String ->
+                    let summary = match tryProp it "summary" with Some s when s.ValueKind = JsonValueKind.Array -> s.GetRawText() | _ -> "[]"
+                    Some(sprintf "{\"type\":\"reasoning\",\"summary\":%s,\"encrypted_content\":%s}" summary (ec.GetRawText())) // id dropped
+                | _ -> None)
+            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the reasoning items
         { say = say; calls = calls; reasoning = reasoning }
 
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
@@ -479,15 +494,18 @@ module MindAdapter =
     // OpenAI Responses: the system prompt is the top-level `instructions` string (omitted when empty), the conversation
     // is `input` (not `messages`), and `store:false` keeps it stateless (we replay the full history every turn, never
     // chain by previous_response_id). `max_output_tokens` is OPTIONAL — omitted when None (the server's own max), as in
-    // Chat. `prompt_cache_key` rides every request. Reasoning enablement (reasoning/include encrypted_content) is NOT set
-    // here — the deferred-until-verifiable continuity path, symmetric with Anthropic extended thinking.
-    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) : string =
+    // Chat. `prompt_cache_key` rides every request. `reasoningEffort` is OWNER-PROVISIONED (a resource knob like
+    // maxTokens / pace, never a disposition): when set, the body enables reasoning at that effort + a summary and asks
+    // for `reasoning.encrypted_content` in the output (so a store:false tool-use continuation can replay the reasoning,
+    // which the API requires); when None, no reasoning is requested (the body never guesses a model's capability).
+    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
         [ "model", box model
           "input", box (List.toArray input)
           "store", box false
           "prompt_cache_key", box (cacheKeyOf instructions) ]
         @ (if instructions <> "" then [ "instructions", box instructions ] else [])
         @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
+        @ (match reasoningEffort with Some eff -> [ "reasoning", box {| effort = eff; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
         |> Map.ofList
         |> Json.serialize
@@ -527,14 +545,16 @@ module MindAdapter =
                     return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
-    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) : Mind =
+    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) : Mind =
         { think =
             fun prompt ->
                 task {
-                    let! input = responsesInput blobs prompt.recent
-                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens
+                    let! input = responsesInput blobs model prompt.recent
+                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
-                    return extractResponses txt
+                    let reply = extractResponses txt
+                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
+                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last
@@ -570,7 +590,7 @@ module MindAdapter =
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
-                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens // Responses API; max_output_tokens omitted when None
+                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort // Responses API; max_output_tokens omitted when None; reasoning enabled iff reasoningEffort set
                 | "anthropic" ->
                     match p.maxTokens with
                     | Some mt -> anthropic p.model baseUrl key blobs mt

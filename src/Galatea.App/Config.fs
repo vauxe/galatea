@@ -10,9 +10,12 @@ type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option } // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
+      maxTokens: int option   // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
                               // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
                               // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
+      reasoningEffort: string option } // OpenAI Responses only: owner-provisioned reasoning effort ("low"/"medium"/"high").
+                              // Set → the request enables reasoning at that effort + asks for encrypted_content (replayed across
+                              // a tool-use continuation). None → reasoning is not requested. A resource knob, never a disposition.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -78,7 +81,7 @@ module Config =
                                     | _ -> None
                             | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens" } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort" } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }

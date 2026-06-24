@@ -1,6 +1,7 @@
 {
   "mind": {
     "_dialects_comment": "The active provider NAME selects which native wire dialect the adapter speaks: 'openai' = OpenAI Chat Completions, 'openai-responses' = the OpenAI Responses API (/v1/responses; stateless store:false), 'anthropic' = Anthropic Messages. Each speaks any compatible base_url (incl. self-hosted / gateways). Define as many provider profiles as you like; exactly one is active.",
+    "_reasoningEffort_comment": "OpenAI Responses only, OPTIONAL: a reasoning model's effort ('low'/'medium'/'high'). Set it and the request enables reasoning at that effort and asks for the encrypted reasoning, which is replayed across a tool-use continuation (the API requires it). Omit it and no reasoning is requested - the body never guesses a model's capability. A resource knob, never a disposition.",
     "_maxTokens_comment": "OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses one: both OpenAI dialects OMIT the field when you leave maxTokens out (the server then applies the model's own max - Chat uses max_tokens, Responses uses max_output_tokens). Anthropic's API REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured - it falls to the stub mind, like a missing key - so set it to your model's max output. Set it on any provider to cap output yourself (your choice, never the body's).",
     "active": "anthropic",
     "providers": {
@@ -18,7 +19,8 @@
       "openai-responses": {
         "model": "gpt-5.1",
         "baseUrl": null,
-        "keyEnv": "OPENAI_API_KEY"
+        "keyEnv": "OPENAI_API_KEY",
+        "reasoningEffort": "high"
       }
     }
   },
