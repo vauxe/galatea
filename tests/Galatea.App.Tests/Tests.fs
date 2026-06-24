@@ -484,7 +484,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let dir = tmpDir ()
     let blobs = FileBlobs.create dir
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
-    let mind = MindAdapter.fromConfig blobs clock ignore ignore cfg
+    let mind = MindAdapter.fromConfig blobs ignore ignore cfg
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
     Expect.stringContains ((mind.think p System.Threading.CancellationToken.None).Result.say) ("stub") "should contain"
 
@@ -494,7 +494,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
     // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
     let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","baseUrl":"https://x/","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
-    Expect.stringContains (((MindAdapter.fromConfig blobs clock ignore ignore cfg).think p System.Threading.CancellationToken.None).Result.say) ("stub") "anthropic without maxTokens → stub"
+    Expect.stringContains (((MindAdapter.fromConfig blobs ignore ignore cfg).think p System.Threading.CancellationToken.None).Result.say) ("stub") "anthropic without maxTokens → stub"
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
 
 // ================= MindAdapter: OpenAI Responses API (third native dialect) =================

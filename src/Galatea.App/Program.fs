@@ -75,7 +75,7 @@ let main argv =
             (if keyed && known then log ("mind — " + cfg.active)
              elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
-            MindAdapter.fromConfig blobs clock faces.stream (fun u -> lastUsage.Value <- u) cfg
+            MindAdapter.fromConfig blobs faces.stream (fun u -> lastUsage.Value <- u) cfg
         | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub

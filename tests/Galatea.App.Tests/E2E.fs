@@ -70,7 +70,7 @@ type Being =
 
 // Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
 // blobs + clock (the real provider adapter needs the blobs for image blocks); a scripted mind ignores them.
-let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
@@ -80,7 +80,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     let usage = ResizeArray<string>()
     let notices = ResizeArray<Notice>()
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); stream = (fun d -> streamed.Add d); notify = (fun n -> notices.Add n; Task.FromResult()) }
-    let mind = mkMind blobs clock faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
+    let mind = mkMind blobs faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
     let memory = FileMemory.create dir clock
     Store.init dir
     let budget: Budget = { chars = 24000 }
@@ -115,7 +115,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ _ -> mind) grants skillsDir
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading the durable state forward
 let private drive (b: Being) (events: Event list) : Live =
@@ -445,10 +445,10 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
-let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
-let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
-let private anthropicMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
+let private openAiMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
+let private responsesMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
+let private responsesReasoningMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
+let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -592,7 +592,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
     withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
         // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
         let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
-        let b = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) [] ""
+        let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
@@ -641,7 +641,7 @@ let private liveCfg () : MindConfig option =
             | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
             | _ -> None
 
-let private liveBeing cfg grants skills = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) grants skills
+let private liveBeing cfg grants skills = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
