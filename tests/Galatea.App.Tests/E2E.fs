@@ -363,8 +363,15 @@ let private openAiSay (text: string) = sprintf """{"choices":[{"message":{"conte
 let private openAiToolCall (tool: string) (argsJson: string) =
     sprintf """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)
 
-// serve `responses` (one per think, in order) from a localhost listener; the request body is drained and ignored
-let private withFakeOpenAi (responses: string list) (f: string -> unit) =
+// native OpenAI Responses-API responses: the `output` array carries an assistant message (output_text), or a flat
+// function_call item. Mirrors the Chat builders above, for the Responses dialect.
+let private responsesSay (text: string) = sprintf """{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}]}""" (jstr text)
+let private responsesToolCall (tool: string) (argsJson: string) =
+    sprintf """{"output":[{"type":"function_call","call_id":"call_1","name":%s,"arguments":%s}]}""" (jstr tool) (jstr argsJson)
+
+// serve canned `responses` (one per think, in order) from a localhost listener; the request body is drained and
+// ignored. `fallback` is returned (provider-shaped) once the queue is exhausted, so a stray think can't deadlock.
+let private withFakeProvider (fallback: string) (responses: string list) (f: string -> unit) =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
     let listener = new System.Net.HttpListener()
@@ -376,7 +383,7 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
             while listener.IsListening do
                 let ctx = listener.GetContext()
                 (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore // drain the request
-                let body = match q.TryDequeue() with | true, r -> r | _ -> openAiSay "(no scripted response)"
+                let body = match q.TryDequeue() with | true, r -> r | _ -> fallback
                 let bytes = Text.Encoding.UTF8.GetBytes body
                 ctx.Response.ContentType <- "application/json"
                 ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
@@ -386,8 +393,12 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
     try f (prefix.TrimEnd('/'))
     finally listener.Stop()
 
+let private withFakeOpenAi (responses: string list) (f: string -> unit) = withFakeProvider (openAiSay "(no scripted response)") responses f
+let private withFakeResponses (responses: string list) (f: string -> unit) = withFakeProvider (responsesSay "(no scripted response)") responses f
+
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
 let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
+let private responsesMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -448,6 +459,33 @@ let ``E2E (real adapter, fake provider): a reply with only text (no tool call) b
         Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
         Expect.isFalse (live.state.active) "should not hold")
 
+let ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path`` () =
+    withFakeResponses [ responsesSay "hello from Responses" ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("hello from Responses") "should contain") // the real responsesInput/responsesBody/extractResponses path ran
+
+let ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result`` () =
+    let ws = tmp ()
+    let path = Path.Combine(ws, "resp-note.txt")
+    let argsJson = sprintf """{"path":%s,"content":"RESP-WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
+    withFakeResponses [ responsesToolCall "fs_write" argsJson; responsesSay "wrote it" ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [ fsGrant ws ] ""
+        hears b "write a note" |> ignore
+        Expect.isTrue (File.Exists path) "should hold" // the flat function_call item really ran the fs tool
+        Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
+        Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the function_call_output) replied
+
+let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path`` () =
+    Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", "sk-test")
+    withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
+        // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
+        let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
+        let b = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
+    Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
+
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
 // test runner's cwd is the test bin dir, so give an absolute path) whose active provider's key env var is set — exactly
@@ -470,7 +508,7 @@ let private liveCfg () : MindConfig option =
         else
             let cfg = Config.load path
             match Config.activeProvider cfg with
-            | Some p when List.contains cfg.active [ "openai"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
+            | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
             | _ -> None
 
 let private liveBeing cfg grants skills = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) grants skills
@@ -542,6 +580,9 @@ let tests =
             testCase "E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result``
             testCase "E2E (real adapter): a transient 503 is retried with backoff, then succeeds" ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds``
             testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
+            testCase "E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path" ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path``
+            testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
+            testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
         ]
         testList "live" [
             testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``

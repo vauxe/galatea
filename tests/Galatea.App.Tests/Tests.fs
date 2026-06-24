@@ -470,6 +470,72 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
     Expect.stringContains (((MindAdapter.fromConfig blobs clock cfg).think p).Result.say) ("stub") "anthropic without maxTokens → stub"
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
 
+// ================= MindAdapter: OpenAI Responses API (third native dialect) =================
+
+let ``extractResponses reads assistant text from output_text, function_call, and the reasoning summary`` () =
+    // a Responses output array: a reasoning item (summary), an assistant message (output_text), a function_call
+    let r = MindAdapter.extractResponses """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"let me think"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
+    Expect.equal (r.say) ("hi") "assistant text comes from the message item's output_text part"
+    Expect.equal (r.calls) ([ { tool = ToolRef "run"; args = Args """{"command":"ls"}""" } ]) "function_call name + arguments (a JSON string) captured verbatim"
+    Expect.equal (r.reasoning) (Some "let me think") "the reasoning summary_text is captured (for recall, like Chat's reasoning_content)"
+    // only a tool call: no message, no reasoning
+    let r2 = MindAdapter.extractResponses """{"output":[{"type":"function_call","call_id":"call_2","name":"run","arguments":"{}"}]}"""
+    Expect.equal (r2.say) ("") "no message item → no text"
+    Expect.equal (r2.calls |> List.map (fun c -> let (ToolRef n) = c.tool in n)) ([ "run" ]) "should be equal"
+    Expect.equal (r2.reasoning) (None) "no reasoning item → None"
+    let r3 = MindAdapter.extractResponses """{"output":[]}"""
+    Expect.equal ((r3.say, r3.calls)) (("", [])) "should be equal"
+
+let ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's CallId`` () =
+    let recent =
+        [ uTurn "ada" "look it up"
+          { role = Assistant; content = [ Text "ok"; Call(CallId 7, ToolRef "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
+          { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
+    let body = MindAdapter.responsesBody "m" "sys" ((MindAdapter.responsesInput (blobsTmp ()) recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024)
+    // the system prompt rides the top-level `instructions`, NOT a message
+    Expect.stringContains (body) ("\"instructions\":\"sys\"") "the frame is the top-level instructions string"
+    Expect.isFalse ((body).Contains "\"role\":\"system\"") "no system message — Responses uses instructions"
+    // flat sibling items: an assistant output_text message, a function_call, a function_call_output
+    Expect.stringContains (body) ("\"type\":\"function_call\"") "the tool call is a flat function_call item"
+    Expect.stringContains (body) ("\"type\":\"function_call_output\"") "the result is a flat function_call_output item"
+    Expect.stringContains (body) ("output_text") "the assistant's words ride an output_text part"
+    Expect.stringContains (body) ("input_text") "the user's words ride an input_text part"
+    // the SAME CallId pairs the function_call and its function_call_output (call_id on both)
+    Expect.equal (body.Split("call_7").Length - 1) (2) "the CallId pairs the function_call and its function_call_output"
+    // stateless: store=false (full history is replayed each turn, never chained by previous_response_id)
+    Expect.stringContains (body) ("\"store\":false") "Responses is sent stateless (store:false)"
+
+let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key`` () =
+    let blobs = blobsTmp ()
+    let input = (MindAdapter.responsesInput blobs [ uTurn "x" "hi" ]).Result
+    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record" } ] }
+    let withTools = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools catalog) (Some 1024)
+    Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
+    Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
+    Expect.isFalse ((withTools).Contains "\"function\":{") "Responses declares tools FLAT (name at top level), not nested under a function object"
+    // empty catalog → no tools field at all (the autonomic compress only condenses to text)
+    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "tools omitted when empty"
+    // max_output_tokens: omitted when None (the server's own max), sent when set
+    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) None).Contains "max_output_tokens") "Responses omits max_output_tokens when the owner provisioned none"
+    Expect.stringContains (MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 4096)) ("\"max_output_tokens\":4096") "sends the owner's cap when set"
+    // instructions omitted when the frame is empty (no empty top-level field)
+    Expect.isFalse ((MindAdapter.responsesBody "m" "" input (MindAdapter.responsesTools { tools = [] }) None).Contains "\"instructions\"") "instructions omitted when the frame is empty"
+    // a stable prompt_cache_key derived from the instructions/frame
+    let keyOf (frame: string) =
+        use doc = System.Text.Json.JsonDocument.Parse(MindAdapter.responsesBody "m" frame input (MindAdapter.responsesTools { tools = [] }) None)
+        doc.RootElement.GetProperty("prompt_cache_key").GetString()
+    Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key"
+    Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key"
+
+let ``responsesInput carries a perceived image as a native input_image plus a copyable handle marker`` () =
+    let blobs = blobsTmp ()
+    let b = (blobs.put "image/png" [| 1uy; 2uy |]).Result
+    let recent = [ { role = User(Sender "ada"); content = [ Text "see this"; Image b ]; reasoning = None } ]
+    let body = MindAdapter.responsesBody "m" "" ((MindAdapter.responsesInput blobs recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024)
+    Expect.stringContains (body) ("\"type\":\"input_image\"") "the image is a native Responses input_image part"
+    Expect.stringContains (body) ("data:image/png;base64") "...carrying the data URL (the bytes reach the model)"
+    Expect.stringContains (body) (sprintf "[image %s image/png]" b.hash) "and a copyable handle marker (full hash) so the model can remember it"
+
 // ================= multimodal blocks + blobs =================
 
 let ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing -> None`` () =
@@ -1699,6 +1765,10 @@ let tests =
             testCase "perceived images carry a copyable handle marker into the native request (so the model can remember them)" ``perceived images carry a copyable handle marker into the native request (so the model can remember them)``
             testCase "the remember tool keeps a perceived image via its handle (multimodal authoring)" ``the remember tool keeps a perceived image via its handle (multimodal authoring)``
             testCase "anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both" ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both``
+            testCase "extractResponses reads assistant text from output_text, function_call, and the reasoning summary" ``extractResponses reads assistant text from output_text, function_call, and the reasoning summary``
+            testCase "responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's CallId" ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's CallId``
+            testCase "the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key" ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key``
+            testCase "responsesInput carries a perceived image as a native input_image plus a copyable handle marker" ``responsesInput carries a perceived image as a native input_image plus a copyable handle marker``
             testCase "stub mind echoes honestly and never pretends to think" ``stub mind echoes honestly and never pretends to think``
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``
             testCase "FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)" ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)``
