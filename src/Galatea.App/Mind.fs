@@ -8,382 +8,731 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bodies
 
-// Cognition behind the Mind port. Provider-neutral raw HTTP (any OpenAI/Anthropic-compatible base_url, incl. gateways).
-// The boundary is the model's NATIVE interface — native multi-turn messages + native tool-calling — not a re-invented
-// text wire (ARCHITECTURE § One interpreter table / § The standing frame). The core stays provider-neutral: assemble
-// furnishes a structured `Prompt`, each provider adapter renders it to that provider's native request and maps the
-// native response (assistant text + tool_use blocks) back into one `Intent`. The model's own capabilities —
-// remembering, revising the standing self, retiring a memory, arming own-time, sustaining another thinking step — are
-// native tools alongside the world tools (how the model drives this body, the one forced non-semantic seed). A tool
-// result returns as an attributed observation in a later user turn, NOT a native tool_result: the body's record is
-// neutral (it holds no provider tool-call id to pair), and the kernel's own loop (Think → Invoke → Invoked → re-Think)
-// does the pairing.
+// Cognition behind the Mind port. Provider-neutral raw HTTP (any compatible base_url, incl. gateways) speaking one of
+// three native dialects: OpenAI Chat Completions, the OpenAI Responses API, and Anthropic Messages. The boundary is the
+// model's NATIVE interface — native multi-turn messages/items + native tool-calling — not a re-invented text wire.
+// assemble furnishes a structured Prompt (system + recent Turns + catalog); each adapter renders it to that provider's
+// native request and maps the native response back into a Reply (text + tool calls + reasoning). The shell
+// mints a CallId per call and folds the Reply as a Replied event; a Call block and its Result share that CallId, so the
+// record renders 1:1 to native tool_use / tool_result. Body-capabilities (remember / revise / retire / wake) are plain
+// tools in the catalog now (BuiltinTools.selfTools) — the adapter no longer special-cases them.
+//
+// Robustness is to the OFFICIAL contracts, not the lenient gateway: verbatim reasoning REPLAY (Anthropic extended
+// thinking — the signed thinking block leads a continued tool-use turn; OpenAI Responses — the encrypted_content
+// reasoning item leads it, owner-enabled) with drop-on-model/credential change (replayReasoning), and defensive repair
+// of an orphaned tool-use/result pair the bounded/condensed window can leave
+// (repairPairs). The only remaining cross-version concern is the OLD-kernel ledger migration reader (Serialization.fs),
+// deferred because no in-production store crosses that boundary yet. ARCHITECTURE § The dialect each adapter speaks.
 module MindAdapter =
 
-    // A static singleton (no per-call socket churn). Its timeout deliberately mirrors the shell's env.timeout
-    // (120s) — the shell also wraps the think under its own deadline, so this is the provider-side backstop.
+    // A static singleton (no per-call socket churn). Its timeout mirrors the shell's env.timeout (the shell also wraps
+    // the think under its own deadline, so this is the provider-side backstop).
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
-    let private maxTokens = 2048
+    // No body-imposed output ceiling: the cap is owner-provisioned (ProviderConfig.maxTokens). The body knows no model's
+    // limit (some endpoints are self-deployed behind the same wire), so it never guesses one — see openAiBody / anthropicBody.
 
-    let private whoOf (Sender s) = s
+    // a CallId rendered as the wire's tool-call id string — paired across tool_use ↔ tool_result WITHIN one request, so
+    // the provider's own ids never enter the neutral record (the shell's CallId is the only correlation key).
+    let wireId (CallId i) = "call_" + string i
 
-    // ---- JSON readers (tolerant; used to read a native tool call's input object) ----
-
-    // TryGetProperty THROWS on a non-object element, so every read goes through this.
+    // ---- JSON readers (tolerant) ----
     let private tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then None
         else match el.TryGetProperty name with true, v -> Some v | _ -> None
-
     let private strProp (el: JsonElement) (name: string) (dflt: string) =
-        match tryProp el name with
-        | Some v when v.ValueKind = JsonValueKind.String -> v.GetString()
-        | _ -> dflt
-
+        match tryProp el name with Some v when v.ValueKind = JsonValueKind.String -> v.GetString() | _ -> dflt
+    let private intProp (el: JsonElement) (name: string) : int =
+        match tryProp el name with Some v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetInt32() with true, n -> n | _ -> 0) | _ -> 0
     let private arrProp (el: JsonElement) (name: string) =
-        match tryProp el name with
-        | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
-        | _ -> []
+        match tryProp el name with Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq | _ -> []
 
-    // A JSON number (else None). A numeric string yields None, so a malformed input never arms a stray occasion.
-    let private numProp (el: JsonElement) (name: string) : double option =
-        match tryProp el name with
-        | Some v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetDouble() with true, n -> Some n | _ -> None)
-        | _ -> None
+    // ---- recent Turns → native messages ----
 
-    // Read one field out of a tool call's input JSON, disposing the document (the value is copied out). A malformed
-    // input yields the default — never an exception, never a fabricated value.
-    let private readStr (input: string) (field: string) : string =
-        try (use doc = JsonDocument.Parse input in strProp doc.RootElement field "") with _ -> ""
-    let private readNum (input: string) (field: string) : double option =
-        try (use doc = JsonDocument.Parse input in numProp doc.RootElement field) with _ -> None
-    let private readStrArr (input: string) (field: string) : string list =
-        try
-            (use doc = JsonDocument.Parse input
-             arrProp doc.RootElement field |> List.choose (fun e -> if e.ValueKind = JsonValueKind.String then Some(e.GetString()) else None))
-        with _ -> []
+    // Two turns share a wire role-CLASS when they render to the same message role, IGNORING the User sender (the wire has
+    // no sender field — it is folded into the text by prefixSenders). So consecutive perceptions from different people /
+    // peers / the clock still merge into one user message, as both providers want (cc merges all user content; Anthropic
+    // wants strict-ish alternation). Tool and Assistant runs likewise group (a parallel set of tool results in one turn).
+    let private sameClass (a: Role) (b: Role) =
+        match a, b with
+        | User _, User _ -> true
+        | Assistant, Assistant -> true
+        | Tool, Tool -> true
+        | _ -> false
 
-    // ---- native tool call (provider-neutral): a tool name + its raw-JSON input ----
-
-    type NativeCall = { name: string; input: string }
-
-    // The model's own body-capabilities, expressed as native tools (mapped back to Intent.writes / Intent.after, not
-    // Intent.calls). Everything NOT in this set is a world/inward tool routed through Invoke.
-    let private bodyToolNames = set [ "remember"; "revise"; "retire"; "wake"; "keep_thinking" ]
-
-    // ---- native response → Intent ----
-
-    // Same overflow-safe seconds→Instant as the relative own-time form needs: a non-finite or so-far-future delay arms
-    // NOTHING (silently inverting it into an immediate rouse would be a fabricated occasion). `now` is when the reply is
-    // processed; the pure core carries only the absolute Instant.
-    let private secondsToInstant (now: Instant) (secs: double) : Instant option =
-        if Double.IsFinite secs && secs >= 0.0 then
-            let (Instant nowMs) = now
-            let ms = secs * 1000.0
-            // ms < 2^63 ⇒ (int64 ms) never saturates/wraps; THEN the headroom check is exact integer math.
-            if ms < 9223372036854775808.0 then
-                let msI = int64 ms
-                if msI <= Int64.MaxValue - nowMs then Some(Instant(nowMs + msI)) else None
-            else None
-        else None
-
-    // Map the model's native turn — assistant text + tool calls — to an Intent. `images` resolves the [image N] handles
-    // the prompt surfaced (an unknown handle is dropped, never a fabricated reference). `now` resolves a relative `wake`
-    // seconds-from-now into the absolute Instant the core carries. Tolerant: a malformed tool input is skipped, never
-    // fabricated into action. The disposition is structural: a world/inward call (it awaits a result) or keep_thinking
-    // sustains the next think; otherwise the turn rests — arming a wake if one was called.
-    let toIntentFrom (images: Map<string, BlobRef>) (now: Instant) (text: string) (calls: NativeCall list) : Intent =
-        let express = match (if isNull text then "" else text.Trim()) with "" -> [] | t -> [ t ]
-        let worldCalls =
-            calls
-            |> List.filter (fun c -> c.name <> "" && not (Set.contains c.name bodyToolNames))
-            |> List.map (fun c -> { tool = ToolRef c.name; args = Args c.input })
-        // memory edits, in the model's call order (writes @ retires @ standing was the old fixed order; native order
-        // is the model's own). memory holds only the grown self — the constitution is structurally un-authorable here.
-        let writes =
-            calls
-            |> List.collect (fun c ->
-                match c.name with
-                | "remember" ->
-                    let content = readStr c.input "content"
-                    let imgs = readStrArr c.input "images" |> List.choose (fun h -> Map.tryFind h images) |> List.map Image
-                    let parts = (if content = "" then [] else [ Text content ]) @ imgs
-                    if List.isEmpty parts then [] else [ Write parts ]
-                | "revise" -> (match readStr c.input "content" with "" -> [] | t -> [ Revise [ Text t ] ]) // the one reserved standing-self entry
-                | "retire" -> (match readStr c.input "id" with "" -> [] | id -> [ Retire(MemoryId id) ])
-                | _ -> [])
-        let wake =
-            calls
-            |> List.tryPick (fun c -> if c.name = "wake" then readNum c.input "seconds" |> Option.bind (secondsToInstant now) else None)
-        let sustain = not (List.isEmpty worldCalls) || calls |> List.exists (fun c -> c.name = "keep_thinking")
-        // continue wins over a wake: sustaining already carries the loop on, so an accompanying wake is dropped, not armed.
-        let after = if sustain then Continue else (match wake with Some t -> Rest(Some t) | None -> Rest None)
-        { express = express; calls = worldCalls; writes = writes; after = after }
-
-    // ---- prompt → native messages (multi-turn) ----
-
-    // Drop empty text parts (Anthropic rejects an empty text block) and merge adjacent text into one block.
-    let private mergeParts (parts: Part list) : Part list =
-        ([], parts)
-        ||> List.fold (fun acc p ->
-            match acc, p with
-            | _, Text "" -> acc
-            | Text a :: rest, Text b -> Text(a + b) :: rest
-            | _ -> p :: acc)
+    // Merge consecutive same-class turns into one message. Reasoning is kept from the first turn that carries it — safe
+    // because consecutive ASSISTANT turns never arise (the loop drains a turn's tool results before perceiving, so a Tool
+    // turn always separates two assistant turns), so a merged assistant message never carries one sub-turn's calls under
+    // another's reasoning. If that loop invariant ever changes, the reasoning-replay pairing here must be revisited.
+    let private mergeTurns (recent: Turn list) : Turn list =
+        ([], recent)
+        ||> List.fold (fun acc t ->
+            match acc with
+            | prev :: rest when sameClass prev.role t.role ->
+                { prev with
+                    content = prev.content @ t.content
+                    reasoning = (match prev.reasoning with Some _ as r -> r | None -> t.reasoning) } :: rest
+            | _ -> t :: acc)
         |> List.rev
 
-    // the neutral anchor when there is no inbound turn (empty transcript, or one that opens with the being's own speech)
-    let private emptyTurn = Text "(no new input — your own time)"
+    // Repair tool-call pairing for the wire (cc's ensureToolResultPairing / codex's normalize_history — run every
+    // request): the count-bounded / compress-condensed window can split a Call from its Result. Following both
+    // references:
+    //   - an orphaned Result (an answer whose Call is gone) is DROPPED — a dangling result with no visible call only
+    //     confuses the model; the ledger keeps it and recall reaches the verbatim, and the older context is carried
+    //     coherently by the compress summary.
+    //   - an orphaned Call (a tool_use whose Result is gone) keeps the call and gets a synthetic error result, so the
+    //     pair is complete and the model sees its action was interrupted (unreachable here — a Result always follows its
+    //     Call — kept correct).
+    //   - an empty assistant reply is dropped (Anthropic rejects content:[]).
+    let private repairPairs (recent: Turn list) : Turn list =
+        let allBlocks = recent |> List.collect (fun t -> t.content)
+        let callIds = allBlocks |> List.choose (function Call (c, _, _) -> Some c | _ -> None) |> Set.ofList
+        let resultIds = allBlocks |> List.choose (function Result (c, _, _) -> Some c | _ -> None) |> Set.ofList
+        recent
+        |> List.collect (fun t ->
+            match t.role with
+            | Assistant ->
+                if List.isEmpty t.content then []
+                else
+                    let synth =
+                        t.content
+                        |> List.choose (function
+                            | Call (c, tr, _) when not (Set.contains c resultIds) ->
+                                Some { role = Tool; content = [ Result(c, tr, Refused "no result — the tool call's result is outside the current view") ]; reasoning = None }
+                            | _ -> None)
+                    t :: synth
+            | Tool ->
+                let paired = t.content |> List.filter (function Result (c, _, _) -> Set.contains c callIds | _ -> true)
+                if List.isEmpty paired then [] else [ { t with content = paired } ]
+            | User _ -> [ t ])
 
-    let private momentTurn (m: Moment) : string * Part list =
-        match m with
-        | Heard msg -> "user", (Text(whoOf msg.source + ": ") :: msg.content)              // attributed (the inbox carries people and peers alike)
-        | Said s -> "assistant", [ Text s ]                                                 // the being's own words, verbatim — no "I:" prefix in native multi-turn
-        | Noted (ToolRef t, outcome) ->                                                     // a tool result: an attributed observation in a user turn
-            "user",
-            (match outcome with
-             | Returned ps -> Text("[tool " + t + "] ") :: ps
-             | Refused r -> [ Text("[tool " + t + "] refused — " + r) ])
-        | Compressed parts -> "user", (Text "[earlier — condensed; recall to retrieve verbatim] " :: parts)
+    // a self-describing handle for a perceived image: the model can copy it into a `remember {"images":[...]}` call to
+    // keep the image (the handler rebuilds the BlobRef from it). The full hash is needed to fetch the bytes later.
+    let private imageMarker (b: BlobRef) = sprintf "[image %s %s]" b.hash b.mediaType
 
-    // recent moments → native turns: merge consecutive same-role moments, drop empty turns, and guarantee the transcript
-    // opens with a user turn (providers require it). An own-time transcript that opens with the being's own speech is
-    // anchored by a neutral user turn.
-    let convoTurns (recent: Moment list) : (string * Part list) list =
-        let merged =
-            ([], recent |> List.map momentTurn)
-            ||> List.fold (fun acc (role, parts) ->
-                match acc with
-                | (r0, p0) :: rest when r0 = role -> (r0, p0 @ (Text "\n" :: parts)) :: rest
-                | _ -> (role, parts) :: acc)
-            |> List.rev
-        let cleaned = merged |> List.map (fun (r, p) -> r, mergeParts p) |> List.filter (fun (_, p) -> not (List.isEmpty p))
-        match cleaned with
-        | [] -> [ "user", [ emptyTurn ] ]
-        | ("assistant", _) :: _ -> ("user", [ emptyTurn ]) :: cleaned
-        | _ -> cleaned
+    // The mainstream APIs have no "who" field on a user message, so fold the sender into the text the model reads
+    // (a chat-style "<sender>: …" prefix) — preserving attribution across people / peers / the clock that the Role.User
+    // carries. View-only (the ledger keeps Perceived verbatim, no prefix). The first text block of a User turn is prefixed.
+    let private prefixSenders (recent: Turn list) : Turn list =
+        recent
+        |> List.map (fun t ->
+            match t.role with
+            | User (Sender who) when who <> "" ->
+                match t.content with
+                | Text first :: rest -> { t with content = Text(who + ": " + first) :: rest }
+                | content -> { t with content = Text(who + ": ") :: content } // image-first / empty → a bare label
+            | _ -> t)
 
-    // Label each image with an [image N] handle (so the model can reference it in a remember) and return the new
-    // running count + the handle→BlobRef additions; numbering starts at `start + 1`.
-    let private labelParts (start: int) (parts: Part list) : Part list * Map<string, BlobRef> * int =
-        let rev, map, n =
-            (([], Map.empty, start), parts)
-            ||> List.fold (fun (acc, m, n) p ->
-                match p with
-                | Image b -> let h = sprintf "image %d" (n + 1) in (p :: Text(sprintf "[%s] " h) :: acc, Map.add h b m, n + 1)
-                | _ -> (p :: acc, m, n))
-        List.rev rev, map, n
+    // Anthropic requires the first message to be a user message (both providers dislike opening on assistant/tool). The
+    // bounded / condensed window can begin on an assistant turn; prepend a neutral user anchor so the payload is valid.
+    let private anchorUserFirst (recent: Turn list) : Turn list =
+        let neutral = { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None }
+        match recent with
+        | t :: _ when (match t.role with User _ -> true | _ -> false) -> recent
+        | _ -> neutral :: recent
 
-    // Single-list image handles (the building block; used directly where a turn is rendered on its own).
-    let withImageHandles (parts: Part list) : Part list * Map<string, BlobRef> =
-        let l, m, _ = labelParts 0 parts in l, m
+    // The view-shaping pipeline shared by both adapters: repair orphaned tool pairs, ensure a leading user message, fold
+    // senders into the text, then coalesce same-class runs into one message each. Pure; the ledger is untouched.
+    let private prepare (recent: Turn list) : Turn list =
+        recent |> repairPairs |> anchorUserFirst |> prefixSenders |> mergeTurns
 
-    // Number images GLOBALLY across all turns (so [image 2] in a later turn stays distinct) and collect the map.
-    let private labelTurns (turns: (string * Part list) list) : (string * Part list) list * Map<string, BlobRef> =
-        let rec go acc map n =
-            function
-            | (role, parts) :: rest ->
-                let lp, mp, n' = labelParts n parts
-                go ((role, lp) :: acc) (Map.fold (fun s k v -> Map.add k v s) map mp) n' rest
-            | [] -> List.rev acc, map
-        go [] Map.empty 0 turns
+    let private textBlock (x: string) : obj = box {| ``type`` = "text"; text = x |}             // OpenAI Chat / Anthropic text part
+    let private inputTextBlock (x: string) : obj = box {| ``type`` = "input_text"; text = x |}  // OpenAI Responses text part
+    // a missing blob never breaks the wire and is never fabricated — an honest text marker in place of the image
+    let private imageUnavailable: obj = textBlock "[image unavailable]"
+    let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+        task {
+            match! blobs.get b.hash with
+            | Some bytes -> return box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
+            | None -> return imageUnavailable
+        }
+    let anthropicImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+        task {
+            match! blobs.get b.hash with
+            | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
+            | None -> return imageUnavailable
+        }
+    // OpenAI Responses image part: a flat input_image carrying the data URL directly (no nested image_url object like Chat).
+    let responsesImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+        task {
+            match! blobs.get b.hash with
+            | Some bytes -> return box {| ``type`` = "input_image"; image_url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |}
+            | None -> return inputTextBlock "[image unavailable]"
+        }
 
-    // The framed standing content, rendered verbatim into the provider's system field (assemble already did the framing).
-    let renderSystem (p: Prompt) : string = Format.partsText p.system
+    // One block of a User/perception turn → native content parts. The providers differ only in the text-part constructor
+    // (Chat/Anthropic {type:"text"} vs the Responses API {type:"input_text"}) and the native image builder: Text → a text
+    // part; Image → a copyable handle marker (so the model can `remember` it) + the native image block; Call/Result are
+    // handled by the role builders, not here.
+    let private blockPart (textPart: string -> obj) (img: BlobRef -> Task<obj>) (b: Block) : Task<obj[]> =
+        task {
+            match b with
+            | Text x -> return [| textPart x |]
+            | Image im -> let! native = img im in return [| textPart (imageMarker im); native |]
+            | _ -> return [||]
+        }
 
-    // ---- native tool definitions (catalog + the body capabilities) ----
-    // World/inward tools carry no per-tool JSON schema in the catalog (their description states the arg shape), so they
-    // get a permissive object schema and the model's input object is captured verbatim as the opaque Args the handler
-    // parses. The body capabilities get explicit schemas.
+    // text + image content of a turn (Call/Result handled separately by the role builders)
+    let private textOf (blocks: Block list) = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
+    let private callsOf (blocks: Block list) = blocks |> List.choose (function Call (id, ToolRef t, Args a) -> Some(id, t, a) | _ -> None)
+    let private resultsOf (blocks: Block list) = blocks |> List.choose (function Result (id, ToolRef t, o) -> Some(id, t, o) | _ -> None)
+    // For the OpenAI tool message (whose `content` is a STRING): render the outcome to text, keeping a hashed
+    // "[image <hash> <mediaType>]" handle for any image — OpenAI's tool content can't carry the image natively, but the
+    // hash lets the model still `remember` / recall it.
+    let private outcomeWireText (o: Outcome) : string =
+        match o with
+        | Refused why -> "refused — " + why
+        | Returned ps -> ps |> List.map (function Text t -> t | Image b -> imageMarker b | b -> Format.partsText [ b ]) |> String.concat ""
 
+    // For the Anthropic tool_result (whose `content` may be a block ARRAY): when the outcome carries images, render a
+    // NATIVE image block per image (the bytes reach the model), with text blocks for the rest; a text-only / refused
+    // outcome stays a plain string (simplest, always valid).
+    let private anthropicToolResultContent (blobs: Blobs) (o: Outcome) : Task<obj> =
+        task {
+            match o with
+            | Refused why -> return box ("refused — " + why)
+            | Returned ps when ps |> List.exists (function Image _ -> true | _ -> false) ->
+                let! blocks =
+                    ps
+                    |> List.map (fun b -> task { match b with Text x -> return box {| ``type`` = "text"; text = x |} | Image im -> return! anthropicImg blobs im | _ -> return box {| ``type`` = "text"; text = Format.partsText [ b ] |} })
+                    |> List.toArray |> Task.WhenAll
+                return box blocks
+            | Returned ps -> return box (Format.partsText ps)
+        }
+    let private argsObj (a: string) : obj = try (use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a) in box (d.RootElement.Clone())) with _ -> box {| |}
+
+    // OpenAI Chat Completions messages from the recent Turns. Assistant text is a plain string; user content is an array
+    // of blocks (media rides there); tool calls are assistant tool_calls (arguments = the opaque JSON STRING); a tool
+    // result is a role:"tool" message paired by tool_call_id.
+    let openAiMessages (blobs: Blobs) (recent: Turn list) : Task<obj list> =
+        task {
+            let out = System.Collections.Generic.List<obj>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    let calls = callsOf t.content
+                    let tc =
+                        calls |> List.map (fun (id, name, a) -> box {| id = wireId id; ``type`` = "function"; ``function`` = {| name = name; arguments = a |} |})
+                    if List.isEmpty tc then out.Add(box {| role = "assistant"; content = textOf t.content |})
+                    else out.Add(box {| role = "assistant"; content = textOf t.content; tool_calls = List.toArray tc |})
+                | Tool ->
+                    for (id, _, o) in resultsOf t.content do
+                        out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
+                | User _ ->
+                    let! parts = t.content |> List.map (blockPart textBlock (openAiImg blobs)) |> List.toArray |> Task.WhenAll
+                    out.Add(box {| role = "user"; content = Array.concat parts |})
+            return List.ofSeq out
+        }
+
+    // Anthropic Messages from the recent Turns. Content is always an array of blocks; a tool result is a tool_result
+    // block in a USER message (paired by tool_use_id), and (strict ordering) must lead its content.
+    // Replay the assistant's verbatim model-bound reasoning block(s) on a tool-use turn — BOTH providers require them when
+    // continuing a reasoning turn that called a tool (Anthropic: the signed thinking block; OpenAI Responses: the
+    // reasoning item carrying encrypted_content, which a store:false continuation needs), and BOTH bind it to the issuing
+    // model/credential, so it is replayed ONLY to the same model. Stored as {model, blocks:[...]} so a turn knows its
+    // origin model; a different provider's raw reasoning won't parse → also dropped (the safe default). Gated on a tool
+    // turn: only the continuation requires the reasoning block; a plain answer (the end of a cycle) does not.
+    let private replayReasoning (model: string) (t: Turn) : obj[] =
+        let hasTools = t.content |> List.exists (function Call _ -> true | _ -> false)
+        if not hasTools then [||]
+        else
+            match t.reasoning with
+            | Some env ->
+                try
+                    use doc = JsonDocument.Parse env
+                    let root = doc.RootElement
+                    if strProp root "model" "" = model then
+                        match root.TryGetProperty "blocks" with
+                        | true, b when b.ValueKind = JsonValueKind.Array -> [| for e in b.EnumerateArray() -> box (e.Clone()) |]
+                        | _ -> [||]
+                    else [||] // a different model / provider / credential produced it → drop (the signature / encrypted state would 400)
+                with _ -> [||]
+            | None -> [||]
+
+    let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+        task {
+            let blockOf = blockPart textBlock (anthropicImg blobs)
+            // Build (wireRole, isToolResult, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render
+            // to wire role "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is
+            // "assistant". The isToolResult tag lets the coalescer hoist tool_result blocks to the FRONT of a merged user
+            // message (cc's hoistToolResults) — Anthropic requires tool_result to lead, whatever order the turns arrived.
+            let entries = System.Collections.Generic.List<string * bool * obj[]>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
+                    entries.Add("assistant", false, Array.concat [ replayReasoning model t; Array.concat textParts; List.toArray tus ])
+                | Tool ->
+                    let trs = System.Collections.Generic.List<obj>()
+                    for (id, _, o) in resultsOf t.content do
+                        let! content = anthropicToolResultContent blobs o // native image blocks when the result carries an image
+                        trs.Add(box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = content |})
+                    entries.Add("user", true, trs.ToArray())
+                | User _ ->
+                    let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    entries.Add("user", false, Array.concat parts)
+            // Group consecutive same-wire-role entries into ONE message (Anthropic rejects consecutive same-role; cc
+            // likewise merges all user content). Within a merged USER message, tool_result blocks lead the text/image
+            // blocks — the order Anthropic requires after a tool_use, regardless of the turns' arrival order. (Hoisting
+            // can't strand a tool_result from its tool_use: the loop's drain-before-perceive discipline keeps a turn's
+            // calls and their results in one cascade, so all results in a merged user run share the one preceding
+            // assistant message.)
+            let groups =
+                ([], List.ofSeq entries)
+                ||> List.fold (fun acc (role, isTr, content) ->
+                    match acc with
+                    | (pr, items) :: rest when pr = role -> (pr, (isTr, content) :: items) :: rest
+                    | _ -> (role, [ (isTr, content) ]) :: acc)
+                |> List.rev
+                |> List.map (fun (role, items) -> role, List.rev items)
+            return
+                groups
+                |> List.map (fun (role, items) ->
+                    let content =
+                        if role = "assistant" then items |> List.collect (fun (_, c) -> List.ofArray c) |> List.toArray
+                        else
+                            let toolBlocks = items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
+                            let otherBlocks = items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
+                            (toolBlocks @ otherBlocks) |> List.toArray
+                    box {| role = role; content = content |})
+        }
+
+    // OpenAI Responses API `input` items from the recent Turns. Flatter than the others: a turn is NOT a single message
+    // but a run of sibling items — an assistant turn becomes its replayed `reasoning` item(s) (leading, when it called a
+    // tool — a store:false continuation needs the encrypted reasoning, model-bound so dropped on a model change), then an
+    // `output_text` message item (when it spoke), then a `function_call` item per tool call (arguments = the opaque JSON
+    // STRING); a tool turn becomes a `function_call_output` item per result (paired by `call_id`, the output rendered to a
+    // STRING with hashed image handles); a user turn a `message` of `input_text` / `input_image` parts. No tool_result
+    // hoisting / role coalescing / lead-ordering is needed — the items are flat siblings. The system prompt is NOT a
+    // message here; it rides the top-level `instructions`.
+    let responsesInput (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+        task {
+            let userPart = blockPart inputTextBlock (responsesImg blobs)
+            let out = System.Collections.Generic.List<obj>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    for r in replayReasoning model t do out.Add r // the reasoning item(s) lead the turn's items (before the function_call they produced)
+                    let say = textOf t.content
+                    if say <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = say |} |] |})
+                    for (id, name, a) in callsOf t.content do
+                        out.Add(box {| ``type`` = "function_call"; call_id = wireId id; name = name; arguments = a |})
+                | Tool ->
+                    for (id, _, o) in resultsOf t.content do
+                        out.Add(box {| ``type`` = "function_call_output"; call_id = wireId id; output = outcomeWireText o |})
+                | User _ ->
+                    let! parts = t.content |> List.map userPart |> List.toArray |> Task.WhenAll
+                    out.Add(box {| ``type`` = "message"; role = "user"; content = Array.concat parts |})
+            return List.ofSeq out
+        }
+
+    // ---- native tool definitions from the catalog (body-caps are already in it; no special injection) ----
     let private anyObj = box {| ``type`` = "object"; additionalProperties = true |}
-
-    // (name, description, json-schema) for the model's own body capabilities — neutral capability descriptions, never a
-    // disposition (personality is never in code; these are how the model drives the body).
-    let private bodyToolSpecs : (string * string * obj) list =
-        [ "remember",
-          "Append a memory — your grown self, kept across time. content: the text to keep. images: handles like \"image 1\" from this turn to attach. (Your standing self is separate — use revise for that.)",
-          box {| ``type`` = "object"; properties = {| content = {| ``type`` = "string" |}; images = {| ``type`` = "array"; items = {| ``type`` = "string" |} |} |}; required = [| "content" |] |}
-          "revise",
-          "Revise your standing self — the one reserved \"who I am now\" entry, always furnished to you by name. content: its new full text (it supersedes the previous, never appends).",
-          box {| ``type`` = "object"; properties = {| content = {| ``type`` = "string" |} |}; required = [| "content" |] |}
-          "retire",
-          "Let go of a memory. id: the [bracketed] id shown beside it in recall.",
-          box {| ``type`` = "object"; properties = {| id = {| ``type`` = "string" |} |}; required = [| "id" |] |}
-          "wake",
-          "Arm your own next rousing: come to rest now and be roused again later (to return to something). seconds: how many seconds from now.",
-          box {| ``type`` = "object"; properties = {| seconds = {| ``type`` = "number" |} |}; required = [| "seconds" |] |}
-          "keep_thinking",
-          "Take another thinking step after this one instead of coming to rest (e.g. to keep working something through). Omit to rest.",
-          box {| ``type`` = "object" |} ]
-
-    let private openAiToolDef (name: string) (description: string) (parameters: obj) : obj =
-        box {| ``type`` = "function"; ``function`` = {| name = name; description = description; parameters = parameters |} |}
-
-    let private anthropicToolDef (name: string) (description: string) (inputSchema: obj) : obj =
-        box {| name = name; description = description; input_schema = inputSchema |}
-
-    // The full native tool set: the catalog's world/inward tools + the body capabilities. EMPTY catalog → no tools at
-    // all (the autonomic compress: it only condenses to text, it must not act).
-    let private nativeTools (toolDef: string -> string -> obj -> obj) (catalog: ToolCatalog) : obj[] =
-        match catalog.tools with
-        | [] -> [||]
-        | ts ->
-            let world = ts |> List.map (fun s -> let (ToolRef n) = s.tool in toolDef n s.description anyObj)
-            let body = bodyToolSpecs |> List.map (fun (n, d, p) -> toolDef n d p)
-            world @ body |> List.toArray
-
-    let nativeOpenAiTools (catalog: ToolCatalog) : obj[] = nativeTools openAiToolDef catalog
-    let nativeAnthropicTools (catalog: ToolCatalog) : obj[] = nativeTools anthropicToolDef catalog
-
-    // ---- multimodal content blocks: resolve an image ref to the provider's native block ----
-    // A blob that can't be fetched degrades to a text marker — never a fabricated or silently-dropped image.
-
-    let openAiBlock (blobs: Blobs) (p: Part) : Task<obj> =
-        task {
-            match p with
-            | Text t -> return box {| ``type`` = "text"; text = t |}
-            | Image b ->
-                match! blobs.get b.hash with
-                | Some bytes -> return box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
-                | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
-        }
-
-    let anthropicBlock (blobs: Blobs) (p: Part) : Task<obj> =
-        task {
-            match p with
-            | Text t -> return box {| ``type`` = "text"; text = t |}
-            | Image b ->
-                match! blobs.get b.hash with
-                | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
-                | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
-        }
-
-    let private resolveBlocks (block: Blobs -> Part -> Task<obj>) (blobs: Blobs) (parts: Part list) : Task<obj[]> =
-        parts |> List.map (block blobs) |> List.toArray |> Task.WhenAll
+    let openAiTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = anyObj |} |}) |> List.toArray
+    let anthropicTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = anyObj |}) |> List.toArray
+    // Responses declares a function tool FLAT (name/description/parameters at the top level, not nested under `function`).
+    let responsesTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = anyObj; strict = false |}) |> List.toArray
 
     // ---- HTTP ----
+    [<Literal>]
+    let private maxAttempts = 4
+    let private baseDelayMs = 500.0
+    let private maxDelayMs = 20000.0
 
-    let private postJson (url: string) (headers: (string * string) list) (body: string) : Task<string> =
+    let private backoffMs (n: int) (after: TimeSpan option) =
+        match after with
+        | Some d when d > TimeSpan.Zero -> int (min d.TotalMilliseconds maxDelayMs)
+        | _ ->
+            let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
+            int (exp * (0.75 + 0.5 * System.Random.Shared.NextDouble())) // ±25% jitter
+
+    // Send with bounded transient-failure retry, returning the SUCCESS response (headers read; the caller reads the body
+    // whole or streams it). A 429 / 408 / 5xx (incl. 529 overloaded) or a network / timeout fault is NOT "the mind is
+    // unreachable" — the model is reachable, just busy — so it retries with exponential backoff + jitter, honoring
+    // `Retry-After`. Only after exhausting honest retries does it throw → the shell folds a Faulted. Retrying is faithful
+    // invocation, never steering. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
+    // (Retry covers establishing the response; once a stream is flowing, a mid-stream fault throws — the partial is lost.)
+    let private sendWithRetry (url: string) (headers: (string * string) list) (body: string) : Task<HttpResponseMessage> =
+        let rec attempt (n: int) : Task<HttpResponseMessage> =
+            task {
+                let! outcome =
+                    task {
+                        try
+                            let req = new HttpRequestMessage(HttpMethod.Post, url)
+                            for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
+                            req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
+                            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
+                            if resp.IsSuccessStatusCode then
+                                return Ok resp // the caller owns + disposes it (read whole, or streamed)
+                            else
+                                let! txt = resp.Content.ReadAsStringAsync()
+                                let code = int resp.StatusCode
+                                let after =
+                                    match resp.Headers.RetryAfter with
+                                    | null -> None
+                                    | ra when ra.Delta.HasValue -> Some ra.Delta.Value
+                                    | ra when ra.Date.HasValue -> Some(ra.Date.Value - DateTimeOffset.UtcNow)
+                                    | _ -> None
+                                resp.Dispose() // ResponseHeadersRead holds the connection open until disposed — release it before retrying
+                                return Error(code, code = 408 || code = 429 || code >= 500, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
+                        with
+                        | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message) // network — transient
+                        | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message) // per-request timeout — transient
+                    }
+                match outcome with
+                | Ok resp -> return resp
+                | Error(_, retryable, after, _) when retryable && n < maxAttempts ->
+                    do! Task.Delay(backoffMs n after)
+                    return! attempt (n + 1)
+                | Error(code, _, _, msg) -> return failwithf "provider HTTP %d: %s" code msg
+            }
+        attempt 1
+
+    // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
+    // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
+    // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
+    let private readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) : Task<unit> =
         task {
-            use req = new HttpRequestMessage(HttpMethod.Post, url)
-            for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
-            req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
-            let! resp = http.SendAsync req
-            let! txt = resp.Content.ReadAsStringAsync()
-            if not resp.IsSuccessStatusCode then
-                failwithf "provider HTTP %d: %s" (int resp.StatusCode) (if txt.Length > 300 then txt.Substring(0, 300) else txt)
-            return txt
+            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body
+            use! stream = resp.Content.ReadAsStreamAsync()
+            use reader = new System.IO.StreamReader(stream)
+            let mutable go = true
+            while go do
+                let! line = reader.ReadLineAsync()
+                match line with
+                | null -> go <- false
+                | l when l.StartsWith "data:" ->
+                    let payload = l.Substring(5).Trim()
+                    if payload <> "" && payload <> "[DONE]" then onData payload
+                | _ -> ()
         }
 
-    // ---- provider response decoding (assistant text + native tool calls; malformed → throws → Faulted) ----
-    // Parse throws on a malformed body, which surfaces as a Faulted (the honest boundary — never a fabricated reply).
-
-    let extractOpenAi (txt: string) : string * NativeCall list =
+    // ---- response → Reply (text + calls + reasoning; malformed → throws → Faulted) ----
+    let extractOpenAi (txt: string) : Reply =
         use doc = JsonDocument.Parse txt
         match arrProp doc.RootElement "choices" with
         | first :: _ ->
             let msg = Option.defaultValue first (tryProp first "message")
-            let text = strProp msg "content" ""
             let calls =
                 arrProp msg "tool_calls"
                 |> List.choose (fun tc ->
                     match tryProp tc "function" with
-                    | Some fn ->
-                        let name = strProp fn "name" ""
-                        if name = "" then None else Some { name = name; input = strProp fn "arguments" "" } // OpenAI: arguments is a JSON string
+                    | Some fn -> let name = strProp fn "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(strProp fn "arguments" "") } // OpenAI: arguments is a JSON string
                     | None -> None)
-            text, calls
-        | [] -> "", []
+            let reasoning = match strProp msg "reasoning_content" "" with "" -> None | r -> Some r // captured for recall; OpenAI Chat Completions doesn't take it back, so it is not replayed
+            { say = strProp msg "content" ""; calls = calls; reasoning = reasoning }
+        | [] -> { say = ""; calls = []; reasoning = None }
 
-    let extractAnthropic (txt: string) : string * NativeCall list =
+    let extractAnthropic (txt: string) : Reply =
         use doc = JsonDocument.Parse txt
         let blocks = arrProp doc.RootElement "content"
-        let text =
-            blocks
-            |> List.filter (fun b -> strProp b "type" "" = "text")
-            |> List.map (fun b -> strProp b "text" "")
-            |> String.concat ""
+        let say = blocks |> List.filter (fun b -> strProp b "type" "" = "text") |> List.map (fun b -> strProp b "text" "") |> String.concat ""
         let calls =
             blocks
             |> List.filter (fun b -> strProp b "type" "" = "tool_use")
-            |> List.choose (fun b ->
-                let name = strProp b "name" ""
-                if name = "" then None
-                else Some { name = name; input = (match tryProp b "input" with Some v -> v.GetRawText() | None -> "{}") }) // Anthropic: input is a JSON object
-        text, calls
+            |> List.choose (fun b -> let name = strProp b "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(match tryProp b "input" with Some v -> v.GetRawText() | None -> "{}") }) // Anthropic: input is a JSON object
+        let reasoning =
+            blocks
+            |> List.filter (fun b -> let t = strProp b "type" "" in t = "thinking" || t = "redacted_thinking")
+            |> List.map (fun b -> b.GetRawText()) // each thinking block, verbatim (signature included), for replay
+            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the blocks
+        { say = say; calls = calls; reasoning = reasoning }
 
-    // Anthropic auth, chosen by host: the official API uses x-api-key, gateways use a Bearer token — never both
-    // (the official API rejects dual credentials with a 401).
+    // OpenAI Responses: the (non-streaming) response is a single object whose `output` is an array of items. Assistant
+    // text lives in `message` items' `output_text` content parts; tool calls are `function_call` items (arguments = a
+    // JSON string, as in Chat); reasoning is captured as the verbatim `reasoning` items WITH their `encrypted_content`
+    // (only when present — i.e. when the body enabled reasoning + include), as a re-emittable JSON array for replay,
+    // dropping the server item `id` (a store:false continuation has no persisted item, and codex strips ids likewise).
+    let extractResponses (txt: string) : Reply =
+        use doc = JsonDocument.Parse txt
+        let output = arrProp doc.RootElement "output"
+        let say =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "message")
+            |> List.collect (fun it -> arrProp it "content")
+            |> List.filter (fun c -> strProp c "type" "" = "output_text")
+            |> List.map (fun c -> strProp c "text" "")
+            |> String.concat ""
+        let calls =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "function_call")
+            |> List.choose (fun it -> let name = strProp it "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(strProp it "arguments" "") })
+        let reasoning =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "reasoning")
+            |> List.choose (fun it ->
+                match tryProp it "encrypted_content" with
+                | Some ec when ec.ValueKind = JsonValueKind.String ->
+                    let summary = match tryProp it "summary" with Some s when s.ValueKind = JsonValueKind.Array -> s.GetRawText() | _ -> "[]"
+                    Some(sprintf "{\"type\":\"reasoning\",\"summary\":%s,\"encrypted_content\":%s}" summary (ec.GetRawText())) // id dropped
+                | _ -> None)
+            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the reasoning items
+        { say = say; calls = calls; reasoning = reasoning }
+
+    // Stream the Responses SSE: surface each `output_text.delta` live via `stream` (the spoken words, as they form), and
+    // collect each completed `output_item.done` item; on the terminal `response.completed` the stream ends. The collected
+    // items are exactly the non-streaming `output[]` shape, so the assembled Reply reuses `extractResponses` verbatim — no
+    // second parser. A malformed event line is skipped (never fatal mid-stream); reasoning deltas aren't surfaced (the
+    // encrypted reasoning rides the completed item, captured by extractResponses). The kernel still folds one atomic reply.
+    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let items = System.Collections.Generic.List<string>()
+            let mutable failure = None // an in-band provider failure (status != completed) — surfaced honestly, never a fabricated partial
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    let root = d.RootElement
+                    match strProp root "type" "" with
+                    | "response.output_text.delta" -> stream (strProp root "delta" "") // the spoken words, live
+                    | "response.output_item.done" -> (match tryProp root "item" with Some it -> items.Add(it.GetRawText()) | None -> ())
+                    | "response.completed" -> (match tryProp root "response" |> Option.bind (fun r -> tryProp r "usage") with Some u -> reportUsage (sprintf "in=%d out=%d" (intProp u "input_tokens") (intProp u "output_tokens")) | None -> ())
+                    | "response.failed" | "error" ->
+                        // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial she
+                        // still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
+                        let strAt (path: string list) =
+                            (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
+                            |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+                        failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
+                    | _ -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            match failure with
+            | Some why -> return failwithf "responses stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None -> return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," items))
+        }
+
+    // Stream the OpenAI Chat Completions SSE. Unlike Responses (whole items), Chat delivers FRAGMENTS: `delta.content`
+    // accrues the spoken text (surfaced live), `delta.tool_calls[]` fragments accrue per `index` (name early, arguments
+    // across chunks), `delta.reasoning_content` accrues the reasoning (captured for recall, never spoken). The terminal
+    // `[DONE]` is skipped by readSse. Assembled into one atomic Reply.
+    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let say = StringBuilder()
+            let reasoning = StringBuilder()
+            let calls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>() // index → (name, args)
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    (match tryProp d.RootElement "usage" with Some u when u.ValueKind = JsonValueKind.Object -> reportUsage (sprintf "in=%d out=%d" (intProp u "prompt_tokens") (intProp u "completion_tokens")) | _ -> ()) // final chunk, when stream_options.include_usage
+                    match arrProp d.RootElement "choices" with
+                    | first :: _ ->
+                        match tryProp first "delta" with
+                        | Some delta ->
+                            (match strProp delta "content" "" with "" -> () | c -> say.Append c |> ignore; stream c)
+                            reasoning.Append(strProp delta "reasoning_content" "") |> ignore
+                            for tc in arrProp delta "tool_calls" do
+                                let idx = match tryProp tc "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                                let nameB, argsB = match calls.TryGetValue idx with | true, e -> e | _ -> (let e = StringBuilder(), StringBuilder() in calls.[idx] <- e; e)
+                                match tryProp tc "function" with
+                                | Some fn -> nameB.Append(strProp fn "name" "") |> ignore; argsB.Append(strProp fn "arguments" "") |> ignore
+                                | None -> ()
+                        | None -> ()
+                    | [] -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
+            return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
+        }
+
+    // Stream the Anthropic Messages SSE. Blocks arrive by `index`: content_block_start names the block's kind (text /
+    // tool_use / thinking / redacted_thinking) and a tool_use's id+name; content_block_delta accrues it (text_delta → the
+    // spoken text, surfaced live; input_json_delta → the tool args; thinking_delta / signature_delta → the reasoning block,
+    // reconstructed verbatim with its signature for replay). Assembled into one atomic Reply; `reasoning` is the
+    // re-emittable thinking-blocks array (same shape extractAnthropic captures), enveloped with the model by the provider.
+    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let say = StringBuilder()
+            let mutable usageIn, usageOut = 0, 0 // input on message_start, output on message_delta — reported together at the end
+            // index → (kind, toolName, toolId, accumulator: text/json, thinkingSig)
+            let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
+            let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    let root = d.RootElement
+                    let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                    match strProp root "type" "" with
+                    | "message_start" -> (match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with Some u -> usageIn <- intProp u "input_tokens" | None -> ())
+                    | "message_delta" -> (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
+                    | "content_block_start" ->
+                        match tryProp root "content_block" with
+                        | Some cb ->
+                            let (_, _, _, acc, _) = ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
+                            if strProp cb "type" "" = "redacted_thinking" then acc.Append(strProp cb "data" "") |> ignore // redacted blocks carry `data` at start, no deltas
+                        | None -> ()
+                    | "content_block_delta" ->
+                        match tryProp root "delta" with
+                        | Some delta ->
+                            let (_, _, _, acc, sg) = ensure idx "" "" ""
+                            match strProp delta "type" "" with
+                            | "text_delta" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
+                            | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
+                            | "input_json_delta" -> acc.Append(strProp delta "partial_json" "") |> ignore
+                            | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
+                            | _ -> ()
+                        | None -> ()
+                    | _ -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            if usageIn > 0 || usageOut > 0 then reportUsage (sprintf "in=%d out=%d" usageIn usageOut)
+            let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+            let thinking =
+                [ for kv in blocks do
+                    let (k, _, _, acc, sg) = kv.Value
+                    match k with
+                    | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
+                    | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString())) // parity with extractAnthropic
+                    | _ -> () ]
+            return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
+        }
+
+    // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
+    let renderSystem (p: Prompt) : string = Format.partsText p.system
+
+    // A stable per-being key derived from the standing frame (constitution + standing self): OpenAI uses it to route
+    // identical-prefix requests to the same automatic prompt cache. Changes only when the standing self is revised.
+    let private cacheKeyOf (s: string) =
+        System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
+        |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> fun h -> h.Substring(0, 32)
+
+    // The bodies are built as a Map<string,obj> so each provider-conditional field (an omitted max_tokens / system /
+    // tools, an optional thinking, a cache breakpoint) is simply present-or-absent — no combinatorial record matrix.
+    // OpenAI: `max_tokens` is OPTIONAL — omit it (None) so the server applies the model's own max (no body ceiling, and
+    // the body need not know any model's limit). `prompt_cache_key` rides on every request (free automatic prefix caching).
+    let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int option) : string =
+        let messages = (if system = "" then msgs else box {| role = "system"; content = system |} :: msgs) |> List.toArray
+        [ "model", box model
+          "messages", box messages
+          "stream", box true // SSE: content/tool_call fragments assemble in openAiStreamReply, deltas surface live
+          "stream_options", box {| include_usage = true |} // ask for the final usage chunk (observability only)
+          "prompt_cache_key", box (cacheKeyOf system) ]
+        @ (match maxTokens with Some n -> [ "max_tokens", box n ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
+    // The conversation-prefix cache breakpoint (cc's addCacheBreakpoints): mark the LAST message's LAST content block with
+    // cache_control:ephemeral, so the turn-so-far is cached for the next request (the system breakpoint already caches the
+    // stable [tools → system] prefix; this extends caching across the growing transcript). A serialize→augment round-trip
+    // keeps it generic over the block's shape (text / tool_use / tool_result / image); a trailing thinking block is skipped
+    // (cc — a signed thinking block takes no breakpoint). Official host only (the caller gates on cacheSystem).
+    let private cacheLastBlock (msgs: obj list) : obj list =
+        match List.rev msgs with
+        | last :: rest ->
+            let augmented =
+                try
+                    use d = JsonDocument.Parse(Json.serialize last)
+                    let root = d.RootElement
+                    let content = arrProp root "content" |> List.toArray
+                    if content.Length = 0 then last
+                    else
+                        let i = content.Length - 1
+                        let blocks =
+                            content
+                            |> Array.mapi (fun j (el: JsonElement) ->
+                                if j <> i then box (el.Clone())
+                                else
+                                    match strProp el "type" "" with
+                                    | "thinking" | "redacted_thinking" -> box (el.Clone()) // a signed thinking block takes no breakpoint
+                                    | _ ->
+                                        let m = System.Collections.Generic.Dictionary<string, obj>()
+                                        for p in el.EnumerateObject() do m.[p.Name] <- box (p.Value.Clone())
+                                        m.["cache_control"] <- box {| ``type`` = "ephemeral" |}
+                                        box m)
+                        box {| role = strProp root "role" ""; content = blocks |}
+                with _ -> last // caching is an optimization — on any round-trip failure, send the message unmarked (still valid)
+            List.rev (augmented :: rest)
+        | [] -> msgs
+
+    // Anthropic: `max_tokens` is REQUIRED (the caller only builds this provider when the owner provisioned one). `system`
+    // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
+    // the stable frame is sent as a cache_control:ephemeral block (caching the [tools → system] prefix), AND the last
+    // message's last block gets a breakpoint (caching the transcript-so-far, cc's addCacheBreakpoints) — two breakpoints,
+    // under Anthropic's max of four; a gateway gets the plain string and no message breakpoint. `thinkingBudget` is
+    // OWNER-PROVISIONED (a resource knob like maxTokens, never a disposition): when set, extended thinking is enabled at
+    // that budget (clamped below max_tokens), and the signed thinking blocks it returns are replayed across a tool-use
+    // continuation (replayReasoning); when None, thinking is not requested (the body never guesses a model's capability).
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (thinkingBudget: int option) : string =
+        let msgs = if cacheSystem then cacheLastBlock msgs else msgs // the conversation-prefix breakpoint, official host only
+        let systemVal: obj =
+            if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
+            else box system
+        [ "model", box model
+          "max_tokens", box maxTokens
+          "stream", box true // SSE: content_block deltas assemble in anthropicStreamReply, text surfaces live
+          "messages", box (List.toArray msgs) ]
+        @ (if system <> "" then [ "system", systemVal ] else [])
+        @ (match thinkingBudget with Some b -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min b (maxTokens - 1)) |} ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
+    // OpenAI Responses: the system prompt is the top-level `instructions` string (omitted when empty), the conversation
+    // is `input` (not `messages`), and `store:false` keeps it stateless (we replay the full history every turn, never
+    // chain by previous_response_id). `max_output_tokens` is OPTIONAL — omitted when None (the server's own max), as in
+    // Chat. `prompt_cache_key` rides every request. `reasoningEffort` is OWNER-PROVISIONED (a resource knob like
+    // maxTokens / pace, never a disposition): when set, the body enables reasoning at that effort + a summary and asks
+    // for `reasoning.encrypted_content` in the output (so a store:false tool-use continuation can replay the reasoning,
+    // which the API requires); when None, no reasoning is requested (the body never guesses a model's capability).
+    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
+        [ "model", box model
+          "input", box (List.toArray input)
+          "store", box false
+          "stream", box true // SSE: deltas surface live, items assemble as they complete (responsesStreamReply)
+          "prompt_cache_key", box (cacheKeyOf instructions) ]
+        @ (if instructions <> "" then [ "instructions", box instructions ] else [])
+        @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
+        @ (match reasoningEffort with Some eff -> [ "reasoning", box {| effort = eff; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
+    // Is this the official Anthropic API host (vs a compatible gateway)? Used for auth AND for prompt caching: the
+    // official API supports cache_control / the block-array system; a gateway may only accept the plain string form.
+    let isOfficialAnthropic (baseUrl: string) : bool =
+        match Uri.TryCreate(baseUrl, UriKind.Absolute) with
+        | true, u -> u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase) || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+
+    // Anthropic auth, chosen by host: the official API uses x-api-key, gateways use a Bearer token (never both).
     let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
-        let isOfficial =
-            match Uri.TryCreate(baseUrl, UriKind.Absolute) with
-            | true, u -> u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase) || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
-            | _ -> false
-        let auth = if isOfficial then ("x-api-key", key) else ("Authorization", "Bearer " + key)
-        [ auth; ("anthropic-version", "2023-06-01") ]
-
-    // ---- request bodies (native: multi-turn `messages` + native `tools`; tools omitted when empty so a no-tool call
-    //      isn't rejected) ----
-
-    let openAiBody (model: string) (system: string) (convo: obj[]) (tools: obj[]) : string =
-        let messages = if system = "" then convo else Array.append [| box {| role = "system"; content = system |} |] convo
-        if tools.Length = 0 then
-            Json.serialize {| model = model; max_tokens = maxTokens; messages = messages |}
-        else
-            Json.serialize {| model = model; max_tokens = maxTokens; messages = messages; tools = tools; tool_choice = "auto" |}
-
-    let anthropicBody (model: string) (system: string) (convo: obj[]) (tools: obj[]) : string =
-        if tools.Length = 0 then
-            Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = convo |}
-        else
-            Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = convo; tools = tools |}
+        [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
-
-    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (clock: Clock) : Mind =
+    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
             fun prompt ->
                 task {
-                    let system = renderSystem prompt
-                    let turns, images = labelTurns (convoTurns prompt.recent)
-                    // OpenAI assistant content is a plain string (no media there); user content is an array of blocks (media rides here).
-                    let! convo =
-                        turns
-                        |> List.map (fun (role, parts) ->
-                            task {
-                                if role = "assistant" then return box {| role = "assistant"; content = Format.partsText parts |}
-                                else
-                                    let! blocks = resolveBlocks openAiBlock blobs parts
-                                    return box {| role = "user"; content = blocks |}
-                            })
-                        |> List.toArray
-                        |> Task.WhenAll
-                    let body = openAiBody model system convo (nativeOpenAiTools prompt.catalog)
-                    let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
-                    let text, calls = extractOpenAi txt
-                    return toIntentFrom images (clock.now ()) text calls
+                    let! msgs = openAiMessages blobs prompt.recent
+                    let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
+                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (clock: Clock) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+        let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ->
                 task {
-                    let system = renderSystem prompt
-                    let turns, images = labelTurns (convoTurns prompt.recent)
-                    // Anthropic content is always an array of blocks, for both roles.
-                    let! convo =
-                        turns
-                        |> List.map (fun (role, parts) ->
-                            task {
-                                let! blocks = resolveBlocks anthropicBlock blobs parts
-                                return box {| role = role; content = blocks |}
-                            })
-                        |> List.toArray
-                        |> Task.WhenAll
-                    let body = anthropicBody model system convo (nativeAnthropicTools prompt.catalog)
-                    let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    let text, calls = extractAnthropic txt
-                    return toIntentFrom images (clock.now ()) text calls
+                    let! msgs = anthropicMessages blobs model prompt.recent
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
+                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
+                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
+                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
+                } }
+
+    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+        { think =
+            fun prompt ->
+                task {
+                    let! input = responsesInput blobs model prompt.recent
+                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
+                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
+                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
+                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last
@@ -392,25 +741,27 @@ module MindAdapter =
         { think =
             fun prompt ->
                 let last =
-                    convoTurns prompt.recent
-                    |> List.filter (fun (r, _) -> r = "user")
+                    prompt.recent
+                    |> List.filter (fun t -> match t.role with User _ -> true | _ -> false)
                     |> List.tryLast
-                    |> Option.map (fun (_, parts) -> Format.partsText parts)
+                    |> Option.map (fun t -> textOf t.content)
                     |> Option.defaultValue ""
-                let reply =
-                    if last = "" || last = Format.partsText [ emptyTurn ] then "(no mind configured — I'm the stub; set a provider key to let me think)"
+                let say =
+                    if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
                     else "(stub mind, not really thinking) I heard: " + last
-                Task.FromResult { express = [ reply ]; calls = []; writes = []; after = Rest None } }
+                Task.FromResult { say = say; calls = []; reasoning = None } }
 
     let private defaultBaseUrl =
         function
-        | "openai" -> "https://api.openai.com/v1"
+        | "openai" | "openai-responses" -> "https://api.openai.com/v1"
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
-    // Build the Mind for the active provider; fall back to the stub if no key is set. blobs is threaded to the
-    // live providers so perceived images render natively; the stub ignores it.
-    let fromConfig (blobs: Blobs) (clock: Clock) (cfg: MindConfig) : Mind =
+    // `stream` is the live-token sink (the shell's faces.stream): every adapter surfaces its spoken text deltas through it
+    // as they arrive over SSE; the stub doesn't stream, so it never calls it. `reportUsage` carries the server's own token
+    // usage (in=/out=) for the `status` tool — display-only observability, never a body-imposed budget (that stays chars).
+    let fromConfig (blobs: Blobs) (clock: Clock) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
+        ignore clock
         match Config.activeProvider cfg with
         | None -> stub
         | Some p ->
@@ -419,6 +770,10 @@ module MindAdapter =
             | Some key ->
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
-                | "openai" -> openAi p.model baseUrl key blobs clock
-                | "anthropic" -> anthropic p.model baseUrl key blobs clock
+                | "openai" -> openAi p.model baseUrl key blobs p.maxTokens stream reportUsage // Chat Completions; None → the field is omitted (the server's own max)
+                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage // Responses API; reasoning enabled iff reasoningEffort set
+                | "anthropic" ->
+                    match p.maxTokens with
+                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget stream reportUsage // thinking enabled iff thinkingBudget set
+                    | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub
