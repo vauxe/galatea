@@ -87,7 +87,7 @@ let main argv =
 
     // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
     // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
-    let recentBound, stallAfter, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
+    let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -150,10 +150,6 @@ let main argv =
                 let di = DriveInfo(if String.IsNullOrEmpty root then "/" else root)
                 sprintf "%d MB free" (di.AvailableFreeSpace / 1_000_000L)
             with _ -> "unknown"
-        let nearStall =
-            if rs.stalled then "yes — resting on a fixed point (output not advancing)"
-            elif rs.repeats > 0 then sprintf "approaching (the same thought %d× in a row)" rs.repeats
-            else "no"
         Returned
             [ Text(
                 String.concat "\n"
@@ -165,7 +161,6 @@ let main argv =
                       "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
                       "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
                       sprintf "watermark: %d" rs.watermark
-                      "near-stall: " + nearStall
                       "substrate: disk " + disk ]) ]
 
     // recall scope:history — the ledger transcript (what was heard / the model said / tool results), by recency + the exact
@@ -182,7 +177,7 @@ let main argv =
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; stallAfter = stallAfter; timeout = thinkTimeout
+              recentBound = recentBound; timeout = thinkTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
@@ -198,7 +193,6 @@ let main argv =
           clock = clock
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
-          stallAfter = stallAfter    // stall after this many EXTRA byte-identical repeats of a sustained thought (repeats counts extras: 0 = seen once)
           timeout = thinkTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)

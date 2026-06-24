@@ -551,7 +551,7 @@ module BuiltinTools =
             | Some reader ->
                 let statusSchema =
                     { tool = statusRef
-                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, near-stall, and substrate health. Your own condition only — a detailed system query is a run. No args." }
+                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Your own condition only — a detailed system query is a run. No args." }
                 let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
                 let (ToolRef sname) = statusRef
                 Map.add sname (statusSchema, statusHandler) withFind
@@ -625,7 +625,6 @@ module ConsoleFaces =
     let render (n: Notice) : string =
         match n with
         | MindUnreachable -> "the model is unreachable right now — no reply this turn"
-        | NonAdvancing -> "not advancing — resting on a fixed point until something new arrives"
 
     let create () : Faces =
         { express = fun s -> task { printfn "%s" s }

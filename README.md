@@ -7,7 +7,7 @@ A resident AI being — modeled as *being*, not *doing*. She is **native to the 
 
 ## What she is
 
-- **A continuous life she governs.** The model owns the control flow — she thinks, acts, recalls, and decides when to **rest**; the body sustains with no step ceiling and rouses her on a new perception or her own clock. She pursues a thing across many steps with no turn cap (bounded only by the real substrate — context, compute — surfaced honestly); the only reflex is the byte-identical **stall** — it rests when her output stops advancing, never a verdict on depth.
+- **A continuous life she governs.** The model owns the control flow — she thinks, acts, recalls, and decides when to **rest**; the body sustains with no step ceiling and rouses her on a new perception or her own clock. She pursues a thing across many steps with no turn cap (bounded only by the real substrate — context, compute — surfaced honestly); the body renders no verdict on depth or progress and imposes no anti-repeat reflex — cadence is derived (a reply that calls tools carries on, one that calls nothing rests).
 - **A lossless memory she reaches herself.** Her life-record is never *deleted* (only superseded); she reaches across it — her own reasoning included — by recency and the exact search *she* directs (the body never guesses for her). *Letting go* is hers, never a runtime eviction.
 - **Multimodal perception & memory.** She perceives images natively, and her memory holds and re-sees them. (Her own multimodal *output* awaits the faces that render it.)
 - **Her own time.** She arms her own next rousing — to reflect, revise herself, or return to what she left open — entirely self-scheduled; the body imposes no rhythm of its own.

@@ -1006,8 +1006,7 @@ let ``Skills.schema names the skill tool`` () =
 
 let ``ConsoleFaces.render gives each system Notice a distinct, non-empty line`` () =
     Expect.stringContains (ConsoleFaces.render MindUnreachable) ("unreachable") "should contain"
-    Expect.stringContains (ConsoleFaces.render NonAdvancing) ("advancing") "should contain"
-    for n in [ MindUnreachable; NonAdvancing ] do
+    for n in [ MindUnreachable ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleFaces.render n)) "should not hold"
 
 // ================= the membrane: NetPolicy + Capability + Sandbox =================
@@ -1305,7 +1304,7 @@ let private echoMind: Mind =
     { think = fun prompt -> Task.FromResult { say = "child saw: " + recentText prompt.recent; calls = []; reasoning = None } }
 
 // a mind that delegates ONCE, then reports what came back — so the depth guard's "too deep" refusal (raised when a
-// child would nest past maxDepth) bubbles up the chain to the top, proving the guard fired (not merely the stall reflex).
+// child would nest past maxDepth) bubbles up the chain to the top, proving the depth guard fired.
 let private recursingMind: Mind =
     { think =
         fun p ->
@@ -1323,7 +1322,7 @@ let private recursingMind: Mind =
 let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
     let deps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; stallAfter = 6; timeout = TimeSpan.FromSeconds 5.0; world = world }
+        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; world = world }
     let h = Spawn.handler deps
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h
@@ -1348,7 +1347,7 @@ let ``spawn recursion is depth-bounded — the depth guard refuses past the limi
     let h = spawnWith recursingMind
     let t = h (Args "{\"task\": \"recurse\"}")
     Expect.isTrue (t.Wait(TimeSpan.FromSeconds 20.0)) ("spawn must terminate under the depth guard, never recurse forever")
-    // the depth guard (not merely the stall reflex) must have fired: its "too deep" refusal bubbled up the chain
+    // the depth guard must have fired: its "too deep" refusal bubbled up the chain
     match t.Result with
     | Returned p -> Expect.stringContains (Format.partsText p) ("depth limit reached") "the depth guard's refusal must bubble to the top — proving maxDepth bounded the recursion"
     | Refused m -> Expect.stringContains (m) ("too deep") "the top spawn itself was refused at the depth limit"
