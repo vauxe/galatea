@@ -16,10 +16,11 @@ open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bo
 // record renders 1:1 to native tool_use / tool_result. Body-capabilities (remember / revise / retire / wake) are plain
 // tools in the catalog now (BuiltinTools.selfTools) — the adapter no longer special-cases them.
 //
-// Phase-2 (the cc/codex robustness, not yet here): verbatim reasoning REPLAY for a thinking provider that demands it
-// (Anthropic signature) and the drop-on-model/credential-change; defensive repair of an orphaned pair. The available
-// gateway is lenient (it neither returns a signature nor 400s on a dropped one), so reasoning is CAPTURED (for recall)
-// but not replayed here; tool results render natively. ARCHITECTURE § The dialect each adapter speaks.
+// Robustness is to the OFFICIAL contracts, not the lenient gateway: verbatim reasoning REPLAY (Anthropic extended
+// thinking — the signed thinking block leads a continued tool-use turn) with drop-on-model/credential change
+// (replayThinking), and defensive repair of an orphaned tool-use/result pair the bounded/condensed window can leave
+// (repairPairs). The only remaining cross-version concern is the OLD-kernel ledger migration reader (Serialization.fs),
+// deferred because no in-production store crosses that boundary yet. ARCHITECTURE § The dialect each adapter speaks.
 module MindAdapter =
 
     // A static singleton (no per-call socket churn). Its timeout mirrors the shell's env.timeout (the shell also wraps
