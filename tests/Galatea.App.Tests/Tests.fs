@@ -474,7 +474,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
 
 let ``stub mind echoes honestly and never pretends to think`` () =
     let p: Prompt = { system = []; recent = [ uTurn "ada" "hello" ]; catalog = { tools = [] } }
-    let r = (MindAdapter.stub.think p).Result
+    let r = (MindAdapter.stub.think p System.Threading.CancellationToken.None).Result
     Expect.stringContains (r.say) ("hello") "should contain" // echoes the last inbound turn
     Expect.stringContains (r.say) ("stub") "should contain"  // ...and flags it is the stub, honestly
     Expect.isEmpty (r.calls) "should be empty"
@@ -486,7 +486,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
     let mind = MindAdapter.fromConfig blobs clock ignore ignore cfg
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
-    Expect.stringContains ((mind.think p).Result.say) ("stub") "should contain"
+    Expect.stringContains ((mind.think p System.Threading.CancellationToken.None).Result.say) ("stub") "should contain"
 
 let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the body never guesses)`` () =
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
@@ -494,7 +494,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
     // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
     let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","baseUrl":"https://x/","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
-    Expect.stringContains (((MindAdapter.fromConfig blobs clock ignore ignore cfg).think p).Result.say) ("stub") "anthropic without maxTokens → stub"
+    Expect.stringContains (((MindAdapter.fromConfig blobs clock ignore ignore cfg).think p System.Threading.CancellationToken.None).Result.say) ("stub") "anthropic without maxTokens → stub"
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
 
 // ================= MindAdapter: OpenAI Responses API (third native dialect) =================
@@ -1313,13 +1313,13 @@ let private recentText (recent: Turn list) = recent |> List.collect (fun t -> t.
 
 // a mind that echoes whatever reached the child (so we can see the brief landed), then rests.
 let private echoMind: Mind =
-    { think = fun prompt -> Task.FromResult { say = "child saw: " + recentText prompt.recent; calls = []; reasoning = None } }
+    { think = fun prompt _ -> Task.FromResult { say = "child saw: " + recentText prompt.recent; calls = []; reasoning = None } }
 
 // a mind that delegates ONCE, then reports what came back — so the depth guard's "too deep" refusal (raised when a
 // child would nest past maxDepth) bubbles up the chain to the top, proving the depth guard fired.
 let private recursingMind: Mind =
     { think =
-        fun p ->
+        fun p _ ->
             let seen =
                 p.recent
                 |> List.collect (fun t -> t.content)
@@ -1334,7 +1334,7 @@ let private recursingMind: Mind =
 let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
     let deps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; world = world }
+        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; world = world }
     let h = Spawn.handler deps
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h

@@ -35,7 +35,7 @@ let private callsC calls : Reply = reply "" calls
 
 let private mindScript (replies: Reply list) : Mind =
     let q = System.Collections.Generic.Queue<Reply>(replies)
-    { think = fun _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else reply "" []) } // exhausted → rest (never loops)
+    { think = fun _ _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else reply "" []) } // exhausted → rest (never loops)
 
 // what the model "sees" in a prompt, as TEXT — the framed system, plus each recent turn's content with tool
 // calls/results expanded to their content (Format.partsText collapses a Result to "[result <tool>]", which would hide
@@ -49,8 +49,8 @@ let private blockText (b: Block) =
     | Result(_, _, Refused r) -> r
 let private promptText (p: Prompt) =
     (p.system @ (p.recent |> List.collect (fun t -> t.content))) |> List.map blockText |> String.concat "\n"
-let private mindFn (f: Prompt -> Reply) : Mind = { think = fun p -> Task.FromResult(f p) }
-let private mindFault: Mind = { think = fun _ -> Task.FromException<Reply>(Exception "the mind is unreachable") }
+let private mindFn (f: Prompt -> Reply) : Mind = { think = fun p _ -> Task.FromResult(f p) }
+let private mindFault: Mind = { think = fun _ _ -> Task.FromException<Reply>(Exception "the mind is unreachable") }
 
 let private fsGrant ws : ToolGrant =
     { kind = "fs"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = 30.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
@@ -85,6 +85,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     Store.init dir
     let budget: Budget = { chars = 24000 }
     let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
+    let toolTimeout = TimeSpan.FromSeconds 120.0 // the generous per-invoke backstop (separate from the think timeout)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
     let statusSnapshot = ref RuntimeStatus.empty
@@ -99,13 +100,13 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = timeout
+              recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
               world = provisioned; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
-          budget = budget; recentBound = recentBound; timeout = timeout
+          budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
           standingSelf = (fun () -> FileMemory.readStanding dir)

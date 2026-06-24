@@ -8,7 +8,10 @@ type Notice = MindUnreachable
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
 // Mind returns the model's Reply (text + tool calls + reasoning); the shell mints a CallId per call and folds it as a
 // Replied event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.
-type Mind = { think: Prompt -> Task<Reply> }
+// The CancellationToken cancels a timed-out (or shutting-down) think so the underlying request / SSE stream is TORN
+// DOWN, not just abandoned — without it a hung provider call leaks its socket + stream until its own backstop fires,
+// and the late fault is unobserved. The loop cancels it at the per-think deadline.
+type Mind = { think: Prompt -> System.Threading.CancellationToken -> Task<Reply> }
 
 type Memory =
     { remember: MemoryEdit -> Task<unit>
