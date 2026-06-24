@@ -46,6 +46,7 @@ let main argv =
     let blobs = FileBlobs.create dir
     let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
+    let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
     Store.init dir
@@ -63,7 +64,7 @@ let main argv =
     let resolvedMind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
-            Some(cfg, [ "openai"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
+            Some(cfg, [ "openai"; "openai-responses"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
         else
             None
 
@@ -73,7 +74,7 @@ let main argv =
             (if keyed && known then log ("mind — " + cfg.active)
              elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
-            MindAdapter.fromConfig blobs clock faces.stream cfg
+            MindAdapter.fromConfig blobs clock faces.stream (fun u -> lastUsage.Value <- u) cfg
         | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
@@ -161,6 +162,7 @@ let main argv =
                       "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
                       "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
                       sprintf "watermark: %d" rs.watermark
+                      "tokens (last think): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
                       "substrate: disk " + disk ]) ]
 
     // recall scope:history — the ledger transcript (what was heard / the model said / tool results), by recency + the exact

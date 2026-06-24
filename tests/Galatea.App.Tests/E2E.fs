@@ -62,6 +62,7 @@ type Being =
       env: Env
       said: ResizeArray<string>
       streamed: ResizeArray<string>   // live text deltas surfaced mid-think (the streaming preview channel)
+      usage: ResizeArray<string>      // the server's token usage per think (in=/out=), via the reportUsage sink
       notices: ResizeArray<Notice>
       time: int64 ref
       mutable st: State
@@ -69,16 +70,17 @@ type Being =
 
 // Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
 // blobs + clock (the real provider adapter needs the blobs for image blocks); a scripted mind ignores them.
-let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
     let blobs = FileBlobs.create dir
     let said = ResizeArray<string>()
     let streamed = ResizeArray<string>()
+    let usage = ResizeArray<string>()
     let notices = ResizeArray<Notice>()
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); stream = (fun d -> streamed.Add d); notify = (fun n -> notices.Add n; Task.FromResult()) }
-    let mind = mkMind blobs clock faces.stream // faces first, so a streaming adapter surfaces live deltas through it
+    let mind = mkMind blobs clock faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
     let memory = FileMemory.create dir clock
     Store.init dir
     let budget: Budget = { chars = 24000 }
@@ -109,10 +111,10 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> Mind) (grant
           standingSelf = (fun () -> FileMemory.readStanding dir)
           report = fun rs -> statusSnapshot.Value <- rs }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
-    { dir = dir; env = env; said = said; streamed = streamed; notices = notices; time = time; st = State.initial; wm = 0 }
+    { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ -> mind) grants skillsDir
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading the durable state forward
 let private drive (b: Being) (events: Event list) : Live =
@@ -354,7 +356,10 @@ let private freePort () =
 let private jstr (s: string) = System.Text.Json.JsonSerializer.Serialize s
 let private sse (json: string) = sprintf "data: %s\n\n" json
 let private chatDone = sse "[DONE]"
-let private openAiSay (text: string) = sse (sprintf """{"choices":[{"delta":{"content":%s}}]}""" (jstr text)) + chatDone
+let private openAiSay (text: string) =
+    sse (sprintf """{"choices":[{"delta":{"content":%s}}]}""" (jstr text))
+    + sse """{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}""" // the include_usage final chunk
+    + chatDone
 let private openAiToolCall (tool: string) (argsJson: string) =
     sse (sprintf """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)) + chatDone
 
@@ -365,7 +370,7 @@ let private openAiToolCall (tool: string) (argsJson: string) =
 let private responsesSay (text: string) =
     sse (sprintf """{"type":"response.output_text.delta","delta":%s}""" (jstr text))
     + sse (sprintf """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}}""" (jstr text))
-    + sse """{"type":"response.completed","response":{}}"""
+    + sse """{"type":"response.completed","response":{"usage":{"input_tokens":11,"output_tokens":7}}}"""
 let private responsesToolCall (tool: string) (argsJson: string) =
     sse (sprintf """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":%s,"arguments":%s}}""" (jstr tool) (jstr argsJson))
     + sse """{"type":"response.completed","response":{}}"""
@@ -373,9 +378,12 @@ let private responsesToolCall (tool: string) (argsJson: string) =
 // native Anthropic Messages SSE (the adapter assembles content_block deltas): a text reply opens a text block and
 // streams a text_delta; a tool use opens a tool_use block and streams an input_json_delta.
 let private anthropicSay (text: string) =
-    sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
+    sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
+    + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
     + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jstr text))
-    + sse """{"type":"content_block_stop","index":0}""" + sse """{"type":"message_stop"}"""
+    + sse """{"type":"content_block_stop","index":0}"""
+    + sse """{"type":"message_delta","usage":{"output_tokens":7}}"""
+    + sse """{"type":"message_stop"}"""
 let private anthropicToolUse (tool: string) (argsJson: string) =
     sse (sprintf """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":%s}}""" (jstr tool))
     + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%s}}""" (jstr argsJson))
@@ -436,16 +444,17 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream
-let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream
-let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream
-let private anthropicMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream
+let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
+let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
+let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
+let private anthropicMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
         let b = mkBeingF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("hello, Kai") "should contain")
+        Expect.contains (b.said) ("hello, Kai") "should contain"
+        Expect.contains (b.usage) ("in=11 out=7") "the server's token usage was reported for status (observability)")
 
 let ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
@@ -532,7 +541,8 @@ let ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text 
         let b = mkBeingF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("live tokens") "the assembled reply still surfaces canonically"
-        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens")) "the output_text.delta surfaced live through faces.stream")
+        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens")) "the output_text.delta surfaced live through faces.stream"
+        Expect.contains (b.usage) ("in=11 out=7") "response.completed usage was reported for status")
 
 let ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
@@ -581,7 +591,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
     withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
         // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
         let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
-        let b = mkBeingF (fun blobs clock stream -> MindAdapter.fromConfig blobs clock stream cfg) [] ""
+        let b = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
@@ -591,7 +601,8 @@ let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back an
         let b = mkBeingF (anthropicMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello from Anthropic") "the assembled reply surfaces" // anthropicStreamReply assembled the content_block deltas
-        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic")) "the text_delta surfaced live through faces.stream")
+        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic")) "the text_delta surfaced live through faces.stream"
+        Expect.contains (b.usage) ("in=11 out=7") "message_start + message_delta usage was reported for status")
 
 let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies`` () =
     let ws = tmp ()
@@ -629,7 +640,7 @@ let private liveCfg () : MindConfig option =
             | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
             | _ -> None
 
-let private liveBeing cfg grants skills = mkBeingF (fun blobs clock stream -> MindAdapter.fromConfig blobs clock stream cfg) grants skills
+let private liveBeing cfg grants skills = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
