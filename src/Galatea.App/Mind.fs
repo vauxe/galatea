@@ -206,23 +206,33 @@ module MindAdapter =
 
     let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
-            let out = System.Collections.Generic.List<obj>()
             let blockOf b : Task<obj[]> = task { match b with Text x -> return [| box {| ``type`` = "text"; text = x |} |] | Image im -> let! img = anthropicImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |] | _ -> return [||] }
+            // Build (wireRole, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render to wire role
+            // "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is "assistant".
+            let entries = System.Collections.Generic.List<string * obj[]>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
                     let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
-                    // thinking blocks must LEAD the content on a continued tool-use turn (Anthropic ordering rule)
-                    let content = Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ]
-                    out.Add(box {| role = "assistant"; content = content |})
+                    entries.Add("assistant", Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
                     let trs = resultsOf t.content |> List.map (fun (id, _, o) -> box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = outcomeText o |})
-                    out.Add(box {| role = "user"; content = List.toArray trs |})
+                    entries.Add("user", List.toArray trs)
                 | User _ ->
                     let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
-                    out.Add(box {| role = "user"; content = Array.concat parts |})
-            return List.ofSeq out
+                    entries.Add("user", Array.concat parts)
+            // Coalesce consecutive same-wire-role entries into ONE message (Anthropic rejects consecutive same-role; cc
+            // likewise merges all user content). A Tool turn immediately before a User turn thus becomes one user message
+            // with the tool_result blocks leading the text — the order Anthropic requires.
+            return
+                ([], List.ofSeq entries)
+                ||> List.fold (fun acc (role, content) ->
+                    match acc with
+                    | (pr, pc) :: rest when pr = role -> (pr, Array.append pc content) :: rest
+                    | _ -> (role, content) :: acc)
+                |> List.rev
+                |> List.map (fun (role, content) -> box {| role = role; content = content |})
         }
 
     // ---- native tool definitions from the catalog (body-caps are already in it; no special injection) ----
@@ -342,9 +352,10 @@ module MindAdapter =
     // Anthropic: `max_tokens` is REQUIRED (the caller only builds this provider when the owner provisioned one). `system`
     // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
     // the stable frame is sent as a cache_control:ephemeral block so it is cached across turns; a gateway gets the plain
-    // string. `thinkingBudget` (owner-provisioned) enables extended thinking (clamped below max_tokens) — which is what
-    // produces the thinking blocks the replay path preserves.
-    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (thinkingBudget: int option) (cacheSystem: bool) : string =
+    // string. (Extended thinking is NOT enabled here — its request shape is model-version-specific (enabled+budget vs
+    // adaptive) and couldn't be verified against any available endpoint; the replay path stays correct but dormant,
+    // activating only if a provider returns thinking blocks. Re-add model-aware, once verifiable.)
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) : string =
         let systemVal: obj =
             if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
             else box system
@@ -353,9 +364,6 @@ module MindAdapter =
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
         @ (if tools.Length > 0 then [ "tools", box tools ] else [])
-        @ (match thinkingBudget with
-           | Some n -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min n (maxTokens - 1)) |} ]
-           | None -> [])
         |> Map.ofList
         |> Json.serialize
 
@@ -381,13 +389,13 @@ module MindAdapter =
                     return extractOpenAi txt
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) : Mind =
         let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
-                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens thinkingBudget cacheSystem
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                     let reply = extractAnthropic txt
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
@@ -429,6 +437,6 @@ module MindAdapter =
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
                 | "anthropic" ->
                     match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget
+                    | Some mt -> anthropic p.model baseUrl key blobs mt
                     | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub

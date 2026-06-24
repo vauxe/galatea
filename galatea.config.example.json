@@ -1,15 +1,13 @@
 {
   "mind": {
-    "_maxTokens_comment": "OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses one: OpenAI OMITS the field when you leave maxTokens out (the server then applies the model's own max). Anthropic's API REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured — it falls to the stub mind, like a missing key — so set it to your model's max output. Set it on either provider to cap output yourself (your choice, never the body's).",
-    "_thinkingBudget_comment": "OPTIONAL (Anthropic): enables extended thinking with this token budget (kept below maxTokens). Omit it for no extended thinking. When set, she reasons in thinking blocks that are preserved verbatim across tool calls (and dropped if you change model). OpenAI reasoning models reason on their own; this field is ignored there.",
+    "_maxTokens_comment": "OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses one: OpenAI OMITS the field when you leave maxTokens out (the server then applies the model's own max). Anthropic's API REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured - it falls to the stub mind, like a missing key - so set it to your model's max output. Set it on either provider to cap output yourself (your choice, never the body's).",
     "active": "anthropic",
     "providers": {
       "anthropic": {
         "model": "claude-opus-4-8",
         "baseUrl": null,
         "keyEnv": "ANTHROPIC_API_KEY",
-        "maxTokens": 8192,
-        "thinkingBudget": 4096
+        "maxTokens": 8192
       },
       "openai": {
         "model": "gpt-5.1",
