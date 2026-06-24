@@ -9,7 +9,10 @@ open System.Text.Json
 type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
-      keyEnv: string }
+      keyEnv: string
+      maxTokens: int option } // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
+                              // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
+                              // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -61,8 +64,12 @@ module Config =
                             match v.TryGetProperty "baseUrl" with
                             | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
                             | _ -> None
+                        let maxTokens =
+                            match v.TryGetProperty "maxTokens" with
+                            | true, n when n.ValueKind = JsonValueKind.Number -> (match n.TryGetInt32() with true, v -> Some v | _ -> None)
+                            | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = maxTokens } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }

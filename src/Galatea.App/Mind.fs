@@ -26,7 +26,8 @@ module MindAdapter =
     // A static singleton (no per-call socket churn). Its timeout mirrors the shell's env.timeout (the shell also wraps
     // the think under its own deadline, so this is the provider-side backstop).
     let private http = new HttpClient(Timeout = TimeSpan.FromSeconds 120.0)
-    let private maxTokens = 2048
+    // No body-imposed output ceiling: the cap is owner-provisioned (ProviderConfig.maxTokens). The body knows no model's
+    // limit (some endpoints are self-deployed behind the same wire), so it never guesses one — see openAiBody / anthropicBody.
 
     // a CallId rendered as the wire's tool-call id string — paired across tool_use ↔ tool_result WITHIN one request, so
     // the provider's own ids never enter the neutral record (the shell's CallId is the only correlation key).
@@ -278,15 +279,21 @@ module MindAdapter =
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
-    let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) : string =
+    // OpenAI: `max_tokens` is OPTIONAL — omit it when None so the server applies the model's own max (no body ceiling,
+    // and the body need not know any model's limit). Send it only when the owner provisioned a cap.
+    let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int option) : string =
         let messages = (if system = "" then msgs else box {| role = "system"; content = system |} :: msgs) |> List.toArray
-        if tools.Length = 0 then Json.serialize {| model = model; max_tokens = maxTokens; messages = messages |}
-        else Json.serialize {| model = model; max_tokens = maxTokens; messages = messages; tools = tools; tool_choice = "auto" |}
+        match maxTokens, tools.Length > 0 with
+        | Some n, true -> Json.serialize {| model = model; max_tokens = n; messages = messages; tools = tools; tool_choice = "auto" |}
+        | Some n, false -> Json.serialize {| model = model; max_tokens = n; messages = messages |}
+        | None, true -> Json.serialize {| model = model; messages = messages; tools = tools; tool_choice = "auto" |}
+        | None, false -> Json.serialize {| model = model; messages = messages |}
 
-    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) : string =
+    // Anthropic: `max_tokens` is REQUIRED — the caller (fromConfig) only builds this provider when the owner provisioned
+    // one, so it is always present here. Also omit `system` when empty (Anthropic rejects an empty system string) and
+    // `tools` when none.
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) : string =
         let messages = List.toArray msgs
-        // omit `system` entirely when empty (Anthropic rejects an empty system string) and `tools` when none — mirrors
-        // the OpenAI path, which already drops an empty system message.
         match system <> "", tools.Length > 0 with
         | true, true -> Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = messages; tools = tools |}
         | true, false -> Json.serialize {| model = model; max_tokens = maxTokens; system = system; messages = messages |}
@@ -302,22 +309,22 @@ module MindAdapter =
         [ (if isOfficial then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
-    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
+    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) : Mind =
         { think =
             fun prompt ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
-                    let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog)
+                    let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
                     return extractOpenAi txt
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) : Mind =
         { think =
             fun prompt ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
-                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog)
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
                     let reply = extractAnthropic txt
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
@@ -356,6 +363,9 @@ module MindAdapter =
             | Some key ->
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
-                | "openai" -> openAi p.model baseUrl key blobs
-                | "anthropic" -> anthropic p.model baseUrl key blobs
+                | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
+                | "anthropic" ->
+                    match p.maxTokens with
+                    | Some mt -> anthropic p.model baseUrl key blobs mt
+                    | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub
