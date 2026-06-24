@@ -77,8 +77,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; thinkingBudget = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; thinkingBudget = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -251,7 +251,7 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
         [ uTurn "ada" "look it up"
           { role = Assistant; content = [ Text "ok"; Call(CallId 7, ToolRef "search", Args "{}") ]; reasoning = None }
           { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
-    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (body) ("\"system\":\"the frame\"") "should contain"
     Expect.stringContains (body) ("tool_use") "should contain"
     Expect.stringContains (body) ("tool_result") "should contain"
@@ -273,10 +273,10 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     // the autonomic compress passes an empty catalog → no tools field at all (it only condenses to text)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "should not contain"
     // Anthropic: native tool defs carry input_schema; tools omitted when empty
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 false None
     Expect.stringContains (an) ("input_schema") "should contain"
     Expect.stringContains (an) ("remember") "should contain"
-    Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] }) 1024 false).Contains "\"tools\"") "should not contain"
+    Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] }) 1024 false None).Contains "\"tools\"") "should not contain"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
@@ -287,21 +287,36 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
     // OpenAI, set → the owner's cap is sent
     Expect.stringContains (MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 4096)) ("\"max_tokens\":4096") "OpenAI sends the owner's cap when set"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools { tools = [] }) 4096 false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools { tools = [] }) 4096 false None
     Expect.stringContains (an) ("\"max_tokens\":4096") "Anthropic always sends max_tokens"
 
 let ``the Anthropic body caches the standing frame on the official host, plain string on a gateway`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result
     // cacheSystem=true (the official host) → the frame is a cache_control:ephemeral block, cached across turns
-    let cached = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 true
+    let cached = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 true None
     Expect.stringContains (cached) ("cache_control") "the official host caches the standing frame"
     Expect.stringContains (cached) ("ephemeral") "should contain"
     Expect.stringContains (cached) ("the frame") "the frame text is still present (as a block)"
     // cacheSystem=false (a gateway) → plain string system, no cache_control
-    let plain = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let plain = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((plain).Contains "cache_control") "a gateway gets the plain string system (no cache_control)"
     Expect.stringContains (plain) ("\"system\":\"the frame\"") "plain string system"
+
+let ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set`` () =
+    let blobs = blobsTmp ()
+    let msgs = (MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result
+    // set → thinking:{type:enabled, budget_tokens}; the owner's budget is sent
+    let on = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 2048 false (Some 1500)
+    Expect.stringContains (on) ("\"thinking\"") "thinkingBudget set → thinking enabled"
+    Expect.stringContains (on) ("\"budget_tokens\":1500") "the owner's budget is sent"
+    Expect.stringContains (on) ("enabled") "type enabled"
+    // budget >= max_tokens is clamped below it (Anthropic requires budget_tokens < max_tokens)
+    let clamped = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false (Some 99999)
+    Expect.stringContains (clamped) ("\"budget_tokens\":1023") "budget clamped to max_tokens - 1"
+    // None → no thinking field (the body never guesses a model's capability)
+    let off = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
+    Expect.isFalse ((off).Contains "\"thinking\"") "thinkingBudget None → no thinking field"
 
 let ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)`` () =
     let blobs = blobsTmp ()
@@ -340,7 +355,7 @@ let ``a tool result image renders natively to Anthropic and as a hashed handle t
           { role = Assistant; content = [ Call(CallId 1, ToolRef "pic", Args "{}") ]; reasoning = None }
           { role = Tool; content = [ Result(CallId 1, ToolRef "pic", Returned [ Text "here:"; Image b ]) ]; reasoning = None } ]
     // Anthropic: the tool_result content is a block array with a NATIVE image block (base64 bytes), not a flat text marker
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (an) ("\"type\":\"image\"") "the tool-result image is sent as a native Anthropic image block"
     Expect.stringContains (an) (Convert.ToBase64String bytes) "...with the actual bytes (the model can see the image)"
     // OpenAI: tool content is a string, but the image marker carries the FULL hash (recallable), not just the media type
@@ -358,7 +373,7 @@ let ``an orphaned tool result (its Call trimmed out of the window) is dropped �
     Expect.isFalse ((oa).Contains "\"role\":\"tool\"") "the orphan must not render as a tool message (no tool_call_id to pair)"
     Expect.isFalse ((oa).Contains "ORPHANED-RESULT") "the dangling result is dropped from the wire (recall keeps the verbatim)"
     Expect.stringContains (oa) ("ada: continue") "and the request is still valid — the surviving user turn is sent"
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((an).Contains "tool_result") "the orphan must not render as a tool_result block"
     Expect.isFalse ((an).Contains "ORPHANED-RESULT") "dropped"
 
@@ -367,7 +382,7 @@ let ``an orphaned tool call (its Result outside the window) keeps the call and g
     // an assistant tool_use whose Result is not in the window — both providers reject an unanswered tool_use, so a
     // synthetic error result is appended (cc/codex), preserving the model's action.
     let recent = [ uTurn "ada" "go"; { role = Assistant; content = [ Call(CallId 5, ToolRef "search", Args "{}") ]; reasoning = None } ]
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (an) ("tool_use") "the model's tool_use is kept (its action is preserved)"
     Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
     Expect.equal (an.Split("call_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the CallId"
@@ -381,10 +396,10 @@ let ``anthropic reasoning is replayed verbatim to the same model and dropped on 
           reasoning = Some """{"model":"m","blocks":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" }
     let recent = [ uTurn "ada" "look"; asst; { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
     // same model → the thinking block (signature included) is replayed verbatim, leading the assistant content
-    let same = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let same = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (same) ("SIG123") "the verbatim thinking block (signature) is replayed to the same model"
     // a model change → the signature would not validate, so it is dropped
-    let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound thinking block"
 
 let ``the native request opens with a user message even when the window begins on an assistant turn`` () =
@@ -416,7 +431,7 @@ let ``an empty assistant reply does not render an empty content array (Anthropic
     let blobs = blobsTmp ()
     // an empty model reply (no text, no calls) landed in the tail; a later think must still produce a valid Anthropic body
     let recent = [ uTurn "ada" "hi"; { role = Assistant; content = []; reasoning = None }; uTurn "ada" "still there?" ]
-    let body = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    let body = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((body).Contains "\"content\":[]") "an empty assistant turn must be dropped, never rendered as content:[]"
 
 let ``perceived images carry a copyable handle marker into the native request (so the model can remember them)`` () =
@@ -1787,6 +1802,7 @@ let tests =
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
             testCase "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it" ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
             testCase "the Anthropic body caches the standing frame on the official host, plain string on a gateway" ``the Anthropic body caches the standing frame on the official host, plain string on a gateway``
+            testCase "the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set" ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set``
             testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
             testCase "a tool result image renders natively to Anthropic and as a hashed handle to OpenAI" ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI``
