@@ -110,7 +110,9 @@ module Loop =
     // and a condenser = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The
     // mind call here is autonomic and NEVER journaled — it shapes the view, not the record.
     let private compressRecent (env: Env) (recent: Turn list) : Task<Turn list> =
-        let headroom = max 0 (env.budget.chars - Assemble.blocksLength (env.constitution ()) - Assemble.blocksLength (env.standingSelf ()))
+        // the SAME budget assemble trims the recent tail to (framed givens, labels + separators included) — so a tail
+        // compress declares "fits" is never then hard-trimmed by assemble, dropping a turn compress believed it kept.
+        let headroom = Assemble.recentBudget env.budget (env.constitution ()) (env.standingSelf ())
         let condense (span: Turn list) : Task<Block list> =
             task {
                 try
@@ -202,11 +204,14 @@ module Loop =
         let recent = (([], tail) ||> List.fold (fun acc r -> acc @ turnsOf acc r.event)) |> trim env.recentBound
         { state = state; wm = wm; recent = recent; stalled = false }
 
-    // The CallId counter's resume point: past the max CallId in the recent ledger window (in-flight ids live there).
-    let private nextCallId (env: Env) (wm: int) : int =
-        Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
-        |> List.collect (fun r -> cidsIn r.event)
-        |> function [] -> 0 | xs -> List.max xs
+    // The CallId counter's resume point: past the max CallId BOTH in the recent ledger window AND in the still-open join
+    // (`state.awaiting`). The awaiting set is restored verbatim from the snapshot and is NOT bounded by recentBound, so a
+    // long-outstanding call's id could sit outside the window; including it guarantees a fresh mint never collides with an
+    // in-flight call (which would mis-pair its Answered).
+    let private nextCallId (env: Env) (state: State) (wm: int) : int =
+        let fromWindow = Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound)) |> List.collect (fun r -> cidsIn r.event)
+        let fromAwaiting = state.awaiting |> Set.toList |> List.map (fun (CallId i) -> i)
+        match fromWindow @ fromAwaiting with [] -> 0 | xs -> List.max xs
 
     // The compact live snapshot the `status` built-in reads (only what the loop knows; the App adds sessions etc.).
     let private statusOf (live: Live) : RuntimeStatus =
@@ -271,7 +276,7 @@ module Loop =
     // Drive a batch of events to rest (a turn's own cascade drains before the next queued event) — synchronous and
     // deterministic, the testable core. Rehydrates the live context first.
     let drive (env: Env) (state: State) (wm: int) (events: Event list) : Task<Live> =
-        let nextId = ref (nextCallId env wm)
+        let nextId = ref (nextCallId env state wm)
         let rec loop (live: Live) queue =
             task {
                 match queue with
@@ -285,7 +290,7 @@ module Loop =
     // Redrive a prior run's in-flight outbox (Queued/Held/Started) — at-least-once recovery, exposed for tests.
     let redrive (env: Env) (state: State) (wm: int) : Task<Event list> =
         task {
-            let nextId = ref (nextCallId env wm)
+            let nextId = ref (nextCallId env state wm)
             let! results, _ = dispatchEligible env (rehydrate env state wm) nextId true
             return results |> List.map snd
         }
@@ -298,7 +303,7 @@ module Loop =
         task {
             let work = Queue<Ack * Event>()
             let mutable live = rehydrate env state0 wm0
-            let nextId = ref (nextCallId env wm0)
+            let nextId = ref (nextCallId env state0 wm0)
             env.report (statusOf live) // an initial snapshot, before the first fold or idle block
             let mutable alive = true
 

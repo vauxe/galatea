@@ -207,32 +207,47 @@ module MindAdapter =
     let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
             let blockOf b : Task<obj[]> = task { match b with Text x -> return [| box {| ``type`` = "text"; text = x |} |] | Image im -> let! img = anthropicImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |] | _ -> return [||] }
-            // Build (wireRole, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render to wire role
-            // "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is "assistant".
-            let entries = System.Collections.Generic.List<string * obj[]>()
+            // Build (wireRole, isToolResult, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render
+            // to wire role "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is
+            // "assistant". The isToolResult tag lets the coalescer hoist tool_result blocks to the FRONT of a merged user
+            // message (cc's hoistToolResults) — Anthropic requires tool_result to lead, whatever order the turns arrived.
+            let entries = System.Collections.Generic.List<string * bool * obj[]>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
                     let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
-                    entries.Add("assistant", Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ])
+                    entries.Add("assistant", false, Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
                     let trs = resultsOf t.content |> List.map (fun (id, _, o) -> box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = outcomeText o |})
-                    entries.Add("user", List.toArray trs)
+                    entries.Add("user", true, List.toArray trs)
                 | User _ ->
                     let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
-                    entries.Add("user", Array.concat parts)
-            // Coalesce consecutive same-wire-role entries into ONE message (Anthropic rejects consecutive same-role; cc
-            // likewise merges all user content). A Tool turn immediately before a User turn thus becomes one user message
-            // with the tool_result blocks leading the text — the order Anthropic requires.
-            return
+                    entries.Add("user", false, Array.concat parts)
+            // Group consecutive same-wire-role entries into ONE message (Anthropic rejects consecutive same-role; cc
+            // likewise merges all user content). Within a merged USER message, tool_result blocks lead the text/image
+            // blocks — the order Anthropic requires after a tool_use, regardless of the turns' arrival order. (Hoisting
+            // can't strand a tool_result from its tool_use: the loop's drain-before-perceive discipline keeps a turn's
+            // calls and their results in one cascade, so all results in a merged user run share the one preceding
+            // assistant message.)
+            let groups =
                 ([], List.ofSeq entries)
-                ||> List.fold (fun acc (role, content) ->
+                ||> List.fold (fun acc (role, isTr, content) ->
                     match acc with
-                    | (pr, pc) :: rest when pr = role -> (pr, Array.append pc content) :: rest
-                    | _ -> (role, content) :: acc)
+                    | (pr, items) :: rest when pr = role -> (pr, (isTr, content) :: items) :: rest
+                    | _ -> (role, [ (isTr, content) ]) :: acc)
                 |> List.rev
-                |> List.map (fun (role, content) -> box {| role = role; content = content |})
+                |> List.map (fun (role, items) -> role, List.rev items)
+            return
+                groups
+                |> List.map (fun (role, items) ->
+                    let content =
+                        if role = "assistant" then items |> List.collect (fun (_, c) -> List.ofArray c) |> List.toArray
+                        else
+                            let toolBlocks = items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
+                            let otherBlocks = items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
+                            (toolBlocks @ otherBlocks) |> List.toArray
+                    box {| role = role; content = content |})
         }
 
     // ---- native tool definitions from the catalog (body-caps are already in it; no special injection) ----

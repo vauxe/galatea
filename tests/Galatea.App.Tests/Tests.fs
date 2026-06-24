@@ -776,6 +776,19 @@ let ``renderHistory: since/until bound the window (inclusive); honest-empty`` ()
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("(no history yet)") "should contain"
     | Refused e -> failwith e
 
+let ``renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line`` () =
+    // a pure tool-call reply (no say) then a refused answer — the common cascade shapes, previously untested in renderHistory
+    let events: (int64 * Event) list =
+        [ 100L, Replied([ Call(CallId 7, ToolRef "fetch", Args "{}") ], None)
+          200L, Answered(CallId 7, Refused "no answer — timeout") ]
+    match BuiltinTools.renderHistory events { histAll with scope = None } with
+    | Returned p ->
+        let t = Format.partsText p
+        Expect.stringContains (t) ("refused — no answer — timeout") "a refused tool result renders honestly"
+        Expect.stringContains (t) ("fetch") "attributed to the tool via its Call's CallId"
+        Expect.isFalse (t.Contains "] I:") "the empty-say reply contributes no 'said' line"
+    | Refused e -> failwith e
+
 let ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories`` () =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult record) }
     let invoke (t: Tools) args =
@@ -1689,6 +1702,7 @@ let tests =
             testCase "renderHistory: source filters by who (case-insensitive substring)" ``renderHistory: source filters by who (case-insensitive substring)``
             testCase "renderHistory: query matches across channels; limit keeps the most-recent N" ``renderHistory: query matches across channels; limit keeps the most-recent N``
             testCase "renderHistory: since/until bound the window (inclusive); honest-empty" ``renderHistory: since/until bound the window (inclusive); honest-empty``
+            testCase "renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line" ``renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line``
             testCase "recall scope:history routes to the wired reader; absent → unavailable; no scope → memories" ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories``
             testCase "recall with a huge limit reads all (no int overflow to empty)" ``recall with a huge limit reads all (no int overflow to empty)``
             testCase "every inward built-in is un-gateable: a world tool of the same name cannot shadow it" ``every inward built-in is un-gateable: a world tool of the same name cannot shadow it``
