@@ -48,6 +48,7 @@ let main argv =
     let faces = ConsoleFaces.create ()
     let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
+    let mcpTimeoutSec = if File.Exists cfgPath then Config.loadMcpTimeoutSec cfgPath else 600.0
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
     Store.init dir
 
@@ -86,9 +87,12 @@ let main argv =
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
-    // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). thinkTimeout
+    // bounds a single Mind (LLM) call; the MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a
+    // mounted tool may be a sub-agent (claude / codex) that legitimately runs for minutes — binding it to the think
+    // timeout would evict such a call mid-work while the sub-agent kept running.
     let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
+    let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -103,9 +107,10 @@ let main argv =
             // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
-            // mount owns its 30s handshake deadline + cleanup; per-CALL eviction uses the loop's per-port deadline so a
-            // stuck tool call can't orphan a pending entry. None on timeout/failure (process already killed, nothing leaked).
-            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) thinkTimeout transport).Result with
+            // mount owns its 30s handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the
+            // think timeout) so a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call still
+            // can't orphan a pending entry forever. None on timeout/failure (process already killed, nothing leaked).
+            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
             | Some(es, c) ->
                 mcpClients.Add c
                 log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
