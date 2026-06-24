@@ -387,7 +387,7 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) =
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs
+let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->

@@ -1,11 +1,13 @@
 {
   "mind": {
+    "_maxTokens_comment": "OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses one: OpenAI OMITS the field when you leave maxTokens out (the server then applies the model's own max). Anthropic's API REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured — it falls to the stub mind, like a missing key — so set it to your model's max output. Set it on either provider to cap output yourself (your choice, never the body's).",
     "active": "anthropic",
     "providers": {
       "anthropic": {
         "model": "claude-opus-4-8",
         "baseUrl": null,
-        "keyEnv": "ANTHROPIC_API_KEY"
+        "keyEnv": "ANTHROPIC_API_KEY",
+        "maxTokens": 8192
       },
       "openai": {
         "model": "gpt-5.1",
