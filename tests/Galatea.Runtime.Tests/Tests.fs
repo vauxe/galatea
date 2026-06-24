@@ -281,6 +281,7 @@ let recordingFaces () =
     let notices = ResizeArray<Notice>()
     let f: Faces =
         { express = (fun s -> said.Add s; Task.FromResult())
+          stream = ignore
           notify = (fun n -> notices.Add n; Task.FromResult()) }
     said, notices, f
 

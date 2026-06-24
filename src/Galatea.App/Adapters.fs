@@ -626,6 +626,22 @@ module ConsoleFaces =
         match n with
         | MindUnreachable -> "the model is unreachable right now — no reply this turn"
 
+    // Stateful only across one reply's surfacing: `stream` prints text deltas live (no newline) and marks the line open;
+    // `express` then just closes the line (a newline) since the deltas already showed the words. A non-streaming mind
+    // never calls `stream`, so `express` prints the whole reply as before. Single-writer loop ⇒ no concurrent surfacing.
     let create () : Faces =
-        { express = fun s -> task { printfn "%s" s }
-          notify = fun n -> task { eprintfn "[%s]" (render n) } } // bracketed, on stderr: clearly the runtime, not the mind
+        let mutable streaming = false
+        let closeLine () = if streaming then (printfn ""; streaming <- false) // close an open streamed line with a newline
+        { express =
+            fun s ->
+                task {
+                    if streaming then closeLine () // the deltas already showed `s`; just close the line
+                    else printfn "%s" s
+                }
+          stream = fun delta -> (printf "%s" delta; streaming <- true)
+          notify =
+            fun n ->
+                task {
+                    closeLine () // close any open streamed line first
+                    eprintfn "[%s]" (render n) // bracketed on stderr: clearly the runtime, not the mind
+                } }

@@ -82,6 +82,7 @@ module Spawn =
                 let childMem = FileMemory.create childDir d.clock
                 let childFaces: Faces =
                     { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
+                      stream = ignore // a child's words are collected whole on rest, not streamed live
                       notify = (fun _ -> Task.FromResult()) }
                 let childTools = BuiltinTools.registry childMem d.clock (Store.armWake childDir) None None d.world.Value // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
                 let childEnv: Env =
