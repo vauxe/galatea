@@ -74,7 +74,9 @@ module Mcp =
     // SSRF allowlist is applied here. A standalone server→client GET-SSE stream is not opened — request/response
     // covers initialize / tools / resources / prompts; add it when a server needs unsolicited pushes.
     let httpTransport (url: string) : Transport =
-        let http = new HttpClient()
+        // SocketsHttpHandler with a bounded PooledConnectionLifetime so a long-lived mount re-resolves DNS (a
+        // process-lifetime HttpClient otherwise pins its connection to a stale IP across a gateway failover).
+        let http = new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0))
         let incoming = Channel.CreateUnbounded<string>()
         let cts = new CancellationTokenSource() // dispose cancels in-flight POST/reads, so a held-open SSE stream can't strand a connection
         let mutable sessionId: string option = None // MCP sessions: echo the server-assigned Mcp-Session-Id back
@@ -165,7 +167,12 @@ module Mcp =
                     match pending.TryRemove(idEl.GetInt32()) with
                     | true, tcs ->
                         match root.TryGetProperty "error" with
-                        | true, err -> tcs.TrySetException(Exception("mcp error: " + err.GetRawText())) |> ignore
+                        | true, err ->
+                            // the server is byte-untrusted: bound the error text (the success path caps content/
+                            // structuredContent; this error path must too) so a huge error payload can't flood the record.
+                            let raw = err.GetRawText()
+                            let raw = if raw.Length > 2000 then raw.Substring(0, 2000) + "… (truncated)" else raw
+                            tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
                         | _ ->
                             match root.TryGetProperty "result" with
                             | true, res -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc

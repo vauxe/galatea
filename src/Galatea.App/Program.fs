@@ -94,6 +94,19 @@ let main argv =
     let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
 
+    // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
+    // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running being's ACTIVE spawn store is never
+    // swept out from under it.
+    (try
+        let cutoff = DateTime.UtcNow.AddHours(-24.0)
+        for d in Directory.GetDirectories(Path.GetTempPath(), "galatea-spawn-*") do
+            try
+                if Directory.GetLastWriteTimeUtc d < cutoff then
+                    Directory.Delete(d, true)
+                    log (sprintf "swept a stale spawn store: %s" d)
+            with _ -> ()
+     with _ -> ())
+
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
     // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
@@ -106,20 +119,26 @@ let main argv =
             // `command` doubles as the endpoint: an http(s):// value mounts over the HTTP (Streamable) transport; any
             // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
-            // mount owns its 30s handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the
-            // think timeout) so a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call still
-            // can't orphan a pending entry forever. None on timeout/failure (process already killed, nothing leaked).
-            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
-            | Some(es, c) ->
-                mcpClients.Add c
-                log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
-                // Symmetric honesty with `run`: a mounted server is an external process with this process's full
-                // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
-                log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
-                es
-            | None ->
-                log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
+            // Guard transport construction + mount: spawning a stdio server (Process.Start) throws if the command is
+            // missing / not executable, and that happens BEFORE mount's own try — without this guard one bad `mcp`
+            // grant would crash the whole startup instead of being logged and skipped. mount itself owns its 30s
+            // handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the think timeout) so
+            // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
+            try
+                let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
+                match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
+                | Some(es, c) ->
+                    mcpClients.Add c
+                    log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
+                    // Symmetric honesty with `run`: a mounted server is an external process with this process's full
+                    // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
+                    log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
+                    es
+                | None ->
+                    log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
+                    []
+            with ex ->
+                log (sprintf "mcp — failed to start '%s' (%s); skipping it" g.command ex.Message)
                 [])
 
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);

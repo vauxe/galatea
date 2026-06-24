@@ -76,6 +76,11 @@ module Capability =
         let p = canon path
         roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
 
+    // The fully-resolved real path (every component's symlinks resolved). The fs primitives perform the actual read/
+    // write on THIS path — the same one `within` validated — so an intermediate-dir symlink can't redirect the op
+    // between check and use. (The residual leaf-symlink race awaits the OS-sandbox backend's O_NOFOLLOW-equivalent.)
+    let canonical (p: string) : string = canon p
+
     // Reject a capability that would let a tool reach the being's own store — the ledger / seed / memory are never
     // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
