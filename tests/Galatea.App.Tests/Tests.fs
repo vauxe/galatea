@@ -272,19 +272,30 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     Expect.stringContains (an) ("remember") "should contain"
     Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] })).Contains "\"tools\"") "should not contain"
 
-let ``an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire`` () =
+let ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire`` () =
     // a window that opens with a Result whose Call fell outside it (the recentBound / compress-boundary case). Both
-    // providers' official APIs reject a dangling tool_result; the repair turns it into a plain user observation.
+    // providers' official APIs reject a dangling tool_result; like cc/codex, the orphan is dropped (recall keeps it).
     let blobs = blobsTmp ()
     let recent =
         [ { role = Tool; content = [ Result(CallId 99, ToolRef "search", Returned [ Text "ORPHANED-RESULT" ]) ]; reasoning = None }
           uTurn "ada" "continue" ]
     let oa = MindAdapter.openAiBody "m" "sys" ((MindAdapter.openAiMessages blobs recent).Result) (MindAdapter.openAiTools { tools = [] })
     Expect.isFalse ((oa).Contains "\"role\":\"tool\"") "the orphan must not render as a tool message (no tool_call_id to pair)"
-    Expect.stringContains (oa) ("ORPHANED-RESULT") "should contain" // ...but its content is preserved as text (lossless in the view)
+    Expect.isFalse ((oa).Contains "ORPHANED-RESULT") "the dangling result is dropped from the wire (recall keeps the verbatim)"
+    Expect.stringContains (oa) ("ada: continue") "and the request is still valid — the surviving user turn is sent"
     let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
     Expect.isFalse ((an).Contains "tool_result") "the orphan must not render as a tool_result block"
-    Expect.stringContains (an) ("ORPHANED-RESULT") "should contain"
+    Expect.isFalse ((an).Contains "ORPHANED-RESULT") "dropped"
+
+let ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair`` () =
+    let blobs = blobsTmp ()
+    // an assistant tool_use whose Result is not in the window — both providers reject an unanswered tool_use, so a
+    // synthetic error result is appended (cc/codex), preserving the model's action.
+    let recent = [ uTurn "ada" "go"; { role = Assistant; content = [ Call(CallId 5, ToolRef "search", Args "{}") ]; reasoning = None } ]
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    Expect.stringContains (an) ("tool_use") "the model's tool_use is kept (its action is preserved)"
+    Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
+    Expect.equal (an.Split("call_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the CallId"
 
 let ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change`` () =
     let blobs = blobsTmp ()
@@ -1576,7 +1587,8 @@ let tests =
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
-            testCase "an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire``
+            testCase "an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire``
+            testCase "an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair``
             testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
             testCase "the native request opens with a user message even when the window begins on an assistant turn" ``the native request opens with a user message even when the window begins on an assistant turn``
             testCase "a user message carries its sender (the API has no sender field), and consecutive senders merge into one message" ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
