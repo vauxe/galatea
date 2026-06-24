@@ -301,6 +301,31 @@ let ``anthropic reasoning is replayed verbatim to the same model and dropped on 
     let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] })
     Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound thinking block"
 
+let ``the native request opens with a user message even when the window begins on an assistant turn`` () =
+    let blobs = blobsTmp ()
+    // a long-conversation window whose oldest kept turn is an assistant reply — Anthropic requires a leading user message
+    let recent = [ { role = Assistant; content = [ Text "earlier reply" ]; reasoning = None }; uTurn "ada" "and now?" ]
+    let an = (MindAdapter.anthropicMessages blobs "m" recent).Result
+    match an with
+    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"user\"") "the first message must be a user message (a neutral anchor is prepended)"
+    | [] -> failwith "expected at least one message"
+    let oa = (MindAdapter.openAiMessages blobs recent).Result
+    match oa with
+    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"user\"") "the first message must be a user message"
+    | [] -> failwith "expected at least one message"
+
+let ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message`` () =
+    let blobs = blobsTmp ()
+    // two perceptions from different people, journaled back-to-back (one arrived mid-thought)
+    let recent = [ uTurn "ada" "hi"; uTurn "bo" "me too" ]
+    let msgs = (MindAdapter.openAiMessages blobs recent).Result
+    // attribution is preserved as a chat-style prefix...
+    let body = Json.serialize (List.toArray msgs)
+    Expect.stringContains (body) ("ada: hi") "the sender is folded into the user text (the wire has no sender field)"
+    Expect.stringContains (body) ("bo: me too") "should contain"
+    // ...and the two same-role user turns coalesce into a single user message (no consecutive-user-role on the wire)
+    Expect.equal (List.length msgs) (1) "consecutive user turns merge into one user message"
+
 let ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])`` () =
     let blobs = blobsTmp ()
     // an empty model reply (no text, no calls) landed in the tail; a later think must still produce a valid Anthropic body
@@ -1553,6 +1578,8 @@ let tests =
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
             testCase "an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire``
             testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
+            testCase "the native request opens with a user message even when the window begins on an assistant turn" ``the native request opens with a user message even when the window begins on an assistant turn``
+            testCase "a user message carries its sender (the API has no sender field), and consecutive senders merge into one message" ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
             testCase "an empty assistant reply does not render an empty content array (Anthropic rejects content:[])" ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])``
             testCase "perceived images carry a copyable handle marker into the native request (so the model can remember them)" ``perceived images carry a copyable handle marker into the native request (so the model can remember them)``
             testCase "the remember tool keeps a perceived image via its handle (multimodal authoring)" ``the remember tool keeps a perceived image via its handle (multimodal authoring)``
