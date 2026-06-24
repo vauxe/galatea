@@ -341,52 +341,79 @@ module MindAdapter =
     let private baseDelayMs = 500.0
     let private maxDelayMs = 20000.0
 
-    // POST with bounded transient-failure retry. A 429 / 408 / 5xx (incl. 529 overloaded) or a network / timeout fault is
-    // NOT "the mind is unreachable" — the model is reachable, just busy — so the adapter retries with exponential backoff
-    // + jitter, honoring `Retry-After` when the server gives it. Only after exhausting honest retries does it throw → the
-    // shell folds a Faulted (rest, honest). Retrying is faithful invocation, never steering: the model and its output are
-    // unchanged. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
-    let private postJson (url: string) (headers: (string * string) list) (body: string) : Task<string> =
-        let backoffMs (n: int) (after: TimeSpan option) =
-            match after with
-            | Some d when d > TimeSpan.Zero -> int (min d.TotalMilliseconds maxDelayMs)
-            | _ ->
-                let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
-                int (exp * (0.75 + 0.5 * System.Random.Shared.NextDouble())) // ±25% jitter
-        let rec attempt (n: int) : Task<string> =
+    let private backoffMs (n: int) (after: TimeSpan option) =
+        match after with
+        | Some d when d > TimeSpan.Zero -> int (min d.TotalMilliseconds maxDelayMs)
+        | _ ->
+            let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
+            int (exp * (0.75 + 0.5 * System.Random.Shared.NextDouble())) // ±25% jitter
+
+    // Send with bounded transient-failure retry, returning the SUCCESS response (headers read; the caller reads the body
+    // whole or streams it). A 429 / 408 / 5xx (incl. 529 overloaded) or a network / timeout fault is NOT "the mind is
+    // unreachable" — the model is reachable, just busy — so it retries with exponential backoff + jitter, honoring
+    // `Retry-After`. Only after exhausting honest retries does it throw → the shell folds a Faulted. Retrying is faithful
+    // invocation, never steering. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
+    // (Retry covers establishing the response; once a stream is flowing, a mid-stream fault throws — the partial is lost.)
+    let private sendWithRetry (url: string) (headers: (string * string) list) (body: string) : Task<HttpResponseMessage> =
+        let rec attempt (n: int) : Task<HttpResponseMessage> =
             task {
                 let! outcome =
                     task {
                         try
-                            use req = new HttpRequestMessage(HttpMethod.Post, url)
+                            let req = new HttpRequestMessage(HttpMethod.Post, url)
                             for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
                             req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
-                            let! resp = http.SendAsync req
-                            let! txt = resp.Content.ReadAsStringAsync()
+                            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
                             if resp.IsSuccessStatusCode then
-                                return Ok txt
+                                return Ok resp // the caller owns + disposes it (read whole, or streamed)
                             else
+                                let! txt = resp.Content.ReadAsStringAsync()
                                 let code = int resp.StatusCode
-                                let retryable = code = 408 || code = 429 || code >= 500
                                 let after =
                                     match resp.Headers.RetryAfter with
                                     | null -> None
                                     | ra when ra.Delta.HasValue -> Some ra.Delta.Value
                                     | ra when ra.Date.HasValue -> Some(ra.Date.Value - DateTimeOffset.UtcNow)
                                     | _ -> None
-                                return Error(code, retryable, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
+                                resp.Dispose() // ResponseHeadersRead holds the connection open until disposed — release it before retrying
+                                return Error(code, code = 408 || code = 429 || code >= 500, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
                         with
                         | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message) // network — transient
                         | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message) // per-request timeout — transient
                     }
                 match outcome with
-                | Ok txt -> return txt
+                | Ok resp -> return resp
                 | Error(_, retryable, after, _) when retryable && n < maxAttempts ->
                     do! Task.Delay(backoffMs n after)
                     return! attempt (n + 1)
                 | Error(code, _, _, msg) -> return failwithf "provider HTTP %d: %s" code msg
             }
         attempt 1
+
+    let private postJson (url: string) (headers: (string * string) list) (body: string) : Task<string> =
+        task {
+            use! resp = sendWithRetry url headers body
+            return! resp.Content.ReadAsStringAsync()
+        }
+
+    // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
+    // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
+    // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
+    let private readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) : Task<unit> =
+        task {
+            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body
+            use! stream = resp.Content.ReadAsStreamAsync()
+            use reader = new System.IO.StreamReader(stream)
+            let mutable go = true
+            while go do
+                let! line = reader.ReadLineAsync()
+                match line with
+                | null -> go <- false
+                | l when l.StartsWith "data:" ->
+                    let payload = l.Substring(5).Trim()
+                    if payload <> "" && payload <> "[DONE]" then onData payload
+                | _ -> ()
+        }
 
     // ---- response → Reply (text + calls + reasoning; malformed → throws → Faulted) ----
     let extractOpenAi (txt: string) : Reply =
@@ -450,6 +477,37 @@ module MindAdapter =
             |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the reasoning items
         { say = say; calls = calls; reasoning = reasoning }
 
+    // Stream the Responses SSE: surface each `output_text.delta` live via `stream` (the spoken words, as they form), and
+    // collect each completed `output_item.done` item; on the terminal `response.completed` the stream ends. The collected
+    // items are exactly the non-streaming `output[]` shape, so the assembled Reply reuses `extractResponses` verbatim — no
+    // second parser. A malformed event line is skipped (never fatal mid-stream); reasoning deltas aren't surfaced (the
+    // encrypted reasoning rides the completed item, captured by extractResponses). The kernel still folds one atomic reply.
+    let responsesStreamReply (stream: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+        task {
+            let items = System.Collections.Generic.List<string>()
+            let mutable failure = None // an in-band provider failure (status != completed) — surfaced honestly, never a fabricated partial
+            let onData (payload: string) =
+                try
+                    use d = JsonDocument.Parse payload
+                    let root = d.RootElement
+                    match strProp root "type" "" with
+                    | "response.output_text.delta" -> stream (strProp root "delta" "") // the spoken words, live
+                    | "response.output_item.done" -> (match tryProp root "item" with Some it -> items.Add(it.GetRawText()) | None -> ())
+                    | "response.failed" | "error" ->
+                        // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial she
+                        // still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
+                        let strAt (path: string list) =
+                            (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
+                            |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+                        failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
+                    | _ -> ()
+                with _ -> ()
+            do! readSse url headers body onData
+            match failure with
+            | Some why -> return failwithf "responses stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None -> return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," items))
+        }
+
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
@@ -505,6 +563,7 @@ module MindAdapter =
         [ "model", box model
           "input", box (List.toArray input)
           "store", box false
+          "stream", box true // SSE: deltas surface live, items assemble as they complete (responsesStreamReply)
           "prompt_cache_key", box (cacheKeyOf instructions) ]
         @ (if instructions <> "" then [ "instructions", box instructions ] else [])
         @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
@@ -548,14 +607,13 @@ module MindAdapter =
                     return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
-    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) : Mind =
+    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) : Mind =
         { think =
             fun prompt ->
                 task {
                     let! input = responsesInput blobs model prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
-                    let! txt = postJson (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
-                    let reply = extractResponses txt
+                    let! reply = responsesStreamReply stream (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
                     // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
                     return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
@@ -582,7 +640,9 @@ module MindAdapter =
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
-    let fromConfig (blobs: Blobs) (clock: Clock) (cfg: MindConfig) : Mind =
+    // `stream` is the live-token sink (the shell's faces.stream): the Responses adapter surfaces text deltas through it as
+    // they arrive; the others (and the stub) don't stream, so they never call it.
+    let fromConfig (blobs: Blobs) (clock: Clock) (stream: string -> unit) (cfg: MindConfig) : Mind =
         ignore clock
         match Config.activeProvider cfg with
         | None -> stub
@@ -593,7 +653,7 @@ module MindAdapter =
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
-                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort // Responses API; max_output_tokens omitted when None; reasoning enabled iff reasoningEffort set
+                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream // Responses API; SSE streaming via `stream`; reasoning enabled iff reasoningEffort set
                 | "anthropic" ->
                     match p.maxTokens with
                     | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget // thinking enabled iff thinkingBudget set

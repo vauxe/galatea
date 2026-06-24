@@ -61,6 +61,7 @@ type Being =
     { dir: string
       env: Env
       said: ResizeArray<string>
+      streamed: ResizeArray<string>   // live text deltas surfaced mid-think (the streaming preview channel)
       notices: ResizeArray<Notice>
       time: int64 ref
       mutable st: State
@@ -68,16 +69,17 @@ type Being =
 
 // Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
 // blobs + clock (the real provider adapter needs the blobs for image blocks); a scripted mind ignores them.
-let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
     let blobs = FileBlobs.create dir
-    let mind = mkMind blobs clock
-    let memory = FileMemory.create dir clock
     let said = ResizeArray<string>()
+    let streamed = ResizeArray<string>()
     let notices = ResizeArray<Notice>()
-    let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); notify = (fun n -> notices.Add n; Task.FromResult()) }
+    let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); stream = (fun d -> streamed.Add d); notify = (fun n -> notices.Add n; Task.FromResult()) }
+    let mind = mkMind blobs clock faces.stream // faces first, so a streaming adapter surfaces live deltas through it
+    let memory = FileMemory.create dir clock
     Store.init dir
     let budget: Budget = { chars = 24000 }
     let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
@@ -107,10 +109,10 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
           standingSelf = (fun () -> FileMemory.readStanding dir)
           report = fun rs -> statusSnapshot.Value <- rs }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
-    { dir = dir; env = env; said = said; notices = notices; time = time; st = State.initial; wm = 0 }
+    { dir = dir; env = env; said = said; streamed = streamed; notices = notices; time = time; st = State.initial; wm = 0 }
 
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ -> mind) grants skillsDir
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading the durable state forward
 let private drive (b: Being) (events: Event list) : Live =
@@ -354,11 +356,18 @@ let private openAiSay (text: string) = sprintf """{"choices":[{"message":{"conte
 let private openAiToolCall (tool: string) (argsJson: string) =
     sprintf """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%s,"arguments":%s}}]}}]}""" (jstr tool) (jstr argsJson)
 
-// native OpenAI Responses-API responses: the `output` array carries an assistant message (output_text), or a flat
-// function_call item. Mirrors the Chat builders above, for the Responses dialect.
-let private responsesSay (text: string) = sprintf """{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}]}""" (jstr text)
+// native OpenAI Responses-API responses are an SSE stream (the adapter reads `data:` event lines): a text reply streams
+// an output_text.delta (the live preview) then a message output_item.done; a tool call is a function_call
+// output_item.done; every stream ends on response.completed. The adapter assembles the done items (reusing the
+// non-streaming parser) and surfaces the deltas live.
+let private sse (json: string) = sprintf "data: %s\n\n" json
+let private responsesSay (text: string) =
+    sse (sprintf """{"type":"response.output_text.delta","delta":%s}""" (jstr text))
+    + sse (sprintf """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}}""" (jstr text))
+    + sse """{"type":"response.completed","response":{}}"""
 let private responsesToolCall (tool: string) (argsJson: string) =
-    sprintf """{"output":[{"type":"function_call","call_id":"call_1","name":%s,"arguments":%s}]}""" (jstr tool) (jstr argsJson)
+    sse (sprintf """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":%s,"arguments":%s}}""" (jstr tool) (jstr argsJson))
+    + sse """{"type":"response.completed","response":{}}"""
 
 // serve canned `responses` (one per think, in order) from a localhost listener; the request body is drained and
 // ignored. `fallback` is returned (provider-shaped) once the queue is exhausted, so a stray think can't deadlock.
@@ -414,9 +423,9 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
-let private responsesMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None
-let private responsesReasoningMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high")
+let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
+let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream
+let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> Mind = fun blobs _ stream -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -482,6 +491,12 @@ let ``E2E (real adapter, fake provider): the Responses API path greets back thro
         let b = mkBeingF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello from Responses") "should contain") // the real responsesInput/responsesBody/extractResponses path ran
+let ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face`` () =
+    withFakeResponses [ responsesSay "live tokens" ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("live tokens") "the assembled reply still surfaces canonically"
+        Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens")) "the output_text.delta surfaced live through faces.stream")
 
 let ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
@@ -494,12 +509,26 @@ let ``E2E (real adapter, fake provider): the Responses API path calls a tool nat
         Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the function_call_output) replied
 
+let ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply`` () =
+    // the SSE opens 200 then carries an in-band failure (no usable output) — must surface as a Faulted + MindUnreachable
+    // notice, never an empty/partial fabricated success (honest at the boundary).
+    let failed = sse """{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"""
+    withFakeResponses [ failed ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "no words fabricated when the provider failed in-band"
+        Expect.contains (b.notices) (MindUnreachable) "the in-band failure surfaces as the honest unreachable notice"
+        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+
 let ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "reason-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"REASONED"}""" (System.Text.Json.JsonSerializer.Serialize path)
-    // 1st think: a reasoning item (encrypted_content) + a function_call; 2nd think (over the tool result): a plain reply
-    let r1 = sprintf """{"output":[{"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"ENCRT-XYZ"},{"type":"function_call","call_id":"call_1","name":"fs_write","arguments":%s}]}""" (jstr argsJson)
+    // 1st think (SSE): a reasoning item (encrypted_content) + a function_call, both as output_item.done; 2nd think: a plain reply
+    let r1 =
+        sse (sprintf """{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"ENCRT-XYZ"}}""")
+        + sse (sprintf """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"fs_write","arguments":%s}}""" (jstr argsJson))
+        + sse """{"type":"response.completed","response":{}}"""
     withFakeResponsesCapturing [ r1; responsesSay "done reasoning" ] (fun baseUrl captured ->
         let b = mkBeingF (responsesReasoningMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
@@ -516,7 +545,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
     withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
         // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
         let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
-        let b = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) [] ""
+        let b = mkBeingF (fun blobs clock stream -> MindAdapter.fromConfig blobs clock stream cfg) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
@@ -546,7 +575,7 @@ let private liveCfg () : MindConfig option =
             | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
             | _ -> None
 
-let private liveBeing cfg grants skills = mkBeingF (fun blobs clock -> MindAdapter.fromConfig blobs clock cfg) grants skills
+let private liveBeing cfg grants skills = mkBeingF (fun blobs clock stream -> MindAdapter.fromConfig blobs clock stream cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
@@ -615,7 +644,9 @@ let tests =
             testCase "E2E (real adapter): a transient 503 is retried with backoff, then succeeds" ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds``
             testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
             testCase "E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path" ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path``
+            testCase "E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face" ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face``
             testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
+            testCase "E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply``
             testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
         ]

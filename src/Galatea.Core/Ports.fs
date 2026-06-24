@@ -19,7 +19,10 @@ type Tools =
       catalog: unit -> ToolCatalog }
 
 type Faces =
-    { express: string -> Task<unit>
+    { express: string -> Task<unit>      // the canonical surfacing of the reply's words (after the fold), or — when the
+                                         // reply streamed live — the finalizer of the already-shown line
+      stream: string -> unit             // a live text delta as it arrives mid-think (a progressive preview; the adapter
+                                         // calls it, a non-streaming mind never does); `express` reconciles the two
       notify: Notice -> Task<unit> }
 
 type Clock = { now: unit -> Instant }
