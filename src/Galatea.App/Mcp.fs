@@ -20,6 +20,13 @@ open Galatea.Core
 // stdio (a spawned process, one JSON-RPC 2.0 message per line); concurrent calls are matched to responses by id.
 module Mcp =
 
+    // The MCP protocol revision this client advertises in `initialize` — the current stable (date = last
+    // backwards-incompatible change). We use only the stable core (initialize / tools / resources / prompts), which is
+    // unchanged across recent revisions, so a server that supports an older one stays compatible (it responds with its
+    // own version; the core calls are version-agnostic). Sent as the `MCP-Protocol-Version` header on HTTP requests too.
+    [<Literal>]
+    let private protocolVersion = "2025-11-25"
+
     // A line-oriented duplex transport (one JSON-RPC message per line). Abstracted behind a record so the client
     // is testable against an in-memory server without spawning a process.
     type Transport =
@@ -87,6 +94,7 @@ module Mcp =
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
                 req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
                 req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream") |> ignore
+                req.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion) |> ignore // the spec requires this header on HTTP requests
                 if sessionId.IsSome then req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 let mutable sidVals: IEnumerable<string> = null
@@ -438,7 +446,7 @@ module Mcp =
                     let! initRes =
                         c.call
                             "initialize"
-                            {| protocolVersion = "2025-06-18"
+                            {| protocolVersion = protocolVersion
                                capabilities = emptyObj
                                clientInfo = {| name = "galatea"; version = "1" |} |}
                     do! c.notify "notifications/initialized" emptyObj

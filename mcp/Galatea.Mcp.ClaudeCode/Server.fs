@@ -31,7 +31,7 @@ module Server =
           run: JsonElement -> Task<Block list> }
 
     [<Literal>]
-    let private ProtocolVersion = "2025-06-18"
+    let private ProtocolVersion = "2025-11-25" // current stable; only the fallback — initialize echoes the client's requested version
 
     let private emptyObj: obj = Dictionary<string, obj>() // serializes to {}
     let private emptyArgsDoc = JsonDocument.Parse "{}" // held so its RootElement (below) stays valid for the process's life
@@ -83,11 +83,22 @@ module Server =
                 task {
                     match method with
                     | "initialize" ->
+                        // Echo the client's requested protocol version when it sent one — the spec says a server that
+                        // supports the requested version MUST respond with the same one, and we speak only the
+                        // version-agnostic stable core (initialize / tools/list / tools/call / ping). Fall back to our
+                        // default otherwise. (This is what the Codex MCP server does.)
+                        let ver =
+                            match paramsEl with
+                            | Some p ->
+                                match p.TryGetProperty "protocolVersion" with
+                                | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+                                | _ -> ProtocolVersion
+                            | None -> ProtocolVersion
                         do!
                             resultOf
                                 idEl
                                 (box
-                                    {| protocolVersion = ProtocolVersion
+                                    {| protocolVersion = ver
                                        capabilities = {| tools = emptyObj |}
                                        serverInfo = {| name = serverName; version = "1" |} |})
                     | "ping" -> do! resultOf idEl emptyObj
