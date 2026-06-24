@@ -112,6 +112,22 @@ let ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when
     Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":1e308}""") 86400.0 "huge finite -> clamped to 24h (under the FromSeconds / CancelAfter limits)"
     Expect.equal (Config.parseMcpTimeoutSec "not json") 600.0 "malformed -> default"
 
+let ``Config parses JSONC: line / block comments and trailing commas are tolerated`` () =
+    let jsonc =
+        "{\n"
+        + "  // a line comment\n"
+        + "  \"mind\": { \"active\": \"anthropic\", \"providers\": {\n"
+        + "    \"anthropic\": { \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, } /* block */\n"
+        + "  }},\n"
+        + "  \"mcpTimeoutSec\": 300, // trailing commas below\n"
+        + "  \"tools\": [ { \"kind\": \"fs\", \"reads\": [\"/w\"], \"writes\": [\"/w\"], }, ],\n"
+        + "}\n"
+    let cfg = Config.parse jsonc
+    Expect.equal cfg.active "anthropic" "the mind parse tolerates comments + trailing commas"
+    Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the provider is parsed through JSONC"
+    Expect.equal (Config.parseMcpTimeoutSec jsonc) 300.0 "mcpTimeoutSec is parsed through JSONC"
+    Expect.equal (List.length (Config.parseTools jsonc)) 1 "tools are parsed through JSONC"
+
 // ================= Genesis (constitution as a seeded given) =================
 
 let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
@@ -1801,6 +1817,7 @@ let tests =
             testCase "Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)" ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)``
             testCase "Config.parsePaceMs reads the optional pace; 0 when absent or malformed" ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
             testCase "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive" ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
+            testCase "Config parses JSONC: line / block comments and trailing commas are tolerated" ``Config parses JSONC: line / block comments and trailing commas are tolerated``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the standing self; empty content writes nothing" ``the revise tool writes the standing self; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``

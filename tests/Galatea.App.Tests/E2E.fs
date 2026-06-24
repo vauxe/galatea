@@ -847,6 +847,21 @@ let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-
             finally
                 client.dispose ()
 
+// Guard the SHIPPED example config: it is JSONC (// comments + trailing commas), so it must parse through the real
+// Config parsers. Catches any future syntax slip in the example that a build wouldn't (the file isn't compiled).
+let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
+    match findUp (AppContext.BaseDirectory) "galatea.slnx" with
+    | None -> skiptest "repo root not found"
+    | Some root ->
+        let path = Path.Combine(root, "galatea.config.example.json")
+        Expect.isTrue (File.Exists path) "the example config should exist at the repo root"
+        let json = File.ReadAllText path
+        let cfg = Config.parse json
+        Expect.equal cfg.active "anthropic" "the example's active provider parses (JSONC comments tolerated)"
+        Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
+        Expect.isNonEmpty (Config.parseTools json) "the example's tools array parses"
+        Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
+
 let tests =
     testList "Galatea.App.E2ETests" [
         testList "e2e" [
@@ -883,6 +898,7 @@ let tests =
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
+            testCase "E2E: the shipped galatea.config.example.json parses as JSONC" ``E2E: the shipped galatea.config.example.json parses as JSONC``
             testSequencedGroup "claude-mcp" (unixCase "E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
         testList "live" [
