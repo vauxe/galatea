@@ -32,8 +32,6 @@ let private reply (say: string) (calls: ToolCall list) : Reply = { say = say; ca
 let private rest (words: string list) : Reply = reply (String.concat "\n" words) []
 let private callC tool args : Reply = reply "" [ { tool = ToolRef tool; args = Args args } ]
 let private callsC calls : Reply = reply "" calls
-// speak + sustain: a recall call keeps the cascade going (an identical reply each time → drives the stall reflex)
-let private go (words: string list) : Reply = reply (String.concat "\n" words) [ { tool = ToolRef "recall"; args = Args "" } ]
 
 let private mindScript (replies: Reply list) : Mind =
     let q = System.Collections.Generic.Queue<Reply>(replies)
@@ -82,14 +80,14 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); notify = (fun n -> notices.Add n; Task.FromResult()) }
     Store.init dir
     let budget: Budget = { chars = 24000 }
-    let recentBound, stallAfter, timeout = 64, 6, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
+    let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
     let statusSnapshot = ref RuntimeStatus.empty
     let renderStatus () : Outcome =
         let rs = statusSnapshot.Value
         let wakes = (try Store.readWakes dir |> List.map (fun (Instant w) -> string w) with _ -> []) |> String.concat ","
-        Returned [ Text(sprintf "cadence: %s\nin-flight: %d\nwatermark: %d\nnear-stall: %b\narmed wakes: %s" (if rs.atRest then "at rest" else "thinking") rs.inFlight rs.watermark rs.stalled wakes) ]
+        Returned [ Text(sprintf "cadence: %s\nin-flight: %d\nwatermark: %d\narmed wakes: %s" (if rs.atRest then "at rest" else "thinking") rs.inFlight rs.watermark wakes) ]
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
     // the SAME tool wiring Program uses (spawn + skill on the provisioned world, bounded once, inward built-ins on
@@ -97,13 +95,13 @@ let private mkBeingF (mkMind: Blobs -> Clock -> Mind) (grants: ToolGrant list) (
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; stallAfter = stallAfter; timeout = timeout
+              recentBound = recentBound; timeout = timeout
               world = provisioned; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
-          budget = budget; recentBound = recentBound; stallAfter = stallAfter; timeout = timeout
+          budget = budget; recentBound = recentBound; timeout = timeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
           standingSelf = (fun () -> FileMemory.readStanding dir)
@@ -281,13 +279,6 @@ let ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces
     Expect.isEmpty (b.said) "should be empty" // no words fabricated as the expressed output
     Expect.contains (b.notices) (MindUnreachable) "should contain"
     Expect.isFalse (live.state.active) "should not hold" // the loop comes to rest honestly, not frozen
-
-let ``E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests`` () =
-    let b = mkBeing (mindFn (fun _ -> go [ "the same line" ])) [] "" // a mind stuck repeating itself, sustaining each time
-    let live = hears b "go"
-    Expect.equal (b.said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once, never re-said as it loops
-    Expect.contains (b.notices) (NonAdvancing) "should contain" // the reflex surfaced honestly
-    Expect.isFalse (live.state.active) "should not hold" // and rested the loop
 
 let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
@@ -612,7 +603,6 @@ let tests =
             testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
             testCase "E2E: own-time — the loop arms a wake and later rouses on its own clock" ``E2E: own-time — the loop arms a wake and later rouses on its own clock``
             testCase "E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice" ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice``
-            testCase "E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests" ``E2E: the stall reflex — a non-advancing thought is spoken once, then the loop rests``
             unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
             testCase "E2E: a path outside the granted workspace is honestly refused" ``E2E: a path outside the granted workspace is honestly refused``
             testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``

@@ -38,7 +38,6 @@ module Spawn =
           clock: Clock
           budget: Budget
           recentBound: int
-          stallAfter: int
           timeout: TimeSpan
           world: Map<string, ToolSchema * ToolRegistry.Handler> ref }
 
@@ -87,7 +86,7 @@ module Spawn =
                 let childTools = BuiltinTools.registry childMem d.clock (Store.armWake childDir) None None d.world.Value // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
-                      clock = d.clock; budget = d.budget; recentBound = d.recentBound; stallAfter = d.stallAfter
+                      clock = d.clock; budget = d.budget; recentBound = d.recentBound
                       timeout = d.timeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
                 let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]

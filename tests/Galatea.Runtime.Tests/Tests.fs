@@ -47,13 +47,12 @@ let ``a Perceived carrying an image Blob round-trips through the ledger JSON`` (
     let ev = Perceived(Sender "ada", [ Image { hash = "abc123"; mediaType = "image/png" }; Text "what is this?" ])
     Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"
 
-let ``a rich State round-trips through JSON — the awaiting set and fixed point included`` () =
+let ``a rich State round-trips through JSON — the awaiting set included`` () =
     let s =
         { s0 with
             thinking = true
             rouse = true
-            awaiting = Set.ofList [ CallId 1; CallId 2 ]
-            fixedPoint = Some(("hi", [ { tool = ToolRef "t"; args = Args "a" } ]), 1) }
+            awaiting = Set.ofList [ CallId 1; CallId 2 ] }
     Expect.equal (Json.deserialize<State>(Json.serialize s)) (s) "should be equal"
 
 let ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe`` () =
@@ -268,7 +267,7 @@ let ``deterministic effect ids: a re-folded tail re-emits the SAME outbox ids �
     Persistence.recover dir genesis |> ignore
     Expect.equal (Store.readOutbox dir |> List.length) (before) "should be equal" // same id re-staged → idempotent, count unchanged
 
-// ================= the loop (the live cycle): interpret · dispatch · pace · stall =================
+// ================= the loop (the live cycle): interpret · dispatch · pace =================
 
 let clock: Clock = { now = (fun () -> now0) }
 let private mem: Memory =
@@ -296,7 +295,7 @@ let mindFaulting: Mind = { think = fun _ -> Task.FromException<Reply>(Exception 
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
-      budget = { chars = 8000 }; recentBound = 64; stallAfter = 3
+      budget = { chars = 8000 }; recentBound = 64
       timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
@@ -414,16 +413,6 @@ let ``the recent tail carries the conversation just had (a User turn then an Ass
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = User(Sender "ada") && t.content = [ Text "hi" ])) "should hold"
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Assistant && t.content = [ Text "hi back" ])) "should hold"
 
-let ``a suppressed repeat is expressed once: the model speaks the line a single time while looping`` () =
-    let dir = tmpDir ()
-    let said, _, faces = recordingFaces ()
-    // the mind sustains the SAME reply (a tool call keeps the cascade going); the shell surfaces the line ONCE (the
-    // byte-identical repeats are suppressed) and the stall reflex rests the loop. Speech is the shell's, gated by repeats.
-    let mind = mindAlways (reply "the same line" [ call "x" ])
-    let e = { env dir mind faces (tools "ok") with stallAfter = 3 }
-    (Loop.drive e s0 0 [ Perceived(msg "go") ]).Result |> ignore
-    Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // spoken exactly once
-
 let ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -503,40 +492,6 @@ let ``the loop compresses the recent tail when it outgrows the window — lossle
     Expect.isTrue ((live.recent |> List.filter (fun t -> t.role = User(Sender "ada")) |> List.length) < 6) "should hold"
     // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
     Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived(_, bs) -> bs = [ Text(big 1) ] | _ -> false)) "should hold"
-
-let ``the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth`` () =
-    let dir = tmpDir ()
-    let said, notices, faces = recordingFaces ()
-    let mind = mindAlways (reply "" [ call "x" ]) // a degenerate loop: the identical tool-calling reply, forever
-    let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
-    let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Expect.isTrue (live.stalled) "should hold" // the loop stalled on the fixed point (own-time paused until new world)...
-    Expect.isFalse (live.state.active) "should not hold" // ...and rested rather than spinning
-    Expect.isTrue (Set.isEmpty live.state.awaiting) "should hold" // the short-circuited Think left nothing in flight
-    Expect.contains (notices) (NonAdvancing) "should contain"
-    Expect.isEmpty (said) "should be empty" // a non-advancing reply speaks nothing
-
-let ``a repeated SPEAKING fixed point is spoken once, not stallAfter times`` () =
-    let dir = tmpDir ()
-    let said, notices, faces = recordingFaces ()
-    let mind = mindAlways (reply "the same line" [ call "x" ]) // the identical *speaking* reply, forever
-    let e = { env dir mind faces (tools "ok") with stallAfter = 3 }
-    let live = (Loop.drive e s0 0 [ Perceived(msg "spin") ]).Result
-    Expect.equal (said |> Seq.filter ((=) "the same line") |> Seq.length) (1) "should be equal" // said once — never re-spoken while looping
-    Expect.equal (said.Count) (1) "should be equal" // ...and no stray utterance leaked
-    Expect.contains (notices) (NonAdvancing) "should contain" // the reflex still rests the loop
-    Expect.isFalse (live.state.active) "should not hold"
-
-let ``a perceived breaks a stall: new world is never starved by the guard`` () =
-    let dir = tmpDir ()
-    let said, _, faces = recordingFaces ()
-    // first the degenerate loop stalls; then a real reply once the loop is roused anew by a fresh perception
-    let spin = reply "" [ call "x" ]
-    let mind = mindReturning [ spin; spin; spin; reply "I'm here" [] ]
-    let e = { env dir mind faces (tools "ok") with stallAfter = 2 }
-    let live = (Loop.drive e s0 0 [ Perceived(msg "spin"); Perceived(msg "hey, listen") ]).Result
-    Expect.contains (said) ("I'm here") "should contain" // the second perception got a real, non-short-circuited think
-    Expect.isFalse (live.stalled) "should not hold" // a perceived clears the stall
 
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
@@ -653,7 +608,7 @@ let tests =
         testList "unit" [
             testCase "each Event kind round-trips through JSON" ``each Event kind round-trips through JSON``
             testCase "a Perceived carrying an image Blob round-trips through the ledger JSON" ``a Perceived carrying an image Blob round-trips through the ledger JSON``
-            testCase "a rich State round-trips through JSON — the awaiting set and fixed point included" ``a rich State round-trips through JSON — the awaiting set and fixed point included``
+            testCase "a rich State round-trips through JSON — the awaiting set included" ``a rich State round-trips through JSON — the awaiting set included``
             testCase "an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe" ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe``
             testCase "each Effect kind round-trips through JSON" ``each Effect kind round-trips through JSON``
             testCase "each OutboxStatus round-trips — Held survives the durable form" ``each OutboxStatus round-trips — Held survives the durable form``
@@ -692,12 +647,8 @@ let tests =
             testCase "a tool result's content survives a restart even when the window trimmed its Call (attribution degrades gracefully)" ``a tool result's content survives a restart even when the window trimmed its Call (attribution degrades gracefully)``
             testCase "a thought's several tool calls dispatch concurrently, not serially" ``a thought's several tool calls dispatch concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User turn then an Assistant turn)" ``the recent tail carries the conversation just had (a User turn then an Assistant turn)``
-            testCase "a suppressed repeat is expressed once: the model speaks the line a single time while looping" ``a suppressed repeat is expressed once: the model speaks the line a single time while looping``
             testCase "an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
             testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
-            testCase "the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth" ``the stall reflex: a fixed point rests the loop and surfaces NonAdvancing — never starving the depth``
-            testCase "a repeated SPEAKING fixed point is spoken once, not stallAfter times" ``a repeated SPEAKING fixed point is spoken once, not stallAfter times``
-            testCase "a perceived breaks a stall: new world is never starved by the guard" ``a perceived breaks a stall: new world is never starved by the guard``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
             testCase "a dispatched-but-unjournaled result is recovered and the turn completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded``

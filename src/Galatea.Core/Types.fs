@@ -54,13 +54,13 @@ type Event =
     | Perceived of Sender * Block list    // the world reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
     | Replied of Block list * string option   // the in-flight Think replied: content blocks (Text / Image / Call) + the model's verbatim reasoning string
     | Answered of CallId * Outcome        // a tool call (that CallId) resolved — discharges the join
-    | Faulted of string                   // the Think gave NO honest answer (unreachable, a classifier refusal, the stall reflex) — rest + a notice, never a fabricated reply
+    | Faulted of string                   // the Think gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
 
 type Effect =
     | Think                               // call the model (serial — no id): the deliberative cognition
     | Invoke of CallId * ToolRef * Args   // run ONE tool (memory / own-time / recall / the world / spawn — all tools), correlated by CallId
 // An Effect is a dispatch decide must correlate (Think → Replied/Faulted, Invoke → Answered). Speaking has no result to
-// fold, so it is NOT an effect — the shell surfaces the reply's text (gated by the stall reflex). Memory and own-time
+// fold, so it is NOT an effect — the shell surfaces the reply's text. Memory and own-time
 // are tools behind Invoke, never effects; there is no Cease — stopping is resting.
 
 // The record — the model-facing VIEW assemble projects from the Event ledger (Role/Turn group Blocks into native
@@ -85,17 +85,13 @@ type Prompt =
 type State =
     { thinking: bool                          // a Think is in flight (serial — at most one); set when decide emits Think, cleared on its Replied/Faulted
       awaiting: Set<CallId>                    // tool calls in flight; the join is complete when this empties
-      rouse: bool                              // think again once current work settles (a reply called tools, or a perception arrived mid-thought)
-      fixedPoint: ((string * ToolCall list) * int) option }   // the cognition's fixed point: the last reply's (say, calls) + its in-a-row repeat count (None = none); the stall reflex compares it
+      rouse: bool }                            // think again once current work settles (a reply called tools, or a perception arrived mid-thought)
     // wall-clock is the shell's; decide never reads it, so it is not stored. The CallId counter is the shell's (it mints
     // when forming events), so it is not stored either. at-rest ⟺ nothing in flight — derived, never stored.
     member this.active = this.thinking || not (Set.isEmpty this.awaiting)
-    // the stall count: extra consecutive repeats of the current reply (0 = seen once / no fixed point).
-    member this.repeats = match this.fixedPoint with Some(_, k) -> k | None -> 0
 
 module State =
     let initial =
         { thinking = false
           awaiting = Set.empty
-          rouse = false
-          fixedPoint = None }
+          rouse = false }

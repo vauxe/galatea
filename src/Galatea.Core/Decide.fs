@@ -10,28 +10,16 @@ module Decide =
     let private think (s: State) : State * Effect list =
         { s with thinking = true; rouse = false }, [ Think ]
 
-    // rest: clear the fixed point, so the next waking is a fresh occasion (the stall guard counts only consecutive
-    // identical replies within one uninterrupted sustain cascade). With nothing in flight, the loop is at-rest by derivation.
+    // rest: nothing in flight, so the loop is at-rest by derivation.
     let private quiesce (s: State) : State * Effect list =
-        { s with thinking = false; rouse = false; fixedPoint = None }, []
+        { s with thinking = false; rouse = false }, []
 
     // The Call blocks in a reply, in order, as (CallId, ToolRef, Args).
     let private callsOf (blocks: Block list) =
         blocks |> List.choose (function Call(id, t, a) -> Some(id, t, a) | _ -> None)
 
-    // The reply's comparable semantic content for the stall reflex — the model's deliberate output (text + tool calls by
-    // name and args), CallIds excluded (they are the shell's mint, fresh each time, never "what the model said").
-    let private replyKey (blocks: Block list) : string * ToolCall list =
-        let say = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
-        let calls = callsOf blocks |> List.map (fun (_, t, a) -> { tool = t; args = a })
-        say, calls
-
     let private onReplied (s: State) (blocks: Block list) : State * Effect list =
-        // a byte-identical sustained reply is a fixed point: the loop surfaces it ONCE (it reads .repeats), then the
-        // stall reflex rests — decide only tracks the count. n = repeats in a row (0 = first seen).
-        let key = replyKey blocks
-        let n = match s.fixedPoint with Some(k, j) when k = key -> j + 1 | _ -> 0
-        let s = { s with thinking = false; fixedPoint = Some(key, n) }
+        let s = { s with thinking = false }
         match callsOf blocks with
         | [] ->
             // no tool calls: the reply rests, unless a perception arrived mid-thought (rouse) — then address it.
@@ -55,10 +43,8 @@ module Decide =
     let decide (state: State) (event: Event) : State * Effect list =
         match event with
         | Perceived _ ->
-            // new world clears the fixed point — so a perception is never starved by the stall guard.
-            let s = { state with fixedPoint = None }
-            if s.active then { s with rouse = true }, []      // busy → seen at the next think
-            else think s                                       // idle → respond
+            if state.active then { state with rouse = true }, []  // busy → seen at the next think
+            else think state                                       // idle → respond
 
         | Replied (blocks, _reasoning) ->
             // resolves the in-flight Think (decide never reads the reasoning — assemble carries it to the record).

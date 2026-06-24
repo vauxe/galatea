@@ -99,28 +99,6 @@ let ``decide ignores the reasoning string — same routing with or without it`` 
     let without = Decide.decide thinking (Replied([], None))
     Expect.equal (withR) (without) "should be equal" // the body never reads the model's reasoning
 
-// --- stall bookkeeping (the shell reads the count) ---
-
-let ``identical replies increment the repeat count`` () =
-    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ]) // fixed point set, repeats 0
-    Expect.equal (s1.repeats) (0) "should be equal"
-    let s2, _ = Decide.decide s1 (Answered(CallId 1, Returned [])) // join discharged → re-think
-    let s3, _ = Decide.decide s2 (replied "" [ callBlock 2 "x" ]) // identical key (CallId differs, excluded)
-    Expect.equal (s3.repeats) (1) "should be equal"
-
-let ``a rest clears the fixed point`` () =
-    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ])
-    Expect.isTrue (Option.isSome s1.fixedPoint) "should hold"
-    let s2, _ = Decide.decide s1 (Answered(CallId 1, Returned [])) // re-think
-    let s3, _ = Decide.decide s2 (replied "done" []) // no calls, not roused → rest
-    Expect.isFalse (s3.active) "should not hold"
-    Expect.isTrue (Option.isNone s3.fixedPoint) "should hold"
-
-let ``a perceived clears the fixed point — new world is never starved`` () =
-    let s1, _ = Decide.decide thinking (replied "" [ callBlock 1 "x" ]) // fixed point set, still active (awaiting)
-    let s2, _ = Decide.decide s1 perceive // mid-cascade arrival clears the fixed point
-    Expect.isTrue (Option.isNone s2.fixedPoint) "should hold"
-
 // --- own-time: a wake comes due as a Perceived from the clock (the core never branches on who) ---
 
 let ``the clock sender is perceived like any other — the core never branches on who`` () =
@@ -193,9 +171,6 @@ let tests =
             testCase "a reply with no Think in flight is absorbed" ``a reply with no Think in flight is absorbed``
             testCase "an answer for an unknown call is absorbed without effect" ``an answer for an unknown call is absorbed without effect``
             testCase "decide ignores the reasoning string — same routing with or without it" ``decide ignores the reasoning string — same routing with or without it``
-            testCase "identical replies increment the repeat count" ``identical replies increment the repeat count``
-            testCase "a rest clears the fixed point" ``a rest clears the fixed point``
-            testCase "a perceived clears the fixed point — new world is never starved" ``a perceived clears the fixed point — new world is never starved``
             testCase "the clock sender is perceived like any other — the core never branches on who" ``the clock sender is perceived like any other — the core never branches on who``
             testCase "assemble keeps the constitution frame whole and trims the recent tail to budget" ``assemble keeps the constitution frame whole and trims the recent tail to budget``
             testCase "assemble trims the recent tail keeping the NEWEST turn, dropping the oldest" ``assemble trims the recent tail keeping the NEWEST turn, dropping the oldest``

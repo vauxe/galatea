@@ -14,14 +14,12 @@ type RuntimeStatus =
     { inFlight: int       // result-bearing effects in flight (a Think out, plus the awaited tool calls)
       openInvokes: int    // the join: tool invokes still awaited
       watermark: int      // the durable watermark (events committed)
-      atRest: bool        // nothing in flight ⟺ at rest
-      repeats: int        // consecutive identical replies (the stall count)
-      stalled: bool }     // the stall reflex tripped (the reply stopped advancing)
+      atRest: bool }      // nothing in flight ⟺ at rest
 
 module RuntimeStatus =
-    let empty = { inFlight = 0; openInvokes = 0; watermark = 0; atRest = true; repeats = 0; stalled = false }
+    let empty = { inFlight = 0; openInvokes = 0; watermark = 0; atRest = true }
 
-// The adapters + tunables the loop runs against. The tunables (budget, recentBound, stallAfter, pace) are the
+// The adapters + tunables the loop runs against. The tunables (budget, recentBound, pace) are the
 // "settled in code" knobs ARCHITECTURE.md leaves to the shell — none is a conversational ceiling.
 type Env =
     { dir: string
@@ -32,7 +30,6 @@ type Env =
       clock: Clock
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent turns to carry as the volatile tail
-      stallAfter: int              // fixed-point repeat threshold (trips only on a non-evolving reply)
       timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Answered Refused), never a frozen being-instance
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Block list // the seeded given (the standing frame), read fresh each think — immutable
@@ -44,8 +41,7 @@ type Env =
 type Live =
     { state: State
       wm: int
-      recent: Turn list              // oldest-first, bounded to recentBound — the volatile short-term tail, projected from the ledger
-      stalled: bool }                // the stall reflex tripped → pause self-scheduled own-time (armed wakes) until a perception, so a fixed point that arms an immediate wake can't re-trigger itself
+      recent: Turn list }            // oldest-first, bounded to recentBound — the volatile short-term tail, projected from the ledger
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is committed;
 // the durable outbox is dispatched through the ports; each result-bearing effect's resolution folds back as an event
@@ -53,8 +49,6 @@ type Live =
 // effect is re-run on redrive (at-least-once) and a duplicate resolution is absorbed by `decide`.
 module Loop =
 
-    [<Literal>]
-    let private nonAdvancing = "non-advancing"
     [<Literal>]
     let private clockWho = "clock"
 
@@ -124,9 +118,9 @@ module Loop =
 
     // Dispatch one outbox effect. Both effects are result-bearing and return the event they fold to (NOT marked Done
     // here — the loop does that once it's journaled). A throwing/timing-out port becomes an honest result (mind →
-    // Faulted; tool → an attributed Answered Refused), never a hang. The bool is the stall signal. The Think branch is
-    // where the shell mints the reply's CallIds (serial — Thinks are dispatched on the ordered path).
-    let private dispatchOne (env: Env) (live: Live) (nextId: int ref) (e: OutboxEntry) : Task<Event option * bool> =
+    // Faulted; tool → an attributed Answered Refused), never a hang. The Think branch is where the shell mints the
+    // reply's CallIds (serial — Thinks are dispatched on the ordered path).
+    let private dispatchOne (env: Env) (live: Live) (nextId: int ref) (e: OutboxEntry) : Task<Event option> =
         task {
             let setStatus s = Store.updateOutbox env.dir { e with status = s }
             let inline awaited (t: Task<'a>) = t.WaitAsync env.timeout
@@ -136,65 +130,57 @@ module Loop =
                 setStatus Started
                 try
                     let! outcome = awaited (env.tools.invoke { tool = tool; args = args })
-                    return Some(Answered(cid, outcome)), false
+                    return Some(Answered(cid, outcome))
                 with ex ->
                     // a tool that gives no answer (timeout / throw) IS the tool refusing — an attributed Answered Refused
                     // (Faulted is reserved for MIND faults, which carry no tool), so its Tool turn stays self-described.
-                    return Some(Answered(cid, Refused("no answer — " + faultOf ex))), false
+                    return Some(Answered(cid, Refused("no answer — " + faultOf ex)))
             | Think ->
-                if live.state.repeats >= env.stallAfter then
-                    setStatus Started // the reflex ran; the loop settles it once its Faulted is journaled
-                    do! env.faces.notify NonAdvancing // a fixed point, surfaced honestly — never forbidden, just at rest
-                    return Some(Faulted nonAdvancing), true
-                else
-                    setStatus Held // committed, awaiting the compute budget
-                    do! env.pace ()
-                    setStatus Started
-                    try
-                        // Assemble is PURE and awaits no port (the standing frame is read in-memory), so it needs no
-                        // deadline — only the mind is a port that can hang, so `awaited` wraps just `mind.think`. A hung
-                        // mind surfaces as a Faulted; the being-instance never freezes.
-                        let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
-                        let! reply = awaited (env.mind.think prompt)
-                        // form the reply event: text first, then the tool calls — the shell mints a CallId for each
-                        // (the one handle the record's Call, the Invoke, and its Answered all share).
-                        let blocks =
-                            (if reply.say <> "" then [ Text reply.say ] else [])
-                            @ (reply.calls |> List.map (fun c -> incr nextId; Call(CallId !nextId, c.tool, c.args)))
-                        return Some(Replied(blocks, reply.reasoning)), false
-                    with ex ->
-                        do! env.faces.notify MindUnreachable // the model is unreachable; the body never speaks for the mind
-                        return Some(Faulted(faultOf ex)), false
+                setStatus Held // committed, awaiting the compute budget
+                do! env.pace ()
+                setStatus Started
+                try
+                    // Assemble is PURE and awaits no port (the standing frame is read in-memory), so it needs no
+                    // deadline — only the mind is a port that can hang, so `awaited` wraps just `mind.think`. A hung
+                    // mind surfaces as a Faulted; the being-instance never freezes.
+                    let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
+                    let! reply = awaited (env.mind.think prompt)
+                    // form the reply event: text first, then the tool calls — the shell mints a CallId for each
+                    // (the one handle the record's Call, the Invoke, and its Answered all share).
+                    let blocks =
+                        (if reply.say <> "" then [ Text reply.say ] else [])
+                        @ (reply.calls |> List.map (fun c -> incr nextId; Call(CallId !nextId, c.tool, c.args)))
+                    return Some(Replied(blocks, reply.reasoning))
+                with ex ->
+                    do! env.faces.notify MindUnreachable // the model is unreachable; the body never speaks for the mind
+                    return Some(Faulted(faultOf ex))
         }
 
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once), returning each
-    // result-bearing effect's `(id, event)` and whether the stall reflex tripped.
+    // result-bearing effect's `(id, event)`.
     //
     // A thought's several `Invoke`s are a parallel SET (joined by `awaiting`, which `decide` discharges
     // order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock instead of serializing,
     // while the being-instance stays one continuous self: only the slow IO overlaps; State and the ledger are the loop's
     // alone to write, and the results fold back one event at a time. A lone Think keeps the ordered (serial) path, so its
     // CallId minting is race-free. Concurrency is safe at the store: each outbox entry is its own file.
-    let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list * bool> =
+    let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
                 e.status = Queued || e.status = Held || (includeStarted && e.status = Started)
 
             let results = List<string * Event>()
-            let mutable stalled = false
-            let invokeTasks = List<string * Task<Event option * bool>>()
+            let invokeTasks = List<string * Task<Event option>>()
             for e in Store.readOutbox env.dir |> List.filter eligible do
                 match e.effect with
                 | Invoke _ -> invokeTasks.Add(e.id, dispatchOne env live nextId e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited below
                 | _ ->
-                    let! ev, st = dispatchOne env live nextId e // a lone Think stays serial — its CallId minting is the loop's alone
+                    let! ev = dispatchOne env live nextId e // a lone Think stays serial — its CallId minting is the loop's alone
                     match ev with Some r -> results.Add(e.id, r) | None -> ()
-                    if st then stalled <- true
             for (id, t) in invokeTasks do
-                let! ev, st = t
+                let! ev = t
                 match ev with Some r -> results.Add(id, r) | None -> ()
-                if st then stalled <- true
-            return List.ofSeq results, stalled
+            return List.ofSeq results
         }
 
     // Rebuild the live context after a (re)start: the recent tail, projected from the last `recentBound` ledger events.
@@ -202,7 +188,7 @@ module Loop =
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let tail = Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
         let recent = (([], tail) ||> List.fold (fun acc r -> acc @ turnsOf acc r.event)) |> trim env.recentBound
-        { state = state; wm = wm; recent = recent; stalled = false }
+        { state = state; wm = wm; recent = recent }
 
     // The CallId counter's resume point: past the max CallId BOTH in the recent ledger window AND in the still-open join
     // (`state.awaiting`). The awaiting set is restored verbatim from the snapshot and is NOT bounded by recentBound, so a
@@ -218,13 +204,11 @@ module Loop =
         { inFlight = (if live.state.thinking then 1 else 0) + Set.count live.state.awaiting
           openInvokes = Set.count live.state.awaiting
           watermark = live.wm
-          atRest = not live.state.active
-          repeats = live.state.repeats
-          stalled = live.stalled }
+          atRest = not live.state.active }
 
     // Fold one event: decide; commit (a no-op — an absorbed duplicate resolution from at-least-once redrive — is NOT
     // journaled, else replay would append a second copy of a result); settle the acked entry; disarm a now-due wake on a
-    // committed clock perception; surface the reply's words once (the stall reflex suppresses a repeat); update the live
+    // committed clock perception; surface the reply's words; update the live
     // caches; dispatch the newly-committed effects. Returns the new live and the results to fold next.
     let private foldOnce (env: Env) (live: Live) (nextId: int ref) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
@@ -252,10 +236,9 @@ module Loop =
                 Store.readWakes env.dir |> List.filter (fun (Instant w) -> w <= n) |> List.iter (Store.disarmWake env.dir)
             | _ -> ()
 
-            // surface the reply's words ONCE: a byte-identical sustained repeat is suppressed (the stall reflex then
-            // rests the loop) — decide's fixed point makes repeats > 0 on a repeat; speaking is the shell's, not an effect.
+            // surface the reply's words; speaking is the shell's, not an effect.
             match ev with
-            | Replied (blocks, _) when not noop && state'.repeats = 0 ->
+            | Replied (blocks, _) when not noop ->
                 let say = sayOf blocks
                 if say <> "" then do! env.faces.express say
             | _ -> ()
@@ -263,12 +246,10 @@ module Loop =
             // the recency tail, count-bounded, then autonomically compressed if it outgrew the attention window
             let turns = if noop then [] else turnsOf live.recent ev
             let! recent' = compressRecent env (trim env.recentBound (live.recent @ turns))
-            let stalledBase = match ev with Perceived _ -> false | _ -> live.stalled // new world clears a stall
 
-            let live1 = { state = state'; wm = wm'; recent = recent'; stalled = stalledBase }
-            let! results, stalledNow = dispatchEligible env live1 nextId false
+            let live' = { state = state'; wm = wm'; recent = recent' }
+            let! results = dispatchEligible env live' nextId false
             Store.pruneCompleted env.dir wm' // the outbox is now redrive-state only, so prune Done entries at-or-below the watermark
-            let live' = { live1 with stalled = stalledBase || stalledNow }
             env.report (statusOf live') // surface the live snapshot for the status built-in
             return live', (results |> List.map (fun (id, e) -> AckOutbox id, e))
         }
@@ -291,7 +272,7 @@ module Loop =
     let redrive (env: Env) (state: State) (wm: int) : Task<Event list> =
         task {
             let nextId = ref (nextCallId env state wm)
-            let! results, _ = dispatchEligible env (rehydrate env state wm) nextId true
+            let! results = dispatchEligible env (rehydrate env state wm) nextId true
             return results |> List.map snd
         }
 
@@ -309,7 +290,7 @@ module Loop =
 
             let nowMs () = let (Instant n) = env.clock.now () in n
 
-            let! redriven, _ = dispatchEligible env live nextId true
+            let! redriven = dispatchEligible env live nextId true
             for (id, ev) in redriven do work.Enqueue(AckOutbox id, ev)
 
             while alive do
@@ -321,9 +302,9 @@ module Loop =
                 else
                     // at rest — self-scheduled own-time is the armed wakes (no imposed beat). Fire a due one as a clock
                     // perception (an occasion the model answers, the body never naming the topic), else block for the next
-                    // input until the earliest armed wake falls due. A fixed-point stall pauses own-time; a perception clears it.
+                    // input until the earliest armed wake falls due.
                     let now = nowMs ()
-                    let armed = if live.stalled then [] else Store.readWakes env.dir // read once per idle pass (this branch blocks afterwards, so it's not a spin)
+                    let armed = Store.readWakes env.dir // read once per idle pass (this branch blocks afterwards, so it's not a spin)
                     let dueWake = armed |> List.exists (fun (Instant w) -> w <= now)
                     if dueWake then
                         // fire ONE own-time occasion as a clock perception. A slept host can leave several wakes past-due
