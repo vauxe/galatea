@@ -77,8 +77,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -472,12 +472,18 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
 
 // ================= MindAdapter: OpenAI Responses API (third native dialect) =================
 
-let ``extractResponses reads assistant text from output_text, function_call, and the reasoning summary`` () =
-    // a Responses output array: a reasoning item (summary), an assistant message (output_text), a function_call
-    let r = MindAdapter.extractResponses """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"let me think"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
+let ``extractResponses reads assistant text from output_text, function_call, and captures the encrypted reasoning item`` () =
+    // a Responses output: a reasoning item (summary + encrypted_content + a server id), an assistant message, a function_call
+    let r = MindAdapter.extractResponses """{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"let me think"}],"encrypted_content":"ENC123"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
     Expect.equal (r.say) ("hi") "assistant text comes from the message item's output_text part"
     Expect.equal (r.calls) ([ { tool = ToolRef "run"; args = Args """{"command":"ls"}""" } ]) "function_call name + arguments (a JSON string) captured verbatim"
-    Expect.equal (r.reasoning) (Some "let me think") "the reasoning summary_text is captured (for recall, like Chat's reasoning_content)"
+    // the reasoning item is captured WITH encrypted_content (for replay), as a re-emittable JSON array; the server id is DROPPED
+    Expect.isTrue (r.reasoning |> Option.exists (fun s -> s.Contains "ENC123")) "the encrypted_content is captured for replay"
+    Expect.isTrue (r.reasoning |> Option.exists (fun s -> s.Contains "let me think")) "the summary is preserved within the reasoning item"
+    Expect.isFalse (r.reasoning |> Option.exists (fun s -> s.Contains "rs_1")) "the server item id is dropped (a store:false continuation has no persisted item)"
+    // a reasoning item WITHOUT encrypted_content (reasoning not enabled) is not captured — nothing to replay
+    let rNoEnc = MindAdapter.extractResponses """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"x"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"""
+    Expect.equal (rNoEnc.reasoning) (None) "no encrypted_content → nothing to replay → None"
     // only a tool call: no message, no reasoning
     let r2 = MindAdapter.extractResponses """{"output":[{"type":"function_call","call_id":"call_2","name":"run","arguments":"{}"}]}"""
     Expect.equal (r2.say) ("") "no message item → no text"
@@ -491,7 +497,7 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
         [ uTurn "ada" "look it up"
           { role = Assistant; content = [ Text "ok"; Call(CallId 7, ToolRef "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
           { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
-    let body = MindAdapter.responsesBody "m" "sys" ((MindAdapter.responsesInput (blobsTmp ()) recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024)
+    let body = MindAdapter.responsesBody "m" "sys" ((MindAdapter.responsesInput (blobsTmp ()) "m" recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024) None
     // the system prompt rides the top-level `instructions`, NOT a message
     Expect.stringContains (body) ("\"instructions\":\"sys\"") "the frame is the top-level instructions string"
     Expect.isFalse ((body).Contains "\"role\":\"system\"") "no system message — Responses uses instructions"
@@ -507,31 +513,59 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
 
 let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key`` () =
     let blobs = blobsTmp ()
-    let input = (MindAdapter.responsesInput blobs [ uTurn "x" "hi" ]).Result
+    let input = (MindAdapter.responsesInput blobs "m" [ uTurn "x" "hi" ]).Result
     let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record" } ] }
-    let withTools = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools catalog) (Some 1024)
+    let withTools = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools catalog) (Some 1024) None
     Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
     Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
     Expect.isFalse ((withTools).Contains "\"function\":{") "Responses declares tools FLAT (name at top level), not nested under a function object"
     // empty catalog → no tools field at all (the autonomic compress only condenses to text)
-    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "tools omitted when empty"
+    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) None).Contains "\"tools\"") "tools omitted when empty"
     // max_output_tokens: omitted when None (the server's own max), sent when set
-    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) None).Contains "max_output_tokens") "Responses omits max_output_tokens when the owner provisioned none"
-    Expect.stringContains (MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 4096)) ("\"max_output_tokens\":4096") "sends the owner's cap when set"
+    Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) None None).Contains "max_output_tokens") "Responses omits max_output_tokens when the owner provisioned none"
+    Expect.stringContains (MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 4096) None) ("\"max_output_tokens\":4096") "sends the owner's cap when set"
     // instructions omitted when the frame is empty (no empty top-level field)
-    Expect.isFalse ((MindAdapter.responsesBody "m" "" input (MindAdapter.responsesTools { tools = [] }) None).Contains "\"instructions\"") "instructions omitted when the frame is empty"
+    Expect.isFalse ((MindAdapter.responsesBody "m" "" input (MindAdapter.responsesTools { tools = [] }) None None).Contains "\"instructions\"") "instructions omitted when the frame is empty"
     // a stable prompt_cache_key derived from the instructions/frame
     let keyOf (frame: string) =
-        use doc = System.Text.Json.JsonDocument.Parse(MindAdapter.responsesBody "m" frame input (MindAdapter.responsesTools { tools = [] }) None)
+        use doc = System.Text.Json.JsonDocument.Parse(MindAdapter.responsesBody "m" frame input (MindAdapter.responsesTools { tools = [] }) None None)
         doc.RootElement.GetProperty("prompt_cache_key").GetString()
     Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key"
     Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key"
+
+let ``the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set`` () =
+    let blobs = blobsTmp ()
+    let input = (MindAdapter.responsesInput blobs "m" [ uTurn "x" "hi" ]).Result
+    // reasoningEffort set → reasoning.effort at that level + include asks for the encrypted reasoning (so a store:false
+    // tool-use continuation can replay it, which the API requires)
+    let on = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
+    Expect.stringContains (on) ("\"effort\":\"high\"") "reasoningEffort set → reasoning.effort at that level"
+    Expect.stringContains (on) ("reasoning.encrypted_content") "...and include asks for the encrypted reasoning"
+    // None → the body never guesses a model's capability: no reasoning param, no include
+    let off = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) None
+    Expect.isFalse ((off).Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
+    Expect.isFalse ((off).Contains "encrypted_content") "...and no include"
+
+let ``responses reasoning item is replayed to the same model on a tool-use turn and dropped on a model change`` () =
+    let blobs = blobsTmp ()
+    // an assistant tool-use turn carrying its model-enveloped reasoning item (with encrypted_content)
+    let asst: Turn =
+        { role = Assistant
+          content = [ Call(CallId 7, ToolRef "search", Args "{}") ]
+          reasoning = Some """{"model":"m","blocks":[{"type":"reasoning","summary":[],"encrypted_content":"ENC777"}]}""" }
+    let recent = [ uTurn "ada" "look"; asst; { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    // same model → the reasoning item (encrypted_content) is replayed, leading the turn before the function_call
+    let same = MindAdapter.responsesBody "m" "sys" ((MindAdapter.responsesInput blobs "m" recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
+    Expect.stringContains (same) ("ENC777") "the encrypted reasoning is replayed to the same model (a store:false continuation needs it)"
+    // a model change → the encrypted state is model-bound, so it is dropped
+    let swapped = MindAdapter.responsesBody "other" "sys" ((MindAdapter.responsesInput blobs "other" recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
+    Expect.isFalse ((swapped).Contains "ENC777") "a different model must drop the model-bound reasoning item"
 
 let ``responsesInput carries a perceived image as a native input_image plus a copyable handle marker`` () =
     let blobs = blobsTmp ()
     let b = (blobs.put "image/png" [| 1uy; 2uy |]).Result
     let recent = [ { role = User(Sender "ada"); content = [ Text "see this"; Image b ]; reasoning = None } ]
-    let body = MindAdapter.responsesBody "m" "" ((MindAdapter.responsesInput blobs recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024)
+    let body = MindAdapter.responsesBody "m" "" ((MindAdapter.responsesInput blobs "m" recent).Result) (MindAdapter.responsesTools { tools = [] }) (Some 1024) None
     Expect.stringContains (body) ("\"type\":\"input_image\"") "the image is a native Responses input_image part"
     Expect.stringContains (body) ("data:image/png;base64") "...carrying the data URL (the bytes reach the model)"
     Expect.stringContains (body) (sprintf "[image %s image/png]" b.hash) "and a copyable handle marker (full hash) so the model can remember it"
@@ -1765,9 +1799,11 @@ let tests =
             testCase "perceived images carry a copyable handle marker into the native request (so the model can remember them)" ``perceived images carry a copyable handle marker into the native request (so the model can remember them)``
             testCase "the remember tool keeps a perceived image via its handle (multimodal authoring)" ``the remember tool keeps a perceived image via its handle (multimodal authoring)``
             testCase "anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both" ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both``
-            testCase "extractResponses reads assistant text from output_text, function_call, and the reasoning summary" ``extractResponses reads assistant text from output_text, function_call, and the reasoning summary``
+            testCase "extractResponses reads assistant text from output_text, function_call, and captures the encrypted reasoning item" ``extractResponses reads assistant text from output_text, function_call, and captures the encrypted reasoning item``
             testCase "responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's CallId" ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's CallId``
             testCase "the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key" ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key``
+            testCase "the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set" ``the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set``
+            testCase "responses reasoning item is replayed to the same model on a tool-use turn and dropped on a model change" ``responses reasoning item is replayed to the same model on a tool-use turn and dropped on a model change``
             testCase "responsesInput carries a perceived image as a native input_image plus a copyable handle marker" ``responsesInput carries a perceived image as a native input_image plus a copyable handle marker``
             testCase "stub mind echoes honestly and never pretends to think" ``stub mind echoes honestly and never pretends to think``
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``

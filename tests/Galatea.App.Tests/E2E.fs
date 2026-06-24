@@ -396,9 +396,36 @@ let private withFakeProvider (fallback: string) (responses: string list) (f: str
 let private withFakeOpenAi (responses: string list) (f: string -> unit) = withFakeProvider (openAiSay "(no scripted response)") responses f
 let private withFakeResponses (responses: string list) (f: string -> unit) = withFakeProvider (responsesSay "(no scripted response)") responses f
 
+// like withFakeResponses, but hands the callback the list of REQUEST bodies seen (in order) so a test can assert what
+// the adapter actually put on the wire (e.g. that a continuation replays the encrypted reasoning item).
+let private withFakeResponsesCapturing (responses: string list) (f: string -> ResizeArray<string> -> unit) =
+    let captured = ResizeArray<string>()
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let q = System.Collections.Concurrent.ConcurrentQueue<string>(responses)
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                let body = (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd()
+                lock captured (fun () -> captured.Add body)
+                let resp = match q.TryDequeue() with | true, r -> r | _ -> responsesSay "(no scripted response)"
+                let bytes = Text.Encoding.UTF8.GetBytes resp
+                ctx.Response.ContentType <- "application/json"
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/')) captured
+    finally listener.Stop()
+
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
 let private openAiMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None
-let private responsesMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None
+let private responsesMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None
+let private responsesReasoningMind baseUrl : Blobs -> Clock -> Mind = fun blobs _ -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high")
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -475,6 +502,23 @@ let ``E2E (real adapter, fake provider): the Responses API path calls a tool nat
         Expect.isTrue (File.Exists path) "should hold" // the flat function_call item really ran the fs tool
         Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the function_call_output) replied
+
+let ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call`` () =
+    let ws = tmp ()
+    let path = Path.Combine(ws, "reason-note.txt")
+    let argsJson = sprintf """{"path":%s,"content":"REASONED"}""" (System.Text.Json.JsonSerializer.Serialize path)
+    // 1st think: a reasoning item (encrypted_content) + a function_call; 2nd think (over the tool result): a plain reply
+    let r1 = sprintf """{"output":[{"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"ENCRT-XYZ"},{"type":"function_call","call_id":"call_1","name":"fs_write","arguments":%s}]}""" (jstr argsJson)
+    withFakeResponsesCapturing [ r1; responsesSay "done reasoning" ] (fun baseUrl captured ->
+        let b = mkBeingF (responsesReasoningMind baseUrl) [ fsGrant ws ] ""
+        hears b "write a note" |> ignore
+        Expect.isTrue (File.Exists path) "the function_call ran the fs tool"
+        Expect.contains (b.said) ("done reasoning") "the model replied after the tool result"
+        // the CONTINUATION request (after the tool result) must replay the encrypted reasoning item — a store:false
+        // reasoning continuation needs it (the API requires the reasoning item that preceded the function_call)
+        Expect.isTrue (captured.Count >= 2) "two requests were made (initial + continuation)"
+        Expect.stringContains (captured.[captured.Count - 1]) ("ENCRT-XYZ") "the continuation replays the encrypted reasoning item"
+        Expect.stringContains (captured.[captured.Count - 1]) ("reasoning.encrypted_content") "...and still requests encrypted reasoning on the continuation")
 
 let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path`` () =
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", "sk-test")
@@ -582,6 +626,7 @@ let tests =
             testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
             testCase "E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path" ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path``
             testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
+            testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
         ]
         testList "live" [
