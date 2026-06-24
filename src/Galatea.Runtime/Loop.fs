@@ -30,7 +30,8 @@ type Env =
       clock: Clock
       budget: Budget               // the real attention window assemble trims to
       recentBound: int             // how many recent turns to carry as the volatile tail
-      timeout: TimeSpan            // per-port deadline → an honest result (a mind Faulted, or a tool's Answered Refused), never a frozen being-instance
+      timeout: TimeSpan            // the per-THINK deadline → a mind that hangs becomes a Faulted; the being never freezes
+      toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools self-bound (run via its grant, mcp via its call timeout, spawn is a child being), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Block list // the seeded given (the standing frame), read fresh each think — immutable
       standingSelf: unit -> Block list // the reserved, self-authored standing self, furnished unconditionally by name (the current who-I-am)
@@ -109,8 +110,12 @@ module Loop =
         let headroom = Assemble.recentBudget env.budget (env.constitution ()) (env.standingSelf ())
         let condense (span: Turn list) : Task<Block list> =
             task {
+                use cts = new CancellationTokenSource()
+                cts.CancelAfter env.timeout
                 try
-                    let! reply = (env.mind.think (Compress.condensePrompt span)).WaitAsync env.timeout
+                    // WaitAsync is the deadline backstop (the await returns even if the mind ignores the token); the token
+                    // cancels the underlying request/stream so a real adapter tears it down rather than orphaning it.
+                    let! reply = (env.mind.think (Compress.condensePrompt span) cts.Token).WaitAsync env.timeout
                     return (if String.IsNullOrWhiteSpace reply.say then [] else [ Text reply.say ])
                 with _ -> return [] // mind unreachable/timeout → mechanical fallback in Compress.apply (still lossless)
             }
@@ -123,28 +128,35 @@ module Loop =
     let private dispatchOne (env: Env) (live: Live) (nextId: int ref) (e: OutboxEntry) : Task<Event option> =
         task {
             let setStatus s = Store.updateOutbox env.dir { e with status = s }
-            let inline awaited (t: Task<'a>) = t.WaitAsync env.timeout
 
             match e.effect with
             | Invoke (cid, tool, args) ->
                 setStatus Started
                 try
-                    let! outcome = awaited (env.tools.invoke { tool = tool; args = args })
+                    // A GENEROUS per-invoke backstop (toolTimeout), separate from the think deadline: a tool self-bounds
+                    // (run via its grant timeout, mcp via its call timeout, spawn is a child being), so this only fires
+                    // for a genuinely hung tool — the being never freezes — while a long sub-agent delegation is NOT
+                    // faulted at the (short) think timeout.
+                    let! outcome = (env.tools.invoke { tool = tool; args = args }).WaitAsync env.toolTimeout
                     return Some(Answered(cid, outcome))
                 with ex ->
-                    // a tool that gives no answer (timeout / throw) IS the tool refusing — an attributed Answered Refused
-                    // (Faulted is reserved for MIND faults, which carry no tool), so its Tool turn stays self-described.
+                    // a tool that gives no answer (its own timeout / throw) IS the tool refusing — an attributed Answered
+                    // Refused (Faulted is reserved for MIND faults, which carry no tool), so its Tool turn stays self-described.
                     return Some(Answered(cid, Refused("no answer — " + faultOf ex)))
             | Think ->
                 setStatus Held // committed, awaiting the compute budget
                 do! env.pace ()
                 setStatus Started
                 try
-                    // Assemble is PURE and awaits no port (the standing frame is read in-memory), so it needs no
-                    // deadline — only the mind is a port that can hang, so `awaited` wraps just `mind.think`. A hung
-                    // mind surfaces as a Faulted; the being-instance never freezes.
+                    // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the mind is a
+                    // port that can hang. WaitAsync is the deadline backstop (the await returns even if the mind ignores
+                    // the token); the token (cancelled at the same deadline) threads through to the request / SSE read,
+                    // so a real adapter TEARS DOWN the socket/stream instead of orphaning it. A hung mind → Faulted; the
+                    // being-instance never freezes.
                     let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
-                    let! reply = awaited (env.mind.think prompt)
+                    use cts = new CancellationTokenSource()
+                    cts.CancelAfter env.timeout
+                    let! reply = (env.mind.think prompt cts.Token).WaitAsync env.timeout
                     // form the reply event: text first, then the tool calls — the shell mints a CallId for each
                     // (the one handle the record's Call, the Invoke, and its Answered all share).
                     let blocks =

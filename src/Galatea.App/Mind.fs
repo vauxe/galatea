@@ -365,7 +365,7 @@ module MindAdapter =
     // `Retry-After`. Only after exhausting honest retries does it throw → the shell folds a Faulted. Retrying is faithful
     // invocation, never steering. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
     // (Retry covers establishing the response; once a stream is flowing, a mid-stream fault throws — the partial is lost.)
-    let private sendWithRetry (url: string) (headers: (string * string) list) (body: string) : Task<HttpResponseMessage> =
+    let private sendWithRetry (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<HttpResponseMessage> =
         let rec attempt (n: int) : Task<HttpResponseMessage> =
             task {
                 let! outcome =
@@ -374,7 +374,7 @@ module MindAdapter =
                             let req = new HttpRequestMessage(HttpMethod.Post, url)
                             for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
                             req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
-                            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
+                            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
                             if resp.IsSuccessStatusCode then
                                 return Ok resp // the caller owns + disposes it (read whole, or streamed)
                             else
@@ -394,8 +394,13 @@ module MindAdapter =
                     }
                 match outcome with
                 | Ok resp -> return resp
+                | _ when ct.IsCancellationRequested ->
+                    // OUR deadline cancelled the call (however SendAsync classified it — a cancelled SendAsync surfaces as
+                    // a TaskCanceledException that would otherwise look like a retryable per-request timeout). Propagate a
+                    // benign OCE: stop retrying, and never surface a fabricated HTTP-0 fault into the abandoned think task.
+                    return raise (System.OperationCanceledException ct)
                 | Error(_, retryable, after, _) when retryable && n < maxAttempts ->
-                    do! Task.Delay(backoffMs n after)
+                    do! Task.Delay(backoffMs n after, ct) // honor cancellation during backoff (a timed-out think can't sit idle here)
                     return! attempt (n + 1)
                 | Error(code, _, _, msg) -> return failwithf "provider HTTP %d: %s" code msg
             }
@@ -404,14 +409,14 @@ module MindAdapter =
     // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
     // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
     // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
-    let private readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) : Task<unit> =
+    let private readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) (ct: System.Threading.CancellationToken) : Task<unit> =
         task {
-            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body
-            use! stream = resp.Content.ReadAsStreamAsync()
+            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body ct
+            use! stream = resp.Content.ReadAsStreamAsync ct
             use reader = new System.IO.StreamReader(stream)
             let mutable go = true
             while go do
-                let! line = reader.ReadLineAsync()
+                let! line = reader.ReadLineAsync ct // cancellation tears the read down promptly (no orphaned stream past the deadline)
                 match line with
                 | null -> go <- false
                 | l when l.StartsWith "data:" ->
@@ -458,7 +463,7 @@ module MindAdapter =
     // items are exactly the non-streaming `output[]` shape, so the assembled Reply reuses `extractResponses` verbatim — no
     // second parser. A malformed event line is skipped (never fatal mid-stream); reasoning deltas aren't surfaced (the
     // encrypted reasoning rides the completed item, captured by extractResponses). The kernel still folds one atomic reply.
-    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
         task {
             let items = System.Collections.Generic.List<string>()
             let mutable failure = None // an in-band provider failure (status != completed) — surfaced honestly, never a fabricated partial
@@ -479,7 +484,7 @@ module MindAdapter =
                         failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
                     | _ -> ()
                 with _ -> ()
-            do! readSse url headers body onData
+            do! readSse url headers body onData ct
             match failure with
             | Some why -> return failwithf "responses stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
             | None -> return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," items))
@@ -489,7 +494,7 @@ module MindAdapter =
     // accrues the spoken text (surfaced live), `delta.tool_calls[]` fragments accrue per `index` (name early, arguments
     // across chunks), `delta.reasoning_content` accrues the reasoning (captured for recall, never spoken). The terminal
     // `[DONE]` is skipped by readSse. Assembled into one atomic Reply.
-    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
         task {
             let say = StringBuilder()
             let reasoning = StringBuilder()
@@ -513,7 +518,7 @@ module MindAdapter =
                         | None -> ()
                     | [] -> ()
                 with _ -> ()
-            do! readSse url headers body onData
+            do! readSse url headers body onData ct
             let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
             return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
         }
@@ -523,7 +528,7 @@ module MindAdapter =
     // spoken text, surfaced live; input_json_delta → the tool args; thinking_delta / signature_delta → the reasoning block,
     // reconstructed verbatim with its signature for replay). Assembled into one atomic Reply; `reasoning` is the
     // re-emittable thinking-blocks array (same shape extractAnthropic captures), enveloped with the model by the provider.
-    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) : Task<Reply> =
+    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
         task {
             let say = StringBuilder()
             let mutable usageIn, usageOut = 0, 0 // input on message_start, output on message_delta — reported together at the end
@@ -557,7 +562,7 @@ module MindAdapter =
                         | None -> ()
                     | _ -> ()
                 with _ -> ()
-            do! readSse url headers body onData
+            do! readSse url headers body onData ct
             if usageIn > 0 || usageOut > 0 then reportUsage (sprintf "in=%d out=%d" usageIn usageOut)
             let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
             let thinking =
@@ -690,31 +695,31 @@ module MindAdapter =
 
     let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
-            fun prompt ->
+            fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
                     let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
-                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body
+                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body ct
                 } }
 
     let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
-            fun prompt ->
+            fun prompt ct ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
-                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
+                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body ct
                     return envelopeReasoning model reply
                 } }
 
     let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
-            fun prompt ->
+            fun prompt ct ->
                 task {
                     let! input = responsesInput blobs model prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
-                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
+                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body ct
                     return envelopeReasoning model reply
                 } }
 
@@ -722,7 +727,7 @@ module MindAdapter =
     // inbound turn; never pretends to think.
     let stub: Mind =
         { think =
-            fun prompt ->
+            fun prompt _ct ->
                 let last =
                     prompt.recent
                     |> List.filter (fun t -> match t.role with User _ -> true | _ -> false)
