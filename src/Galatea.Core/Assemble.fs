@@ -38,14 +38,23 @@ module Assemble =
         | ps -> (Text(label + "\n") :: ps) @ [ Text "\n\n" ]
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
-    // seeded given, the spine) and the standing self (grown, self-authored, revisable by the mind). They are framed into
-    // `system`. Recent (volatile) is trimmed to whatever char budget the two leave. The catalog rides through to the
+    // seeded given, the spine) and the standing self (grown, self-authored, revisable by the mind), each framed with its
+    // label. Exposed so the shell's compress reflex sizes its headroom against the SAME framed length assemble trims to
+    // (the labels + separators cost real chars — sizing compress against the raw givens would let assemble hard-trim a
+    // turn compress believed it preserved).
+    let frameSystem (constitution: Block list) (standingSelf: Block list) : Block list =
+        frame "My constitution — the given I woke into, not rules imposed on me:" constitution
+        @ frame "Who I am now — my own, and mine to revise:" standingSelf
+
+    // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
+    // trims to, so compress and assemble agree to the char.
+    let recentBudget (budget: Budget) (constitution: Block list) (standingSelf: Block list) : int =
+        max 0 (budget.chars - blocksLength (frameSystem constitution standingSelf))
+
+    // Recent (volatile) is trimmed to whatever char budget the framed givens leave. The catalog rides through to the
     // adapter, which renders it as native tool definitions (not text in the frame).
     let assemble (budget: Budget) (constitution: Block list) (standingSelf: Block list) (recent: Turn list) (catalog: ToolCatalog) : Prompt =
-        let system =
-            frame "My constitution — the given I woke into, not rules imposed on me:" constitution
-            @ frame "Who I am now — my own, and mine to revise:" standingSelf
-        let left = max 0 (budget.chars - blocksLength system)
+        let system = frameSystem constitution standingSelf
         { system = system
-          recent = trimTurns left recent
+          recent = trimTurns (recentBudget budget constitution standingSelf) recent
           catalog = catalog }
