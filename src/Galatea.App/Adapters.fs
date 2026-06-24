@@ -8,6 +8,10 @@ open Galatea.Core
 // Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
 // multimodal content to a string, for logs and the self-read.
 module Format =
+    // Lowercase-hex of a SHA-256 digest — the one content-address encoding, shared by the blob store + memory ids.
+    let hex (bytes: byte[]) : string =
+        System.Security.Cryptography.SHA256.HashData bytes |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
+
     let partsText (parts: Block list) : string =
         parts
         |> List.map (function
@@ -72,10 +76,7 @@ module FileBlobs =
 
     let private blobDir (dir: string) = Path.Combine(dir, "blobs")
 
-    let private hashOf (bytes: byte[]) =
-        System.Security.Cryptography.SHA256.HashData bytes
-        |> Array.map (fun b -> b.ToString("x2"))
-        |> String.concat ""
+    let private hashOf (bytes: byte[]) = Format.hex bytes
 
     let create (dir: string) : Blobs =
         Directory.CreateDirectory(blobDir dir) |> ignore
@@ -159,8 +160,7 @@ module FileMemory =
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
     let private idOf (content: Block list) : MemoryId =
         let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
-        let hex = System.Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes material) |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
-        MemoryId(hex.Substring(0, 16))
+        MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
 
     let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
     let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")

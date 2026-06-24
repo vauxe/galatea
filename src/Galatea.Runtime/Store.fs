@@ -7,8 +7,8 @@ open Galatea.Core
 
 // An in-flight effect awaiting dispatch. `Queued` never ran; `Held` is a paced `Think` waiting on the compute
 // budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
-// `Done` is settled. A result-bearing effect's outcome is journaled as a `Resolved` ledger event, not here.
-// (Named `Queued`, not `Pending`, to stay disjoint from the core's `Pending` correlation token.)
+// `Done` is settled. A result-bearing effect's outcome is journaled as its `Replied` / `Answered` / `Faulted` event,
+// not here.
 type OutboxStatus =
     | Queued
     | Held
@@ -157,8 +157,8 @@ module Store =
 
     let updateOutbox (dir: string) (e: OutboxEntry) = writeOutboxAtomic (outboxFile dir e.id) e
 
-    // Mark an entry Done once its result-bearing `Resolved` is journaled — so a crash before this leaves the
-    // entry redrivable, never lost. No-op if absent.
+    // Mark an entry Done once its result-bearing event (Replied / Answered / Faulted) is journaled — so a crash before
+    // this leaves the entry redrivable, never lost. No-op if absent.
     let markDone (dir: string) (id: string) =
         let f = outboxFile dir id
         if File.Exists f then
@@ -187,10 +187,10 @@ module Store =
 
     // ---- armed wakes (self-scheduled own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
     //
-    // A `Wake` effect arms a durable future `Woke`: one file per armed Instant, keyed by the epoch-ms so arming is
-    // idempotent (re-arming the same Instant — e.g. a redriven `Wake` or a non-advancing repeat — is a no-op). The
-    // run loop reads these when at rest to fire a due `Woke`, disarming it as it fires; recovery re-reads them, so an
-    // armed occasion survives a restart.
+    // The `wake` tool arms a durable future occasion: one file per armed Instant, keyed by the epoch-ms so arming is
+    // idempotent (re-arming the same Instant — e.g. a redriven arm — is a no-op). The run loop reads these when at rest
+    // to fire a due one as a clock `Perceived`, disarming it as it fires; recovery re-reads them, so an armed occasion
+    // survives a restart.
 
     let private wakesDir (dir: string) = Path.Combine(dir, "wakes")
     let private wakeFile (dir: string) (ms: int64) = Path.Combine(wakesDir dir, string ms + ".json")
