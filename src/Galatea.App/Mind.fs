@@ -411,37 +411,8 @@ module MindAdapter =
                 | _ -> ()
         }
 
-    // ---- response → Reply (text + calls + reasoning; malformed → throws → Faulted) ----
-    let extractOpenAi (txt: string) : Reply =
-        use doc = JsonDocument.Parse txt
-        match arrProp doc.RootElement "choices" with
-        | first :: _ ->
-            let msg = Option.defaultValue first (tryProp first "message")
-            let calls =
-                arrProp msg "tool_calls"
-                |> List.choose (fun tc ->
-                    match tryProp tc "function" with
-                    | Some fn -> let name = strProp fn "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(strProp fn "arguments" "") } // OpenAI: arguments is a JSON string
-                    | None -> None)
-            let reasoning = match strProp msg "reasoning_content" "" with "" -> None | r -> Some r // captured for recall; OpenAI Chat Completions doesn't take it back, so it is not replayed
-            { say = strProp msg "content" ""; calls = calls; reasoning = reasoning }
-        | [] -> { say = ""; calls = []; reasoning = None }
-
-    let extractAnthropic (txt: string) : Reply =
-        use doc = JsonDocument.Parse txt
-        let blocks = arrProp doc.RootElement "content"
-        let say = blocks |> List.filter (fun b -> strProp b "type" "" = "text") |> List.map (fun b -> strProp b "text" "") |> String.concat ""
-        let calls =
-            blocks
-            |> List.filter (fun b -> strProp b "type" "" = "tool_use")
-            |> List.choose (fun b -> let name = strProp b "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(match tryProp b "input" with Some v -> v.GetRawText() | None -> "{}") }) // Anthropic: input is a JSON object
-        let reasoning =
-            blocks
-            |> List.filter (fun b -> let t = strProp b "type" "" in t = "thinking" || t = "redacted_thinking")
-            |> List.map (fun b -> b.GetRawText()) // each thinking block, verbatim (signature included), for replay
-            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the blocks
-        { say = say; calls = calls; reasoning = reasoning }
-
+    // ---- response → Reply (the streaming assemblers parse the wire; extractResponses is reused by responsesStreamReply
+    // on the assembled output items — malformed → throws → Faulted) ----
     // OpenAI Responses: the (non-streaming) response is a single object whose `output` is an array of items. Assistant
     // text lives in `message` items' `output_text` content parts; tool calls are `function_call` items (arguments = a
     // JSON string, as in Chat); reasoning is captured as the verbatim `reasoning` items WITH their `encrypted_content`
@@ -703,6 +674,11 @@ module MindAdapter =
         [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
+    // Bind a reply's reasoning to THIS model so a later turn replays it only to the same model (drop-on-swap). One source
+    // of truth for the envelope shape, shared by the Anthropic + Responses providers (Chat carries no replayable reasoning).
+    let private envelopeReasoning (model: string) (reply: Reply) : Reply =
+        { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
+
     let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
             fun prompt ->
@@ -720,8 +696,7 @@ module MindAdapter =
                     let! msgs = anthropicMessages blobs model prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
                     let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
-                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
+                    return envelopeReasoning model reply
                 } }
 
     let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
@@ -731,8 +706,7 @@ module MindAdapter =
                     let! input = responsesInput blobs model prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
                     let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
-                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
-                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
+                    return envelopeReasoning model reply
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last

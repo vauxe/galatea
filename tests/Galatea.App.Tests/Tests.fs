@@ -192,36 +192,7 @@ let ``the wake tool arms the next rousing at now + seconds; negative / overflow 
     Expect.equal (arm "0") (Some(Instant 1000L)) "should be equal" // 0s = rouse now (boundary still arms)
 
 // ================= MindAdapter: native decoding (response → Reply) =================
-
-let ``extractOpenAi reads assistant text, native tool calls, and reasoning`` () =
-    let r = MindAdapter.extractOpenAi """{"choices":[{"message":{"content":"hi","reasoning_content":"let me think","tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{\"command\":\"ls\"}"}}]}}]}"""
-    Expect.equal (r.say) ("hi") "should be equal"
-    Expect.equal (r.calls) ([ { tool = ToolRef "run"; args = Args """{"command":"ls"}""" } ]) "should be equal" // arguments (a JSON string) captured verbatim
-    Expect.equal (r.reasoning) (Some "let me think") "should be equal"                                          // reasoning_content captured (for recall)
-    // content:null with a tool call (the "only called a tool" shape) → no text, the call still captured, no reasoning
-    let r2 = MindAdapter.extractOpenAi """{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{}"}}]}}]}"""
-    Expect.equal (r2.say) ("") "should be equal"
-    Expect.equal (r2.calls |> List.map (fun c -> let (ToolRef n) = c.tool in n)) ([ "run" ]) "should be equal"
-    Expect.equal (r2.reasoning) (None) "should be equal"
-    let r3 = MindAdapter.extractOpenAi """{"choices":[{"message":{"role":"assistant"}}]}"""
-    Expect.equal ((r3.say, r3.calls)) (("", [])) "should be equal" // no content, no calls
-    let r4 = MindAdapter.extractOpenAi """{"choices":[]}"""
-    Expect.equal ((r4.say, r4.calls)) (("", [])) "should be equal"
-
-let ``extractAnthropic concatenates text blocks, reads tool_use, and captures thinking verbatim`` () =
-    let r = MindAdapter.extractAnthropic """{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x","name":"run","input":{"command":"ls"}},{"type":"text","text":"b"}]}"""
-    Expect.equal (r.say) ("ab") "should be equal"
-    Expect.equal (r.calls) ([ { tool = ToolRef "run"; args = Args """{"command":"ls"}""" } ]) "should be equal" // tool_use input (an object) captured as raw JSON
-    Expect.equal (r.reasoning) (None) "should be equal"
-    // a thinking block is captured verbatim (its signature included) for recall — replay is Phase-2
-    let t = MindAdapter.extractAnthropic """{"content":[{"type":"thinking","thinking":"deep","signature":"sig"},{"type":"text","text":"out"}]}"""
-    Expect.equal (t.say) ("out") "should be equal"
-    Expect.isTrue (t.reasoning |> Option.exists (fun s -> s.Contains "signature")) "should hold" // the raw block, signature and all
-    let empty = MindAdapter.extractAnthropic """{"content":[]}"""
-    Expect.equal ((empty.say, empty.calls)) (("", [])) "should be equal"
-    // a tool_use whose input is a NON-object (the API guarantees an object, but stay defensive): captured raw, never a throw
-    let odd = MindAdapter.extractAnthropic """{"content":[{"type":"tool_use","id":"y","name":"remember","input":5}]}"""
-    Expect.equal (odd.calls |> List.map (fun c -> let (ToolRef n) = c.tool in n)) ([ "remember" ]) "should be equal"
+// (Chat/Anthropic are parsed by the streaming assemblers — see the fake-SSE e2e; extractResponses is covered below.)
 
 // ================= MindAdapter: native multi-turn rendering + tool defs + auth =================
 
@@ -1810,8 +1781,6 @@ let tests =
             testCase "the revise tool writes the standing self; empty content writes nothing" ``the revise tool writes the standing self; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
             testCase "the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now``
-            testCase "extractOpenAi reads assistant text, native tool calls, and reasoning" ``extractOpenAi reads assistant text, native tool calls, and reasoning``
-            testCase "extractAnthropic concatenates text blocks, reads tool_use, and captures thinking verbatim" ``extractAnthropic concatenates text blocks, reads tool_use, and captures thinking verbatim``
             testCase "renderSystem renders the framed system verbatim" ``renderSystem renders the framed system verbatim``
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
