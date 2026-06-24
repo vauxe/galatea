@@ -32,8 +32,9 @@ Mount it from `galatea.config.json`'s `tools` (sibling to a built `claude_reply`
 
 `GALATEA_CLAUDE_TIMEOUT_SECONDS` (default 600) bounds a single `claude` subprocess.
 
-For **Codex**, no server here is needed — the Codex CLI ships its own MCP server; mount it directly:
+For **Codex**, no server here is needed — the Codex CLI ships its own MCP server (`codex mcp-server`),
+exposing `codex` (start a session) and `codex-reply` (continue by `threadId`); mount it directly:
 
 ```jsonc
-{ "kind": "mcp", "prefix": "codex", "command": "codex", "args": ["mcp"] }
+{ "kind": "mcp", "prefix": "codex", "command": "codex", "args": ["mcp-server"] }
 ```

@@ -128,7 +128,7 @@ let private toBlocks (code: int, out: string, err: string) : Server.Block list =
             | None -> out.Trim() // an unexpected shape: surface the raw output rather than fabricate
         [ yield Server.Text text
           match parsed.sessionId with
-          | Some sid -> yield Server.Text(sprintf "session_id: %s" sid)
+          | Some sid -> yield Server.Text(sprintf "\nsession_id: %s" sid) // leading newline: the blocks render glued otherwise
           | None -> () ]
 
 let private argStr (args: JsonElement) (name: string) : string option =

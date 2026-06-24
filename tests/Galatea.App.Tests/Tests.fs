@@ -104,6 +104,14 @@ let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` (
     Expect.equal (Config.parsePaceMs """{"mind":{"active":"x","providers":{}}}""") (0L) "should be equal"
     Expect.equal (Config.parsePaceMs "not json") (0L) "should be equal"
 
+let ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive`` () =
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":300}""") 300.0 "explicit value is read"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mind":{"active":"x","providers":{}}}""") 600.0 "absent -> default 600"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":0}""") 600.0 "non-positive -> default (a 0s deadline would cancel instantly)"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":1e400}""") 600.0 "non-finite (Infinity) -> default, never a FromSeconds overflow crash"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":1e308}""") 86400.0 "huge finite -> clamped to 24h (under the FromSeconds / CancelAfter limits)"
+    Expect.equal (Config.parseMcpTimeoutSec "not json") 600.0 "malformed -> default"
+
 // ================= Genesis (constitution as a seeded given) =================
 
 let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
@@ -1377,7 +1385,7 @@ let private fakeMcpServer () : Mcp.Transport =
                     match method with
                     | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
-                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"}]}"""
+                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"}]}"""
                     | "tools/call" ->
                         let p = root.GetProperty "params"
                         let name = p.GetProperty("name").GetString()
@@ -1386,6 +1394,7 @@ let private fakeMcpServer () : Mcp.Transport =
                         elif name = "pic" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String [| 0x89uy; 0x50uy; 0x4euy; 0x47uy |]))
                         elif name = "huge" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize(String.replicate 300000 "x"))) // > 256 KiB text cap
                         elif name = "bigimg" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String(Array.zeroCreate (8388608 + 16)))) // > 8 MiB image cap
+                        elif name = "thread" then respond """{"content":[{"type":"text","text":"OK"}],"structuredContent":{"threadId":"T-123","content":"OK"}}""" // a codex-style result: machine-readable id only in structuredContent
                         else respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
                     | "resources/list" -> respond """{"resources":[{"uri":"file:///a","name":"A"}]}"""
                     | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
@@ -1442,6 +1451,20 @@ let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own fai
     match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
+    client.dispose ()
+
+let ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content`` () =
+    // a codex-style result puts the answer in `content` but the machine-readable thread id ONLY in
+    // `structuredContent`; the client must surface the latter or multi-turn continuation is impossible.
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    match (reg.invoke { tool = ToolRef "t.thread"; args = Args "{}" }).Result with
+    | Returned parts ->
+        let txt = Format.partsText parts
+        Expect.stringContains txt "OK" "the content answer is surfaced"
+        Expect.stringContains txt "threadId" "the structuredContent (carrying the thread id) is surfaced too"
+        Expect.stringContains txt "T-123" "the actual thread id value reaches the model"
+    | Refused e -> failwith ("thread should return: " + e)
     client.dispose ()
 
 let ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)`` () =
@@ -1777,6 +1800,7 @@ let tests =
             testCase "Config.parse skips a non-object provider entry without losing the whole config" ``Config.parse skips a non-object provider entry without losing the whole config``
             testCase "Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)" ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)``
             testCase "Config.parsePaceMs reads the optional pace; 0 when absent or malformed" ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
+            testCase "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive" ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the standing self; empty content writes nothing" ``the revise tool writes the standing self; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
@@ -1841,6 +1865,7 @@ let tests =
             testCase "spawn session runs in the background and delivers its result as a Perceived" ``spawn session runs in the background and delivers its result as a Perceived``
             testCase "Mcp client matches concurrent calls to their own responses by id" ``Mcp client matches concurrent calls to their own responses by id``
             testCase "Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused" ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused``
+            testCase "Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content" ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content``
             testCase "Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)" ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)``
             testCase "Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}" ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}``
             testCase "Mcp call fails fast (does not hang) once the transport is closed" ``Mcp call fails fast (does not hang) once the transport is closed``

@@ -290,6 +290,14 @@ module Mcp =
                         | _ -> ()
                     | _ -> () // unknown block type — drop
                 | _ -> ()
+            // Some servers (e.g. the Codex MCP server) return machine-readable fields — a thread / session id to
+            // continue the conversation, structured results — ONLY in `structuredContent`, not in `content`. Surface
+            // it as a text block (bounded) so the model can read those fields; without this they'd be silently dropped.
+            match res.TryGetProperty "structuredContent" with
+            | true, sc when sc.ValueKind = JsonValueKind.Object && textLen < maxText ->
+                let s = "\n" + sc.GetRawText() // leading newline: it renders glued to the content block otherwise
+                parts.Add(Text(if textLen + s.Length > maxText then s.Substring(0, maxText - textLen) else s))
+            | _ -> ()
             let parts = if parts.Count = 0 then [ Text "(no content)" ] else List.ofSeq parts
             return Returned parts
         }
