@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
+          global-json-file: global.json
+      # Builds the solution (warnings are errors, per Directory.Build.props) and runs the full suite as the
+      # three native Expecto runners. The live tests (LLM / agent MCP) are opt-in via their env gates and stay
+      # Ignored here; the run / session tests are Unix-bound and run on this Linux host.
+      - name: Run the suite
+        run: bash run-tests.sh
