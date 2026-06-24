@@ -78,7 +78,7 @@ type CallId   // the loop's handle for a TOOL call — a monotonic int the shell
               // re-minting, no point-in-time machinery; arbitrary rewind is not a goal). NOT a provider id: the model-call has none, and
               // the durable record must not bind to one provider's ids — the adapter maps at the edge (modern providers all pair by id;
               // legacy Gemini ≤2.5 by name). A body handle keeps the record provider-neutral and swappable. The model-call
-              // ("Think") carries no id — cognition is serial, one in flight. (An invocation is `ToolRef * Args`; there is no `ToolCall` type.)
+              // ("Think") carries no id — cognition is serial, one in flight. (In the algebra an invocation is `ToolRef * Args`; the small `ToolCall` record is just the Mind/Tools port shape — `Reply.calls` and `invoke`.)
 
 type Sender = Sender of string                         // who reached her: a person, a peer being, or her own clock (the literal Sender "clock") — opaque; the body never branches on which
 

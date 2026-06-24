@@ -748,8 +748,7 @@ module MindAdapter =
     // `stream` is the live-token sink (the shell's faces.stream): every adapter surfaces its spoken text deltas through it
     // as they arrive over SSE; the stub doesn't stream, so it never calls it. `reportUsage` carries the server's own token
     // usage (in=/out=) for the `status` tool — display-only observability, never a body-imposed budget (that stays chars).
-    let fromConfig (blobs: Blobs) (clock: Clock) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
-        ignore clock
+    let fromConfig (blobs: Blobs) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
         match Config.activeProvider cfg with
         | None -> stub
         | Some p ->
