@@ -146,7 +146,29 @@ module MindAdapter =
     let private textOf (blocks: Block list) = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
     let private callsOf (blocks: Block list) = blocks |> List.choose (function Call (id, ToolRef t, Args a) -> Some(id, t, a) | _ -> None)
     let private resultsOf (blocks: Block list) = blocks |> List.choose (function Result (id, ToolRef t, o) -> Some(id, t, o) | _ -> None)
-    let private outcomeText = function Returned ps -> Format.partsText ps | Refused why -> "refused — " + why
+    // For the OpenAI tool message (whose `content` is a STRING): render the outcome to text, keeping a hashed
+    // "[image <hash> <mediaType>]" handle for any image — OpenAI's tool content can't carry the image natively, but the
+    // hash lets the model still `remember` / recall it.
+    let private outcomeWireText (o: Outcome) : string =
+        match o with
+        | Refused why -> "refused — " + why
+        | Returned ps -> ps |> List.map (function Text t -> t | Image b -> imageMarker b | b -> Format.partsText [ b ]) |> String.concat ""
+
+    // For the Anthropic tool_result (whose `content` may be a block ARRAY): when the outcome carries images, render a
+    // NATIVE image block per image (the bytes reach the model), with text blocks for the rest; a text-only / refused
+    // outcome stays a plain string (simplest, always valid).
+    let private anthropicToolResultContent (blobs: Blobs) (o: Outcome) : Task<obj> =
+        task {
+            match o with
+            | Refused why -> return box ("refused — " + why)
+            | Returned ps when ps |> List.exists (function Image _ -> true | _ -> false) ->
+                let! blocks =
+                    ps
+                    |> List.map (fun b -> task { match b with Text x -> return box {| ``type`` = "text"; text = x |} | Image im -> return! anthropicImg blobs im | _ -> return box {| ``type`` = "text"; text = Format.partsText [ b ] |} })
+                    |> List.toArray |> Task.WhenAll
+                return box blocks
+            | Returned ps -> return box (Format.partsText ps)
+        }
     let private argsObj (a: string) : obj = try (use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a) in box (JsonSerializer.Deserialize<JsonElement>(d.RootElement.GetRawText()))) with _ -> box {| |}
 
     // OpenAI Chat Completions messages from the recent Turns. Assistant text is a plain string; user content is an array
@@ -165,7 +187,7 @@ module MindAdapter =
                     else out.Add(box {| role = "assistant"; content = textOf t.content; tool_calls = List.toArray tc |})
                 | Tool ->
                     for (id, _, o) in resultsOf t.content do
-                        out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeText o |})
+                        out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
                 | User s ->
                     // each Image becomes a copyable handle marker + the native image block, so the model can `remember` it
                     let! parts =
@@ -219,8 +241,11 @@ module MindAdapter =
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
                     entries.Add("assistant", false, Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
-                    let trs = resultsOf t.content |> List.map (fun (id, _, o) -> box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = outcomeText o |})
-                    entries.Add("user", true, List.toArray trs)
+                    let trs = System.Collections.Generic.List<obj>()
+                    for (id, _, o) in resultsOf t.content do
+                        let! content = anthropicToolResultContent blobs o // native image blocks when the result carries an image
+                        trs.Add(box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = content |})
+                    entries.Add("user", true, trs.ToArray())
                 | User _ ->
                     let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
                     entries.Add("user", false, Array.concat parts)

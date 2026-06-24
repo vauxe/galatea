@@ -331,6 +331,22 @@ let ``the OpenAI body carries a stable prompt_cache_key derived from the standin
     Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key (stable across turns)"
     Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key (derived from the frame)"
 
+let ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI`` () =
+    let blobs = blobsTmp ()
+    let bytes = [| 1uy; 2uy; 3uy |]
+    let b = (blobs.put "image/png" bytes).Result
+    let recent =
+        [ uTurn "ada" "look"
+          { role = Assistant; content = [ Call(CallId 1, ToolRef "pic", Args "{}") ]; reasoning = None }
+          { role = Tool; content = [ Result(CallId 1, ToolRef "pic", Returned [ Text "here:"; Image b ]) ]; reasoning = None } ]
+    // Anthropic: the tool_result content is a block array with a NATIVE image block (base64 bytes), not a flat text marker
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
+    Expect.stringContains (an) ("\"type\":\"image\"") "the tool-result image is sent as a native Anthropic image block"
+    Expect.stringContains (an) (Convert.ToBase64String bytes) "...with the actual bytes (the model can see the image)"
+    // OpenAI: tool content is a string, but the image marker carries the FULL hash (recallable), not just the media type
+    let oa = MindAdapter.openAiBody "m" "sys" ((MindAdapter.openAiMessages blobs recent).Result) (MindAdapter.openAiTools { tools = [] }) None
+    Expect.stringContains (oa) (sprintf "[image %s image/png]" b.hash) "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
+
 let ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire`` () =
     // a window that opens with a Result whose Call fell outside it (the recentBound / compress-boundary case). Both
     // providers' official APIs reject a dangling tool_result; like cc/codex, the orphan is dropped (recall keeps it).
@@ -1673,6 +1689,7 @@ let tests =
             testCase "the Anthropic body caches the standing frame on the official host, plain string on a gateway" ``the Anthropic body caches the standing frame on the official host, plain string on a gateway``
             testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
+            testCase "a tool result image renders natively to Anthropic and as a hashed handle to OpenAI" ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI``
             testCase "an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire``
             testCase "an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair``
             testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
