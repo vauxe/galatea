@@ -20,6 +20,13 @@ open Galatea.Core
 // stdio (a spawned process, one JSON-RPC 2.0 message per line); concurrent calls are matched to responses by id.
 module Mcp =
 
+    // The MCP protocol revision this client advertises in `initialize` — the current stable (date = last
+    // backwards-incompatible change). We use only the stable core (initialize / tools / resources / prompts), which is
+    // unchanged across recent revisions, so a server that supports an older one stays compatible (it responds with its
+    // own version; the core calls are version-agnostic). Sent as the `MCP-Protocol-Version` header on HTTP requests too.
+    [<Literal>]
+    let private protocolVersion = "2025-11-25"
+
     // A line-oriented duplex transport (one JSON-RPC message per line). Abstracted behind a record so the client
     // is testable against an in-memory server without spawning a process.
     type Transport =
@@ -74,7 +81,9 @@ module Mcp =
     // SSRF allowlist is applied here. A standalone server→client GET-SSE stream is not opened — request/response
     // covers initialize / tools / resources / prompts; add it when a server needs unsolicited pushes.
     let httpTransport (url: string) : Transport =
-        let http = new HttpClient()
+        // SocketsHttpHandler with a bounded PooledConnectionLifetime so a long-lived mount re-resolves DNS (a
+        // process-lifetime HttpClient otherwise pins its connection to a stale IP across a gateway failover).
+        let http = new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0))
         let incoming = Channel.CreateUnbounded<string>()
         let cts = new CancellationTokenSource() // dispose cancels in-flight POST/reads, so a held-open SSE stream can't strand a connection
         let mutable sessionId: string option = None // MCP sessions: echo the server-assigned Mcp-Session-Id back
@@ -85,6 +94,7 @@ module Mcp =
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
                 req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
                 req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream") |> ignore
+                req.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion) |> ignore // the spec requires this header on HTTP requests
                 if sessionId.IsSome then req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 let mutable sidVals: IEnumerable<string> = null
@@ -165,7 +175,12 @@ module Mcp =
                     match pending.TryRemove(idEl.GetInt32()) with
                     | true, tcs ->
                         match root.TryGetProperty "error" with
-                        | true, err -> tcs.TrySetException(Exception("mcp error: " + err.GetRawText())) |> ignore
+                        | true, err ->
+                            // the server is byte-untrusted: bound the error text (the success path caps content/
+                            // structuredContent; this error path must too) so a huge error payload can't flood the record.
+                            let raw = err.GetRawText()
+                            let raw = if raw.Length > 2000 then raw.Substring(0, 2000) + "… (truncated)" else raw
+                            tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
                         | _ ->
                             match root.TryGetProperty "result" with
                             | true, res -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc
@@ -290,6 +305,14 @@ module Mcp =
                         | _ -> ()
                     | _ -> () // unknown block type — drop
                 | _ -> ()
+            // Some servers (e.g. the Codex MCP server) return machine-readable fields — a thread / session id to
+            // continue the conversation, structured results — ONLY in `structuredContent`, not in `content`. Surface
+            // it as a text block (bounded) so the model can read those fields; without this they'd be silently dropped.
+            match res.TryGetProperty "structuredContent" with
+            | true, sc when sc.ValueKind = JsonValueKind.Object && textLen < maxText ->
+                let s = "\n" + sc.GetRawText() // leading newline: it renders glued to the content block otherwise
+                parts.Add(Text(if textLen + s.Length > maxText then s.Substring(0, maxText - textLen) else s))
+            | _ -> ()
             let parts = if parts.Count = 0 then [ Text "(no content)" ] else List.ofSeq parts
             return Returned parts
         }
@@ -423,7 +446,7 @@ module Mcp =
                     let! initRes =
                         c.call
                             "initialize"
-                            {| protocolVersion = "2025-06-18"
+                            {| protocolVersion = protocolVersion
                                capabilities = emptyObj
                                clientInfo = {| name = "galatea"; version = "1" |} |}
                     do! c.notify "notifications/initialized" emptyObj

@@ -48,6 +48,7 @@ let main argv =
     let faces = ConsoleFaces.create ()
     let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
+    let mcpTimeoutSec = if File.Exists cfgPath then Config.loadMcpTimeoutSec cfgPath else 600.0
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
     Store.init dir
 
@@ -74,7 +75,7 @@ let main argv =
             (if keyed && known then log ("mind — " + cfg.active)
              elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
-            MindAdapter.fromConfig blobs clock faces.stream (fun u -> lastUsage.Value <- u) cfg
+            MindAdapter.fromConfig blobs faces.stream (fun u -> lastUsage.Value <- u) cfg
         | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
@@ -86,9 +87,31 @@ let main argv =
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
-    // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). thinkTimeout
+    // bounds a single Mind (LLM) call; the MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a
+    // mounted tool may be a sub-agent (claude / codex) that legitimately runs for minutes — binding it to the think
+    // timeout would evict such a call mid-work while the sub-agent kept running.
     let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
+    let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
+    // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool which self-bounds (run via its grant
+    // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool — while a long
+    // sub-agent delegation is NOT faulted at the (short) think timeout. Scaled to the largest configured tool timeout.
+    let toolTimeout =
+        let maxRunSec = grants |> List.filter (fun g -> g.kind = "run") |> List.map (fun g -> g.timeoutSec) |> function [] -> 0.0 | xs -> List.max xs
+        TimeSpan.FromSeconds(max mcpTimeoutSec (max maxRunSec thinkTimeout.TotalSeconds) + 60.0)
+
+    // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
+    // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running being's ACTIVE spawn store is never
+    // swept out from under it.
+    (try
+        let cutoff = DateTime.UtcNow.AddHours(-24.0)
+        for d in Directory.GetDirectories(Path.GetTempPath(), "galatea-spawn-*") do
+            try
+                if Directory.GetLastWriteTimeUtc d < cutoff then
+                    Directory.Delete(d, true)
+                    log (sprintf "swept a stale spawn store: %s" d)
+            with _ -> ()
+     with _ -> ())
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -102,19 +125,26 @@ let main argv =
             // `command` doubles as the endpoint: an http(s):// value mounts over the HTTP (Streamable) transport; any
             // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
-            // mount owns its 30s handshake deadline + cleanup; per-CALL eviction uses the loop's per-port deadline so a
-            // stuck tool call can't orphan a pending entry. None on timeout/failure (process already killed, nothing leaked).
-            match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) thinkTimeout transport).Result with
-            | Some(es, c) ->
-                mcpClients.Add c
-                log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
-                // Symmetric honesty with `run`: a mounted server is an external process with this process's full
-                // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
-                log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
-                es
-            | None ->
-                log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
+            // Guard transport construction + mount: spawning a stdio server (Process.Start) throws if the command is
+            // missing / not executable, and that happens BEFORE mount's own try — without this guard one bad `mcp`
+            // grant would crash the whole startup instead of being logged and skipped. mount itself owns its 30s
+            // handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the think timeout) so
+            // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
+            try
+                let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
+                match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
+                | Some(es, c) ->
+                    mcpClients.Add c
+                    log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
+                    // Symmetric honesty with `run`: a mounted server is an external process with this process's full
+                    // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
+                    log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
+                    es
+                | None ->
+                    log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
+                    []
+            with ex ->
+                log (sprintf "mcp — failed to start '%s' (%s); skipping it" g.command ex.Message)
                 [])
 
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
@@ -179,7 +209,7 @@ let main argv =
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = thinkTimeout
+              recentBound = recentBound; timeout = thinkTimeout; toolTimeout = toolTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
@@ -196,6 +226,7 @@ let main argv =
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
           timeout = thinkTimeout
+          toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
           standingSelf = fun () -> FileMemory.readStanding dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think

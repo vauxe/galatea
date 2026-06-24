@@ -39,6 +39,7 @@ module Spawn =
           budget: Budget
           recentBound: int
           timeout: TimeSpan
+          toolTimeout: TimeSpan
           world: Map<string, ToolSchema * ToolRegistry.Handler> ref }
 
     let private str (name: string) (Args a) : string =
@@ -88,7 +89,7 @@ module Spawn =
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
-                      timeout = d.timeout; pace = (fun () -> Task.FromResult())
+                      timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
                 let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))

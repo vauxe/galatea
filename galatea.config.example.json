@@ -1,16 +1,29 @@
+// galatea.config.example.json — copy to galatea.config.json and fill in. This file is JSONC: // and /* */ comments
+// and trailing commas are allowed (parsed with System.Text.Json's lenient options). galatea.config.json is gitignored
+// and holds only the NAMES of env vars to read keys from (keyEnv) — never a secret.
 {
   "mind": {
-    "_dialects_comment": "The active provider NAME selects which native wire dialect the adapter speaks: 'openai' = OpenAI Chat Completions, 'openai-responses' = the OpenAI Responses API (/v1/responses; stateless store:false), 'anthropic' = Anthropic Messages. Each speaks any compatible base_url (incl. self-hosted / gateways). Define as many provider profiles as you like; exactly one is active.",
-    "_reasoningEffort_comment": "OpenAI Responses only, OPTIONAL: a reasoning model's effort ('low'/'medium'/'high'). Set it and the request enables reasoning at that effort and asks for the encrypted reasoning, which is replayed across a tool-use continuation (the API requires it). Omit it and no reasoning is requested - the body never guesses a model's capability. A resource knob, never a disposition.",
-    "_thinkingBudget_comment": "Anthropic only, OPTIONAL: extended-thinking budget in tokens. Set it and the request enables thinking ({type:enabled, budget_tokens}, clamped below max_tokens), whose signed thinking blocks are replayed across a tool-use continuation. Omit it and thinking is not requested - the body never guesses a model's capability. A resource knob, never a disposition; only the official Claude API (not a gateway) supports it.",
-    "_maxTokens_comment": "OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses one: both OpenAI dialects OMIT the field when you leave maxTokens out (the server then applies the model's own max - Chat uses max_tokens, Responses uses max_output_tokens). Anthropic's API REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured - it falls to the stub mind, like a missing key - so set it to your model's max output. Set it on any provider to cap output yourself (your choice, never the body's).",
+    // The active provider NAME selects which native wire dialect the adapter speaks:
+    //   "openai"           = OpenAI Chat Completions
+    //   "openai-responses" = the OpenAI Responses API (/v1/responses; stateless, store:false)
+    //   "anthropic"        = Anthropic Messages
+    // Each speaks any compatible baseUrl (incl. self-hosted / gateways). Define as many profiles as you like; exactly
+    // one is active.
     "active": "anthropic",
     "providers": {
       "anthropic": {
         "model": "claude-opus-4-8",
-        "baseUrl": null,
-        "keyEnv": "ANTHROPIC_API_KEY",
+        "baseUrl": null, // null = the provider's default endpoint
+        "keyEnv": "ANTHROPIC_API_KEY", // the NAME of the env var holding the key; read only at runtime
+        // OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses:
+        // both OpenAI dialects OMIT the field when unset (the server applies the model's own max). Anthropic's API
+        // REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured and falls to the stub mind
+        // (like a missing key) — set it to your model's max output. Set it on any provider to cap output yourself.
         "maxTokens": 8192,
+        // Anthropic only, OPTIONAL: extended-thinking budget in tokens. Set → the request enables thinking
+        // ({type:enabled, budget_tokens}, clamped below maxTokens), whose signed blocks replay across a tool-use
+        // continuation. Omit → thinking is not requested (the body never guesses a capability). A resource knob, never a
+        // disposition; only the official Claude API (not a gateway) supports it.
         "thinkingBudget": 4096
       },
       "openai": {
@@ -22,23 +35,44 @@
         "model": "gpt-5.1",
         "baseUrl": null,
         "keyEnv": "OPENAI_API_KEY",
+        // OpenAI Responses only, OPTIONAL: a reasoning model's effort ("low"/"medium"/"high"). Set → the request enables
+        // reasoning at that effort and asks for the encrypted reasoning, replayed across a tool-use continuation (the API
+        // requires it). Omit → no reasoning requested. A resource knob, never a disposition.
         "reasoningEffort": "high"
       }
     }
   },
 
-  "_skills_comment": "OPTIONAL: a directory of her procedure-documents (one file each). When set, the `skill` tool lists them (no args -> name - first line as a when-to-use hint) and reads one in ({\"name\": \"...\"}); reads are confined to this directory. Omit it and the `skill` tool is simply not registered. She can also author/read these via fs_* if you grant the directory below; the `skill` reader needs no grant. The owner provisions skills by dropping files here.",
+  // OPTIONAL: a directory of her procedure-documents (one file each). When set, the `skill` tool lists them (no args ->
+  // name + first line as a when-to-use hint) and reads one in ({"name": "..."}); reads are confined to this directory.
+  // Omit → the `skill` tool is simply not registered. She can also author/read these via fs_* if you grant the directory
+  // below; the `skill` reader needs no grant.
   "skills": "/srv/galatea-workspace/skills",
 
+  // OPTIONAL: seconds the MCP client waits for a mounted server's tool result before evicting the call (transport
+  // hygiene, so an unresponsive server can't orphan a call forever). DISTINCT from a single Mind call — a mounted
+  // sub-agent (the claude shim, codex mcp-server) legitimately runs for minutes, so the default is generous (600). Raise
+  // it if you delegate long tasks. Clamped to (0, 86400]; an out-of-range value falls back to 600.
+  "mcpTimeoutSec": 600,
+
+  // OPTIONAL: the world-reach you grant her. Default (omit `tools`) is NONE — she perceives, thinks, speaks, and
+  // remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own
+  // store is never grantable (rejected at startup).
   "tools": [
     {
-      "_comment": "OPTIONAL: the world-reach you grant her. Default (omit this) is NONE — she perceives, thinks, speaks, and remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own store is never grantable (rejected at startup). fs gives structured / multimodal file I/O: fs_read (optional offset/limit line slice), fs_write, fs_edit. Search / network / sequencing are run.",
+      // fs: structured / multimodal file I/O over a granted workspace — fs_read (optional offset/limit line slice),
+      // fs_write, fs_edit.
       "kind": "fs",
       "reads": ["/srv/galatea-workspace"],
       "writes": ["/srv/galatea-workspace"]
     },
     {
-      "_comment": "run is the shell — the universal local actuator: search (grep/find/rg), network (curl), processes, text, and sequencing (a && b | c in one call). args: {\"command\": \"...\"}. By default it runs through the platform shell ($SHELL or bash on Unix with -lc; %COMSPEC% or cmd on Windows with /c); set the optional \"shell\" and \"shellArgs\" below to override. The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full privileges and can reach her store; reads/writes/egress below are advisory, not enforced. It stays OFF (as below) until you DELIBERATELY set \"unconfined\": true, on a machine where you accept arbitrary code execution driven by the model. You are warned at startup either way.",
+      // run: the shell — the universal local actuator: search (grep/find/rg), network (curl), processes, text, and
+      // sequencing (a && b | c in one call). args: {"command": "..."}. By default it runs through the platform shell
+      // ($SHELL or bash on Unix with -lc; %COMSPEC% or cmd on Windows with /c); set "shell"/"shellArgs" to override.
+      // The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full
+      // privileges and can reach her store; reads/writes/egress here are advisory, not enforced. It stays OFF until you
+      // DELIBERATELY set "unconfined": true, on a machine where you accept arbitrary code execution. Warned at startup.
       "kind": "run",
       "unconfined": false,
       "shell": "",
@@ -49,11 +83,34 @@
       "timeout": 120
     },
     {
-      "_comment": "mcp mounts an external Model Context Protocol server: its tools (and resources/prompts, if advertised) join her catalog, namespaced '<prefix>.<tool>'. This is how she reaches the open universe of MCP tools — and other agents. `command` is either a program to spawn (stdio transport, with optional `args`) OR an http(s):// endpoint (HTTP/SSE transport). The server is external code you trust; choose it accordingly.",
+      // mcp mounts an external Model Context Protocol server: its tools (and resources/prompts, if advertised) join her
+      // catalog, namespaced "<prefix>.<tool>" — the open universe of MCP tools, and other agents. `command` is either a
+      // program to spawn (stdio transport, with optional `args`) OR an http(s):// endpoint (HTTP/SSE transport). The
+      // server is external code you trust; it runs UNCONFINED with this process's privileges — mount only what you trust.
       "kind": "mcp",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
       "prefix": "files"
+    },
+    {
+      // mcp (a Galatea-shipped server, see mcp/README.md): the Claude Code CLI as delegable tools — claude (one-shot) and
+      // claude_reply (resume a session by its returned session_id). She dispatches a coding task to a Claude Code agent
+      // and freely interprets the result; it is a world tool, not her mind. It runs whatever your local `claude` is
+      // logged into (subscription or API key) — it neither logs in nor impersonates, it just runs the official binary.
+      // GALATEA_CLAUDE_BIN overrides the binary path; GALATEA_CLAUDE_TIMEOUT_SECONDS (default 600) bounds one call.
+      "kind": "mcp",
+      "command": "dotnet",
+      "args": ["run", "--project", "mcp/Galatea.Mcp.ClaudeCode", "-c", "Release"],
+      "prefix": "claude"
+    },
+    {
+      // mcp: the Codex CLI ships its OWN MCP server (codex mcp-server), exposing codex (start a task) and codex-reply
+      // (continue by threadId) — no Galatea-side shim needed. It runs whatever your local `codex` is logged into. The
+      // threadId comes back in the tool result's structuredContent, which the MCP client surfaces so she can continue.
+      "kind": "mcp",
+      "command": "codex",
+      "args": ["mcp-server"],
+      "prefix": "codex"
     }
   ]
 }

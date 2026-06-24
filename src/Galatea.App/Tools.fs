@@ -76,18 +76,21 @@ module WorldTools =
                 let limit = argInt "limit" args   // max lines (default: to the byte cap)
                 if path = "" then
                     return Refused "bad args: expected a path"
-                elif not (Capability.within cap.reads path) then
+                else
+                // operate on the resolved real path (the one `within` validates), not the raw arg — see Capability.canonical
+                let real = Capability.canonical path
+                if not (Capability.within cap.reads real) then
                     return Refused "not permitted: path is outside the granted reads"
-                elif not (File.Exists path) then
+                elif not (File.Exists real) then
                     return Returned [ Text "(no such file)" ] // the boundary allowed it; the file simply isn't there
                 else
                     try
-                        match Format.imageMediaTypeOf path with
+                        match Format.imageMediaTypeOf real with
                         | Some mt ->
-                            let! ref = blobs.put mt (File.ReadAllBytes path)
+                            let! ref = blobs.put mt (File.ReadAllBytes real)
                             return Returned [ Image ref ] // a slice of an image is meaningless — offset/limit ignored
                         | None ->
-                            let bytes = File.ReadAllBytes path
+                            let bytes = File.ReadAllBytes real
                             let headLen = min bytes.Length 8192
                             // a NUL in the head ⇒ binary (a PDF / archive / executable): say so honestly rather than
                             // decode it to mojibake. (A native non-image document part awaits a core Part case.)
@@ -125,13 +128,15 @@ module WorldTools =
                 let content = argStrict "content" args
                 if path = "" then
                     return Refused "bad args: expected {path, content}"
-                elif not (Capability.within cap.writes path) then
+                else
+                let real = Capability.canonical path // write to the resolved path `within` validated (see Capability.canonical)
+                if not (Capability.within cap.writes real) then
                     return Refused "not permitted: path is outside the granted writes"
                 else
                     try
-                        let parent = Path.GetDirectoryName path
+                        let parent = Path.GetDirectoryName real
                         if not (String.IsNullOrEmpty parent) then Directory.CreateDirectory parent |> ignore
-                        File.WriteAllText(path, content)
+                        File.WriteAllText(real, content)
                         return Returned [ Text(sprintf "wrote %d bytes to %s" (Encoding.UTF8.GetByteCount content) path) ]
                     with ex ->
                         return Returned [ Text("(write failed: " + ex.Message + ")") ]
@@ -145,19 +150,21 @@ module WorldTools =
                 let newS = argStrict "new" args
                 if path = "" || oldS = "" then
                     return Refused "bad args: expected {path, old, new} with a non-empty old"
-                elif not (Capability.within cap.writes path) then
+                else
+                let real = Capability.canonical path // operate on the resolved path `within` validated (see Capability.canonical)
+                if not (Capability.within cap.writes real) then
                     return Refused "not permitted: path is outside the granted writes"
-                elif not (File.Exists path) then
+                elif not (File.Exists real) then
                     return Returned [ Text "(no such file)" ]
                 else
                     try
-                        let text = File.ReadAllText path
+                        let text = File.ReadAllText real
                         // count non-overlapping occurrences; require EXACTLY one, so an edit is never ambiguous.
                         let occurrences = (text.Length - text.Replace(oldS, "").Length) / oldS.Length
                         if occurrences = 0 then return Returned [ Text "(no change: the old text was not found)" ]
                         elif occurrences > 1 then return Returned [ Text(sprintf "(no change: the old text appears %d times — not unique; include more surrounding context)" occurrences) ]
                         else
-                            File.WriteAllText(path, text.Replace(oldS, newS))
+                            File.WriteAllText(real, text.Replace(oldS, newS))
                             return Returned [ Text(sprintf "edited %s (1 replacement)" path) ]
                     with ex ->
                         return Returned [ Text("(edit failed: " + ex.Message + ")") ]

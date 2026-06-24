@@ -1,0 +1,10 @@
+# Normalize line endings: store LF in the repo, check out LF everywhere. Keeps the cross-platform
+# (Unix + Windows) F# sources and the shell scripts from churning on CRLF.
+* text=auto eol=lf
+
+# Treat common media as binary (never line-ending-normalized or diffed as text).
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.pdf  binary

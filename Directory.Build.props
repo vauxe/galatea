@@ -1,0 +1,10 @@
+<Project>
+  <!-- Build settings shared by every project (src, tests, mcp). The .NET SDK is pinned in global.json; here the F#
+       language version is explicit and compiler warnings are errors — so the core's exhaustive-match / purity
+       guarantees (and any unused/shadowed-binding slips) can't silently accumulate. The build is warning-free today,
+       so this is a ratchet, not a cleanup. -->
+  <PropertyGroup>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+</Project>

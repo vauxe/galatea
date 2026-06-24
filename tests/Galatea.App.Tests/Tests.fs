@@ -104,6 +104,30 @@ let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` (
     Expect.equal (Config.parsePaceMs """{"mind":{"active":"x","providers":{}}}""") (0L) "should be equal"
     Expect.equal (Config.parsePaceMs "not json") (0L) "should be equal"
 
+let ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive`` () =
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":300}""") 300.0 "explicit value is read"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mind":{"active":"x","providers":{}}}""") 600.0 "absent -> default 600"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":0}""") 600.0 "non-positive -> default (a 0s deadline would cancel instantly)"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":1e400}""") 600.0 "non-finite (Infinity) -> default, never a FromSeconds overflow crash"
+    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":1e308}""") 86400.0 "huge finite -> clamped to 24h (under the FromSeconds / CancelAfter limits)"
+    Expect.equal (Config.parseMcpTimeoutSec "not json") 600.0 "malformed -> default"
+
+let ``Config parses JSONC: line / block comments and trailing commas are tolerated`` () =
+    let jsonc =
+        "{\n"
+        + "  // a line comment\n"
+        + "  \"mind\": { \"active\": \"anthropic\", \"providers\": {\n"
+        + "    \"anthropic\": { \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, } /* block */\n"
+        + "  }},\n"
+        + "  \"mcpTimeoutSec\": 300, // trailing commas below\n"
+        + "  \"tools\": [ { \"kind\": \"fs\", \"reads\": [\"/w\"], \"writes\": [\"/w\"], }, ],\n"
+        + "}\n"
+    let cfg = Config.parse jsonc
+    Expect.equal cfg.active "anthropic" "the mind parse tolerates comments + trailing commas"
+    Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the provider is parsed through JSONC"
+    Expect.equal (Config.parseMcpTimeoutSec jsonc) 300.0 "mcpTimeoutSec is parsed through JSONC"
+    Expect.equal (List.length (Config.parseTools jsonc)) 1 "tools are parsed through JSONC"
+
 // ================= Genesis (constitution as a seeded given) =================
 
 let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
@@ -450,7 +474,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
 
 let ``stub mind echoes honestly and never pretends to think`` () =
     let p: Prompt = { system = []; recent = [ uTurn "ada" "hello" ]; catalog = { tools = [] } }
-    let r = (MindAdapter.stub.think p).Result
+    let r = (MindAdapter.stub.think p System.Threading.CancellationToken.None).Result
     Expect.stringContains (r.say) ("hello") "should contain" // echoes the last inbound turn
     Expect.stringContains (r.say) ("stub") "should contain"  // ...and flags it is the stub, honestly
     Expect.isEmpty (r.calls) "should be empty"
@@ -460,9 +484,9 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let dir = tmpDir ()
     let blobs = FileBlobs.create dir
     let cfg = Config.parse """{"mind":{"active":"openai","providers":{"openai":{"model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
-    let mind = MindAdapter.fromConfig blobs clock ignore ignore cfg
+    let mind = MindAdapter.fromConfig blobs ignore ignore cfg
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
-    Expect.stringContains ((mind.think p).Result.say) ("stub") "should contain"
+    Expect.stringContains ((mind.think p System.Threading.CancellationToken.None).Result.say) ("stub") "should contain"
 
 let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the body never guesses)`` () =
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
@@ -470,7 +494,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
     // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
     let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","baseUrl":"https://x/","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
-    Expect.stringContains (((MindAdapter.fromConfig blobs clock ignore ignore cfg).think p).Result.say) ("stub") "anthropic without maxTokens → stub"
+    Expect.stringContains (((MindAdapter.fromConfig blobs ignore ignore cfg).think p System.Threading.CancellationToken.None).Result.say) ("stub") "anthropic without maxTokens → stub"
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
 
 // ================= MindAdapter: OpenAI Responses API (third native dialect) =================
@@ -1289,13 +1313,13 @@ let private recentText (recent: Turn list) = recent |> List.collect (fun t -> t.
 
 // a mind that echoes whatever reached the child (so we can see the brief landed), then rests.
 let private echoMind: Mind =
-    { think = fun prompt -> Task.FromResult { say = "child saw: " + recentText prompt.recent; calls = []; reasoning = None } }
+    { think = fun prompt _ -> Task.FromResult { say = "child saw: " + recentText prompt.recent; calls = []; reasoning = None } }
 
 // a mind that delegates ONCE, then reports what came back — so the depth guard's "too deep" refusal (raised when a
 // child would nest past maxDepth) bubbles up the chain to the top, proving the depth guard fired.
 let private recursingMind: Mind =
     { think =
-        fun p ->
+        fun p _ ->
             let seen =
                 p.recent
                 |> List.collect (fun t -> t.content)
@@ -1310,7 +1334,7 @@ let private recursingMind: Mind =
 let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
     let deps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; world = world }
+        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; world = world }
     let h = Spawn.handler deps
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h
@@ -1377,7 +1401,7 @@ let private fakeMcpServer () : Mcp.Transport =
                     match method with
                     | "initialize" -> respond """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
-                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"}]}"""
+                    | "tools/list" -> respond """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"}]}"""
                     | "tools/call" ->
                         let p = root.GetProperty "params"
                         let name = p.GetProperty("name").GetString()
@@ -1386,6 +1410,7 @@ let private fakeMcpServer () : Mcp.Transport =
                         elif name = "pic" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String [| 0x89uy; 0x50uy; 0x4euy; 0x47uy |]))
                         elif name = "huge" then respond (sprintf """{"content":[{"type":"text","text":%s}]}""" (JsonSerializer.Serialize(String.replicate 300000 "x"))) // > 256 KiB text cap
                         elif name = "bigimg" then respond (sprintf """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}""" (Convert.ToBase64String(Array.zeroCreate (8388608 + 16)))) // > 8 MiB image cap
+                        elif name = "thread" then respond """{"content":[{"type":"text","text":"OK"}],"structuredContent":{"threadId":"T-123","content":"OK"}}""" // a codex-style result: machine-readable id only in structuredContent
                         else respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
                     | "resources/list" -> respond """{"resources":[{"uri":"file:///a","name":"A"}]}"""
                     | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
@@ -1442,6 +1467,20 @@ let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own fai
     match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
+    client.dispose ()
+
+let ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content`` () =
+    // a codex-style result puts the answer in `content` but the machine-readable thread id ONLY in
+    // `structuredContent`; the client must surface the latter or multi-turn continuation is impossible.
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+    match (reg.invoke { tool = ToolRef "t.thread"; args = Args "{}" }).Result with
+    | Returned parts ->
+        let txt = Format.partsText parts
+        Expect.stringContains txt "OK" "the content answer is surfaced"
+        Expect.stringContains txt "threadId" "the structuredContent (carrying the thread id) is surfaced too"
+        Expect.stringContains txt "T-123" "the actual thread id value reaches the model"
+    | Refused e -> failwith ("thread should return: " + e)
     client.dispose ()
 
 let ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)`` () =
@@ -1777,6 +1816,8 @@ let tests =
             testCase "Config.parse skips a non-object provider entry without losing the whole config" ``Config.parse skips a non-object provider entry without losing the whole config``
             testCase "Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)" ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)``
             testCase "Config.parsePaceMs reads the optional pace; 0 when absent or malformed" ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
+            testCase "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive" ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
+            testCase "Config parses JSONC: line / block comments and trailing commas are tolerated" ``Config parses JSONC: line / block comments and trailing commas are tolerated``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the standing self; empty content writes nothing" ``the revise tool writes the standing self; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
@@ -1841,6 +1882,7 @@ let tests =
             testCase "spawn session runs in the background and delivers its result as a Perceived" ``spawn session runs in the background and delivers its result as a Perceived``
             testCase "Mcp client matches concurrent calls to their own responses by id" ``Mcp client matches concurrent calls to their own responses by id``
             testCase "Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused" ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused``
+            testCase "Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content" ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content``
             testCase "Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)" ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)``
             testCase "Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}" ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}``
             testCase "Mcp call fails fast (does not hang) once the transport is closed" ``Mcp call fails fast (does not hang) once the transport is closed``

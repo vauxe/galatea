@@ -8,6 +8,17 @@
 # The run / session tests are Unix-only and report Ignored off a Unix host.
 set -uo pipefail
 cd "$(dirname "$0")"
+# Guard a mistyped --filter-test-list: Expecto reports "0 tests run" as SUCCESS, so a typo'd kind would otherwise pass
+# green while testing nothing. Validate the kind up front against the known taxonomy.
+args=("$@")
+for i in "${!args[@]}"; do
+  if [ "${args[$i]}" = "--filter-test-list" ]; then
+    case "${args[$((i+1))]:-}" in
+      unit|integration|e2e|live) ;;
+      *) echo "run-tests.sh: unknown --filter-test-list '${args[$((i+1))]:-}' (expected: unit|integration|e2e|live)" >&2; exit 2 ;;
+    esac
+  fi
+done
 dotnet build galatea.slnx -v quiet || exit 1
 code=0
 for proj in Core Runtime App; do
