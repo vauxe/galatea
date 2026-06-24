@@ -10,11 +10,9 @@ type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option   // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
+      maxTokens: int option } // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
                               // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
                               // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
-      thinkingBudget: int option } // owner-provisioned extended-thinking budget (Anthropic). Some n → enable thinking with
-                                   // budget_tokens=n (clamped below maxTokens); None → off. The reasoning-replay path is live only when this is set.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -66,12 +64,21 @@ module Config =
                             match v.TryGetProperty "baseUrl" with
                             | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
                             | _ -> None
+                        // tolerant of a float-written number (e.g. 8000.0) and out-of-int-range: an integer parses
+                        // directly, else a finite non-negative double in int range is truncated (so a config typo like
+                        // "maxTokens": 8000.0 is NOT silently dropped, which for Anthropic would demote it to the stub).
                         let num (name: string) =
                             match v.TryGetProperty name with
-                            | true, n when n.ValueKind = JsonValueKind.Number -> (match n.TryGetInt32() with true, x -> Some x | _ -> None)
+                            | true, n when n.ValueKind = JsonValueKind.Number ->
+                                match n.TryGetInt32() with
+                                | true, x -> Some x
+                                | _ ->
+                                    match n.TryGetDouble() with
+                                    | true, d when System.Double.IsFinite d && d >= 0.0 && d <= float System.Int32.MaxValue -> Some(int d)
+                                    | _ -> None
                             | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; thinkingBudget = num "thinkingBudget" } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens" } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }

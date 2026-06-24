@@ -60,6 +60,10 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Expect.equal (cfg.providers.["anthropic"].baseUrl) (None) "should be equal"
     Expect.equal (cfg.providers.["anthropic"].maxTokens) (None) "should be equal"             // absent → None (the body imposes none)
 
+let ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)`` () =
+    let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
+    Expect.equal (cfg.providers.["anthropic"].maxTokens) (Some 8000) "a float maxTokens (8000.0) truncates to Some 8000, not None (which would demote Anthropic to the stub)"
+
 let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)`` () =
     // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
     for bad in [ "{ not json"; "{}"; """{"mind":{}}"""; """{"mind":{"active":"x"}}"""; """{"mind":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
@@ -73,8 +77,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; thinkingBudget = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; thinkingBudget = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -247,7 +251,7 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
         [ uTurn "ada" "look it up"
           { role = Assistant; content = [ Text "ok"; Call(CallId 7, ToolRef "search", Args "{}") ]; reasoning = None }
           { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
-    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.stringContains (body) ("\"system\":\"the frame\"") "should contain"
     Expect.stringContains (body) ("tool_use") "should contain"
     Expect.stringContains (body) ("tool_result") "should contain"
@@ -269,10 +273,10 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     // the autonomic compress passes an empty catalog → no tools field at all (it only condenses to text)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "should not contain"
     // Anthropic: native tool defs carry input_schema; tools omitted when empty
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 None false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 false
     Expect.stringContains (an) ("input_schema") "should contain"
     Expect.stringContains (an) ("remember") "should contain"
-    Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] }) 1024 None false).Contains "\"tools\"") "should not contain"
+    Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] }) 1024 false).Contains "\"tools\"") "should not contain"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
@@ -283,36 +287,49 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
     // OpenAI, set → the owner's cap is sent
     Expect.stringContains (MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 4096)) ("\"max_tokens\":4096") "OpenAI sends the owner's cap when set"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools { tools = [] }) 4096 None false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools { tools = [] }) 4096 false
     Expect.stringContains (an) ("\"max_tokens\":4096") "Anthropic always sends max_tokens"
 
-let ``the Anthropic body caches the standing frame on the official host and carries the thinking budget when provisioned`` () =
+let ``the Anthropic body caches the standing frame on the official host, plain string on a gateway`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result
     // cacheSystem=true (the official host) → the frame is a cache_control:ephemeral block, cached across turns
-    let cached = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 None true
+    let cached = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 true
     Expect.stringContains (cached) ("cache_control") "the official host caches the standing frame"
     Expect.stringContains (cached) ("ephemeral") "should contain"
     Expect.stringContains (cached) ("the frame") "the frame text is still present (as a block)"
     // cacheSystem=false (a gateway) → plain string system, no cache_control
-    let plain = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let plain = MindAdapter.anthropicBody "m" "the frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.isFalse ((plain).Contains "cache_control") "a gateway gets the plain string system (no cache_control)"
     Expect.stringContains (plain) ("\"system\":\"the frame\"") "plain string system"
-    // thinkingBudget=Some → extended thinking is enabled (clamped below max_tokens); None → not sent
-    let thinking = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 (Some 800) false
-    Expect.stringContains (thinking) ("\"thinking\"") "extended thinking is enabled when the owner provisions a budget"
-    Expect.stringContains (thinking) ("budget_tokens") "should contain"
-    Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 None false).Contains "thinking") "no thinking param when unset"
+
+let ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)`` () =
+    let blobs = blobsTmp ()
+    // a Tool result turn immediately followed by a User perception (reachable when a re-think replied empty, then a new
+    // message arrived). Both render to wire role "user"; Anthropic rejects two consecutive user messages, so they merge.
+    let recent =
+        [ uTurn "ada" "look"
+          { role = Assistant; content = [ Call(CallId 1, ToolRef "search", Args "{}") ]; reasoning = None }
+          { role = Tool; content = [ Result(CallId 1, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None }
+          uTurn "ada" "and now?" ]
+    let msgs = (MindAdapter.anthropicMessages blobs "m" recent).Result
+    let roles = msgs |> List.map (fun m -> if (Json.serialize m).Contains "\"role\":\"assistant\"" then "a" else "u")
+    Expect.isFalse (List.pairwise roles |> List.exists (fun (x, y) -> x = "u" && y = "u")) "no two consecutive user-role messages on the wire"
+    let body = Json.serialize (List.toArray msgs)
+    Expect.stringContains (body) ("tool_result") "the tool result is preserved (leads the merged user message)"
+    Expect.stringContains (body) ("and now?") "the following user text is preserved in the same message"
 
 let ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.openAiMessages blobs [ uTurn "x" "hi" ]).Result
-    let a = MindAdapter.openAiBody "m" "frame A" msgs (MindAdapter.openAiTools { tools = [] }) None
-    let b = MindAdapter.openAiBody "m" "frame A" msgs (MindAdapter.openAiTools { tools = [] }) None
-    let c = MindAdapter.openAiBody "m" "frame B" msgs (MindAdapter.openAiTools { tools = [] }) None
-    Expect.stringContains (a) ("prompt_cache_key") "should contain"
-    Expect.equal (a) (b) "the same frame yields the same cache key (stable routing across turns)"
-    Expect.notEqual (a) (c) "a different frame yields a different cache key"
+    // extract the prompt_cache_key VALUE (whole-body equality would be satisfied by the system message alone, which
+    // embeds the frame — so it would not isolate the key; parse it out and compare the key itself)
+    let keyOf (frame: string) =
+        let body = MindAdapter.openAiBody "m" frame msgs (MindAdapter.openAiTools { tools = [] }) None
+        use doc = System.Text.Json.JsonDocument.Parse body
+        doc.RootElement.GetProperty("prompt_cache_key").GetString()
+    Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key (stable across turns)"
+    Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key (derived from the frame)"
 
 let ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire`` () =
     // a window that opens with a Result whose Call fell outside it (the recentBound / compress-boundary case). Both
@@ -325,7 +342,7 @@ let ``an orphaned tool result (its Call trimmed out of the window) is dropped �
     Expect.isFalse ((oa).Contains "\"role\":\"tool\"") "the orphan must not render as a tool message (no tool_call_id to pair)"
     Expect.isFalse ((oa).Contains "ORPHANED-RESULT") "the dangling result is dropped from the wire (recall keeps the verbatim)"
     Expect.stringContains (oa) ("ada: continue") "and the request is still valid — the surviving user turn is sent"
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.isFalse ((an).Contains "tool_result") "the orphan must not render as a tool_result block"
     Expect.isFalse ((an).Contains "ORPHANED-RESULT") "dropped"
 
@@ -334,7 +351,7 @@ let ``an orphaned tool call (its Result outside the window) keeps the call and g
     // an assistant tool_use whose Result is not in the window — both providers reject an unanswered tool_use, so a
     // synthetic error result is appended (cc/codex), preserving the model's action.
     let recent = [ uTurn "ada" "go"; { role = Assistant; content = [ Call(CallId 5, ToolRef "search", Args "{}") ]; reasoning = None } ]
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.stringContains (an) ("tool_use") "the model's tool_use is kept (its action is preserved)"
     Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
     Expect.equal (an.Split("call_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the CallId"
@@ -348,10 +365,10 @@ let ``anthropic reasoning is replayed verbatim to the same model and dropped on 
           reasoning = Some """{"model":"m","blocks":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" }
     let recent = [ uTurn "ada" "look"; asst; { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
     // same model → the thinking block (signature included) is replayed verbatim, leading the assistant content
-    let same = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let same = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.stringContains (same) ("SIG123") "the verbatim thinking block (signature) is replayed to the same model"
     // a model change → the signature would not validate, so it is dropped
-    let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound thinking block"
 
 let ``the native request opens with a user message even when the window begins on an assistant turn`` () =
@@ -383,7 +400,7 @@ let ``an empty assistant reply does not render an empty content array (Anthropic
     let blobs = blobsTmp ()
     // an empty model reply (no text, no calls) landed in the tail; a later think must still produce a valid Anthropic body
     let recent = [ uTurn "ada" "hi"; { role = Assistant; content = []; reasoning = None }; uTurn "ada" "still there?" ]
-    let body = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 None false
+    let body = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false
     Expect.isFalse ((body).Contains "\"content\":[]") "an empty assistant turn must be dropped, never rendered as content:[]"
 
 let ``perceived images carry a copyable handle marker into the native request (so the model can remember them)`` () =
@@ -1623,6 +1640,7 @@ let tests =
             testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
+            testCase "Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)" ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)``
             testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)``
             testCase "Config.resolveKey reads the key from the named env var, None when unset" ``Config.resolveKey reads the key from the named env var, None when unset``
             testCase "Config.parse skips a non-object provider entry without losing the whole config" ``Config.parse skips a non-object provider entry without losing the whole config``
@@ -1639,7 +1657,8 @@ let tests =
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
             testCase "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it" ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
-            testCase "the Anthropic body caches the standing frame on the official host and carries the thinking budget when provisioned" ``the Anthropic body caches the standing frame on the official host and carries the thinking budget when provisioned``
+            testCase "the Anthropic body caches the standing frame on the official host, plain string on a gateway" ``the Anthropic body caches the standing frame on the official host, plain string on a gateway``
+            testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
             testCase "an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire``
             testCase "an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair``
