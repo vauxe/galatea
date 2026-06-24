@@ -8,10 +8,11 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bodies
 
-// Cognition behind the Mind port. Provider-neutral raw HTTP (any OpenAI/Anthropic-compatible base_url, incl. gateways).
-// The boundary is the model's NATIVE interface — native multi-turn messages + native tool-calling — not a re-invented
-// text wire. assemble furnishes a structured Prompt (system + recent Turns + catalog); each adapter renders it to that
-// provider's native request and maps the native response back into a Reply (text + tool calls + reasoning). The shell
+// Cognition behind the Mind port. Provider-neutral raw HTTP (any compatible base_url, incl. gateways) speaking one of
+// three native dialects: OpenAI Chat Completions, the OpenAI Responses API, and Anthropic Messages. The boundary is the
+// model's NATIVE interface — native multi-turn messages/items + native tool-calling — not a re-invented text wire.
+// assemble furnishes a structured Prompt (system + recent Turns + catalog); each adapter renders it to that provider's
+// native request and maps the native response back into a Reply (text + tool calls + reasoning). The shell
 // mints a CallId per call and folds the Reply as a Replied event; a Call block and its Result share that CallId, so the
 // record renders 1:1 to native tool_use / tool_result. Body-capabilities (remember / revise / retire / wake) are plain
 // tools in the catalog now (BuiltinTools.selfTools) — the adapter no longer special-cases them.
@@ -129,8 +130,10 @@ module MindAdapter =
     let private prepare (recent: Turn list) : Turn list =
         recent |> repairPairs |> anchorUserFirst |> prefixSenders |> mergeTurns
 
+    let private textBlock (x: string) : obj = box {| ``type`` = "text"; text = x |}             // OpenAI Chat / Anthropic text part
+    let private inputTextBlock (x: string) : obj = box {| ``type`` = "input_text"; text = x |}  // OpenAI Responses text part
     // a missing blob never breaks the wire and is never fabricated — an honest text marker in place of the image
-    let private imageUnavailable: obj = box {| ``type`` = "text"; text = "[image unavailable]" |}
+    let private imageUnavailable: obj = textBlock "[image unavailable]"
     let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
@@ -143,15 +146,23 @@ module MindAdapter =
             | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
             | None -> return imageUnavailable
         }
+    // OpenAI Responses image part: a flat input_image carrying the data URL directly (no nested image_url object like Chat).
+    let responsesImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+        task {
+            match! blobs.get b.hash with
+            | Some bytes -> return box {| ``type`` = "input_image"; image_url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |}
+            | None -> return inputTextBlock "[image unavailable]"
+        }
 
-    // One block of a User/perception turn → native content parts (both wires share the `{type:"text"}` shape, so they
-    // differ only in the image builder): Text → a text part; Image → a copyable handle marker (so the model can
-    // `remember` it) + the provider's native image block; Call/Result are handled by the role builders, not here.
-    let private blockPart (img: BlobRef -> Task<obj>) (b: Block) : Task<obj[]> =
+    // One block of a User/perception turn → native content parts. The providers differ only in the text-part constructor
+    // (Chat/Anthropic {type:"text"} vs the Responses API {type:"input_text"}) and the native image builder: Text → a text
+    // part; Image → a copyable handle marker (so the model can `remember` it) + the native image block; Call/Result are
+    // handled by the role builders, not here.
+    let private blockPart (textPart: string -> obj) (img: BlobRef -> Task<obj>) (b: Block) : Task<obj[]> =
         task {
             match b with
-            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
-            | Image im -> let! native = img im in return [| box {| ``type`` = "text"; text = imageMarker im |}; native |]
+            | Text x -> return [| textPart x |]
+            | Image im -> let! native = img im in return [| textPart (imageMarker im); native |]
             | _ -> return [||]
         }
 
@@ -202,7 +213,7 @@ module MindAdapter =
                     for (id, _, o) in resultsOf t.content do
                         out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
                 | User _ ->
-                    let! parts = t.content |> List.map (blockPart (openAiImg blobs)) |> List.toArray |> Task.WhenAll
+                    let! parts = t.content |> List.map (blockPart textBlock (openAiImg blobs)) |> List.toArray |> Task.WhenAll
                     out.Add(box {| role = "user"; content = Array.concat parts |})
             return List.ofSeq out
         }
@@ -232,7 +243,7 @@ module MindAdapter =
 
     let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
-            let blockOf = blockPart (anthropicImg blobs)
+            let blockOf = blockPart textBlock (anthropicImg blobs)
             // Build (wireRole, isToolResult, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render
             // to wire role "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is
             // "assistant". The isToolResult tag lets the coalescer hoist tool_result blocks to the FRONT of a merged user
@@ -279,12 +290,41 @@ module MindAdapter =
                     box {| role = role; content = content |})
         }
 
+    // OpenAI Responses API `input` items from the recent Turns. Flatter than the others: a turn is NOT a single message
+    // but a run of sibling items — an assistant turn becomes an `output_text` message item (when it spoke) followed by a
+    // `function_call` item per tool call (arguments = the opaque JSON STRING), a tool turn becomes a `function_call_output`
+    // item per result (paired by `call_id`, the output rendered to a STRING with hashed image handles), and a user turn
+    // a `message` of `input_text` / `input_image` parts. No tool_result hoisting / role coalescing / lead-ordering is
+    // needed — the items are flat siblings. The system prompt is NOT a message here; it rides the top-level `instructions`.
+    let responsesInput (blobs: Blobs) (recent: Turn list) : Task<obj list> =
+        task {
+            let userPart = blockPart inputTextBlock (responsesImg blobs)
+            let out = System.Collections.Generic.List<obj>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    let say = textOf t.content
+                    if say <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = say |} |] |})
+                    for (id, name, a) in callsOf t.content do
+                        out.Add(box {| ``type`` = "function_call"; call_id = wireId id; name = name; arguments = a |})
+                | Tool ->
+                    for (id, _, o) in resultsOf t.content do
+                        out.Add(box {| ``type`` = "function_call_output"; call_id = wireId id; output = outcomeWireText o |})
+                | User _ ->
+                    let! parts = t.content |> List.map userPart |> List.toArray |> Task.WhenAll
+                    out.Add(box {| ``type`` = "message"; role = "user"; content = Array.concat parts |})
+            return List.ofSeq out
+        }
+
     // ---- native tool definitions from the catalog (body-caps are already in it; no special injection) ----
     let private anyObj = box {| ``type`` = "object"; additionalProperties = true |}
     let openAiTools (catalog: ToolCatalog) : obj[] =
         catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = anyObj |} |}) |> List.toArray
     let anthropicTools (catalog: ToolCatalog) : obj[] =
         catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = anyObj |}) |> List.toArray
+    // Responses declares a function tool FLAT (name/description/parameters at the top level, not nested under `function`).
+    let responsesTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = anyObj; strict = false |}) |> List.toArray
 
     // ---- HTTP ----
     [<Literal>]
@@ -370,6 +410,31 @@ module MindAdapter =
             |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the blocks
         { say = say; calls = calls; reasoning = reasoning }
 
+    // OpenAI Responses: the (non-streaming) response is a single object whose `output` is an array of items. Assistant
+    // text lives in `message` items' `output_text` content parts; tool calls are `function_call` items (arguments = a
+    // JSON string, as in Chat); reasoning is the `reasoning` items' `summary_text` (captured for recall — like Chat's
+    // reasoning_content, NOT replayed: encrypted_content continuity is the deferred-until-verifiable enablement).
+    let extractResponses (txt: string) : Reply =
+        use doc = JsonDocument.Parse txt
+        let output = arrProp doc.RootElement "output"
+        let textOfItem pred field its = its |> List.filter (fun e -> pred e) |> List.map (fun e -> strProp e field "") |> String.concat ""
+        let say =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "message")
+            |> List.collect (fun it -> arrProp it "content")
+            |> textOfItem (fun c -> strProp c "type" "" = "output_text") "text"
+        let calls =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "function_call")
+            |> List.choose (fun it -> let name = strProp it "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(strProp it "arguments" "") })
+        let reasoning =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "reasoning")
+            |> List.collect (fun it -> arrProp it "summary")
+            |> textOfItem (fun s -> strProp s "type" "" = "summary_text") "text"
+            |> function "" -> None | r -> Some r
+        { say = say; calls = calls; reasoning = reasoning }
+
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
@@ -411,6 +476,22 @@ module MindAdapter =
         |> Map.ofList
         |> Json.serialize
 
+    // OpenAI Responses: the system prompt is the top-level `instructions` string (omitted when empty), the conversation
+    // is `input` (not `messages`), and `store:false` keeps it stateless (we replay the full history every turn, never
+    // chain by previous_response_id). `max_output_tokens` is OPTIONAL — omitted when None (the server's own max), as in
+    // Chat. `prompt_cache_key` rides every request. Reasoning enablement (reasoning/include encrypted_content) is NOT set
+    // here — the deferred-until-verifiable continuity path, symmetric with Anthropic extended thinking.
+    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) : string =
+        [ "model", box model
+          "input", box (List.toArray input)
+          "store", box false
+          "prompt_cache_key", box (cacheKeyOf instructions) ]
+        @ (if instructions <> "" then [ "instructions", box instructions ] else [])
+        @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
     // Is this the official Anthropic API host (vs a compatible gateway)? Used for auth AND for prompt caching: the
     // official API supports cache_control / the block-array system; a gateway may only accept the plain string form.
     let isOfficialAnthropic (baseUrl: string) : bool =
@@ -446,6 +527,16 @@ module MindAdapter =
                     return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
+    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) : Mind =
+        { think =
+            fun prompt ->
+                task {
+                    let! input = responsesInput blobs prompt.recent
+                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens
+                    let! txt = postJson (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body
+                    return extractResponses txt
+                } }
+
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last
     // inbound turn; never pretends to think.
     let stub: Mind =
@@ -464,7 +555,7 @@ module MindAdapter =
 
     let private defaultBaseUrl =
         function
-        | "openai" -> "https://api.openai.com/v1"
+        | "openai" | "openai-responses" -> "https://api.openai.com/v1"
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
 
@@ -479,6 +570,7 @@ module MindAdapter =
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens // None → the field is omitted (the server's own max)
+                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens // Responses API; max_output_tokens omitted when None
                 | "anthropic" ->
                     match p.maxTokens with
                     | Some mt -> anthropic p.model baseUrl key blobs mt
