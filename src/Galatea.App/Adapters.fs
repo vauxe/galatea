@@ -368,6 +368,27 @@ module BuiltinTools =
         | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
         | None -> xs
 
+    // Parse a remember call's optional "images" field: a list of the self-describing handles the adapter showed the
+    // model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes are
+    // already in the store from when the image was perceived); a hallucinated handle simply renders "[image unavailable]"
+    // later — honest, never fabricated. Multimodal authoring: an image the model saw can be kept in memory beside text.
+    let private imagesField (raw: string) : Block list =
+        if System.String.IsNullOrWhiteSpace raw then []
+        else
+            try
+                use d = System.Text.Json.JsonDocument.Parse raw
+                match d.RootElement.TryGetProperty "images" with
+                | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                    [ for e in arr.EnumerateArray() do
+                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
+                            let s = e.GetString().Trim().TrimStart('[').Trim()
+                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+                            match s.Split(' ') with
+                            | [| h; mt |] when h <> "" && mt <> "" -> yield Image { hash = h; mediaType = mt }
+                            | _ -> () ]
+                | _ -> []
+            with _ -> []
+
     let private numField (name: string) (raw: string) : float option =
         if System.String.IsNullOrWhiteSpace raw then None
         else
@@ -385,13 +406,13 @@ module BuiltinTools =
     let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc }, h)
         Map.ofList
-            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}. (Your standing self is separate — use revise.)"
+            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your standing self is separate — use revise.)"
                   (fun (Args raw) ->
                       task {
                           match Format.jsonFieldOrBare "content" raw with
                           | "" -> return Returned [ Text "(remember needs content)" ]
                           | c ->
-                              do! memory.remember (Write [ Text c ])
+                              do! memory.remember (Write(Text c :: imagesField raw))
                               return Returned [ Text "remembered." ]
                       })
               mk "revise" "Revise your standing self — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
