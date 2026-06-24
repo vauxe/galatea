@@ -43,13 +43,23 @@ module MindAdapter =
 
     // ---- recent Turns → native messages ----
 
-    // Merge consecutive same-role turns into one message (strict-alternation providers want one message per role run,
-    // and a parallel set of tool results grouped). Reasoning is kept from the first turn that carries it.
+    // Two turns share a wire role-CLASS when they render to the same message role, IGNORING the User sender (the wire has
+    // no sender field — it is folded into the text by prefixSenders). So consecutive perceptions from different people /
+    // peers / the clock still merge into one user message, as both providers want (cc merges all user content; Anthropic
+    // wants strict-ish alternation). Tool and Assistant runs likewise group (a parallel set of tool results in one turn).
+    let private sameClass (a: Role) (b: Role) =
+        match a, b with
+        | User _, User _ -> true
+        | Assistant, Assistant -> true
+        | Tool, Tool -> true
+        | _ -> false
+
+    // Merge consecutive same-class turns into one message. Reasoning is kept from the first turn that carries it.
     let private mergeTurns (recent: Turn list) : Turn list =
         ([], recent)
         ||> List.fold (fun acc t ->
             match acc with
-            | prev :: rest when prev.role = t.role ->
+            | prev :: rest when sameClass prev.role t.role ->
                 { prev with
                     content = prev.content @ t.content
                     reasoning = (match prev.reasoning with Some _ as r -> r | None -> t.reasoning) } :: rest
@@ -94,6 +104,32 @@ module MindAdapter =
     // keep the image (the handler rebuilds the BlobRef from it). The full hash is needed to fetch the bytes later.
     let private imageMarker (b: BlobRef) = sprintf "[image %s %s]" b.hash b.mediaType
 
+    // The mainstream APIs have no "who" field on a user message, so fold the sender into the text the model reads
+    // (a chat-style "<sender>: …" prefix) — preserving attribution across people / peers / the clock that the Role.User
+    // carries. View-only (the ledger keeps Perceived verbatim, no prefix). The first text block of a User turn is prefixed.
+    let private prefixSenders (recent: Turn list) : Turn list =
+        recent
+        |> List.map (fun t ->
+            match t.role with
+            | User (Sender who) when who <> "" ->
+                match t.content with
+                | Text first :: rest -> { t with content = Text(who + ": " + first) :: rest }
+                | content -> { t with content = Text(who + ": ") :: content } // image-first / empty → a bare label
+            | _ -> t)
+
+    // Anthropic requires the first message to be a user message (both providers dislike opening on assistant/tool). The
+    // bounded / condensed window can begin on an assistant turn; prepend a neutral user anchor so the payload is valid.
+    let private anchorUserFirst (recent: Turn list) : Turn list =
+        let neutral = { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None }
+        match recent with
+        | t :: _ when (match t.role with User _ -> true | _ -> false) -> recent
+        | _ -> neutral :: recent
+
+    // The view-shaping pipeline shared by both adapters: repair orphaned tool pairs, ensure a leading user message, fold
+    // senders into the text, then coalesce same-class runs into one message each. Pure; the ledger is untouched.
+    let private prepare (recent: Turn list) : Turn list =
+        recent |> repairPairs |> anchorUserFirst |> prefixSenders |> mergeTurns
+
     let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
@@ -120,7 +156,7 @@ module MindAdapter =
     let openAiMessages (blobs: Blobs) (recent: Turn list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
-            for t in mergeTurns (repairPairs recent) do
+            for t in prepare recent do
                 match t.role with
                 | Assistant ->
                     let calls = callsOf t.content
@@ -173,7 +209,7 @@ module MindAdapter =
         task {
             let out = System.Collections.Generic.List<obj>()
             let blockOf b : Task<obj[]> = task { match b with Text x -> return [| box {| ``type`` = "text"; text = x |} |] | Image im -> let! img = anthropicImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |] | _ -> return [||] }
-            for t in mergeTurns (repairPairs recent) do
+            for t in prepare recent do
                 match t.role with
                 | Assistant ->
                     let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
