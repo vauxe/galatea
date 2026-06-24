@@ -35,7 +35,7 @@ let private callsC calls : Reply = reply "" calls
 
 let private mindScript (replies: Reply list) : Mind =
     let q = System.Collections.Generic.Queue<Reply>(replies)
-    { think = fun _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else reply "" []) } // exhausted → rest (never loops)
+    { think = fun _ _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else reply "" []) } // exhausted → rest (never loops)
 
 // what the model "sees" in a prompt, as TEXT — the framed system, plus each recent turn's content with tool
 // calls/results expanded to their content (Format.partsText collapses a Result to "[result <tool>]", which would hide
@@ -49,8 +49,8 @@ let private blockText (b: Block) =
     | Result(_, _, Refused r) -> r
 let private promptText (p: Prompt) =
     (p.system @ (p.recent |> List.collect (fun t -> t.content))) |> List.map blockText |> String.concat "\n"
-let private mindFn (f: Prompt -> Reply) : Mind = { think = fun p -> Task.FromResult(f p) }
-let private mindFault: Mind = { think = fun _ -> Task.FromException<Reply>(Exception "the mind is unreachable") }
+let private mindFn (f: Prompt -> Reply) : Mind = { think = fun p _ -> Task.FromResult(f p) }
+let private mindFault: Mind = { think = fun _ _ -> Task.FromException<Reply>(Exception "the mind is unreachable") }
 
 let private fsGrant ws : ToolGrant =
     { kind = "fs"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = 30.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
@@ -70,7 +70,7 @@ type Being =
 
 // Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
 // blobs + clock (the real provider adapter needs the blobs for image blocks); a scripted mind ignores them.
-let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
@@ -80,11 +80,12 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     let usage = ResizeArray<string>()
     let notices = ResizeArray<Notice>()
     let faces: Faces = { express = (fun s -> said.Add s; Task.FromResult()); stream = (fun d -> streamed.Add d); notify = (fun n -> notices.Add n; Task.FromResult()) }
-    let mind = mkMind blobs clock faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
+    let mind = mkMind blobs faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
     let memory = FileMemory.create dir clock
     Store.init dir
     let budget: Budget = { chars = 24000 }
     let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
+    let toolTimeout = TimeSpan.FromSeconds 120.0 // the generous per-invoke backstop (separate from the think timeout)
 
     let provisioned, _ = WorldTools.provision dir blobs grants
     let statusSnapshot = ref RuntimeStatus.empty
@@ -99,13 +100,13 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = timeout
+              recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
               world = provisioned; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
-          budget = budget; recentBound = recentBound; timeout = timeout
+          budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
           standingSelf = (fun () -> FileMemory.readStanding dir)
@@ -114,7 +115,7 @@ let private mkBeingF (mkMind: Blobs -> Clock -> (string -> unit) -> (string -> u
     { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ _ -> mind) grants skillsDir
+let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading the durable state forward
 let private drive (b: Being) (events: Event list) : Live =
@@ -444,10 +445,10 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
-let private responsesMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
-let private responsesReasoningMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
-let private anthropicMind baseUrl : Blobs -> Clock -> (string -> unit) -> (string -> unit) -> Mind = fun blobs _ stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
+let private openAiMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
+let private responsesMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
+let private responsesReasoningMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
+let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -591,7 +592,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
     withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
         // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
         let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
-        let b = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) [] ""
+        let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
     Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
@@ -640,7 +641,7 @@ let private liveCfg () : MindConfig option =
             | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
             | _ -> None
 
-let private liveBeing cfg grants skills = mkBeingF (fun blobs clock stream usage -> MindAdapter.fromConfig blobs clock stream usage cfg) grants skills
+let private liveBeing cfg grants skills = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
@@ -681,6 +682,182 @@ let ``LIVE (opt-in): the model keeps the conversation thread across turns`` () =
         hears b "What is my name?" |> ignore
         Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("Kai") "should contain"
 
+// ---------------- MCP: the project's OWN Claude Code server, mounted through the REAL client ----------------
+// These spawn the real mcp/Galatea.Mcp.ClaudeCode server process and drive it through the production Mcp.mount client
+// over real stdio. The deterministic e2e points the server at a FAKE `claude` (a tiny script) so it runs in CI without
+// quota or login; the live one uses the REAL `claude` (opt-in). Both share GALATEA_CLAUDE_BIN (process-global), so the
+// two cases run in one sequenced group to avoid racing on it.
+
+let rec private findUp (start: string) (marker: string) : string option =
+    if String.IsNullOrEmpty start then None
+    elif File.Exists(Path.Combine(start, marker)) then Some start
+    else
+        let parent = Path.GetDirectoryName start
+        if isNull parent || parent = start then None else findUp parent marker
+
+// The built server DLL (the slnx builds it alongside the suite). None → not built → the test skips honestly.
+let private claudeServerDll () : string option =
+    findUp (AppContext.BaseDirectory) "galatea.slnx"
+    |> Option.bind (fun root ->
+        // search ONLY the bin/ output, and skip ref assemblies (obj/.../ref|refint) — a reference assembly is
+        // metadata-only and `dotnet` can't run it, which would silently hang the handshake.
+        let bin = Path.Combine(root, "mcp", "Galatea.Mcp.ClaudeCode", "bin")
+        if Directory.Exists bin then
+            Directory.GetFiles(bin, "Galatea.Mcp.ClaudeCode.dll", SearchOption.AllDirectories)
+            |> Array.filter (fun p -> let s = p.Replace('\\', '/') in not (s.Contains "/ref/") && not (s.Contains "/refint/"))
+            |> Array.tryHead
+        else
+            None)
+
+// A fake `claude` (created once): emits a `--output-format json` result object so the e2e is deterministic and spends
+// no real quota. echoes the prompt, threads --resume, and fails (is_error + exit 1) on the prompt "FAIL". Unix-only.
+let private fakeClaude =
+    lazy
+        (let path = Path.Combine(tmp (), "fake-claude.sh")
+         File.WriteAllText(
+             path,
+             """#!/usr/bin/env bash
+prompt="${@: -1}"
+resume=""; prev=""
+for a in "$@"; do [ "$prev" = "--resume" ] && resume="$a"; prev="$a"; done
+if [ "$prompt" = "FAIL" ]; then printf '{"type":"result","is_error":true,"result":"simulated failure","session_id":"S-FAIL"}\n'; exit 1; fi
+sid="S-NEW"; note=""
+[ -n "$resume" ] && { sid="$resume"; note=" (resumed)"; }
+printf '{"type":"result","is_error":false,"result":"echo:%s%s","session_id":"%s"}\n' "$prompt" "$note" "$sid"
+"""
+         )
+         File.SetUnixFileMode(
+             path,
+             UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute ||| UnixFileMode.GroupRead ||| UnixFileMode.OtherRead
+         )
+         path)
+
+// Mount the built claude server subprocess through the real Mcp client (prefix "cc"). fakeBin → the deterministic
+// fake claude; None → the real `claude`. ROOT-CAUSE TIMEOUT FIX: the server's own per-call bound
+// (GALATEA_CLAUDE_TIMEOUT_SECONDS) is set STRICTLY BELOW the client's patience (callTimeoutSec), so the server always
+// returns a result — a success, or an honest "timed out" isError — BEFORE the client would evict the call. The earlier
+// 120s error was exactly a client eviction firing while the server was still working (client 120s < server 600s).
+let private mountClaude (fakeBin: string option) (callTimeoutSec: float) : (Mcp.Entry list * Mcp.Client) option =
+    match claudeServerDll () with
+    | None -> None
+    | Some dll ->
+        Environment.SetEnvironmentVariable("GALATEA_CLAUDE_BIN", (match fakeBin with Some p -> p | None -> null))
+        Environment.SetEnvironmentVariable("GALATEA_CLAUDE_TIMEOUT_SECONDS", string (max 30 (int callTimeoutSec - 60)))
+        (Mcp.mount (FileBlobs.create (tmp ())) "cc" (TimeSpan.FromSeconds 60.0) (TimeSpan.FromSeconds callTimeoutSec) (Mcp.stdioTransport "dotnet" [ dll ]))
+            .Result
+
+// Mount the Codex CLI's OWN MCP server (`codex mcp-server`, prefix "cx"). None if codex isn't installed / handshake fails.
+let private mountCodex (callTimeoutSec: float) : (Mcp.Entry list * Mcp.Client) option =
+    (Mcp.mount (FileBlobs.create (tmp ())) "cx" (TimeSpan.FromSeconds 60.0) (TimeSpan.FromSeconds callTimeoutSec) (Mcp.stdioTransport "codex" [ "mcp-server" ]))
+        .Result
+
+let private agentsOptIn () = Environment.GetEnvironmentVariable "GALATEA_E2E_AGENTS" = "1"
+
+// Clear the process-global env vars mountClaude sets, so they don't outlive a test (the claude/codex tests are
+// sequenced, so this is hygiene rather than a correctness requirement).
+let private clearClaudeEnv () =
+    Environment.SetEnvironmentVariable("GALATEA_CLAUDE_BIN", null)
+    Environment.SetEnvironmentVariable("GALATEA_CLAUDE_TIMEOUT_SECONDS", null)
+
+let private rx (pat: string) (s: string) : string option =
+    let m = System.Text.RegularExpressions.Regex.Match(s, pat)
+    if m.Success then Some m.Groups.[1].Value else None
+
+let private toolNames (entries: Mcp.Entry list) =
+    (ToolRegistry.create (Map.ofList entries)).catalog().tools |> List.map (fun s -> s.tool)
+
+let private callText (entries: Mcp.Entry list) (tool: string) (argsJson: string) : string =
+    match ((ToolRegistry.create (Map.ofList entries)).invoke { tool = ToolRef tool; args = Args argsJson }).Result with
+    | Returned ps -> Format.partsText ps
+    | Refused e -> "REFUSED: " + e
+
+let ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply`` () =
+    match mountClaude (Some(fakeClaude.Force())) 120.0 with
+    | None -> skiptest "mcp/Galatea.Mcp.ClaudeCode not built — build the full slnx"
+    | Some (entries, client) ->
+        try
+            let names = toolNames entries
+            Expect.contains names (ToolRef "cc.claude") "the claude tool should be listed (namespaced under the mount prefix)"
+            Expect.contains names (ToolRef "cc.claude_reply") "the claude_reply tool should be listed"
+            // success: the prompt reaches claude over the real wire and its answer + a session id come back
+            let ok = callText entries "cc.claude" "{\"prompt\":\"hello\"}"
+            Expect.stringContains ok "echo:hello" "the prompt should round-trip to claude and its answer return"
+            Expect.stringContains ok "session_id:" "a session id should come back for resuming"
+            // failure: the CLI's is_error is surfaced as an honest attributed outcome (never a fabricated success)
+            let bad = callText entries "cc.claude" "{\"prompt\":\"FAIL\"}"
+            Expect.stringContains bad "claude failed" "a claude failure must surface honestly, not as success"
+            Expect.stringContains bad "session_id: S-FAIL" "the session id is kept recoverable even on failure"
+            // resume: the session id threads through to --resume
+            let resumed = callText entries "cc.claude_reply" "{\"session_id\":\"S-7\",\"prompt\":\"again\"}"
+            Expect.stringContains resumed "echo:again (resumed)" "claude_reply should resume the named session"
+            Expect.stringContains resumed "session_id: S-7" "the resumed session id should be echoed back"
+        finally
+            client.dispose ()
+            clearClaudeEnv ()
+
+let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly`` () =
+    if not (agentsOptIn ()) then
+        skiptest "LIVE agents e2e — set GALATEA_E2E_AGENTS=1 (claude on PATH + logged in)"
+    else
+        match mountClaude None 240.0 with // real claude; client waits 240s, server bound ~180s → never evicts
+        | None -> skiptest "mcp/Galatea.Mcp.ClaudeCode not built — build the full slnx"
+        | Some (entries, client) ->
+            try
+                // one-shot: start a fresh session and have it hold a fact
+                let first = callText entries "cc.claude" "{\"prompt\":\"Remember the word BANANA for later. Reply with exactly: OK\"}"
+                Expect.isFalse (first.Contains "claude failed") "claude should answer, not fail"
+                let sid = rx "session_id:\\s*([0-9a-fA-F-]+)" first
+                Expect.isSome sid "a session id should come back from the first call"
+                // multi-turn: resume the SAME session — it must remember BANANA
+                let second =
+                    callText entries "cc.claude_reply" (sprintf "{\"session_id\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" sid.Value)
+                Expect.stringContains second "BANANA" "claude_reply must continue the SAME conversation (remember BANANA)"
+                // failure scenario: resuming a nonexistent session is surfaced honestly, never a fabricated success
+                let bad = callText entries "cc.claude_reply" "{\"session_id\":\"00000000-0000-0000-0000-000000000000\",\"prompt\":\"hi\"}"
+                Expect.stringContains bad "claude failed" "resuming a nonexistent session must surface an honest failure"
+            finally
+                client.dispose ()
+                clearClaudeEnv ()
+
+let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)`` () =
+    if not (agentsOptIn ()) then
+        skiptest "LIVE agents e2e — set GALATEA_E2E_AGENTS=1 (codex on PATH + logged in)"
+    else
+        match mountCodex 240.0 with
+        | None -> skiptest "codex not installed / mcp-server handshake failed"
+        | Some (entries, client) ->
+            try
+                let names = toolNames entries |> List.map (fun (ToolRef n) -> n)
+                Expect.contains names "cx.codex" "the codex tool should be listed"
+                // derive the continuation tool name (codex-reply vs codex_reply varies by codex version) rather than hardcoding
+                let replyTool = names |> List.tryFind (fun n -> n <> "cx.codex" && n.Contains "reply")
+                Expect.isSome replyTool "a codex reply/continue tool should be listed"
+                // one-shot: start a session; the threadId comes back in structuredContent (surfaced by the client)
+                let first = callText entries "cx.codex" "{\"prompt\":\"Remember the word BANANA for later. Reply with exactly: OK\",\"approval-policy\":\"never\",\"cwd\":\"/tmp\"}"
+                let tid = rx "\"threadId\"\\s*:\\s*\"([^\"]+)\"" first
+                Expect.isSome tid "codex's threadId must reach the client via structuredContent (else multi-turn is impossible)"
+                // multi-turn: continue the SAME thread — it must remember BANANA
+                let second =
+                    callText entries replyTool.Value (sprintf "{\"threadId\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" tid.Value)
+                Expect.stringContains second "BANANA" "codex-reply must continue the SAME thread (remember BANANA)"
+            finally
+                client.dispose ()
+
+// Guard the SHIPPED example config: it is JSONC (// comments + trailing commas), so it must parse through the real
+// Config parsers. Catches any future syntax slip in the example that a build wouldn't (the file isn't compiled).
+let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
+    match findUp (AppContext.BaseDirectory) "galatea.slnx" with
+    | None -> skiptest "repo root not found"
+    | Some root ->
+        let path = Path.Combine(root, "galatea.config.example.json")
+        Expect.isTrue (File.Exists path) "the example config should exist at the repo root"
+        let json = File.ReadAllText path
+        let cfg = Config.parse json
+        Expect.equal cfg.active "anthropic" "the example's active provider parses (JSONC comments tolerated)"
+        Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
+        Expect.isNonEmpty (Config.parseTools json) "the example's tools array parses"
+        Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
+
 let tests =
     testList "Galatea.App.E2ETests" [
         testList "e2e" [
@@ -717,8 +894,12 @@ let tests =
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
+            testCase "E2E: the shipped galatea.config.example.json parses as JSONC" ``E2E: the shipped galatea.config.example.json parses as JSONC``
+            testSequencedGroup "claude-mcp" (unixCase "E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
         testList "live" [
+            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly" ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly``)
+            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)" ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)``)
             testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``
             testCase "LIVE (opt-in): the model writes a file when asked, using the fs tool" ``LIVE (opt-in): the model writes a file when asked, using the fs tool``
             testCase "LIVE (opt-in): the model remembers a fact and recalls it on a later turn" ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``

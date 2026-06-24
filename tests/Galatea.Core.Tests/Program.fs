@@ -4,6 +4,7 @@ open Expecto
 
 [<EntryPoint>]
 let main argv =
-    // Sequenced: the suite shares process-global state (and one test measures wall-clock), so it runs serially within
-    // the process. Cross-project parallelism is the three runners.
+    // Sequenced: run this suite serially within the process (cross-project parallelism is the three runners). The Core
+    // tests are pure, so this is conservative rather than required; the wall-clock-sensitive timing tests live in the
+    // Runtime suite, not here.
     runTestsWithCLIArgs [ Sequenced ] argv (testList "Galatea.Core" [ Galatea.Core.Tests.tests; Galatea.Core.Properties.tests ])

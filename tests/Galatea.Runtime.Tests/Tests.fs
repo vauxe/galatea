@@ -290,14 +290,14 @@ let call name : ToolCall = { tool = ToolRef name; args = Args "" }
 
 let mindReturning (replies: Reply list) : Mind =
     let q = Queue<Reply>(replies)
-    { think = fun _ -> Task.FromResult(q.Dequeue()) }
-let mindAlways (r: Reply) : Mind = { think = fun _ -> Task.FromResult r }
-let mindFaulting: Mind = { think = fun _ -> Task.FromException<Reply>(Exception "unreachable") }
+    { think = fun _ _ -> Task.FromResult(q.Dequeue()) }
+let mindAlways (r: Reply) : Mind = { think = fun _ _ -> Task.FromResult r }
+let mindFaulting: Mind = { think = fun _ _ -> Task.FromException<Reply>(Exception "unreachable") }
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64
-      timeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
+      timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
 
 let ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
@@ -315,7 +315,7 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
     let _, _, faces = recordingFaces ()
     // a mind that captures the prompt it is asked to think over, then rests (a reply with no calls)
     let seen = ref Unchecked.defaultof<Prompt>
-    let capturing: Mind = { think = fun p -> seen.Value <- p; Task.FromResult(reply "ok" []) }
+    let capturing: Mind = { think = fun p _ -> seen.Value <- p; Task.FromResult(reply "ok" []) }
     let e =
         { env dir capturing faces (tools "ok") with
             constitution = (fun () -> [ Text "I belong to no one." ])
@@ -330,7 +330,7 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
 let ``a reply's reasoning is carried onto its Assistant turn in the recent tail`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    let mind: Mind = { think = fun _ -> Task.FromResult { say = "done"; calls = []; reasoning = Some "because X" } }
+    let mind: Mind = { think = fun _ _ -> Task.FromResult { say = "done"; calls = []; reasoning = Some "because X" } }
     let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(msg "hi") ]).Result
     // the verbatim reasoning rides the Assistant turn (so it can be replayed to the same model) — never folded by decide
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Assistant && t.reasoning = Some "because X")) "should hold"
@@ -498,7 +498,7 @@ let ``a hung port times out into an honest inability — the being never freezes
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let hangingMind: Mind =
-        { think = fun _ -> task {
+        { think = fun _ _ -> task {
             do! Task.Delay(TimeSpan.FromSeconds 30.0)
             return reply "too late" [] } }
     let e = { env dir hangingMind faces (tools "ok") with timeout = TimeSpan.FromMilliseconds 100.0 }
@@ -516,12 +516,28 @@ let ``a hung tool times out into an attributed refusal — the being never freez
             return Returned [ Text "too late" ] })
           catalog = (fun () -> { tools = [] }) }
     let mind = mindReturning [ reply "" [ call "recall" ]; reply "I'll manage without it" [] ]
-    let e = { env dir mind faces hangingTools with timeout = TimeSpan.FromMilliseconds 100.0 }
+    let e = { env dir mind faces hangingTools with toolTimeout = TimeSpan.FromMilliseconds 100.0 } // a hung TOOL is bounded by the per-invoke backstop (toolTimeout), not the think timeout
     let live = (Loop.drive e s0 0 [ Perceived(msg "look inward") ]).Result // returns ~100ms, not 30s
     Expect.contains (said) ("I'll manage without it") "should contain" // the model thought on past the fault, never frozen
     Expect.isTrue (Set.isEmpty live.state.awaiting) "should hold"
     // the hung tool surfaced as an attributed Refused result, never a fabricated success
     Expect.isTrue (toolResults live.recent |> List.exists (fun (tr, o) -> tr = "recall" && (match o with Refused _ -> true | _ -> false))) "should hold"
+
+let ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous`` () =
+    let dir = tmpDir ()
+    let said, _, faces = recordingFaces ()
+    let slowTool: Tools =
+        { invoke = (fun _ -> task {
+            do! Task.Delay(TimeSpan.FromMilliseconds 300.0) // longer than the 50ms THINK timeout below, well under the tool backstop
+            return Returned [ Text "slow result" ] })
+          catalog = (fun () -> { tools = [] }) }
+    let mind = mindReturning [ reply "" [ call "run" ]; reply "got it" [] ]
+    // a SHORT think timeout but the default (generous) toolTimeout: a long tool must NOT be faulted at the think deadline
+    let e = { env dir mind faces slowTool with timeout = TimeSpan.FromMilliseconds 50.0 }
+    let live = (Loop.drive e s0 0 [ Perceived(msg "do the slow thing") ]).Result
+    Expect.contains (said) ("got it") "the loop continued after the slow tool answered (not faulted at the think timeout)"
+    // the tool answered (Returned) — it would be a Refused "no answer" if the think timeout had wrongly bound it
+    Expect.isTrue (toolResults live.recent |> List.exists (fun (tr, o) -> tr = "run" && (match o with Returned _ -> true | _ -> false))) "the slow tool answered, attributed and successful"
 
 let ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded`` () =
     let dir = tmpDir ()
@@ -652,6 +668,7 @@ let tests =
             testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
+            testCase "a tool slower than the think timeout still completes — the invoke backstop is separate and generous" ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous``
             testCase "a dispatched-but-unjournaled result is recovered and the turn completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded``
             testCase "run drives inbox messages to replies and shuts down cleanly on a closed inbox" ``run drives inbox messages to replies and shuts down cleanly on a closed inbox``
             testCase "a committed clock perception disarms the now-due wakes (post-commit), leaving future ones armed" ``a committed clock perception disarms the now-due wakes (post-commit), leaving future ones armed``

@@ -21,6 +21,7 @@ module Wiring =
           budget: Budget
           recentBound: int
           timeout: TimeSpan
+          toolTimeout: TimeSpan    // the generous per-invoke backstop (Loop.Env.toolTimeout), passed to a spawned child's loop
           world: Map<string, ToolSchema * ToolRegistry.Handler>   // provisioned fs / run (+ mcp), merged by the caller
           deferred: Set<string>                                   // MCP tool names kept out of the always-rendered frame
           skillsDir: string                                       // "" = no skill tool
@@ -34,7 +35,7 @@ module Wiring =
     let buildTools (t: Tooling) : Tools =
         let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
         let spawnDeps: Spawn.Deps =
-            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; timeout = t.timeout; world = spawnWorld }
+            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; timeout = t.timeout; toolTimeout = t.toolTimeout; world = spawnWorld }
         let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.world
         let we = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) we else we
         spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h))

@@ -44,13 +44,19 @@ type ToolGrant =
 
 module Config =
 
+    // The owner-edited config is JSONC: tolerate // and /* */ comments and trailing commas (the .NET / VS Code norm —
+    // appsettings.json, tsconfig.json, devcontainer.json). This leniency is ONLY for the human-authored config; machine
+    // data (the ledger, blobs, the MCP wire) is parsed strictly elsewhere, where a stray comment would be corruption.
+    let private jsoncOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
+    let private parseConfig (json: string) : JsonDocument = JsonDocument.Parse(json, jsoncOptions)
+
     // Parse a mind config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
     // missing mind/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
     // config costs the mind CONFIG, never the loop's startup.
     let parse (json: string) : MindConfig =
         let empty = { active = ""; providers = Map.empty }
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "mind" with
             | true, mind ->
                 let active =
@@ -115,7 +121,7 @@ module Config =
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "paceMs" with
             | true, v when v.ValueKind = JsonValueKind.Number -> v.GetInt64()
             | _ -> 0L
@@ -123,10 +129,29 @@ module Config =
 
     let loadPaceMs (path: string) : int64 = parsePaceMs (readOrEmpty path)
 
+    // The MCP per-call eviction deadline (seconds): how long the client waits for a mounted server's tool result before
+    // evicting the call (transport hygiene — an unresponsive server must not orphan a pending entry forever). DISTINCT
+    // from the Mind think timeout: a mounted tool may be a sub-agent (claude / codex) that legitimately runs for
+    // minutes. Optional top-level `mcpTimeoutSec`; default 600. A non-positive value falls back to the default.
+    let parseMcpTimeoutSec (json: string) : float =
+        try
+            use doc = parseConfig json
+            match doc.RootElement.TryGetProperty "mcpTimeoutSec" with
+            | true, v when v.ValueKind = JsonValueKind.Number ->
+                // Must be finite and clamped: TimeSpan.FromSeconds throws on Infinity/NaN and CancelAfter rejects
+                // > ~24.8 days, so an out-of-range value would crash startup or silently break every mount. 24h is far
+                // above any real agent task. (JSON parses an over-range literal like 1e400 to Infinity, not an error.)
+                let d = v.GetDouble()
+                if System.Double.IsFinite d && d > 0.0 then min d 86400.0 else 600.0
+            | _ -> 600.0
+        with _ -> 600.0
+
+    let loadMcpTimeoutSec (path: string) : float = parseMcpTimeoutSec (readOrEmpty path)
+
     // An optional top-level `skills` directory holding the procedure-documents (one file each). "" = none.
     let parseSkillsDir (json: string) : string =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "skills" with
             | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
             | _ -> ""
@@ -139,7 +164,7 @@ module Config =
     // startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolGrant list =
         try
-            use doc = JsonDocument.Parse json
+            use doc = parseConfig json
             match doc.RootElement.TryGetProperty "tools" with
             | true, arr when arr.ValueKind = JsonValueKind.Array ->
                 [ for t in arr.EnumerateArray() do
@@ -168,9 +193,10 @@ module Config =
                               reads = strList "reads"
                               writes = strList "writes"
                               egress = strList "egress"
-                              // a non-positive timeout would make CancellationTokenSource throw / cancel instantly, silently
-                              // breaking every run/session for this tool — treat <= 0 as invalid and fall back to the default.
-                              timeoutSec = (let t = num "timeout" 30.0 in if t > 0.0 then t else 30.0)
+                              // a non-positive timeout would make CancellationTokenSource throw / cancel instantly; a
+                              // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
+                              // anything outside (0, 24h] as invalid and fall back to the default.
+                              timeoutSec = (let t = num "timeout" 30.0 in if System.Double.IsFinite t && t > 0.0 then min t 86400.0 else 30.0)
                               command = str "command" ""
                               commandArgs = strList "args"
                               prefix = str "prefix" ""

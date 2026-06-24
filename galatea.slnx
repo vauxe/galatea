@@ -9,4 +9,7 @@
     <Project Path="tests/Galatea.Runtime.Tests/Galatea.Runtime.Tests.fsproj" />
     <Project Path="tests/Galatea.App.Tests/Galatea.App.Tests.fsproj" />
   </Folder>
+  <Folder Name="/mcp/">
+    <Project Path="mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj" />
+  </Folder>
 </Solution>
