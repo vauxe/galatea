@@ -46,6 +46,7 @@ let main argv =
     let blobs = FileBlobs.create dir
     let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
+    let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
     let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
     Store.init dir
@@ -63,7 +64,7 @@ let main argv =
     let resolvedMind =
         if File.Exists cfgPath then
             let cfg = Config.load cfgPath
-            Some(cfg, [ "openai"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
+            Some(cfg, [ "openai"; "openai-responses"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
         else
             None
 
@@ -73,7 +74,7 @@ let main argv =
             (if keyed && known then log ("mind — " + cfg.active)
              elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
-            MindAdapter.fromConfig blobs clock cfg
+            MindAdapter.fromConfig blobs clock faces.stream (fun u -> lastUsage.Value <- u) cfg
         | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
@@ -87,7 +88,7 @@ let main argv =
 
     // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). Defined
     // before the MCP mount so a mounted client's per-call eviction deadline can match the loop's per-port deadline.
-    let recentBound, stallAfter, thinkTimeout = 64, 6, TimeSpan.FromSeconds 120.0
+    let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -150,10 +151,6 @@ let main argv =
                 let di = DriveInfo(if String.IsNullOrEmpty root then "/" else root)
                 sprintf "%d MB free" (di.AvailableFreeSpace / 1_000_000L)
             with _ -> "unknown"
-        let nearStall =
-            if rs.stalled then "yes — resting on a fixed point (output not advancing)"
-            elif rs.repeats > 0 then sprintf "approaching (the same thought %d× in a row)" rs.repeats
-            else "no"
         Returned
             [ Text(
                 String.concat "\n"
@@ -165,7 +162,7 @@ let main argv =
                       "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
                       "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
                       sprintf "watermark: %d" rs.watermark
-                      "near-stall: " + nearStall
+                      "tokens (last think): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
                       "substrate: disk " + disk ]) ]
 
     // recall scope:history — the ledger transcript (what was heard / the model said / tool results), by recency + the exact
@@ -181,8 +178,8 @@ let main argv =
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
         Wiring.buildTools
-            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; budget = budget
-              recentBound = recentBound; stallAfter = stallAfter; timeout = thinkTimeout
+            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
+              recentBound = recentBound; timeout = thinkTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
@@ -198,7 +195,6 @@ let main argv =
           clock = clock
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
-          stallAfter = stallAfter    // stall after this many EXTRA byte-identical repeats of a sustained thought (repeats counts extras: 0 = seen once)
           timeout = thinkTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
@@ -225,11 +221,11 @@ let main argv =
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-        let inbox = Channel.CreateUnbounded<Message>()
+        let inbox = Channel.CreateUnbounded<Sender * Block list>()
         // a run session's output reaches the loop as a Perceived through the SAME inbox a person uses — no new core path.
-        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite { source = Sender("session " + id); content = [ Text burst ] } |> ignore)
+        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite(Sender("session " + id), [ Text burst ]) |> ignore)
         // a backgrounded spawn's result likewise returns as a Perceived through the same inbox.
-        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite { source = Sender id; content = [ Text result ] } |> ignore)
+        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite(Sender id, [ Text result ]) |> ignore)
         let who =
             let u = Environment.UserName
             Sender(if String.IsNullOrWhiteSpace u then "you" else u)
@@ -241,7 +237,7 @@ let main argv =
                     match classifyInput (Console.ReadLine()) with
                     | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
                     | Blank -> ()
-                    | Say l -> inbox.Writer.TryWrite { source = who; content = [ Text l ] } |> ignore
+                    | Say l -> inbox.Writer.TryWrite(who, [ Text l ]) |> ignore
                     | ImageCmd(path, caption) ->
                         if not (File.Exists path) then
                             log ("no such image file: " + path)
@@ -254,7 +250,7 @@ let main argv =
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
-                                    inbox.Writer.TryWrite { source = who; content = parts } |> ignore
+                                    inbox.Writer.TryWrite(who, parts) |> ignore
                                 with ex -> log ("could not read image " + path + ": " + ex.Message)
             with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
             inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop

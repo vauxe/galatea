@@ -9,7 +9,17 @@ open System.Text.Json
 type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
-      keyEnv: string }
+      keyEnv: string
+      maxTokens: int option   // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
+                              // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
+                              // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
+      reasoningEffort: string option   // OpenAI Responses only: owner-provisioned reasoning effort ("low"/"medium"/"high").
+                              // Set → the request enables reasoning at that effort + asks for encrypted_content (replayed across
+                              // a tool-use continuation). None → reasoning is not requested. A resource knob, never a disposition.
+      thinkingBudget: int option } // Anthropic only: owner-provisioned extended-thinking budget (tokens). Set → the request
+                              // enables thinking ({type:enabled, budget_tokens}), whose signed blocks are replayed across a
+                              // tool-use continuation; clamped below max_tokens. None → thinking is not requested (the body never
+                              // guesses a model's capability). A resource knob, never a disposition. Dormant without a Claude host.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -61,8 +71,21 @@ module Config =
                             match v.TryGetProperty "baseUrl" with
                             | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
                             | _ -> None
+                        // tolerant of a float-written number (e.g. 8000.0) and out-of-int-range: an integer parses
+                        // directly, else a finite non-negative double in int range is truncated (so a config typo like
+                        // "maxTokens": 8000.0 is NOT silently dropped, which for Anthropic would demote it to the stub).
+                        let num (name: string) =
+                            match v.TryGetProperty name with
+                            | true, n when n.ValueKind = JsonValueKind.Number ->
+                                match n.TryGetInt32() with
+                                | true, x -> Some x
+                                | _ ->
+                                    match n.TryGetDouble() with
+                                    | true, d when System.Double.IsFinite d && d >= 0.0 && d <= float System.Int32.MaxValue -> Some(int d)
+                                    | _ -> None
+                            | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; thinkingBudget = num "thinkingBudget" } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }

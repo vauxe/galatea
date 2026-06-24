@@ -17,9 +17,9 @@ module Wiring =
           memory: Memory
           spawnMind: Mind          // the mind a spawned child rents (the same model as the parent)
           clock: Clock
+          armWake: Instant -> unit // arm a durable own-time occasion (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
           budget: Budget
           recentBound: int
-          stallAfter: int
           timeout: TimeSpan
           world: Map<string, ToolSchema * ToolRegistry.Handler>   // provisioned fs / run (+ mcp), merged by the caller
           deferred: Set<string>                                   // MCP tool names kept out of the always-rendered frame
@@ -34,10 +34,10 @@ module Wiring =
     let buildTools (t: Tooling) : Tools =
         let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
         let spawnDeps: Spawn.Deps =
-            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; stallAfter = t.stallAfter; timeout = t.timeout; world = spawnWorld }
+            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; timeout = t.timeout; world = spawnWorld }
         let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.world
         let we = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) we else we
         spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h))
-        BuiltinTools.handlers t.memory t.status t.recall we
+        BuiltinTools.handlers t.memory t.clock t.armWake t.status t.recall we
         |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h)
         |> ToolRegistry.createDeferring t.deferred

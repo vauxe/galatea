@@ -8,9 +8,13 @@ open Galatea.Core
 // Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
 // multimodal content to a string, for logs and the self-read.
 module Format =
-    let partsText (parts: Part list) : string =
+    let partsText (parts: Block list) : string =
         parts
-        |> List.map (function Text t -> t | Image b -> "[image " + b.mediaType + "]")
+        |> List.map (function
+            | Text t -> t
+            | Image b -> "[image " + b.mediaType + "]"
+            | Call (_, ToolRef t, _) -> "[call " + t + "]"
+            | Result (_, ToolRef t, _) -> "[result " + t + "]")
         |> String.concat ""
 
     // Extract a tool's single string argument: either a bare keyword, or the named string field of a {field: "..."}
@@ -104,8 +108,8 @@ module FileMemory =
 
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
-    let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
-    let private imagesOf (parts: Part list) = parts |> List.choose (function Image b -> Some b | _ -> None)
+    let private bodyOf (parts: Block list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
+    let private imagesOf (parts: Block list) = parts |> List.choose (function Image b -> Some b | _ -> None)
 
     // Serialize an item to markdown: a scalar frontmatter block (+ optional images:) + the text as the body.
     let toMarkdown (it: MemoryItem) : string =
@@ -153,7 +157,7 @@ module FileMemory =
 
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
-    let private idOf (content: Part list) : MemoryId =
+    let private idOf (content: Block list) : MemoryId =
         let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
         let hex = System.Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes material) |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
         MemoryId(hex.Substring(0, 16))
@@ -185,7 +189,7 @@ module FileMemory =
 
     // Read the standing self — the reserved, named entry — as raw content parts ([] when none has been authored).
     // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
-    let readStanding (dir: string) : Part list =
+    let readStanding (dir: string) : Block list =
         let path = fileOf dir standingId
         if File.Exists path then
             try (ofMarkdown (File.ReadAllText path)).content with _ -> []
@@ -264,7 +268,7 @@ module Oversized =
             match outcome with
             | Refused _ -> return outcome
             | Returned parts ->
-                let textLen = parts |> List.sumBy (function Text t -> t.Length | Image _ -> 0)
+                let textLen = parts |> List.sumBy (function Text t -> t.Length | _ -> 0) // a tool result is Text / Image; only text counts toward the bound
                 if textLen <= threshold then
                     return outcome
                 else
@@ -364,21 +368,109 @@ module BuiltinTools =
         | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
         | None -> xs
 
+    // Parse a remember call's optional "images" field: a list of the self-describing handles the adapter showed the
+    // model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes are
+    // already in the store from when the image was perceived); a hallucinated handle simply renders "[image unavailable]"
+    // later — honest, never fabricated. Multimodal authoring: an image the model saw can be kept in memory beside text.
+    let private imagesField (raw: string) : Block list =
+        if System.String.IsNullOrWhiteSpace raw then []
+        else
+            try
+                use d = System.Text.Json.JsonDocument.Parse raw
+                match d.RootElement.TryGetProperty "images" with
+                | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                    [ for e in arr.EnumerateArray() do
+                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
+                            let s = e.GetString().Trim().TrimStart('[').Trim()
+                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+                            match s.Split(' ') with
+                            | [| h; mt |] when h <> "" && mt <> "" -> yield Image { hash = h; mediaType = mt }
+                            | _ -> () ]
+                | _ -> []
+            with _ -> []
+
+    let private numField (name: string) (raw: string) : float option =
+        if System.String.IsNullOrWhiteSpace raw then None
+        else
+            try
+                use d = System.Text.Json.JsonDocument.Parse raw
+                match d.RootElement.TryGetProperty name with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.Number -> (match v.TryGetDouble() with true, n -> Some n | _ -> None)
+                | _ -> None
+            with _ -> None
+
+    // Self-authoring + own-time — the model's own capabilities, now un-gateable TOOLS (not kernel effects): append a
+    // grown memory, revise the standing self, retire one, arm the next rousing. Memory and the wake-arm are the shell's;
+    // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching a perceived image —
+    // is deferred: it needs the adapter's per-turn image handles, a separate concern. Text content covers the common case.)
+    let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
+        let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc }, h)
+        Map.ofList
+            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your standing self is separate — use revise.)"
+                  (fun (Args raw) ->
+                      task {
+                          match Format.jsonFieldOrBare "content" raw with
+                          | "" -> return Returned [ Text "(remember needs content)" ]
+                          | c ->
+                              do! memory.remember (Write(Text c :: imagesField raw))
+                              return Returned [ Text "remembered." ]
+                      })
+              mk "revise" "Revise your standing self — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
+                  (fun (Args raw) ->
+                      task {
+                          match Format.jsonFieldOrBare "content" raw with
+                          | "" -> return Returned [ Text "(revise needs content)" ]
+                          | c ->
+                              do! memory.remember (Revise [ Text c ])
+                              return Returned [ Text "revised." ]
+                      })
+              mk "retire" "Let go of a memory: {\"id\": \"<the bracketed id shown in recall>\"}."
+                  (fun (Args raw) ->
+                      task {
+                          match Format.jsonFieldOrBare "id" raw with
+                          | "" -> return Returned [ Text "(retire needs an id)" ]
+                          | id ->
+                              do! memory.remember (Retire(MemoryId id))
+                              return Returned [ Text "let go." ]
+                      })
+              mk "wake" "Arm your own next rousing: come to rest now and be roused again later: {\"seconds\": <number from now>}."
+                  (fun (Args raw) ->
+                      task {
+                          match numField "seconds" raw with
+                          | Some s when System.Double.IsFinite s && s >= 0.0 && s * 1000.0 < 9.0e18 ->
+                              let (Instant now) = clock.now ()
+                              let at = now + int64 (s * 1000.0)
+                              if at >= now then
+                                  armWake (Instant at)
+                                  return Returned [ Text(sprintf "armed — roused in about %g seconds." s) ]
+                              else
+                                  return Returned [ Text "(could not arm: time out of range)" ]
+                          | _ -> return Returned [ Text "(wake needs a non-negative number of seconds)" ]
+                      }) ]
+
     // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
     // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `noted` (a tool result — who = the
     // tool name `Invoked` carries), `faulted` (a MIND fault, who = "—"; a tool's no-answer is an Invoked Refused, not
     // this). `id` selects a memory, so it has no match here → honestly empty. Pure; Program supplies the ledger.
     let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : Outcome =
         let whoOf (Sender s) = s
+        // attribute a tool answer by the Call that issued its CallId (the Call always precedes its Answered in the ledger).
+        let toolByCid =
+            events
+            |> List.collect (fun (_, ev) -> match ev with Replied (bs, _) -> bs |> List.choose (function Call (c, ToolRef t, _) -> Some(c, t) | _ -> None) | _ -> [])
+            |> Map.ofList
         let entries =
             events
             |> List.collect (fun (ts, ev) ->
                 match ev with
-                | Perceived m -> [ ts, "heard", whoOf m.source, Format.partsText m.content ]
-                | Resolved(_, Thought i) -> i.express |> List.map (fun s -> ts, "said", "I", s)
-                | Resolved(_, Invoked(ToolRef tool, o)) -> [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
-                | Resolved(_, Faulted d) -> [ ts, "faulted", "—", "no answer — " + d ]
-                | Woke _ -> [])
+                | Perceived (s, blocks) -> [ ts, "heard", whoOf s, Format.partsText blocks ]
+                | Replied (blocks, _) ->
+                    let say = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
+                    if say = "" then [] else [ ts, "said", "I", say ]
+                | Answered (cid, o) ->
+                    let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
+                    [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
+                | Faulted d -> [ ts, "faulted", "—", "no answer — " + d ])
         let lc (s: string) = s.ToLowerInvariant()
         let kept =
             entries
@@ -400,6 +492,8 @@ module BuiltinTools =
     // (it holds the store). Layered un-gateable on top of the world tools — self-transparency is constitutional.
     let handlers
         (memory: Memory)
+        (clock: Clock)
+        (armWake: Instant -> unit)
         (statusReader: (unit -> Outcome) option)
         (recallHistory: (RecallFilter -> Outcome) option)
         (extra: Map<string, ToolSchema * ToolRegistry.Handler>)
@@ -451,19 +545,22 @@ module BuiltinTools =
                 Task.FromResult(Returned [ Text body ])
         let (ToolRef fname) = findToolRef
         let withFind = Map.add fname (findSchema, findHandler) withRecall
-        match statusReader with
-        | None -> withFind
-        | Some reader ->
-            let statusSchema =
-                { tool = statusRef
-                  description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, near-stall, and substrate health. Your own condition only — a detailed system query is a run. No args." }
-            let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
-            let (ToolRef sname) = statusRef
-            Map.add sname (statusSchema, statusHandler) withFind
+        let inward =
+            match statusReader with
+            | None -> withFind
+            | Some reader ->
+                let statusSchema =
+                    { tool = statusRef
+                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Your own condition only — a detailed system query is a run. No args." }
+                let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
+                let (ToolRef sname) = statusRef
+                Map.add sname (statusSchema, statusHandler) withFind
+        // self-authoring + own-time, layered on top (un-gateable — a world tool of the same name can't shadow them)
+        (inward, selfTools memory clock armWake) ||> Map.fold (fun acc k v -> Map.add k v acc)
 
     // A Tools registry carrying the inward built-ins (recall + find_tool + status) plus any extra world handlers.
-    let registry (memory: Memory) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
-        ToolRegistry.create (handlers memory statusReader recallHistory extra)
+    let registry (memory: Memory) (clock: Clock) (armWake: Instant -> unit) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
+        ToolRegistry.create (handlers memory clock armWake statusReader recallHistory extra)
 
 // `skill` — the procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
 // → read one in. Reference the mind CHOOSES to follow, never injected, never an override. Owner-provisioned (or fs_*-
@@ -528,8 +625,23 @@ module ConsoleFaces =
     let render (n: Notice) : string =
         match n with
         | MindUnreachable -> "the model is unreachable right now — no reply this turn"
-        | NonAdvancing -> "not advancing — resting on a fixed point until something new arrives"
 
+    // Stateful only across one reply's surfacing: `stream` prints text deltas live (no newline) and marks the line open;
+    // `express` then just closes the line (a newline) since the deltas already showed the words. A non-streaming mind
+    // never calls `stream`, so `express` prints the whole reply as before. Single-writer loop ⇒ no concurrent surfacing.
     let create () : Faces =
-        { express = fun s -> task { printfn "%s" s }
-          notify = fun n -> task { eprintfn "[%s]" (render n) } } // bracketed, on stderr: clearly the runtime, not the mind
+        let mutable streaming = false
+        let closeLine () = if streaming then (printfn ""; streaming <- false) // close an open streamed line with a newline
+        { express =
+            fun s ->
+                task {
+                    if streaming then closeLine () // the deltas already showed `s`; just close the line
+                    else printfn "%s" s
+                }
+          stream = fun delta -> (printf "%s" delta; streaming <- true)
+          notify =
+            fun n ->
+                task {
+                    closeLine () // close any open streamed line first
+                    eprintfn "[%s]" (render n) // bracketed on stderr: clearly the runtime, not the mind
+                } }
