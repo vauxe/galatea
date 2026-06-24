@@ -129,17 +129,30 @@ module MindAdapter =
     let private prepare (recent: Turn list) : Turn list =
         recent |> repairPairs |> anchorUserFirst |> prefixSenders |> mergeTurns
 
+    // a missing blob never breaks the wire and is never fabricated — an honest text marker in place of the image
+    let private imageUnavailable: obj = box {| ``type`` = "text"; text = "[image unavailable]" |}
     let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
             | Some bytes -> return box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
-            | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
+            | None -> return imageUnavailable
         }
     let anthropicImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
             | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
-            | None -> return box {| ``type`` = "text"; text = "[image unavailable]" |}
+            | None -> return imageUnavailable
+        }
+
+    // One block of a User/perception turn → native content parts (both wires share the `{type:"text"}` shape, so they
+    // differ only in the image builder): Text → a text part; Image → a copyable handle marker (so the model can
+    // `remember` it) + the provider's native image block; Call/Result are handled by the role builders, not here.
+    let private blockPart (img: BlobRef -> Task<obj>) (b: Block) : Task<obj[]> =
+        task {
+            match b with
+            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
+            | Image im -> let! native = img im in return [| box {| ``type`` = "text"; text = imageMarker im |}; native |]
+            | _ -> return [||]
         }
 
     // text + image content of a turn (Call/Result handled separately by the role builders)
@@ -169,7 +182,7 @@ module MindAdapter =
                 return box blocks
             | Returned ps -> return box (Format.partsText ps)
         }
-    let private argsObj (a: string) : obj = try (use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a) in box (JsonSerializer.Deserialize<JsonElement>(d.RootElement.GetRawText()))) with _ -> box {| |}
+    let private argsObj (a: string) : obj = try (use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a) in box (d.RootElement.Clone())) with _ -> box {| |}
 
     // OpenAI Chat Completions messages from the recent Turns. Assistant text is a plain string; user content is an array
     // of blocks (media rides there); tool calls are assistant tool_calls (arguments = the opaque JSON STRING); a tool
@@ -188,17 +201,8 @@ module MindAdapter =
                 | Tool ->
                     for (id, _, o) in resultsOf t.content do
                         out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
-                | User s ->
-                    // each Image becomes a copyable handle marker + the native image block, so the model can `remember` it
-                    let! parts =
-                        t.content
-                        |> List.map (fun b -> task {
-                            match b with
-                            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
-                            | Image im -> let! img = openAiImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |]
-                            | _ -> return [||] })
-                        |> List.toArray |> Task.WhenAll
-                    ignore s
+                | User _ ->
+                    let! parts = t.content |> List.map (blockPart (openAiImg blobs)) |> List.toArray |> Task.WhenAll
                     out.Add(box {| role = "user"; content = Array.concat parts |})
             return List.ofSeq out
         }
@@ -228,7 +232,7 @@ module MindAdapter =
 
     let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
-            let blockOf b : Task<obj[]> = task { match b with Text x -> return [| box {| ``type`` = "text"; text = x |} |] | Image im -> let! img = anthropicImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |] | _ -> return [||] }
+            let blockOf = blockPart (anthropicImg blobs)
             // Build (wireRole, isToolResult, content) per turn. BOTH a Tool turn (tool_result blocks) and a User turn render
             // to wire role "user"; the assistant turn (with its thinking blocks leading, per Anthropic's ordering) is
             // "assistant". The isToolResult tag lets the coalescer hoist tool_result blocks to the FRONT of a merged user
