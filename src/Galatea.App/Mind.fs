@@ -55,6 +55,44 @@ module MindAdapter =
             | _ -> t :: acc)
         |> List.rev
 
+    // Repair tool-call pairing for the wire. The recent window (count-bounded, and condensed by the compress reflex)
+    // can begin or split mid-cascade, leaving a `Result` whose `Call` fell outside the window (an orphaned tool_result)
+    // or a `Call` whose `Result` did (an unanswered tool_use). Both providers' official APIs reject either. So before
+    // rendering, convert each orphan to plain text — lossless in the view (the verbatim pair stays in the ledger,
+    // reachable via recall): an orphaned Result becomes a user observation; an orphaned Call becomes assistant text.
+    let private repairPairs (recent: Turn list) : Turn list =
+        let allBlocks = recent |> List.collect (fun t -> t.content)
+        let callIds = allBlocks |> List.choose (function Call (c, _, _) -> Some c | _ -> None) |> Set.ofList
+        let resultIds = allBlocks |> List.choose (function Result (c, _, _) -> Some c | _ -> None) |> Set.ofList
+        recent
+        |> List.collect (fun t ->
+            match t.role with
+            | Assistant ->
+                let content =
+                    t.content
+                    |> List.map (function
+                        | Call (c, ToolRef tool, Args a) when not (Set.contains c resultIds) ->
+                            Text(sprintf "[an earlier tool call %s(%s) — its result is outside the current view]" tool a)
+                        | b -> b)
+                // an empty assistant turn (an empty model reply) would render content:[], which Anthropic rejects — drop
+                // it (mergeTurns then re-merges any now-adjacent turns); the ledger keeps it, lossless.
+                if List.isEmpty content then [] else [ { t with content = content } ]
+            | Tool ->
+                let paired, orphan = t.content |> List.partition (function Result (c, _, _) -> Set.contains c callIds | _ -> true)
+                let orphanTurns =
+                    orphan
+                    |> List.choose (function
+                        | Result (_, ToolRef tool, o) ->
+                            let text = match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why
+                            Some { role = User(Sender "(earlier)"); content = [ Text(sprintf "[an earlier %s result] %s" tool text) ]; reasoning = None }
+                        | _ -> None)
+                (if List.isEmpty paired then [] else [ { t with content = paired } ]) @ orphanTurns
+            | User _ -> [ t ])
+
+    // a self-describing handle for a perceived image: the model can copy it into a `remember {"images":[...]}` call to
+    // keep the image (the handler rebuilds the BlobRef from it). The full hash is needed to fetch the bytes later.
+    let private imageMarker (b: BlobRef) = sprintf "[image %s %s]" b.hash b.mediaType
+
     let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
@@ -81,7 +119,7 @@ module MindAdapter =
     let openAiMessages (blobs: Blobs) (recent: Turn list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
-            for t in mergeTurns recent do
+            for t in mergeTurns (repairPairs recent) do
                 match t.role with
                 | Assistant ->
                     let calls = callsOf t.content
@@ -93,33 +131,61 @@ module MindAdapter =
                     for (id, _, o) in resultsOf t.content do
                         out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeText o |})
                 | User s ->
-                    let! blocks =
+                    // each Image becomes a copyable handle marker + the native image block, so the model can `remember` it
+                    let! parts =
                         t.content
-                        |> List.map (fun b -> task { match b with Text x -> return box {| ``type`` = "text"; text = x |} | Image im -> return! openAiImg blobs im | _ -> return box {| ``type`` = "text"; text = "" |} })
+                        |> List.map (fun b -> task {
+                            match b with
+                            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
+                            | Image im -> let! img = openAiImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |]
+                            | _ -> return [||] })
                         |> List.toArray |> Task.WhenAll
                     ignore s
-                    out.Add(box {| role = "user"; content = blocks |})
+                    out.Add(box {| role = "user"; content = Array.concat parts |})
             return List.ofSeq out
         }
 
     // Anthropic Messages from the recent Turns. Content is always an array of blocks; a tool result is a tool_result
     // block in a USER message (paired by tool_use_id), and (strict ordering) must lead its content.
-    let anthropicMessages (blobs: Blobs) (recent: Turn list) : Task<obj list> =
+    // Replay the assistant's verbatim thinking block(s) on a tool-use turn — Anthropic requires them (with their
+    // signature) when continuing a thinking turn that called a tool — but ONLY to the same model that produced them: the
+    // signature is model/credential-bound, so a different model / provider won't validate. Stored as {model, blocks:[...]}
+    // so a turn knows its origin model; a different provider's raw reasoning won't parse → also dropped (the safe default).
+    let private replayThinking (model: string) (t: Turn) : obj[] =
+        let hasTools = t.content |> List.exists (function Call _ -> true | _ -> false)
+        if not hasTools then [||] // only the tool-use continuation requires the thinking block; a plain answer does not
+        else
+            match t.reasoning with
+            | Some env ->
+                try
+                    use doc = JsonDocument.Parse env
+                    let root = doc.RootElement
+                    if strProp root "model" "" = model then
+                        match root.TryGetProperty "blocks" with
+                        | true, b when b.ValueKind = JsonValueKind.Array -> [| for e in b.EnumerateArray() -> box (e.Clone()) |]
+                        | _ -> [||]
+                    else [||] // a different model / provider / credential produced it → drop (the signature would 400)
+                with _ -> [||]
+            | None -> [||]
+
+    let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
-            let blockOf b = task { match b with Text x -> return box {| ``type`` = "text"; text = x |} | Image im -> return! anthropicImg blobs im | _ -> return box {| ``type`` = "text"; text = "" |} }
-            for t in mergeTurns recent do
+            let blockOf b : Task<obj[]> = task { match b with Text x -> return [| box {| ``type`` = "text"; text = x |} |] | Image im -> let! img = anthropicImg blobs im in return [| box {| ``type`` = "text"; text = imageMarker im |}; img |] | _ -> return [||] }
+            for t in mergeTurns (repairPairs recent) do
                 match t.role with
                 | Assistant ->
-                    let! texts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
-                    out.Add(box {| role = "assistant"; content = Array.append texts (List.toArray tus) |})
+                    // thinking blocks must LEAD the content on a continued tool-use turn (Anthropic ordering rule)
+                    let content = Array.concat [ replayThinking model t; Array.concat textParts; List.toArray tus ]
+                    out.Add(box {| role = "assistant"; content = content |})
                 | Tool ->
                     let trs = resultsOf t.content |> List.map (fun (id, _, o) -> box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = outcomeText o |})
                     out.Add(box {| role = "user"; content = List.toArray trs |})
                 | User _ ->
-                    let! blocks = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
-                    out.Add(box {| role = "user"; content = blocks |})
+                    let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    out.Add(box {| role = "user"; content = Array.concat parts |})
             return List.ofSeq out
         }
 
@@ -170,8 +236,8 @@ module MindAdapter =
         let reasoning =
             blocks
             |> List.filter (fun b -> let t = strProp b "type" "" in t = "thinking" || t = "redacted_thinking")
-            |> List.map (fun b -> b.GetRawText()) // captured verbatim for recall; verbatim signature REPLAY is Phase-2
-            |> function [] -> None | xs -> Some(String.concat "\n" xs)
+            |> List.map (fun b -> b.GetRawText()) // each thinking block, verbatim (signature included), for replay
+            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]") // a re-emittable JSON array of the blocks
         { say = say; calls = calls; reasoning = reasoning }
 
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
@@ -215,10 +281,12 @@ module MindAdapter =
         { think =
             fun prompt ->
                 task {
-                    let! msgs = anthropicMessages blobs prompt.recent
+                    let! msgs = anthropicMessages blobs model prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog)
                     let! txt = postJson (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body
-                    return extractAnthropic txt
+                    let reply = extractAnthropic txt
+                    // envelope the reasoning with THIS model so a later turn replays it only to the same model (drop-on-swap)
+                    return { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last

@@ -245,7 +245,7 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
         [ uTurn "ada" "look it up"
           { role = Assistant; content = [ Text "ok"; Call(CallId 7, ToolRef "search", Args "{}") ]; reasoning = None }
           { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
-    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    let body = MindAdapter.anthropicBody "m" "the frame" ((MindAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
     Expect.stringContains (body) ("\"system\":\"the frame\"") "should contain"
     Expect.stringContains (body) ("tool_use") "should contain"
     Expect.stringContains (body) ("tool_result") "should contain"
@@ -267,10 +267,62 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     // the autonomic compress passes an empty catalog → no tools field at all (it only condenses to text)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] })).Contains "\"tools\"") "should not contain"
     // Anthropic: native tool defs carry input_schema; tools omitted when empty
-    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog)
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog)
     Expect.stringContains (an) ("input_schema") "should contain"
     Expect.stringContains (an) ("remember") "should contain"
     Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] })).Contains "\"tools\"") "should not contain"
+
+let ``an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire`` () =
+    // a window that opens with a Result whose Call fell outside it (the recentBound / compress-boundary case). Both
+    // providers' official APIs reject a dangling tool_result; the repair turns it into a plain user observation.
+    let blobs = blobsTmp ()
+    let recent =
+        [ { role = Tool; content = [ Result(CallId 99, ToolRef "search", Returned [ Text "ORPHANED-RESULT" ]) ]; reasoning = None }
+          uTurn "ada" "continue" ]
+    let oa = MindAdapter.openAiBody "m" "sys" ((MindAdapter.openAiMessages blobs recent).Result) (MindAdapter.openAiTools { tools = [] })
+    Expect.isFalse ((oa).Contains "\"role\":\"tool\"") "the orphan must not render as a tool message (no tool_call_id to pair)"
+    Expect.stringContains (oa) ("ORPHANED-RESULT") "should contain" // ...but its content is preserved as text (lossless in the view)
+    let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    Expect.isFalse ((an).Contains "tool_result") "the orphan must not render as a tool_result block"
+    Expect.stringContains (an) ("ORPHANED-RESULT") "should contain"
+
+let ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change`` () =
+    let blobs = blobsTmp ()
+    // an assistant tool-use turn carrying its model-enveloped thinking block (with a signature)
+    let asst: Turn =
+        { role = Assistant
+          content = [ Call(CallId 7, ToolRef "search", Args "{}") ]
+          reasoning = Some """{"model":"m","blocks":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" }
+    let recent = [ uTurn "ada" "look"; asst; { role = Tool; content = [ Result(CallId 7, ToolRef "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    // same model → the thinking block (signature included) is replayed verbatim, leading the assistant content
+    let same = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    Expect.stringContains (same) ("SIG123") "the verbatim thinking block (signature) is replayed to the same model"
+    // a model change → the signature would not validate, so it is dropped
+    let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound thinking block"
+
+let ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])`` () =
+    let blobs = blobsTmp ()
+    // an empty model reply (no text, no calls) landed in the tail; a later think must still produce a valid Anthropic body
+    let recent = [ uTurn "ada" "hi"; { role = Assistant; content = []; reasoning = None }; uTurn "ada" "still there?" ]
+    let body = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] })
+    Expect.isFalse ((body).Contains "\"content\":[]") "an empty assistant turn must be dropped, never rendered as content:[]"
+
+let ``perceived images carry a copyable handle marker into the native request (so the model can remember them)`` () =
+    let blobs = blobsTmp ()
+    let b = (blobs.put "image/png" [| 1uy; 2uy |]).Result
+    let recent = [ { role = User(Sender "ada"); content = [ Text "see this"; Image b ]; reasoning = None } ]
+    let oa = MindAdapter.openAiBody "m" "" ((MindAdapter.openAiMessages blobs recent).Result) (MindAdapter.openAiTools { tools = [] })
+    Expect.stringContains (oa) (sprintf "[image %s image/png]" b.hash) "the self-describing handle (full hash) lets the model reference the image in a remember"
+    Expect.stringContains (oa) ("data:image/png;base64") "and the native image block is still sent alongside the handle"
+
+let ``the remember tool keeps a perceived image via its handle (multimodal authoring)`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    // the handle the adapter showed: "<hash> <mediaType>" (brackets / "image " prefix tolerated)
+    selfTool mem ignore "remember" """{"content":"the red bicycle","images":["deadbeef image/png"]}""" |> ignore
+    let item = (mem.readAll ()).Result |> List.head
+    Expect.equal (item.content) ([ Text "the red bicycle"; Image { hash = "deadbeef"; mediaType = "image/png" } ]) "should be equal"
 
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
@@ -1499,6 +1551,11 @@ let tests =
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
+            testCase "an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is repaired to plain text — no dangling pair on the wire``
+            testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
+            testCase "an empty assistant reply does not render an empty content array (Anthropic rejects content:[])" ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])``
+            testCase "perceived images carry a copyable handle marker into the native request (so the model can remember them)" ``perceived images carry a copyable handle marker into the native request (so the model can remember them)``
+            testCase "the remember tool keeps a perceived image via its handle (multimodal authoring)" ``the remember tool keeps a perceived image via its handle (multimodal authoring)``
             testCase "anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both" ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both``
             testCase "stub mind echoes honestly and never pretends to think" ``stub mind echoes honestly and never pretends to think``
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``
