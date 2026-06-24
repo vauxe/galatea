@@ -66,11 +66,16 @@ module MindAdapter =
             | _ -> t :: acc)
         |> List.rev
 
-    // Repair tool-call pairing for the wire. The recent window (count-bounded, and condensed by the compress reflex)
-    // can begin or split mid-cascade, leaving a `Result` whose `Call` fell outside the window (an orphaned tool_result)
-    // or a `Call` whose `Result` did (an unanswered tool_use). Both providers' official APIs reject either. So before
-    // rendering, convert each orphan to plain text — lossless in the view (the verbatim pair stays in the ledger,
-    // reachable via recall): an orphaned Result becomes a user observation; an orphaned Call becomes assistant text.
+    // Repair tool-call pairing for the wire (cc's ensureToolResultPairing / codex's normalize_history — run every
+    // request): the count-bounded / compress-condensed window can split a Call from its Result. Following both
+    // references:
+    //   - an orphaned Result (an answer whose Call is gone) is DROPPED — a dangling result with no visible call only
+    //     confuses the model; the ledger keeps it and recall reaches the verbatim, and the older context is carried
+    //     coherently by the compress summary.
+    //   - an orphaned Call (a tool_use whose Result is gone) keeps the call and gets a synthetic error result, so the
+    //     pair is complete and the model sees its action was interrupted (unreachable here — a Result always follows its
+    //     Call — kept correct).
+    //   - an empty assistant reply is dropped (Anthropic rejects content:[]).
     let private repairPairs (recent: Turn list) : Turn list =
         let allBlocks = recent |> List.collect (fun t -> t.content)
         let callIds = allBlocks |> List.choose (function Call (c, _, _) -> Some c | _ -> None) |> Set.ofList
@@ -79,25 +84,18 @@ module MindAdapter =
         |> List.collect (fun t ->
             match t.role with
             | Assistant ->
-                let content =
-                    t.content
-                    |> List.map (function
-                        | Call (c, ToolRef tool, Args a) when not (Set.contains c resultIds) ->
-                            Text(sprintf "[an earlier tool call %s(%s) — its result is outside the current view]" tool a)
-                        | b -> b)
-                // an empty assistant turn (an empty model reply) would render content:[], which Anthropic rejects — drop
-                // it (mergeTurns then re-merges any now-adjacent turns); the ledger keeps it, lossless.
-                if List.isEmpty content then [] else [ { t with content = content } ]
+                if List.isEmpty t.content then []
+                else
+                    let synth =
+                        t.content
+                        |> List.choose (function
+                            | Call (c, tr, _) when not (Set.contains c resultIds) ->
+                                Some { role = Tool; content = [ Result(c, tr, Refused "no result — the tool call's result is outside the current view") ]; reasoning = None }
+                            | _ -> None)
+                    t :: synth
             | Tool ->
-                let paired, orphan = t.content |> List.partition (function Result (c, _, _) -> Set.contains c callIds | _ -> true)
-                let orphanTurns =
-                    orphan
-                    |> List.choose (function
-                        | Result (_, ToolRef tool, o) ->
-                            let text = match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why
-                            Some { role = User(Sender "(earlier)"); content = [ Text(sprintf "[an earlier %s result] %s" tool text) ]; reasoning = None }
-                        | _ -> None)
-                (if List.isEmpty paired then [] else [ { t with content = paired } ]) @ orphanTurns
+                let paired = t.content |> List.filter (function Result (c, _, _) -> Set.contains c callIds | _ -> true)
+                if List.isEmpty paired then [] else [ { t with content = paired } ]
             | User _ -> [ t ])
 
     // a self-describing handle for a perceived image: the model can copy it into a `remember {"images":[...]}` call to
