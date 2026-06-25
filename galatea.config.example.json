@@ -43,10 +43,10 @@
     }
   },
 
-  // OPTIONAL: a directory of her procedure-documents (one file each). When set, the `skill` tool lists them (no args ->
+  // OPTIONAL: a directory of procedure-documents (one file each). When set, the `skill` tool lists them (no args ->
   // name + first line as a when-to-use hint) and reads one in ({"name": "..."}); reads are confined to this directory.
-  // Omit → the `skill` tool is simply not registered. She can also author/read these via fs_* if you grant the directory
-  // below; the `skill` reader needs no grant.
+  // Omit → the `skill` tool is simply not registered. The model can also author/read these via fs_* if you grant the
+  // directory below; the `skill` reader needs no grant.
   "skills": "/srv/galatea-workspace/skills",
 
   // OPTIONAL: seconds the MCP client waits for a mounted server's tool result before evicting the call (transport
@@ -55,8 +55,8 @@
   // it if you delegate long tasks. Clamped to (0, 86400]; an out-of-range value falls back to 600.
   "mcpTimeoutSec": 600,
 
-  // OPTIONAL: the world-reach you grant her. Default (omit `tools`) is NONE — she perceives, thinks, speaks, and
-  // remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; her own
+  // OPTIONAL: the world-reach you grant. Default (omit `tools`) is NONE — it perceives, thinks, speaks, and
+  // remembers, but reaches nothing in the world until you provision it. Each grant is a Capability membrane; its own
   // store is never grantable (rejected at startup).
   "tools": [
     {
@@ -71,7 +71,7 @@
       // sequencing (a && b | c in one call). args: {"command": "..."}. By default it runs through the platform shell
       // ($SHELL or bash on Unix with -lc; %COMSPEC% or cmd on Windows with /c); set "shell"/"shellArgs" to override.
       // The OS sandbox is not built yet, so run CANNOT be confined in-process — a command it runs has this process's full
-      // privileges and can reach her store; reads/writes/egress here are advisory, not enforced. It stays OFF until you
+      // privileges and can reach its store; reads/writes/egress here are advisory, not enforced. It stays OFF until you
       // DELIBERATELY set "unconfined": true, on a machine where you accept arbitrary code execution. Warned at startup.
       "kind": "run",
       "unconfined": false,
@@ -83,7 +83,7 @@
       "timeout": 120
     },
     {
-      // mcp mounts an external Model Context Protocol server: its tools (and resources/prompts, if advertised) join her
+      // mcp mounts an external Model Context Protocol server: its tools (and resources/prompts, if advertised) join the
       // catalog, namespaced "<prefix>.<tool>" — the open universe of MCP tools, and other agents. `command` is either a
       // program to spawn (stdio transport, with optional `args`) OR an http(s):// endpoint (HTTP/SSE transport). The
       // server is external code you trust; it runs UNCONFINED with this process's privileges — mount only what you trust.
@@ -94,8 +94,8 @@
     },
     {
       // mcp (a Galatea-shipped server, see mcp/README.md): the Claude Code CLI as delegable tools — claude (one-shot) and
-      // claude_reply (resume a session by its returned session_id). She dispatches a coding task to a Claude Code agent
-      // and freely interprets the result; it is a world tool, not her mind. It runs whatever your local `claude` is
+      // claude_reply (resume a session by its returned session_id). The model dispatches a coding task to a Claude Code
+      // agent and freely interprets the result; it is a world tool, not its mind. It runs whatever your local `claude` is
       // logged into (subscription or API key) — it neither logs in nor impersonates, it just runs the official binary.
       // GALATEA_CLAUDE_BIN overrides the binary path; GALATEA_CLAUDE_TIMEOUT_SECONDS (default 600) bounds one call.
       "kind": "mcp",
@@ -106,7 +106,7 @@
     {
       // mcp: the Codex CLI ships its OWN MCP server (codex mcp-server), exposing codex (start a task) and codex-reply
       // (continue by threadId) — no Galatea-side shim needed. It runs whatever your local `codex` is logged into. The
-      // threadId comes back in the tool result's structuredContent, which the MCP client surfaces so she can continue.
+      // threadId comes back in the tool result's structuredContent, which the MCP client surfaces so it can continue.
       "kind": "mcp",
       "command": "codex",
       "args": ["mcp-server"],
