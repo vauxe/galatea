@@ -128,14 +128,14 @@ let ``assemble trims the recent tail keeping the NEWEST turn, dropping the oldes
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let constitution = [ Text "I belong to no one." ]
-    let standing = [ Text "I am Galatea, becoming who I choose." ]
-    let p = Assemble.assemble { chars = 5 } constitution standing [] { tools = [] }
+    let profile = [ Text "I am Galatea, becoming who I choose." ]
+    let p = Assemble.assemble { chars = 5 } constitution profile [] { tools = [] }
     Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, whole
     Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the grown self, distinct, whole
-    Expect.stringContains (systemText p) ("not rules imposed on me") "should contain"            // ...given vs grown, kept distinct
-    Expect.stringContains (systemText p) ("mine to revise") "should contain"
+    Expect.stringContains (systemText p) ("My constitution") "should contain"                    // ...given vs grown, kept distinct
+    Expect.stringContains (systemText p) ("Who I am now") "should contain"                        // the profile frame label
     let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
-    Expect.isFalse ((systemText q).Contains("mine to revise")) "should not contain"              // an empty given furnishes no frame
+    Expect.isFalse ((systemText q).Contains("Who I am now")) "should not contain"                 // an empty given furnishes no frame
 
 let ``assemble passes image content through the trim`` () =
     let recent = [ { role = User(Sender "p"); content = [ Image { hash = "h"; mediaType = "image/png" } ]; reasoning = None } ]

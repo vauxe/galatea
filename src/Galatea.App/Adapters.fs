@@ -103,9 +103,9 @@ module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    // The reserved, well-known name of the standing self — one entry, furnished unconditionally BY THIS NAME (never
+    // The reserved, well-known name of the profile — one entry, furnished unconditionally BY THIS NAME (never
     // a scope tag, never a relevance guess). The writer and reader both go through this id so they always agree.
-    let standingId = MemoryId "standing-self"
+    let profileId = MemoryId "profile"
 
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
@@ -187,13 +187,24 @@ module FileMemory =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
-    // Read the standing self — the reserved, named entry — as raw content parts ([] when none has been authored).
+    // Read the profile — the reserved, named entry — as raw content parts ([] when none has been authored).
     // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
-    let readStanding (dir: string) : Block list =
-        let path = fileOf dir standingId
+    let readProfile (dir: string) : Block list =
+        let path = fileOf dir profileId
         if File.Exists path then
             try (ofMarkdown (File.ReadAllText path)).content with _ -> []
         else []
+
+    // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
+    // attempt never clobbers a profile the model authored via Revise. Goes through the same toMarkdown format the
+    // reader expects, so seed and reader stay in lockstep. The model owns it thereafter (editing the seed cannot rewrite
+    // it). A blank seed writes nothing (an absent / empty starting self is honestly empty, grown at runtime).
+    let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
+        let path = fileOf dir profileId
+        if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
+            Directory.CreateDirectory(memDir dir) |> ignore
+            let (Instant ms) = clock.now ()
+            writeDurable path (toMarkdown { id = profileId; content = [ Text text ]; createdAt = Instant ms })
 
     let create (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
@@ -213,18 +224,18 @@ module FileMemory =
                             let item = { id = id; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Revise content ->
-                        // the standing self: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
+                        // the profile: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
                         // content (a redrive is a no-op); when the content changes, the entry is overwritten and its
                         // createdAt re-stamped to now. readAll surfaces it like any other item.
-                        let path = fileOf dir standingId
+                        let path = fileOf dir profileId
                         // Compares the round-tripped on-disk content against the new content. The wire only ever sends
-                        // non-empty content here (the model authors a standing self with substance), and toMarkdown/
+                        // non-empty content here (the model authors a profile with substance), and toMarkdown/
                         // ofMarkdown round-trips that faithfully — so the equality is exact for every reachable input.
-                        let unchanged = File.Exists path && (readStanding dir = content)
+                        let unchanged = File.Exists path && (readProfile dir = content)
                         if unchanged then ()
                         else
                             let (Instant ms) = clock.now ()
-                            let item = { id = standingId; content = content; createdAt = Instant ms }
+                            let item = { id = profileId; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Retire id ->
                         // the mind lets go: drop the active item. The ledger keeps the history.
@@ -400,13 +411,13 @@ module BuiltinTools =
             with _ -> None
 
     // Self-authoring + own-time — the model's own capabilities, now un-gateable TOOLS (not kernel effects): append a
-    // grown memory, revise the standing self, retire one, arm the next rousing. Memory and the wake-arm are the shell's;
+    // grown memory, revise the profile, retire one, arm the next rousing. Memory and the wake-arm are the shell's;
     // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching a perceived image —
     // is deferred: it needs the adapter's per-turn image handles, a separate concern. Text content covers the common case.)
     let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc }, h)
         Map.ofList
-            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your standing self is separate — use revise.)"
+            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your profile is separate — use revise.)"
                   (fun (Args raw) ->
                       task {
                           match Format.jsonFieldOrBare "content" raw with
@@ -415,7 +426,7 @@ module BuiltinTools =
                               do! memory.remember (Write(Text c :: imagesField raw))
                               return Returned [ Text "remembered." ]
                       })
-              mk "revise" "Revise your standing self — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
+              mk "revise" "Revise your profile — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
                   (fun (Args raw) ->
                       task {
                           match Format.jsonFieldOrBare "content" raw with

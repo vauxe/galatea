@@ -34,7 +34,7 @@ type Env =
       toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools self-bound (run via its grant, mcp via its call timeout, spawn is a child being), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Block list // the seeded given (the standing frame), read fresh each think — immutable
-      standingSelf: unit -> Block list // the reserved, self-authored standing self, furnished unconditionally by name (the current who-I-am)
+      profile: unit -> Block list // the reserved, self-authored profile, furnished unconditionally by name (the current who-I-am)
       report: RuntimeStatus -> unit } // surface the live snapshot for the `status` built-in (no-op if unused)
 
 // The shell's live context beyond the folded State: the recent-tail Turns (rebuilt from disk on recovery). Public so a
@@ -107,7 +107,7 @@ module Loop =
     let private compressRecent (env: Env) (recent: Turn list) : Task<Turn list> =
         // the SAME budget assemble trims the recent tail to (framed givens, labels + separators included) — so a tail
         // compress declares "fits" is never then hard-trimmed by assemble, dropping a turn compress believed it kept.
-        let headroom = Assemble.recentBudget env.budget (env.constitution ()) (env.standingSelf ())
+        let headroom = Assemble.recentBudget env.budget (env.constitution ()) (env.profile ())
         let condense (span: Turn list) : Task<Block list> =
             task {
                 use cts = new CancellationTokenSource()
@@ -153,7 +153,7 @@ module Loop =
                     // the token); the token (cancelled at the same deadline) threads through to the request / SSE read,
                     // so a real adapter TEARS DOWN the socket/stream instead of orphaning it. A hung mind → Faulted; the
                     // being-instance never freezes.
-                    let prompt = Assemble.assemble env.budget (env.constitution ()) (env.standingSelf ()) live.recent (env.tools.catalog ())
+                    let prompt = Assemble.assemble env.budget (env.constitution ()) (env.profile ()) live.recent (env.tools.catalog ())
                     use cts = new CancellationTokenSource()
                     cts.CancelAfter env.timeout
                     let! reply = (env.mind.think prompt cts.Token).WaitAsync env.timeout

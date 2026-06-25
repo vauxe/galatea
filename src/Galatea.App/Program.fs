@@ -229,21 +229,25 @@ let main argv =
           toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
-          standingSelf = fun () -> FileMemory.readStanding dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think
+          profile = fun () -> FileMemory.readProfile dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think
           report = fun rs -> statusSnapshot.Value <- rs } // the loop's live snapshot for the status built-in
 
     let genesis () = State.initial
 
     (task {
         // Genesis (first startup only = no snapshot yet): copy the constitution from the editable seed file into the
-        // store, exactly once (loadConstitution then reads it as the standing frame). memory/ starts empty —
-        // no character is seeded; it is grown at runtime. Then anchor a genesis snapshot so later runs hydrate
-        // from snapshot + store and the seed file is never re-read.
+        // store, exactly once (loadConstitution then reads it as the standing frame). The profile is OPTIONALLY
+        // seeded once from seed/profile.md (the owner's starting "who I am now"); the model revises it freely
+        // thereafter, and editing the seed later cannot rewrite it. Absent → the profile starts empty, grown at
+        // runtime. Then anchor a genesis snapshot so later runs hydrate from snapshot + store and the seed is never re-read.
         if Store.readSnapshot dir |> Option.isNone then
             let seedDir = Path.Combine(cwd, "seed")
             Genesis.copyConstitution seedDir dir // constitution required — fails loud if absent
-            log "genesis — constitution copied into the store; memory starts empty"
-            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed file is now read once and never again
+            let standingSeed = Path.Combine(seedDir, "profile.md")
+            let seeded = File.Exists standingSeed
+            if seeded then FileMemory.seedProfile dir clock (File.ReadAllText standingSeed)
+            log (sprintf "genesis — constitution copied; profile %s" (if seeded then "seeded from seed/profile.md" else "starts empty"))
+            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now read once and never again
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
         let wm, state = Persistence.recover dir genesis

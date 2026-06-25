@@ -109,7 +109,7 @@ let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> M
           budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
-          standingSelf = (fun () -> FileMemory.readStanding dir)
+          profile = (fun () -> FileMemory.readProfile dir)
           report = fun rs -> statusSnapshot.Value <- rs }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
     { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
