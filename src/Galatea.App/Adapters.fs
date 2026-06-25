@@ -47,6 +47,27 @@ module Format =
         | ".webp" -> Some "image/webp"
         | _ -> None
 
+    // Parse a remember call's optional "images" field: a JSON array of the self-describing handles the adapter showed
+    // the model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes
+    // are already in the store). The ONE definition, shared by the live remember handler and the ledger-replay rebuild
+    // (FileMemory.editOf), so multimodal memory authoring reconstructs identically on replay.
+    let imagesField (raw: string) : Block list =
+        if System.String.IsNullOrWhiteSpace raw then []
+        else
+            try
+                use d = System.Text.Json.JsonDocument.Parse raw
+                match d.RootElement.TryGetProperty "images" with
+                | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                    [ for e in arr.EnumerateArray() do
+                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
+                            let s = e.GetString().Trim().TrimStart('[').Trim()
+                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+                            match s.Split(' ') with
+                            | [| h; mt |] when h <> "" && mt <> "" -> yield Image { hash = h; mediaType = mt }
+                            | _ -> () ]
+                | _ -> []
+            with _ -> []
+
 // Wall-clock time — stamps memory createdAt and a firing Wake (the Woke's Instant).
 module SystemClock =
     let create () : Clock =
@@ -187,12 +208,83 @@ module FileMemory =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
+    // Parse a memory-edit tool call (remember / revise / retire) into a MemoryEdit — the ONE definition, shared by the
+    // live tool handlers (BuiltinTools.selfTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
+    // None = not a memory edit, or empty/invalid args (the handler turns that into its "(... needs ...)" message).
+    let editOf (tool: string) (rawArgs: string) : MemoryEdit option =
+        match tool with
+        | "remember" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Write(Text c :: Format.imagesField rawArgs)))
+        | "revise" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Revise [ Text c ]))
+        | "retire" -> (match Format.jsonFieldOrBare "id" rawArgs with "" -> None | id -> Some(Retire(MemoryId id)))
+        | _ -> None
+
+    // Replay the ledger's memory-edit calls into the expected curated head-set, each item carrying its COMMIT timestamp
+    // — the pure reconstruction the rebuild rests on (file = head, ledger = history). Write is content-addressed +
+    // idempotent-first (the first occurrence's ts stands, matching the live no-op-on-existing); Revise overwrites the
+    // profile (last wins); Retire removes. So this yields the live head-set (retired items excluded), oldest-first —
+    // content / id / images exact; `createdAt` is the edit's COMMIT ts (the live dispatch-time stamp is not journaled,
+    // so a rebuild approximates it — a cosmetic, id-tiebroken-in-sort difference, only on a reconciled file).
+    let foldEdits (events: (int64 * Event) list) : MemoryItem list =
+        ((Map.empty: Map<string, MemoryItem>), events)
+        ||> List.fold (fun acc (ts, ev) ->
+            match ev with
+            | Replied (blocks, _) ->
+                (acc, blocks)
+                ||> List.fold (fun acc b ->
+                    match b with
+                    | Call (_, ToolRef t, Args a) ->
+                        match editOf t a with
+                        | Some(Write content) ->
+                            let (MemoryId id) = idOf content
+                            if Map.containsKey id acc then acc // idempotent-first: keep the original ts
+                            else Map.add id { id = MemoryId id; content = content; createdAt = Instant ts } acc
+                        | Some(Revise content) ->
+                            let (MemoryId pid) = profileId
+                            Map.add pid { id = profileId; content = content; createdAt = Instant ts } acc // last revise wins
+                        | Some(Retire(MemoryId id)) -> Map.remove id acc
+                        | None -> acc
+                    | _ -> acc)
+            | _ -> acc)
+        |> Map.toList |> List.map snd
+        |> List.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
+
+    // The names of memory files that EXIST but won't parse — present-but-corrupt (distinct from absent). Used by
+    // `reconcile` to report what the ledger could not reconstruct (a corrupt file with no edit-call source).
+    let unreadableMemoryFiles (dir: string) : string list =
+        let d = memDir dir
+        if not (Directory.Exists d) then []
+        else
+            Directory.GetFiles(d, "*.md")
+            |> Array.filter (fun f -> try ofMarkdown (File.ReadAllText f) |> ignore; false with _ -> true)
+            |> Array.map Path.GetFileName
+            |> List.ofArray
+
+    // Reconcile memory/ against the ledger: the file is the head, the ledger the edit history, so a missing or corrupt
+    // head is repaired by replaying its edit calls (intact files are the head, left untouched). Returns
+    // (repaired ids, unrecoverable filenames): unrecoverable = a present-but-unreadable file the ledger cannot
+    // reconstruct (e.g. a genesis-seeded profile never revised) — the caller surfaces it loudly, never silently empty.
+    // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
+    // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
+    let reconcile (dir: string) (events: (int64 * Event) list) : string list * string list =
+        let expected = foldEdits events
+        let isReadable (path: string) = File.Exists path && (try ofMarkdown (File.ReadAllText path) |> ignore; true with _ -> false)
+        let repaired =
+            [ for it in expected do
+                let path = fileOf dir it.id
+                if not (isReadable path) then
+                    writeDurable path (toMarkdown it)
+                    yield (let (MemoryId id) = it.id in id) ]
+        repaired, unreadableMemoryFiles dir // anything STILL unreadable after repair has no ledger source
+
     // Read the profile — the reserved, named entry — as raw content parts ([] when none has been authored).
     // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
     let readProfile (dir: string) : Block list =
         let path = fileOf dir profileId
         if File.Exists path then
-            try (ofMarkdown (File.ReadAllText path)).content with _ -> []
+            // loud, not silent-empty: a present-but-corrupt identity must not read as "no profile yet" (that would be
+            // fabricated emptiness — the cold mind would wake believing it never authored a self). Surface a notice.
+            try (ofMarkdown (File.ReadAllText path)).content
+            with _ -> [ Text "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]
         else []
 
     // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
@@ -322,7 +414,7 @@ module BuiltinTools =
 
     // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — the curated grown self) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
-    // epoch-ms range; kind/source = history-only (heard|said|noted, and who); limit = the most-recent N. Provided
+    // epoch-ms range; kind/source = history-only (heard|said|called|noted|faulted, and who); limit = the most-recent N. Provided
     // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
     type RecallFilter =
         { query: string option
@@ -379,27 +471,6 @@ module BuiltinTools =
         | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
         | None -> xs
 
-    // Parse a remember call's optional "images" field: a list of the self-describing handles the adapter showed the
-    // model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes are
-    // already in the store from when the image was perceived); a hallucinated handle simply renders "[image unavailable]"
-    // later — honest, never fabricated. Multimodal authoring: an image the model saw can be kept in memory beside text.
-    let private imagesField (raw: string) : Block list =
-        if System.String.IsNullOrWhiteSpace raw then []
-        else
-            try
-                use d = System.Text.Json.JsonDocument.Parse raw
-                match d.RootElement.TryGetProperty "images" with
-                | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
-                    [ for e in arr.EnumerateArray() do
-                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
-                            let s = e.GetString().Trim().TrimStart('[').Trim()
-                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
-                            match s.Split(' ') with
-                            | [| h; mt |] when h <> "" && mt <> "" -> yield Image { hash = h; mediaType = mt }
-                            | _ -> () ]
-                | _ -> []
-            with _ -> []
-
     let private numField (name: string) (raw: string) : float option =
         if System.String.IsNullOrWhiteSpace raw then None
         else
@@ -413,35 +484,35 @@ module BuiltinTools =
     // Self-authoring + own-time — the model's own capabilities, now un-gateable TOOLS (not kernel effects): append a
     // grown memory, revise the profile, retire one, arm the next rousing. Memory and the wake-arm are the shell's;
     // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching a perceived image —
-    // is deferred: it needs the adapter's per-turn image handles, a separate concern. Text content covers the common case.)
+    // rides through `remember`'s optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
     let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc; schema = None }, h)
         Map.ofList
             [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your profile is separate — use revise.)"
                   (fun (Args raw) ->
                       task {
-                          match Format.jsonFieldOrBare "content" raw with
-                          | "" -> return Returned [ Text "(remember needs content)" ]
-                          | c ->
-                              do! memory.remember (Write(Text c :: imagesField raw))
+                          match FileMemory.editOf "remember" raw with
+                          | None -> return Returned [ Text "(remember needs content)" ]
+                          | Some e ->
+                              do! memory.remember e
                               return Returned [ Text "remembered." ]
                       })
               mk "revise" "Revise your profile — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
                   (fun (Args raw) ->
                       task {
-                          match Format.jsonFieldOrBare "content" raw with
-                          | "" -> return Returned [ Text "(revise needs content)" ]
-                          | c ->
-                              do! memory.remember (Revise [ Text c ])
+                          match FileMemory.editOf "revise" raw with
+                          | None -> return Returned [ Text "(revise needs content)" ]
+                          | Some e ->
+                              do! memory.remember e
                               return Returned [ Text "revised." ]
                       })
               mk "retire" "Let go of a memory by its id — it leaves your curated self and stops appearing in recall (the record keeps the history underneath; this only curates what you carry): {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
-                          match Format.jsonFieldOrBare "id" raw with
-                          | "" -> return Returned [ Text "(retire needs an id)" ]
-                          | id ->
-                              do! memory.remember (Retire(MemoryId id))
+                          match FileMemory.editOf "retire" raw with
+                          | None -> return Returned [ Text "(retire needs an id)" ]
+                          | Some e ->
+                              do! memory.remember e
                               return Returned [ Text "let go." ]
                       })
               mk "wake" "Arm your own next rousing: come to rest now and be roused again later: {\"seconds\": <number from now>}."
@@ -470,7 +541,8 @@ module BuiltinTools =
             { s with schema = sc }, h)
 
     // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
-    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `noted` (a tool result — who = the
+    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `called` (a tool call she made — who =
+    // the tool, text = its args; so a memory edit's CONTENT is reachable here), `noted` (a tool result — who = the
     // tool name `Invoked` carries), `faulted` (a MIND fault, who = "—"; a tool's no-answer is an Invoked Refused, not
     // this). `id` selects a memory, so it has no match here → honestly empty. Pure; Program supplies the ledger.
     let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : Outcome =
@@ -487,7 +559,11 @@ module BuiltinTools =
                 | Perceived (s, blocks) -> [ ts, "heard", whoOf s, Format.partsText blocks ]
                 | Replied (blocks, _) ->
                     let say = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
-                    if say = "" then [] else [ ts, "said", "I", say ]
+                    let said = if say = "" then [] else [ ts, "said", "I", say ]
+                    // every tool call she made, with its args — so a memory edit's CONTENT (remember / revise content,
+                    // retire id) is reachable here: the verbatim past behind the curated head.
+                    let called = blocks |> List.choose (function Call (_, ToolRef t, Args a) -> Some(ts, "called", t, a) | _ -> None)
+                    said @ called
                 | Answered (cid, o) ->
                     let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
                     [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
@@ -522,8 +598,8 @@ module BuiltinTools =
         let (ToolRef name) = recallRef
         let schema =
             { tool = recallRef
-              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first."
-              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, noted, or faulted"},"source":{"type":"string","description":"with scope=history: who said it"}}}""" }
+              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool calls you made (with their content) / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first."
+              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, or faulted"},"source":{"type":"string","description":"with scope=history: who said it"}}}""" }
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {

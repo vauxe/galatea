@@ -277,6 +277,17 @@ let main argv =
         let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
+        // Memory integrity (file = head, ledger = history): replay the ledger's edit calls and repair any curated file
+        // that is MISSING or unreadable — so a deleted / corrupt / wiped-dir head recovers (not only corruption); intact
+        // files ARE the head, left untouched. Anything the ledger can't reconstruct is surfaced LOUDLY, never silently
+        // empty. Runs every boot and only WRITES on a discrepancy (a clean boot repairs nothing); it replays from
+        // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
+        let repaired, unrecoverable = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
+        if not (List.isEmpty repaired) then
+            log (sprintf "memory — repaired %d missing/unreadable file(s) from the ledger: %s" (List.length repaired) (String.concat ", " repaired))
+        if not (List.isEmpty unrecoverable) then
+            eprintfn "galatea: %d memory file(s) UNREADABLE and not reconstructable from the ledger (corruption): %s — bytes kept on disk; recall scope:history holds any edit record" (List.length unrecoverable) (String.concat ", " unrecoverable)
+
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
