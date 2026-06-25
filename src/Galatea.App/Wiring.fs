@@ -18,7 +18,7 @@ module Wiring =
           spawnMind: Mind          // the mind a spawned child rents (the same model as the parent)
           clock: Clock
           armWake: Instant -> unit // arm a durable own-time occasion (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
-          budget: Budget
+          budget: unit -> Budget
           recentBound: int
           timeout: TimeSpan
           toolTimeout: TimeSpan    // the generous per-invoke backstop (Loop.Env.toolTimeout), passed to a spawned child's loop

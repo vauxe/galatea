@@ -296,9 +296,9 @@ let mindFaulting: Mind = { think = fun _ _ -> Task.FromException<Reply>(Exceptio
 
 let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
-      budget = { chars = 8000 }; recentBound = 64
+      budget = (fun () -> { chars = 8000 }); recentBound = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
-      constitution = (fun () -> []); profile = (fun () -> []); report = ignore }
+      constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore }
 
 let ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
     let dir = tmpDir ()

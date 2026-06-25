@@ -213,8 +213,8 @@ module WorldTools =
         : Map<string, ToolSchema * ToolRegistry.Handler> * string list =
         let warnings = ResizeArray<string>()
         let toEgress hosts = if List.isEmpty hosts then NoNetwork else Domains hosts
-        let entry name desc h : string * (ToolSchema * ToolRegistry.Handler) =
-            name, ({ tool = ToolRef name; description = desc }, h)
+        let entry name desc schema h : string * (ToolSchema * ToolRegistry.Handler) =
+            name, ({ tool = ToolRef name; description = desc; schema = schema }, h)
 
         let entriesFor (g: ToolGrant) : (string * (ToolSchema * ToolRegistry.Handler)) list =
             let cap: Capability =
@@ -229,9 +229,9 @@ module WorldTools =
             | Ok cap ->
                 match g.kind with
                 | "fs" ->
-                    [ entry "fs_read" "Read a file in your granted workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (fsRead blobs cap)
-                      entry "fs_write" "Write a file in your granted workspace. args: {\"path\": \"...\", \"content\": \"...\"}." (fsWrite cap)
-                      entry "fs_edit" "Replace an exact, unique snippet in a file in your granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (fsEdit cap) ]
+                    [ entry "fs_read" "Read a file in your granted workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (Some """{"type":"object","properties":{"path":{"type":"string","description":"path within the granted workspace"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines"}},"required":["path"]}""") (fsRead blobs cap)
+                      entry "fs_write" "Write a file in your granted workspace. args: {\"path\": \"...\", \"content\": \"...\"}." (Some """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}""") (fsWrite cap)
+                      entry "fs_edit" "Replace an exact, unique snippet in a file in your granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (Some """{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"the exact, unique snippet to replace"},"new":{"type":"string","description":"its replacement"}},"required":["path","old","new"]}""") (fsEdit cap) ]
                 | "run" ->
                     // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned command has
                     // this process's full privileges and can reach the store, voiding the whole membrane. So it is
@@ -242,7 +242,7 @@ module WorldTools =
                         []
                     else
                         warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach the store"
-                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (run cap g.shell g.shellArgs) ]
+                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run cap g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []

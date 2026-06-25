@@ -49,7 +49,12 @@ let main argv =
     let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
     let mcpTimeoutSec = if File.Exists cfgPath then Config.loadMcpTimeoutSec cfgPath else 600.0
-    let budget: Budget = { chars = 24000 } // the working attention window assemble trims to (not a cap on total reach)
+    // The attention window's char budget. When the active provider has a contextWindow (an input-token target), this is
+    // CALIBRATED toward it from the provider's RETURNED usage (see the reportUsage callback) — cc-style, no local tokenizer;
+    // otherwise it stays the static default. Read fresh each think via the `budget` thunk (Loop.Env.budget).
+    let effectiveChars = ref 24000
+    let lastPromptChars = ref 0 // char size of the last assembled input (set via Loop.Env.notePromptChars); paired with the returned token count to estimate the budget
+    let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
     Store.init dir
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
@@ -69,13 +74,28 @@ let main argv =
         else
             None
 
+    // The active provider's input-token target (owner-provisioned `contextWindow`), if any — the attention char budget
+    // calibrates toward it from returned usage. None → the char budget stays the static default.
+    let contextTarget = match resolvedMind with Some(cfg, _, _) -> Config.activeProvider cfg |> Option.bind (fun p -> p.contextWindow) | _ -> None
+
     let mind =
         match resolvedMind with
         | Some(cfg, known, keyed) ->
             (if keyed && known then log ("mind — " + cfg.active)
              elif keyed then log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" cfg.active)
              else log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" cfg.active))
-            MindAdapter.fromConfig blobs faces.stream (fun u -> lastUsage.Value <- u) cfg
+            MindAdapter.fromConfig blobs faces.stream
+                (fun u ->
+                    lastUsage.Value <- u
+                    // cc-style context management: parse the RETURNED input-token count ("in=N", our own usage format) and
+                    // calibrate the char budget toward the owner's token target — the provider's count drives compaction,
+                    // never a local tokenizer. No target → display only (the static char budget governs).
+                    match contextTarget with
+                    | Some target ->
+                        let inTokens = match System.Text.RegularExpressions.Regex.Match(u, "in=(\\d+)") with m when m.Success -> int m.Groups.[1].Value | _ -> 0
+                        effectiveChars.Value <- Assemble.adaptChars effectiveChars.Value target lastPromptChars.Value inTokens // direct estimate: target x (inputChars/returnedTokens)
+                    | None -> ())
+                cfg
         | None ->
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
@@ -87,18 +107,21 @@ let main argv =
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). thinkTimeout
-    // bounds a single Mind (LLM) call; the MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a
-    // mounted tool may be a sub-agent (claude / codex) that legitimately runs for minutes — binding it to the think
-    // timeout would evict such a call mid-work while the sub-agent kept running.
-    let recentBound, thinkTimeout = 64, TimeSpan.FromSeconds 120.0
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). thinkHardCap is
+    // the OPTIONAL hard wall-clock cap on a single Mind (LLM) call — none by default (ARCHITECTURE: no ceiling; the model
+    // thinks until it rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
+    // stream faults), which never cuts a long-but-active think; a deployment that wants a hard cap for cost/latency sets a
+    // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
+    // a sub-agent (claude / codex) that legitimately runs for minutes.
+    let recentBound = 64
+    let thinkHardCap = System.Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
     // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool which self-bounds (run via its grant
-    // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool — while a long
-    // sub-agent delegation is NOT faulted at the (short) think timeout. Scaled to the largest configured tool timeout.
+    // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
+    // configured tool timeout (independent of the think cap, which is unbounded by default).
     let toolTimeout =
         let maxRunSec = grants |> List.filter (fun g -> g.kind = "run") |> List.map (fun g -> g.timeoutSec) |> function [] -> 0.0 | xs -> List.max xs
-        TimeSpan.FromSeconds(max mcpTimeoutSec (max maxRunSec thinkTimeout.TotalSeconds) + 60.0)
+        TimeSpan.FromSeconds(max mcpTimeoutSec maxRunSec + 60.0)
 
     // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
     // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running being's ACTIVE spawn store is never
@@ -209,7 +232,7 @@ let main argv =
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = thinkTimeout; toolTimeout = toolTimeout
+              recentBound = recentBound; timeout = thinkHardCap; toolTimeout = toolTimeout
               world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
@@ -225,12 +248,13 @@ let main argv =
           clock = clock
           budget = budget
           recentBound = recentBound  // how many recent moments to carry as the volatile tail
-          timeout = thinkTimeout
+          timeout = thinkHardCap
           toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
           profile = fun () -> FileMemory.readProfile dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think
-          report = fun rs -> statusSnapshot.Value <- rs } // the loop's live snapshot for the status built-in
+          report = (fun rs -> statusSnapshot.Value <- rs) // the loop's live snapshot for the status built-in
+          notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
 
     let genesis () = State.initial
 

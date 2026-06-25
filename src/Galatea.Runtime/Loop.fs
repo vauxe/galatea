@@ -28,14 +28,15 @@ type Env =
       tools: Tools
       faces: Faces
       clock: Clock
-      budget: Budget               // the real attention window assemble trims to
+      budget: unit -> Budget       // the attention window assemble trims to, read FRESH each think — when a contextWindow is provisioned the shell calibrates it toward that token target from the provider's returned usage (cc-style), so it adapts per think; otherwise a constant
       recentBound: int             // how many recent turns to carry as the volatile tail
-      timeout: TimeSpan            // the per-THINK deadline → a mind that hangs becomes a Faulted; the being never freezes
+      timeout: TimeSpan            // OPTIONAL hard wall-clock cap on a single think (Timeout.InfiniteTimeSpan = none, the default — no ceiling). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled mind faults); a deployment sets a finite value here only to bound cost/latency
       toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools self-bound (run via its grant, mcp via its call timeout, spawn is a child being), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Block list // the seeded given (the standing frame), read fresh each think — immutable
       profile: unit -> Block list // the reserved, self-authored profile, furnished unconditionally by name (the current who-I-am)
-      report: RuntimeStatus -> unit } // surface the live snapshot for the `status` built-in (no-op if unused)
+      report: RuntimeStatus -> unit // surface the live snapshot for the `status` built-in (no-op if unused)
+      notePromptChars: int -> unit } // report the assembled input's char size after each assemble — the shell pairs it with the provider's returned token count to calibrate the budget toward a contextWindow (no-op if unused)
 
 // The shell's live context beyond the folded State: the recent-tail Turns (rebuilt from disk on recovery). Public so a
 // driver can inspect what reached the model's attention.
@@ -107,14 +108,15 @@ module Loop =
     let private compressRecent (env: Env) (recent: Turn list) : Task<Turn list> =
         // the SAME budget assemble trims the recent tail to (framed givens, labels + separators included) — so a tail
         // compress declares "fits" is never then hard-trimmed by assemble, dropping a turn compress believed it kept.
-        let headroom = Assemble.recentBudget env.budget (env.constitution ()) (env.profile ())
+        let headroom = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
         let condense (span: Turn list) : Task<Block list> =
             task {
                 use cts = new CancellationTokenSource()
-                cts.CancelAfter env.timeout
+                cts.CancelAfter env.timeout // no-op at the default (Infinite); a finite hard-cap cancels the request/stream
                 try
-                    // WaitAsync is the deadline backstop (the await returns even if the mind ignores the token); the token
-                    // cancels the underlying request/stream so a real adapter tears it down rather than orphaning it.
+                    // The autonomic compress think is bounded like any think: the adapter's stream-idle backstop faults a
+                    // stalled mind (→ the mechanical fallback below), and an optional finite env.timeout adds a hard cap.
+                    // WaitAsync mirrors the same deadline so the await returns even if a mind ignores the token.
                     let! reply = (env.mind.think (Compress.condensePrompt span) cts.Token).WaitAsync env.timeout
                     return (if String.IsNullOrWhiteSpace reply.say then [] else [ Text reply.say ])
                 with _ -> return [] // mind unreachable/timeout → mechanical fallback in Compress.apply (still lossless)
@@ -147,25 +149,42 @@ module Loop =
                 setStatus Held // committed, awaiting the compute budget
                 do! env.pace ()
                 setStatus Started
-                try
-                    // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the mind is a
-                    // port that can hang. WaitAsync is the deadline backstop (the await returns even if the mind ignores
-                    // the token); the token (cancelled at the same deadline) threads through to the request / SSE read,
-                    // so a real adapter TEARS DOWN the socket/stream instead of orphaning it. A hung mind → Faulted; the
-                    // being-instance never freezes.
-                    let prompt = Assemble.assemble env.budget (env.constitution ()) (env.profile ()) live.recent (env.tools.catalog ())
-                    use cts = new CancellationTokenSource()
-                    cts.CancelAfter env.timeout
-                    let! reply = (env.mind.think prompt cts.Token).WaitAsync env.timeout
-                    // form the reply event: text first, then the tool calls — the shell mints a CallId for each
-                    // (the one handle the record's Call, the Invoke, and its Answered all share).
-                    let blocks =
-                        (if reply.say <> "" then [ Text reply.say ] else [])
-                        @ (reply.calls |> List.map (fun c -> incr nextId; Call(CallId !nextId, c.tool, c.args)))
-                    return Some(Replied(blocks, reply.reasoning))
-                with ex ->
-                    do! env.faces.notify MindUnreachable // the model is unreachable; the body never speaks for the mind
-                    return Some(Faulted(faultOf ex))
+                // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the mind is a port
+                // that can hang. The never-freezes guarantee is the adapter's stream-idle backstop: a stalled SSE stream
+                // tears the read down → the think faults → Faulted, while a long-but-ACTIVE think (extended reasoning) is
+                // never cut. env.timeout is the OPTIONAL hard wall-clock cap on top (Infinite = none, the default); the
+                // token (cancelled at that cap) threads through so a real adapter tears the stream down. WaitAsync mirrors
+                // the cap so the await returns even if a mind ignores the token. A hung mind → Faulted.
+                use cts = new CancellationTokenSource()
+                cts.CancelAfter env.timeout
+                // Close the loop on the provider's context-window limit. The body keeps no tokenizer, so its char budget
+                // can only APPROXIMATE the limit (blind to image payloads, the tool catalog, char-vs-token density) — an
+                // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the body drops the OLDEST
+                // turns (by RECENCY — reaching the image / dense turns the char budget can't see) and re-thinks, halving
+                // the tail until it fits or only the newest turn remains. So a mis-sized window can NEVER brick the being;
+                // if even the newest turn overflows, an honest Faulted. The dropped turns stay in the ledger (recall
+                // reaches them) — lossless underneath, as ever.
+                let mutable recent = live.recent // shrunk (oldest-first) on each overflow; an imperative loop (a nested let-rec task is not statically compilable)
+                let mutable outcome = None
+                while Option.isNone outcome do
+                    try
+                        let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) recent (env.tools.catalog ())
+                        env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
+
+                        let! reply = (env.mind.think prompt cts.Token).WaitAsync env.timeout
+                        // form the reply event: text first, then the tool calls — the shell mints a CallId for each
+                        // (the one handle the record's Call, the Invoke, and its Answered all share).
+                        let blocks =
+                            (if reply.say <> "" then [ Text reply.say ] else [])
+                            @ (reply.calls |> List.map (fun c -> incr nextId; Call(CallId !nextId, c.tool, c.args)))
+                        outcome <- Some(Replied(blocks, reply.reasoning))
+                    with
+                    | ContextWindowExceeded _ when List.length recent > 1 ->
+                        recent <- recent |> List.skip (List.length recent / 2) // drop the oldest half, re-think on a smaller tail
+                    | ex ->
+                        do! env.faces.notify MindUnreachable // unreachable, or even the newest turn overflows; the body never speaks for the mind
+                        outcome <- Some(Faulted(faultOf ex))
+                return outcome
         }
 
     // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once), returning each

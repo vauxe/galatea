@@ -13,13 +13,15 @@ type ProviderConfig =
       maxTokens: int option   // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
                               // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
                               // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
-      reasoningEffort: string option   // OpenAI Responses only: owner-provisioned reasoning effort ("low"/"medium"/"high").
-                              // Set → the request enables reasoning at that effort + asks for encrypted_content (replayed across
-                              // a tool-use continuation). None → reasoning is not requested. A resource knob, never a disposition.
-      thinkingBudget: int option } // Anthropic only: owner-provisioned extended-thinking budget (tokens). Set → the request
-                              // enables thinking ({type:enabled, budget_tokens}), whose signed blocks are replayed across a
-                              // tool-use continuation; clamped below max_tokens. None → thinking is not requested (the body never
-                              // guesses a model's capability). A resource knob, never a disposition. Dormant without a Claude host.
+      reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
+      contextWindow: int option } // owner-provisioned TARGET for input tokens per think (set it to the model's window minus
+                                  // your maxTokens output and a safety margin). When set, the attention char budget is
+                                  // CALIBRATED toward it using the provider's RETURNED token usage (cc-style; no local
+                                  // tokenizer) — the being fills toward it and compacts near it; None → the static char budget.
+                              // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
+                              // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
+                              // which the API requires). None → reasoning is not requested (the body never guesses a model's
+                              // capability). A resource knob, never a disposition; needs a model that supports the chosen effort.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -91,7 +93,7 @@ module Config =
                                     | _ -> None
                             | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; thinkingBudget = num "thinkingBudget" } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }

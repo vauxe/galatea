@@ -12,7 +12,7 @@
     "active": "anthropic",
     "providers": {
       "anthropic": {
-        "model": "claude-opus-4-8",
+        "model": "claude-sonnet-4-6", // the cheapest current Claude that supports adaptive thinking + effort (Haiku 4.5 does not)
         "baseUrl": null, // null = the provider's default endpoint
         "keyEnv": "ANTHROPIC_API_KEY", // the NAME of the env var holding the key; read only at runtime
         // OPTIONAL per-provider output cap. The body imposes NO ceiling and knows no model's limit, so it never guesses:
@@ -20,25 +20,34 @@
         // REQUIRES it, so an anthropic provider WITHOUT maxTokens is treated as unconfigured and falls to the stub mind
         // (like a missing key) — set it to your model's max output. Set it on any provider to cap output yourself.
         "maxTokens": 8192,
-        // Anthropic only, OPTIONAL: extended-thinking budget in tokens. Set → the request enables thinking
-        // ({type:enabled, budget_tokens}, clamped below maxTokens), whose signed blocks replay across a tool-use
-        // continuation. Omit → thinking is not requested (the body never guesses a capability). A resource knob, never a
-        // disposition; only the official Claude API (not a gateway) supports it.
-        "thinkingBudget": 4096
+        // Anthropic, OPTIONAL: reasoning effort ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent; same knob as the
+        // openai-responses provider below). Set → the request enables adaptive thinking at that effort
+        // (thinking:{type:adaptive,display:summarized} + output_config:{effort}); the summarized reasoning + signed blocks
+        // replay across a tool-use continuation. Omit → thinking is not requested (the body never guesses a capability).
+        // A resource knob, never a disposition; needs a Claude model that supports effort (e.g. Sonnet 4.6 / Opus 4.x, not Haiku 4.5).
+        "reasoningEffort": "low",
+        // OPTIONAL: the input-token TARGET per think. Set it to the model's context window minus your maxTokens output and a
+        // safety margin (e.g. a 200K model with 8K output → ~190000). When set, the attention budget is CALIBRATED toward it
+        // from the provider's RETURNED token usage (cc-style proactive compaction; the body never tokenizes locally) — the
+        // being fills toward it and compacts as it nears it. Omit → the static char budget governs (with the reactive
+        // context-overflow recovery as the backstop either way). A resource/focus knob, never a ceiling on total reach.
+        "contextWindow": 190000
       },
       "openai": {
-        "model": "gpt-5.1",
+        // OpenAI's cheap tiers are nano < mini < base < pro. nano (a reasoning model) works on both Chat Completions and
+        // Responses; the `*-chat-latest` variants are non-reasoning. Pick by your cost/quality need.
+        "model": "gpt-5.4-nano",
         "baseUrl": null,
         "keyEnv": "OPENAI_API_KEY"
       },
       "openai-responses": {
-        "model": "gpt-5.1",
+        "model": "gpt-5.4-nano",
         "baseUrl": null,
         "keyEnv": "OPENAI_API_KEY",
-        // OpenAI Responses only, OPTIONAL: a reasoning model's effort ("low"/"medium"/"high"). Set → the request enables
+        // OpenAI Responses, OPTIONAL: a reasoning model's effort ("low"/"medium"/"high"). Set → the request enables
         // reasoning at that effort and asks for the encrypted reasoning, replayed across a tool-use continuation (the API
         // requires it). Omit → no reasoning requested. A resource knob, never a disposition.
-        "reasoningEffort": "high"
+        "reasoningEffort": "low"
       }
     }
   },

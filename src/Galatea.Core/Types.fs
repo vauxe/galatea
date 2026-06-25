@@ -18,7 +18,7 @@ type CallId = CallId of int
 type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the Blobs port
 
 type ToolCall = { tool: ToolRef; args: Args }
-type ToolSchema = { tool: ToolRef; description: string }
+type ToolSchema = { tool: ToolRef; description: string; schema: string option } // schema = the tool's parameter JSON Schema (raw JSON), rendered to the provider's native tool-parameter field; None → accept-any (the model leans on the description). The catalog is the world's, fetched live, never folded into the record.
 type ToolCatalog = { tools: ToolSchema list }
 
 // The content atom — the mainstream API's own typed blocks; shared by events (what was said) and the projected record

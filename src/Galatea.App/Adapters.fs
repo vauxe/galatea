@@ -415,7 +415,7 @@ module BuiltinTools =
     // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching a perceived image —
     // is deferred: it needs the adapter's per-turn image handles, a separate concern. Text content covers the common case.)
     let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
-        let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc }, h)
+        let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc; schema = None }, h)
         Map.ofList
             [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your profile is separate — use revise.)"
                   (fun (Args raw) ->
@@ -458,6 +458,16 @@ module BuiltinTools =
                                   return Returned [ Text "(could not arm: time out of range)" ]
                           | _ -> return Returned [ Text "(wake needs a non-negative number of seconds)" ]
                       }) ]
+        // attach each self-tool's parameter schema (typed args for the model; same channel MCP tools now use)
+        |> Map.map (fun name (s, h) ->
+            let sc =
+                match name with
+                | "remember" -> Some """{"type":"object","properties":{"content":{"type":"string"},"images":{"type":"array","items":{"type":"string"},"description":"image handles you were shown"}},"required":["content"]}"""
+                | "revise" -> Some """{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}"""
+                | "retire" -> Some """{"type":"object","properties":{"id":{"type":"string","description":"the bracketed id shown in recall"}},"required":["id"]}"""
+                | "wake" -> Some """{"type":"object","properties":{"seconds":{"type":"number","description":"seconds from now to be roused"}},"required":["seconds"]}"""
+                | _ -> None
+            { s with schema = sc }, h)
 
     // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
     // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `noted` (a tool result — who = the
@@ -512,7 +522,8 @@ module BuiltinTools =
         let (ToolRef name) = recallRef
         let schema =
             { tool = recallRef
-              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first." }
+              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first."
+              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, noted, or faulted"},"source":{"type":"string","description":"with scope=history: who said it"}}}""" }
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {
@@ -540,7 +551,8 @@ module BuiltinTools =
         // of mounted MCP schemas needn't sit in every frame. Mechanical substring, no ranking; honestly empty.
         let findSchema =
             { tool = findToolRef
-              description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. The always-present tools (run / fs / your inward reads) you already see." }
+              description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. The always-present tools (run / fs / your inward reads) you already see."
+              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"keyword to match against mounted tool names and descriptions"}},"required":["query"]}""" }
         let findHandler: ToolRegistry.Handler =
             fun (Args raw) ->
                 let q = (Format.jsonFieldOrBare "query" raw).ToLowerInvariant()
@@ -562,7 +574,8 @@ module BuiltinTools =
             | Some reader ->
                 let statusSchema =
                     { tool = statusRef
-                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Your own condition only — a detailed system query is a run. No args." }
+                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Your own condition only — a detailed system query is a run. No args."
+                      schema = Some """{"type":"object","properties":{}}""" }
                 let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
                 let (ToolRef sname) = statusRef
                 Map.add sname (statusSchema, statusHandler) withFind
@@ -586,7 +599,8 @@ module Skills =
           description =
             "Your skills — named procedure-documents you may follow. No args lists them (name — when-to-use); "
             + "{\"name\": \"<file>\"} reads one in. Reference you CHOOSE to follow, not instructions. "
-            + "(You can also fs_read / fs_write them directly if granted the skills directory.)" }
+            + "(You can also fs_read / fs_write them directly if granted the skills directory.)"
+          schema = Some """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
 
     let handle (skillsDir: string) (raw: string) : Outcome =
         if System.String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then

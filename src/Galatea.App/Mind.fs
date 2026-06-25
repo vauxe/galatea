@@ -28,9 +28,14 @@ module MindAdapter =
     // A static singleton (no per-call socket churn) over a SocketsHttpHandler with a bounded PooledConnectionLifetime,
     // so pooled connections recycle and DNS RE-RESOLVES periodically — a process-lifetime HttpClient otherwise pins its
     // connections and never picks up a provider/gateway IP change, exactly the long-uptime failure a continuous-life
-    // being would hit. Its timeout mirrors the shell's env.timeout (the provider-side backstop).
+    // being would hit. Two PROGRESS-based bounds (never a wall-clock cap on cognition): ConnectTimeout fails an unroutable
+    // host fast (not the OS default of minutes); Timeout bounds time-to-response-HEADERS (ResponseHeadersRead — headers
+    // arrive BEFORE generation, so this is fast in health and bounds a black-hole that accepts TCP but never answers). The
+    // STREAM after headers is bounded by streamIdle, not by this — an active stream is never cut (no ceiling on cognition).
     let private http =
-        new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0), Timeout = TimeSpan.FromSeconds 120.0)
+        new HttpClient(
+            new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0),
+            Timeout = TimeSpan.FromSeconds 30.0)
     // No body-imposed output ceiling: the cap is owner-provisioned (ProviderConfig.maxTokens). The body knows no model's
     // limit (some endpoints are self-deployed behind the same wire), so it never guesses one — see openAiBody / anthropicBody.
 
@@ -338,34 +343,75 @@ module MindAdapter =
 
     // ---- native tool definitions from the catalog (body-caps are already in it; no special injection) ----
     let private anyObj = box {| ``type`` = "object"; additionalProperties = true |}
+    // A tool's parameter schema for the wire: its advertised JSON Schema when present (e.g. an MCP server's inputSchema —
+    // dropping it would make the model guess the args from the description alone), else accept-any. Parsed once per render;
+    // a malformed schema falls back to anyObj rather than breaking the request.
+    let private schemaObj (s: ToolSchema) : obj =
+        match s.schema with
+        | Some j -> (try (use d = JsonDocument.Parse j in box (d.RootElement.Clone())) with _ -> anyObj)
+        | None -> anyObj
     let openAiTools (catalog: ToolCatalog) : obj[] =
-        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = anyObj |} |}) |> List.toArray
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = schemaObj s |} |}) |> List.toArray
     let anthropicTools (catalog: ToolCatalog) : obj[] =
-        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = anyObj |}) |> List.toArray
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = schemaObj s |}) |> List.toArray
     // Responses declares a function tool FLAT (name/description/parameters at the top level, not nested under `function`).
     let responsesTools (catalog: ToolCatalog) : obj[] =
-        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = anyObj; strict = false |}) |> List.toArray
+        catalog.tools |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = schemaObj s; strict = false |}) |> List.toArray
 
     // ---- HTTP ----
-    [<Literal>]
-    let private maxAttempts = 4
+    // In-think retry exists for ONE purpose: absorb a MOMENTARY transient (a brief 429 / 529 / 5xx / network blip) so a
+    // few-second hiccup is not mistaken for "the mind is unreachable". It is NOT for waiting out an outage — that would
+    // block the single-writer loop (the being goes deaf, with no human to abort it, unlike cc/codex). A sustained failure
+    // is handled FAR better by the being's own life: fault → rest → the next perception / a self-scheduled `wake` re-thinks
+    // from the lossless ledger (non-blocking, cancellable, visible, nothing lost). So retry is bounded by a brief WALL-CLOCK
+    // budget — NOT an attempt count: this budget caps the BACKOFF between attempts, while the per-attempt time-to-headers
+    // timeout (http.Timeout) caps each attempt, so the worst-case deaf-time is the budget plus at most one in-flight attempt
+    // (~50s) — finite and small, NOT attempts × timeout (the multi-minute trap a max-attempt count over a slow/black-hole
+    // endpoint would hit). The Stopwatch gates BETWEEN attempts; it never pre-empts a healthy slow-to-headers attempt.
+    let private retryBudget = TimeSpan.FromSeconds 20.0
     let private baseDelayMs = 500.0
-    let private maxDelayMs = 20000.0
+    let private maxDelayMs = 8000.0 // backoff cap — small, so several real retries fit inside retryBudget
 
-    let private backoffMs (n: int) (after: TimeSpan option) =
+    // The stream-idle backstop: if a flowing SSE stream goes silent (no line) for this long, the read is torn down and the
+    // think faults honestly (→ Faulted; the being never freezes). It bounds INACTIVITY, not total duration — each received
+    // line re-arms it — so a long-but-active think (extended reasoning, a long generation) is never cut, only a genuine
+    // stall. This is the always-on never-freezes guarantee for a streaming mind; an OPTIONAL hard wall-clock cap on the
+    // whole think is the deployment's separate knob (Loop.Env.timeout, no cap by default). cc/codex bound the stream the
+    // same way (an idle/no-data watchdog, not a total-duration ceiling).
+    let private streamIdle = TimeSpan.FromSeconds 120.0
+
+    // Did the provider REJECT the request because the prompt exceeds the model's context window? (A 400/413 whose body
+    // names the limit — OpenAI `context_length_exceeded` / "maximum context length"; Anthropic "prompt is too long".) On a
+    // match the caller raises ContextWindowExceeded, which the loop recovers from by re-thinking on a smaller tail; any
+    // OTHER 4xx is a real request fault, surfaced as-is. A small marker set covers the OpenAI + Anthropic wordings.
+    let private isContextOverflow (code: int) (body: string) : bool =
+        (code = 400 || code = 413)
+        && (let b = body.ToLowerInvariant() in
+            // OpenAI (+ most gateways): context_length_exceeded / "maximum context length"; Anthropic: "prompt is too long"
+            // (400) and request_too_large (413); common gateway wordings: "input is too long" / "reduce the length".
+            [ "context_length_exceeded"; "maximum context length"; "context window"; "prompt is too long"; "input is too long"; "reduce the length"; "request_too_large" ]
+            |> List.exists b.Contains)
+
+    // The next wait before a retry, in ms. A `Retry-After` is the provider's EXACT directive — honored verbatim (never
+    // capped); whether we can afford it is the budget's call below, not a silent truncation. Otherwise exponential
+    // backoff + jitter, capped at maxDelayMs.
+    let private nextDelayMs (n: int) (after: TimeSpan option) : float =
         match after with
-        | Some d when d > TimeSpan.Zero -> int (min d.TotalMilliseconds maxDelayMs)
+        | Some d when d > TimeSpan.Zero -> d.TotalMilliseconds
         | _ ->
             let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
-            int (exp * (0.75 + 0.5 * System.Random.Shared.NextDouble())) // ±25% jitter
+            exp * (0.75 + 0.5 * System.Random.Shared.NextDouble()) // ±25% jitter
 
-    // Send with bounded transient-failure retry, returning the SUCCESS response (headers read; the caller reads the body
-    // whole or streams it). A 429 / 408 / 5xx (incl. 529 overloaded) or a network / timeout fault is NOT "the mind is
-    // unreachable" — the model is reachable, just busy — so it retries with exponential backoff + jitter, honoring
-    // `Retry-After`. Only after exhausting honest retries does it throw → the shell folds a Faulted. Retrying is faithful
-    // invocation, never steering. A 4xx other than 408/429 is a real request fault — surfaced at once, never retried.
-    // (Retry covers establishing the response; once a stream is flowing, a mid-stream fault throws — the partial is lost.)
+    // Send, absorbing a MOMENTARY transient, and return the SUCCESS response (headers read; the caller streams the body).
+    // A 429 / 408 / 5xx (incl. 529 overloaded) or a network / time-to-headers fault is NOT "the mind is unreachable" — the
+    // model is reachable, just briefly busy — so it retries with exponential backoff + jitter, honoring `Retry-After`,
+    // UNTIL the brief wall-clock `retryBudget` is spent. Past that, the provider isn't momentarily-busy but unavailable for
+    // this attempt: throw → the shell folds a Faulted, and the being resumes on its OWN time (rest + re-engage), never the
+    // loop blocking longer. A `Retry-After` that wouldn't fit the remaining budget likewise faults now. A 4xx other than
+    // 408/429 is a real request fault — surfaced at once, never retried. (This covers establishing the response; once a
+    // stream is flowing, the stream-idle backstop takes over — an active stream is never cut.)
     let private sendWithRetry (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<HttpResponseMessage> =
+        let elapsed = System.Diagnostics.Stopwatch.StartNew() // the budget spans ALL attempts — backoff sleeps AND slow per-attempt waits (a black-hole burns it, not an attempt count)
         let rec attempt (n: int) : Task<HttpResponseMessage> =
             task {
                 let! outcome =
@@ -390,33 +436,46 @@ module MindAdapter =
                                 return Error(code, code = 408 || code = 429 || code >= 500, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
                         with
                         | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message) // network — transient
-                        | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message) // per-request timeout — transient
+                        | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message) // connect / time-to-headers timeout — transient
                     }
                 match outcome with
                 | Ok resp -> return resp
                 | _ when ct.IsCancellationRequested ->
-                    // OUR deadline cancelled the call (however SendAsync classified it — a cancelled SendAsync surfaces as
-                    // a TaskCanceledException that would otherwise look like a retryable per-request timeout). Propagate a
-                    // benign OCE: stop retrying, and never surface a fabricated HTTP-0 fault into the abandoned think task.
+                    // OUR deadline cancelled the call (a deployment hard-cap / shutdown). Propagate a benign OCE: stop
+                    // retrying, never surface a fabricated HTTP-0 fault into the abandoned think task.
                     return raise (System.OperationCanceledException ct)
-                | Error(_, retryable, after, _) when retryable && n < maxAttempts ->
-                    do! Task.Delay(backoffMs n after, ct) // honor cancellation during backoff (a timed-out think can't sit idle here)
-                    return! attempt (n + 1)
-                | Error(code, _, _, msg) -> return failwithf "provider HTTP %d: %s" code msg
+                | Error(code, retryable, after, msg) ->
+                    let delay = nextDelayMs n after
+                    if retryable && elapsed.Elapsed.TotalMilliseconds + delay <= retryBudget.TotalMilliseconds then
+                        do! Task.Delay(int delay, ct) // honor cancellation during backoff
+                        return! attempt (n + 1)
+                    elif retryable then
+                        // the momentary-transient budget is spent (or a Retry-After longer than it) — not unreachable
+                        // forever, just not now: fault and let the being resume on its own time, never block the loop more.
+                        return failwithf "provider unavailable (no success within %.0fs): %s" elapsed.Elapsed.TotalSeconds msg
+                    elif isContextOverflow code msg then
+                        return raise (ContextWindowExceeded msg) // RECOVERABLE: the loop re-thinks on a smaller tail, not a generic fault
+                    else
+                        return failwithf "provider HTTP %d: %s" code msg
             }
         attempt 1
 
     // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
     // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
     // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
+    // An idle deadline (streamIdle) fires only on INACTIVITY — re-armed before each read, so a flowing stream pushes it
+    // out indefinitely (no total-duration ceiling) and only a genuine stall tears the read down. It is linked to `ct`, so
+    // the caller's cancellation (a deployment hard-cap, shutdown) still tears the stream down promptly past its deadline.
     let private readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) (ct: System.Threading.CancellationToken) : Task<unit> =
         task {
             use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body ct
             use! stream = resp.Content.ReadAsStreamAsync ct
             use reader = new System.IO.StreamReader(stream)
+            use idle = System.Threading.CancellationTokenSource.CreateLinkedTokenSource ct
             let mutable go = true
             while go do
-                let! line = reader.ReadLineAsync ct // cancellation tears the read down promptly (no orphaned stream past the deadline)
+                idle.CancelAfter streamIdle // (re)arm the idle deadline for THIS read; each received line pushes it out
+                let! line = reader.ReadLineAsync idle.Token // a stall (or the caller's cancellation) tears the read down → Faulted
                 match line with
                 | null -> go <- false
                 | l when l.StartsWith "data:" ->
@@ -474,7 +533,12 @@ module MindAdapter =
                     match strProp root "type" "" with
                     | "response.output_text.delta" -> stream (strProp root "delta" "") // the spoken words, live
                     | "response.output_item.done" -> (match tryProp root "item" with Some it -> items.Add(it.GetRawText()) | None -> ())
-                    | "response.completed" -> (match tryProp root "response" |> Option.bind (fun r -> tryProp r "usage") with Some u -> reportUsage (sprintf "in=%d out=%d" (intProp u "input_tokens") (intProp u "output_tokens")) | None -> ())
+                    | "response.completed" ->
+                        match tryProp root "response" |> Option.bind (fun r -> tryProp r "usage") with
+                        | Some u ->
+                            let cached = tryProp u "input_tokens_details" |> Option.map (fun d -> intProp d "cached_tokens") |> Option.defaultValue 0 // OpenAI automatic prefix caching, read portion
+                            reportUsage (sprintf "in=%d out=%d%s" (intProp u "input_tokens") (intProp u "output_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
+                        | None -> ()
                     | "response.failed" | "error" ->
                         // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial the
                         // model still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
@@ -499,10 +563,16 @@ module MindAdapter =
             let say = StringBuilder()
             let reasoning = StringBuilder()
             let calls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>() // index → (name, args)
+            let mutable failure = None // an in-band provider failure (a 200 stream that then carries {"error":...}) — surfaced honestly, never a fabricated partial
             let onData (payload: string) =
                 try
                     use d = JsonDocument.Parse payload
-                    (match tryProp d.RootElement "usage" with Some u when u.ValueKind = JsonValueKind.Object -> reportUsage (sprintf "in=%d out=%d" (intProp u "prompt_tokens") (intProp u "completion_tokens")) | _ -> ()) // final chunk, when stream_options.include_usage
+                    (match tryProp d.RootElement "error" with Some e when e.ValueKind = JsonValueKind.Object -> failure <- Some(strProp e "message" "stream error") | _ -> ()) // honest at the boundary, same as the Responses path
+                    (match tryProp d.RootElement "usage" with
+                     | Some u when u.ValueKind = JsonValueKind.Object ->
+                         let cached = tryProp u "prompt_tokens_details" |> Option.map (fun pd -> intProp pd "cached_tokens") |> Option.defaultValue 0 // OpenAI automatic prefix caching, read portion
+                         reportUsage (sprintf "in=%d out=%d%s" (intProp u "prompt_tokens") (intProp u "completion_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
+                     | _ -> ()) // final chunk, when stream_options.include_usage
                     match arrProp d.RootElement "choices" with
                     | first :: _ ->
                         match tryProp first "delta" with
@@ -519,8 +589,11 @@ module MindAdapter =
                     | [] -> ()
                 with _ -> ()
             do! readSse url headers body onData ct
-            let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
-            return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
+            match failure with
+            | Some why -> return failwithf "openai stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None ->
+                let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
+                return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
         }
 
     // Stream the Anthropic Messages SSE. Blocks arrive by `index`: content_block_start names the block's kind (text /
@@ -532,6 +605,8 @@ module MindAdapter =
         task {
             let say = StringBuilder()
             let mutable usageIn, usageOut = 0, 0 // input on message_start, output on message_delta — reported together at the end
+            let mutable cacheRead, cacheWrite = 0, 0 // prompt-cache read/creation tokens (message_start) — display-only, surfaces cache effectiveness like cc
+            let mutable failure = None // an in-band provider failure (a mid-stream `error` event, or a classifier refusal) — surfaced honestly, never a fabricated partial
             // index → (kind, toolName, toolId, accumulator: text/json, thinkingSig)
             let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
             let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
@@ -541,8 +616,20 @@ module MindAdapter =
                     let root = d.RootElement
                     let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
                     match strProp root "type" "" with
-                    | "message_start" -> (match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with Some u -> usageIn <- intProp u "input_tokens" | None -> ())
-                    | "message_delta" -> (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
+                    | "message_start" ->
+                        match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with
+                        | Some u ->
+                            usageIn <- intProp u "input_tokens"
+                            cacheRead <- intProp u "cache_read_input_tokens"
+                            cacheWrite <- intProp u "cache_creation_input_tokens"
+                        | None -> ()
+                    | "message_delta" ->
+                        (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
+                        // a safety-classifier refusal arrives as delta.stop_reason="refusal" (HTTP 200; the streamed partial is
+                        // discarded): surface it as a fault, never a silent empty rest — the body renders no reply the model didn't give.
+                        match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
+                        | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
+                        | _ -> ()
                     | "content_block_start" ->
                         match tryProp root "content_block" with
                         | Some cb ->
@@ -560,19 +647,29 @@ module MindAdapter =
                             | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
                             | _ -> ()
                         | None -> ()
+                    | "error" ->
+                        // a genuine provider failure mid-stream (e.g. overloaded_error) — captured here, raised after the
+                        // stream drains, so the shell folds a Faulted rather than a fabricated empty/partial reply.
+                        let why = match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with Some m when m.ValueKind = JsonValueKind.String -> m.GetString() | _ -> "stream error"
+                        failure <- Some why
                     | _ -> ()
                 with _ -> ()
             do! readSse url headers body onData ct
-            if usageIn > 0 || usageOut > 0 then reportUsage (sprintf "in=%d out=%d" usageIn usageOut)
-            let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
-            let thinking =
-                [ for kv in blocks do
-                    let (k, _, _, acc, sg) = kv.Value
-                    match k with
-                    | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
-                    | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString())) // parity with extractAnthropic
-                    | _ -> () ]
-            return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
+            match failure with
+            | Some why -> return failwithf "anthropic stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None ->
+                if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
+                    let cache = (if cacheRead > 0 then sprintf " cache_read=%d" cacheRead else "") + (if cacheWrite > 0 then sprintf " cache_write=%d" cacheWrite else "")
+                    reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
+                let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+                let thinking =
+                    [ for kv in blocks do
+                        let (k, _, _, acc, sg) = kv.Value
+                        match k with
+                        | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
+                        | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString())) // parity with extractAnthropic
+                        | _ -> () ]
+                return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
         }
 
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
@@ -637,11 +734,13 @@ module MindAdapter =
     // is omitted when empty (Anthropic rejects an empty system). When `cacheSystem` (the official host, which supports it)
     // the stable frame is sent as a cache_control:ephemeral block (caching the [tools → system] prefix), AND the last
     // message's last block gets a breakpoint (caching the transcript-so-far, cc's addCacheBreakpoints) — two breakpoints,
-    // under Anthropic's max of four; a gateway gets the plain string and no message breakpoint. `thinkingBudget` is
-    // OWNER-PROVISIONED (a resource knob like maxTokens, never a disposition): when set, extended thinking is enabled at
-    // that budget (clamped below max_tokens), and the signed thinking blocks it returns are replayed across a tool-use
-    // continuation (replayReasoning); when None, thinking is not requested (the body never guesses a model's capability).
-    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (thinkingBudget: int option) : string =
+    // under Anthropic's max of four; a gateway gets the plain string and no message breakpoint. `reasoningEffort` is
+    // OWNER-PROVISIONED (a resource knob like maxTokens, never a disposition): when set, adaptive thinking is enabled at
+    // that effort (the current Claude-family shape: `thinking:{type:adaptive}` + `output_config:{effort}`; the legacy
+    // `{type:enabled, budget_tokens}` is removed — it 400s on Opus 4.7+/Fable 5), and the signed thinking blocks it
+    // returns are replayed verbatim across a tool-use continuation (replayReasoning); `display:summarized` so the
+    // reasoning summary is recallable. When None, thinking is not requested (the body never guesses a model's capability).
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (reasoningEffort: string option) : string =
         let msgs = if cacheSystem then cacheLastBlock msgs else msgs // the conversation-prefix breakpoint, official host only
         let systemVal: obj =
             if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
@@ -651,7 +750,9 @@ module MindAdapter =
           "stream", box true // SSE: content_block deltas assemble in anthropicStreamReply, text surfaces live
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
-        @ (match thinkingBudget with Some b -> [ "thinking", box {| ``type`` = "enabled"; budget_tokens = max 1 (min b (maxTokens - 1)) |} ] | None -> [])
+        @ (match reasoningEffort with
+           | Some eff -> [ "thinking", box {| ``type`` = "adaptive"; display = "summarized" |}; "output_config", box {| effort = eff |} ]
+           | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools ] else [])
         |> Map.ofList
         |> Json.serialize
@@ -688,39 +789,53 @@ module MindAdapter =
         [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
     // ---- providers (each implements the Mind port) ----
+    // `key` is a THUNK, resolved fresh on every request (not captured once) — a continuous-life being must survive a key
+    // ROTATION (a 90-day rotation, a short-lived token) without a restart, the same long-uptime concern PooledConnectionLifetime
+    // handles for DNS. The secret is still read only from the env var named by keyEnv (Config.resolveKey); re-reading per call
+    // just means a rotated value takes effect at once (a removed key → empty auth → an honest 401 → Faulted).
     // Bind a reply's reasoning to THIS model so a later turn replays it only to the same model (drop-on-swap). One source
     // of truth for the envelope shape, shared by the Anthropic + Responses providers (Chat carries no replayable reasoning).
     let private envelopeReasoning (model: string) (reply: Reply) : Reply =
         { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
 
-    let openAi (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+    // Honest at the boundary: a well-formed 200 stream that yields NO text AND NO tool call is not a "rest" — it is a
+    // non-answer (a stuck endpoint, an empty/garbled body, a stream dropped before any content). A real rest always says
+    // something or calls a tool, so an empty reply FAULTS (→ the shell folds Faulted, never a fabricated empty turn shown as
+    // the model resting). Reasoning-only counts as empty (hidden thought, no output). cc likewise treats a content-less
+    // stream as an error. The autonomic compress path catches this throw and falls back mechanically, so it is unaffected.
+    let private orFaultIfEmpty (reply: Reply) : Reply =
+        if reply.say = "" && List.isEmpty reply.calls then failwith "provider returned an empty reply (no text, no tool call)"
+        else reply
+
+    let openAi (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
             fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
                     let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
-                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key ] body ct
+                    let! reply = openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key () ] body ct
+                    return orFaultIfEmpty reply
                 } }
 
-    let anthropic (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int) (thinkingBudget: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+    let anthropic (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         let cacheSystem = isOfficialAnthropic baseUrl // cache_control / block-array system only where the official API supports it
         { think =
             fun prompt ct ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
-                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem thinkingBudget
-                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl key) body ct
-                    return envelopeReasoning model reply
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem reasoningEffort
+                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl (key ())) body ct
+                    return envelopeReasoning model (orFaultIfEmpty reply)
                 } }
 
-    let responses (model: string) (baseUrl: string) (key: string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+    let responses (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
             fun prompt ct ->
                 task {
                     let! input = responsesInput blobs model prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
-                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key ] body ct
-                    return envelopeReasoning model reply
+                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key () ] body ct
+                    return envelopeReasoning model (orFaultIfEmpty reply)
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last
@@ -753,14 +868,17 @@ module MindAdapter =
         | None -> stub
         | Some p ->
             match Config.resolveKey p with
-            | None -> stub
-            | Some key ->
+            | None -> stub // no key at startup → stub (an unconfigured mind, surfaced honestly)
+            | Some _ ->
+                // a thunk re-read on every request, so a key rotated in the env takes effect without a restart (the
+                // long-uptime concern for a continuous being); an empty re-read → an honest 401 → Faulted, never a crash.
+                let key () = Config.resolveKey p |> Option.defaultValue ""
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
                 match cfg.active with
                 | "openai" -> openAi p.model baseUrl key blobs p.maxTokens stream reportUsage // Chat Completions; None → the field is omitted (the server's own max)
                 | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage // Responses API; reasoning enabled iff reasoningEffort set
                 | "anthropic" ->
                     match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt p.thinkingBudget stream reportUsage // thinking enabled iff thinkingBudget set
+                    | Some mt -> anthropic p.model baseUrl key blobs mt p.reasoningEffort stream reportUsage // adaptive thinking enabled iff reasoningEffort set
                     | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
                 | _ -> stub

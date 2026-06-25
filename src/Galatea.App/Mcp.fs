@@ -470,17 +470,23 @@ module Mcp =
                                     match el.TryGetProperty "description" with
                                     | true, d when d.ValueKind = JsonValueKind.String -> d.GetString()
                                     | _ -> toolName
+                                // Pass the server-advertised parameter schema through to the model (the point of MCP's typed
+                                // tools). Dropping it would force the model to guess the args from the description alone.
+                                let schema =
+                                    match el.TryGetProperty "inputSchema" with
+                                    | true, s when s.ValueKind = JsonValueKind.Object -> Some(s.GetRawText())
+                                    | _ -> None
                                 let fullName = prefix + "." + toolName
-                                Some(fullName, ({ tool = ToolRef fullName; description = desc }, callHandler blobs c toolName))
+                                Some(fullName, ({ tool = ToolRef fullName; description = desc; schema = schema }, callHandler blobs c toolName))
                             | _ -> None)
                     // resources / prompts: one dual-mode tool each, added only if the server advertised the capability
                     let resourceEntries =
                         if hasCap "resources" then
-                            [ (prefix + ".resource", ({ tool = ToolRef(prefix + ".resource"); description = "This server's resources. No args → list them (uri — name); {\"uri\": \"...\"} → read one." }, resourceHandler blobs c)) ]
+                            [ (prefix + ".resource", ({ tool = ToolRef(prefix + ".resource"); description = "This server's resources. No args → list them (uri — name); {\"uri\": \"...\"} → read one."; schema = None }, resourceHandler blobs c)) ]
                         else []
                     let promptEntries =
                         if hasCap "prompts" then
-                            [ (prefix + ".prompt", ({ tool = ToolRef(prefix + ".prompt"); description = "This server's prompts. No args → list them (name — description); {\"name\": \"...\" [, \"arguments\": {...}]} → get one." }, promptHandler c)) ]
+                            [ (prefix + ".prompt", ({ tool = ToolRef(prefix + ".prompt"); description = "This server's prompts. No args → list them (name — description); {\"name\": \"...\" [, \"arguments\": {...}]} → get one."; schema = None }, promptHandler c)) ]
                         else []
                     return toolEntries @ resourceEntries @ promptEntries
                 }

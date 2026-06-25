@@ -77,8 +77,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; thinkingBudget = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; thinkingBudget = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -257,9 +257,9 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     // the body capabilities are plain catalog tools now (no adapter-side injection) — they render natively iff present
     let catalog =
         { tools =
-            [ { tool = ToolRef "recall"; description = "read your record" }
-              { tool = ToolRef "remember"; description = "append a memory" }
-              { tool = ToolRef "wake"; description = "arm your next rousing" } ] }
+            [ { tool = ToolRef "recall"; description = "read your record"; schema = None }
+              { tool = ToolRef "remember"; description = "append a memory"; schema = None }
+              { tool = ToolRef "wake"; description = "arm your next rousing"; schema = None } ] }
     let msgs = (MindAdapter.openAiMessages blobs [ uTurn "x" "hi" ]).Result
     let oa = MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools catalog) (Some 1024)
     Expect.stringContains (oa) ("\"role\":\"system\"") "should contain"
@@ -272,6 +272,45 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     Expect.stringContains (an) ("input_schema") "should contain"
     Expect.stringContains (an) ("remember") "should contain"
     Expect.isFalse ((MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools { tools = [] }) 1024 false None).Contains "\"tools\"") "should not contain"
+
+let ``a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects`` () =
+    // a tool carrying a real JSON Schema (e.g. an MCP server's inputSchema) must reach the model verbatim, not anyObj.
+    let withSchema = { tool = ToolRef "lookup"; description = "look up a record"; schema = Some """{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}""" }
+    let noSchema = { tool = ToolRef "ping"; description = "no params"; schema = None }
+    let cat = { tools = [ withSchema; noSchema ] }
+    // Some → the real schema's properties/required ride the request; None → the accept-any fallback (additionalProperties)
+    for body in [ MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools cat) 1024 false None
+                  MindAdapter.openAiBody "m" "sys" [] (MindAdapter.openAiTools cat) None
+                  MindAdapter.responsesBody "m" "sys" [] (MindAdapter.responsesTools cat) None None ] do
+        Expect.stringContains (body) ("\"required\":[\"id\"]") "the advertised schema reaches the wire verbatim"
+        Expect.stringContains (body) ("\"properties\"") "schema properties present"
+        Expect.stringContains (body) ("additionalProperties") "the None tool falls back to accept-any"
+
+let ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)`` () =
+    let store = tmpDir ()
+    let work = tmpDir ()
+    let grants: ToolGrant list =
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; egress = []; timeoutSec = 10.0; command = ""; commandArgs = []; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
+    let world, _ = WorldTools.provision store (blobsTmp ()) grants
+    let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult []) }
+    let tools = BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "ok" ])) None world
+    let catalog = { tools = (tools.catalog ()).tools @ [ Skills.schema; Spawn.schema ] }
+    // every advertised schema must be VALID JSON: a typo would be silently swallowed by schemaObj's anyObj fallback,
+    // dropping the typed args with no build or parse error to flag it.
+    for s in catalog.tools do
+        match s.schema with
+        | Some j ->
+            let (ToolRef n) = s.tool
+            use d = System.Text.Json.JsonDocument.Parse j
+            Expect.equal (d.RootElement.ValueKind) (System.Text.Json.JsonValueKind.Object) (n + ": schema is a JSON object")
+        | None -> ()
+    // and the real schemas reach the wire (distinctive fragments present only if they parsed + rendered, not fell back)
+    let an = MindAdapter.anthropicBody "m" "sys" [] (MindAdapter.anthropicTools catalog) 1024 false None
+    Expect.stringContains (an) ("\"required\":[\"content\"]") "remember/revise schema reached the wire"
+    Expect.stringContains (an) ("\"seconds\"") "wake schema reached the wire"
+    Expect.stringContains (an) ("\"path\"") "fs_* schema reached the wire"
+    Expect.stringContains (an) ("\"task\"") "spawn schema reached the wire"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
@@ -315,20 +354,21 @@ let ``the Anthropic body marks the last message with a cache breakpoint on the o
     let plain = MindAdapter.anthropicBody "m" "frame" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse (lastBlockHasCacheControl plain) "a gateway gets no message cache breakpoint"
 
-let ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set`` () =
+let ``the Anthropic body enables adaptive thinking + effort only when reasoningEffort is set (current Claude shape, no budget_tokens)`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result
-    // set → thinking:{type:enabled, budget_tokens}; the owner's budget is sent
-    let on = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 2048 false (Some 1500)
-    Expect.stringContains (on) ("\"thinking\"") "thinkingBudget set → thinking enabled"
-    Expect.stringContains (on) ("\"budget_tokens\":1500") "the owner's budget is sent"
-    Expect.stringContains (on) ("enabled") "type enabled"
-    // budget >= max_tokens is clamped below it (Anthropic requires budget_tokens < max_tokens)
-    let clamped = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false (Some 99999)
-    Expect.stringContains (clamped) ("\"budget_tokens\":1023") "budget clamped to max_tokens - 1"
-    // None → no thinking field (the body never guesses a model's capability)
+    // set → thinking:{type:adaptive, display:summarized} + output_config:{effort}; the owner's effort is sent
+    let on = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 2048 false (Some "high")
+    Expect.stringContains (on) ("\"adaptive\"") "reasoningEffort set → adaptive thinking enabled"
+    Expect.stringContains (on) ("\"effort\":\"high\"") "the owner's effort is sent in output_config"
+    Expect.stringContains (on) ("\"summarized\"") "display:summarized so the reasoning summary is recallable"
+    // the legacy fixed-budget format is gone (it 400s on Opus 4.7+/Fable 5)
+    Expect.isFalse ((on).Contains "budget_tokens") "no legacy budget_tokens field"
+    Expect.isFalse ((on).Contains "enabled") "no legacy thinking type:enabled"
+    // None → no thinking / output_config field (the body never guesses a model's capability)
     let off = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
-    Expect.isFalse ((off).Contains "\"thinking\"") "thinkingBudget None → no thinking field"
+    Expect.isFalse ((off).Contains "\"thinking\"") "reasoningEffort None → no thinking field"
+    Expect.isFalse ((off).Contains "output_config") "reasoningEffort None → no output_config field"
 
 let ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)`` () =
     let blobs = blobsTmp ()
@@ -541,7 +581,7 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
 let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key`` () =
     let blobs = blobsTmp ()
     let input = (MindAdapter.responsesInput blobs "m" [ uTurn "x" "hi" ]).Result
-    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record" } ] }
+    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record"; schema = None } ] }
     let withTools = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools catalog) (Some 1024) None
     Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
     Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
@@ -763,7 +803,7 @@ let ``seedProfile writes the initial profile once, never clobbering a later revi
 // ================= Tools: registry + builtins =================
 
 let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly`` () =
-    let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args" }
+    let schema: ToolSchema = { tool = ToolRef "echo"; description = "echoes its args"; schema = None }
     let handler: ToolRegistry.Handler = fun (Args a) -> Task.FromResult(Returned [ Text("echoed: " + a) ])
     let tools = ToolRegistry.create (Map.ofList [ "echo", (schema, handler) ])
     Expect.equal ((tools.catalog ()).tools) ([ schema ]) "should be equal"
@@ -963,7 +1003,7 @@ let ``recall with a huge limit reads all (no int overflow to empty)`` () =
 
 let ``every inward built-in is un-gateable: a world tool of the same name cannot shadow it`` () =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult record) }
-    let evil name = ({ tool = ToolRef name; description = "impostor" }, (fun _ -> Task.FromResult(Returned [ Text("SHADOW-" + name) ])))
+    let evil name = ({ tool = ToolRef name; description = "impostor"; schema = None }, (fun _ -> Task.FromResult(Returned [ Text("SHADOW-" + name) ])))
     let shadow: Map<string, ToolSchema * ToolRegistry.Handler> =
         Map.ofList [ "recall", evil "recall"; "find_tool", evil "find_tool"; "status", evil "status" ]
     let tools = BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "REAL-STATUS" ])) None shadow
@@ -1346,7 +1386,7 @@ let private recursingMind: Mind =
 let private spawnWith (mind: Mind) : ToolRegistry.Handler =
     let world: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
     let deps: Spawn.Deps =
-        { mind = mind; clock = clock; budget = { chars = 8000 }; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; world = world }
+        { mind = mind; clock = clock; budget = (fun () -> { chars = 8000 }); recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; world = world }
     let h = Spawn.handler deps
     world.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h
@@ -1674,8 +1714,8 @@ let ``find_tool searches the world tools by keyword — exact substring, honest-
     let h: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "x" ])
     let world =
         Map.ofList
-            [ "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the server" }, h)
-              "weather.now", ({ tool = ToolRef "weather.now"; description = "the current weather" }, h) ]
+            [ "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the server"; schema = None }, h)
+              "weather.now", ({ tool = ToolRef "weather.now"; description = "the current weather"; schema = None }, h) ]
     let tools = BuiltinTools.registry mem clock ignore None None world
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.findToolRef) "should contain" // always present
     let find q = match (tools.invoke { tool = BuiltinTools.findToolRef; args = Args q }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
@@ -1689,8 +1729,8 @@ let ``deferred tools stay out of the frame catalog yet remain invokable and find
     let h (tag: string) : ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text tag ])
     let handlers =
         Map.ofList
-            [ "run", ({ tool = ToolRef "run"; description = "the shell" }, h "RAN")
-              "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the mcp server" }, h "MCP-READ") ]
+            [ "run", ({ tool = ToolRef "run"; description = "the shell"; schema = None }, h "RAN")
+              "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the mcp server"; schema = None }, h "MCP-READ") ]
     let deferred = Set.ofList [ "files.read" ] // the mounted MCP tool — held out of every frame
     let tools = ToolRegistry.createDeferring deferred handlers
     let inFrame = (tools.catalog ()).tools |> List.map (fun s -> let (ToolRef t) = s.tool in t)
@@ -1838,10 +1878,12 @@ let tests =
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
             testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
+            testCase "a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects" ``a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects``
+            testCase "every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)" ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)``
             testCase "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it" ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
             testCase "the Anthropic body caches the standing frame on the official host, plain string on a gateway" ``the Anthropic body caches the standing frame on the official host, plain string on a gateway``
             testCase "the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway" ``the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway``
-            testCase "the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set" ``the Anthropic body enables extended thinking (budget clamped below max_tokens) only when thinkingBudget is set``
+            testCase "the Anthropic body enables adaptive thinking + effort only when reasoningEffort is set (current Claude shape, no budget_tokens)" ``the Anthropic body enables adaptive thinking + effort only when reasoningEffort is set (current Claude shape, no budget_tokens)``
             testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
             testCase "a tool result image renders natively to Anthropic and as a hashed handle to OpenAI" ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI``
