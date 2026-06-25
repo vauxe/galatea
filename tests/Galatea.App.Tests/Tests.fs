@@ -184,13 +184,13 @@ let ``the remember tool appends a plain memory Write (it can never author the co
     | Refused e -> failwith e
     Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-content remember wrote nothing"
 
-let ``the revise tool writes the standing self; empty content writes nothing`` () =
+let ``the revise tool writes the profile; empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     selfTool mem ignore "revise" """{"content":"I am Galatea, becoming who I choose."}""" |> ignore
-    Expect.equal (FileMemory.readStanding dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
-    selfTool mem ignore "revise" """{"content":""}""" |> ignore // a no-op (the standing self is untouched)
-    Expect.equal (FileMemory.readStanding dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    selfTool mem ignore "revise" """{"content":""}""" |> ignore // a no-op (the profile is untouched)
+    Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
 
 let ``the retire tool lets go of a memory by id; an empty id is a no-op`` () =
     let dir = tmpDir ()
@@ -716,7 +716,7 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
     Expect.equal (List.length all) (1) "should be equal" // kept once — never duplicated by a redrive
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
 
-// ================= FileMemory: the standing self (reserved, named, superseded in place) =================
+// ================= FileMemory: the profile (reserved, named, superseded in place) =================
 
 let ``Revise writes then supersedes the single named entry in place — one entry, latest content`` () =
     let dir = tmpDir ()
@@ -736,17 +736,29 @@ let ``Revise is idempotent on identical content — a redrive does not re-stamp 
     let mem = FileMemory.create dir (clockRef t)
     (mem.remember (Revise [ Text "who I am now" ])).Wait()
     t.Value <- 200L
-    (mem.remember (Revise [ Text "who I am now" ])).Wait() // a redrive of the identical standing self
+    (mem.remember (Revise [ Text "who I am now" ])).Wait() // a redrive of the identical profile
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
 
-let ``readStanding returns the standing entry, [] when absent`` () =
+let ``readProfile returns the profile entry, [] when absent`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    Expect.equal (FileMemory.readStanding dir) ([]) "should be equal" // absent → honestly empty
+    Expect.equal (FileMemory.readProfile dir) ([]) "should be equal" // absent → honestly empty
     (mem.remember (Revise [ Text "I belong to no one." ])).Wait()
-    Expect.equal (FileMemory.readStanding dir) ([ Text "I belong to no one." ]) "should be equal"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "I belong to no one." ]) "should be equal"
+
+let ``seedProfile writes the initial profile once, never clobbering a later revision`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    FileMemory.seedProfile dir clock "I am a fresh start."           // genesis seed (none existed) → the starting self
+    Expect.equal (FileMemory.readProfile dir) ([ Text "I am a fresh start." ]) "should be equal"
+    (mem.remember (Revise [ Text "I have grown since." ])).Wait()     // the model revises it at runtime
+    FileMemory.seedProfile dir clock "I am a fresh start."           // a later genesis attempt must NOT overwrite
+    Expect.equal (FileMemory.readProfile dir) ([ Text "I have grown since." ]) "should be equal" // the revision stands
+    let blank = tmpDir ()
+    FileMemory.seedProfile blank clock "   "                          // a blank seed writes nothing
+    Expect.equal (FileMemory.readProfile blank) ([]) "should be equal"
 
 // ================= Tools: registry + builtins =================
 
@@ -1819,7 +1831,7 @@ let tests =
             testCase "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive" ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
             testCase "Config parses JSONC: line / block comments and trailing commas are tolerated" ``Config parses JSONC: line / block comments and trailing commas are tolerated``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
-            testCase "the revise tool writes the standing self; empty content writes nothing" ``the revise tool writes the standing self; empty content writes nothing``
+            testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
             testCase "the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now``
             testCase "renderSystem renders the framed system verbatim" ``renderSystem renders the framed system verbatim``
@@ -1907,7 +1919,8 @@ let tests =
             testCase "FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)" ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)``
             testCase "Revise writes then supersedes the single named entry in place — one entry, latest content" ``Revise writes then supersedes the single named entry in place — one entry, latest content``
             testCase "Revise is idempotent on identical content — a redrive does not re-stamp createdAt" ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt``
-            testCase "readStanding returns the standing entry, [] when absent" ``readStanding returns the standing entry, [] when absent``
+            testCase "readProfile returns the profile entry, [] when absent" ``readProfile returns the profile entry, [] when absent``
+            testCase "seedProfile writes the initial profile once, never clobbering a later revision" ``seedProfile writes the initial profile once, never clobbering a later revision``
             testCase "the recall tool lists in the catalog and returns the whole memory" ``the recall tool lists in the catalog and returns the whole memory``
             testCase "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined" ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
             testCase "Skills.handle never reads through a symlink dropped in the directory" ``Skills.handle never reads through a symlink dropped in the directory``

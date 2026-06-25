@@ -90,7 +90,7 @@ module Spawn =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
-                      constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
+                      constitution = (fun () -> []); profile = (fun () -> []); report = ignore }
                 let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
                 return (if out = "" then "(the spawned task produced no output)" else out)

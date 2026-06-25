@@ -298,7 +298,7 @@ let env dir mind faces tools : Env =
     { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
       budget = { chars = 8000 }; recentBound = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
-      constitution = (fun () -> []); standingSelf = (fun () -> []); report = ignore }
+      constitution = (fun () -> []); profile = (fun () -> []); report = ignore }
 
 let ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest`` () =
     let dir = tmpDir ()
@@ -310,7 +310,7 @@ let ``the loop lives: a perceived stimulus drives a full turn to an expressed re
     Expect.isTrue (Set.isEmpty live.state.awaiting) "should hold" // nothing left in flight
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold"
 
-let ``the standing self is furnished into the frame, unconditionally, beside the constitution`` () =
+let ``the profile is furnished into the frame, unconditionally, beside the constitution`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     // a mind that captures the prompt it is asked to think over, then rests (a reply with no calls)
@@ -319,13 +319,13 @@ let ``the standing self is furnished into the frame, unconditionally, beside the
     let e =
         { env dir capturing faces (tools "ok") with
             constitution = (fun () -> [ Text "I belong to no one." ])
-            standingSelf = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
+            profile = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
     (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result |> ignore
     let systemText =
         seen.Value.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
     // kept as two distinct givens, given vs. grown — both framed into the standing frame
     Expect.stringContains (systemText) ("I belong to no one.") "should contain"                 // the seeded constitution
-    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the self-authored standing self
+    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the self-authored profile
 
 let ``a reply's reasoning is carried onto its Assistant turn in the recent tail`` () =
     let dir = tmpDir ()
@@ -656,7 +656,7 @@ let tests =
             testCase "recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)" ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)``
             testCase "deterministic effect ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries" ``deterministic effect ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries``
             testCase "the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest" ``the loop lives: a perceived stimulus drives a full turn to an expressed reply, then rest``
-            testCase "the standing self is furnished into the frame, unconditionally, beside the constitution" ``the standing self is furnished into the frame, unconditionally, beside the constitution``
+            testCase "the profile is furnished into the frame, unconditionally, beside the constitution" ``the profile is furnished into the frame, unconditionally, beside the constitution``
             testCase "a reply's reasoning is carried onto its Assistant turn in the recent tail" ``a reply's reasoning is carried onto its Assistant turn in the recent tail``
             testCase "a mind fault: the model says nothing fabricated; the shell surfaces a system notice" ``a mind fault: the model says nothing fabricated; the shell surfaces a system notice``
             testCase "a tool call round-trips: think -> Invoke -> Answered -> re-think -> reply, and the model sees the tool result" ``a tool call round-trips: think -> Invoke -> Answered -> re-think -> reply, and the model sees the tool result``

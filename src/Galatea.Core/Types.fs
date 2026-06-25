@@ -37,7 +37,7 @@ type MemoryItem =
     { id: MemoryId; content: Block list; createdAt: Instant }   // the grown self; the constitution is a separate seeded given, never a memory item
 type MemoryEdit =
     | Write of Block list                 // append a grown memory — the constitution is structurally un-authorable by the mind
-    | Revise of Block list                // revise the standing self in place — the one reserved, named entry, superseded (not appended), furnished unconditionally by name
+    | Revise of Block list                // revise the profile in place — the one reserved, named entry, superseded (not appended), furnished unconditionally by name
     | Retire of MemoryId
 // Memory is reached entirely through tools (remember / revise / retire): the kernel knows nothing of it. MemoryItem /
 // MemoryEdit are the Memory port's vocabulary, constructed by the tool handlers, never folded by decide.
@@ -78,7 +78,7 @@ type Budget = { chars: int }
 // definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
 // is the derivation's "one interpreter table" (ARCHITECTURE § The standing frame) made faithful.
 type Prompt =
-    { system: Block list     // the complete, already-framed standing frame (constitution + standing self), or the autonomic-compress directive — rendered verbatim into the system field
+    { system: Block list     // the complete, already-framed standing frame (constitution + profile), or the autonomic-compress directive — rendered verbatim into the system field
       recent: Turn list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native turns
       catalog: ToolCatalog } // the tools offerable this turn → native tool definitions; empty for the autonomic compress (which only condenses to text)
 
