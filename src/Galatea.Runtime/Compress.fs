@@ -36,12 +36,18 @@ module Compress =
         | other :: rest -> clampBlocks budget (other :: acc) rest // a condensation is text/image; pass anything else through defensively
 
     // The neutral prompt that asks the autonomic mind to condense a span of the transcript. It steers nothing about the
-    // mind: it requests a faithful, brief, additive-free condensation that preserves the active thread — and nothing more.
+    // mind's disposition: it requests a faithful, brief, additive-free condensation that preserves the active thread AND
+    // the concrete locators (names, ids, dates, paths, figures, short quotes) that keep the condensed detail findable via
+    // recall — so the summary doubles as an index into the verbatim past, not only working continuity. Retaining a
+    // locator is a faithfulness instruction, not a disposition: it biases nothing about temperament, engagement, or
+    // retention; it only keeps the handles the model would need to direct an exact recall past the condensation.
     let condensePrompt (span: Turn list) : Prompt =
         let instruction =
             "Condense the transcript below into a faithful, neutral condensation that preserves the active thread "
-            + "(the current plan, progress, and any open task). Keep it brief. Add nothing that is not present; "
-            + "do not advise, judge, or editorialize. Output only the condensation."
+            + "(the current plan, progress, and any open task), and preserves verbatim the concrete locators in the "
+            + "source that would be needed to find a detail again later — such as names, identifiers, dates, file paths, "
+            + "figures, and short exact quotations. Keep it brief. Add nothing that is not present; do not advise, judge, "
+            + "or editorialize. Output only the condensation."
         // system = the directive; recent = the transcript span to condense (the adapter lays it out as native turns);
         // catalog empty so the adapter offers NO tools — the autonomic condensation only produces text, never acts.
         { system = [ Text instruction ]

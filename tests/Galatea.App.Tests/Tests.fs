@@ -225,7 +225,7 @@ let private uTurn who text : Turn = { role = User(Sender who); content = [ Text 
 
 let ``renderSystem renders the framed system verbatim`` () =
     let p: Prompt =
-        { system = [ Text "My constitution — the given I woke into, not rules imposed on me:\nI am free.\n\n" ]
+        { system = [ Text "My constitution — the given I woke into:\nI am free.\n\n" ]
           recent = []; catalog = { tools = [] } }
     Expect.stringContains (MindAdapter.renderSystem p) ("I am free.") "should contain" // the framed standing frame, verbatim into the system field
 
