@@ -9,10 +9,10 @@ open System.Threading.Tasks
 open Galatea.Mcp
 
 // An MCP server that exposes the Claude Code CLI as two delegable tools — `claude` (one-shot task) and `claude_reply`
-// (continue a session) — so a Galatea being can dispatch work to a Claude Code agent as plain world reach behind the
+// (continue a session) — so a Galatea instance can dispatch work to a Claude Code agent as plain world reach behind the
 // one Invoke verb. It shells out to whatever `claude` the OWNER is logged into (subscription or API key); this server
-// neither logs in nor impersonates — it just runs the official binary. It is NOT the being's mind: she chooses when to
-// call it and freely interprets what comes back, exactly as for any tool.
+// neither logs in nor impersonates — it just runs the official binary. It is NOT the agent's mind: the model chooses
+// when to call it and freely interprets what comes back, exactly as for any tool.
 
 // In-flight `claude` processes, so a clean shutdown (stdin EOF) can kill any still running rather than orphan them.
 let private live = ConcurrentDictionary<int, Process>()

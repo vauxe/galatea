@@ -476,8 +476,8 @@ module MindAdapter =
                     | "response.output_item.done" -> (match tryProp root "item" with Some it -> items.Add(it.GetRawText()) | None -> ())
                     | "response.completed" -> (match tryProp root "response" |> Option.bind (fun r -> tryProp r "usage") with Some u -> reportUsage (sprintf "in=%d out=%d" (intProp u "input_tokens") (intProp u "output_tokens")) | None -> ())
                     | "response.failed" | "error" ->
-                        // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial she
-                        // still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
+                        // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial the
+                        // model still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
                         let strAt (path: string list) =
                             (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
                             |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
@@ -578,8 +578,8 @@ module MindAdapter =
     // ---- request bodies (native multi-turn `messages` + native `tools`; tools omitted when empty) ----
     let renderSystem (p: Prompt) : string = Format.partsText p.system
 
-    // A stable per-being key derived from the standing frame (constitution + standing self): OpenAI uses it to route
-    // identical-prefix requests to the same automatic prompt cache. Changes only when the standing self is revised.
+    // A stable per-being key derived from the standing frame (constitution + profile): OpenAI uses it to route
+    // identical-prefix requests to the same automatic prompt cache. Changes only when the profile is revised.
     let private cacheKeyOf (s: string) =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
         |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> fun h -> h.Substring(0, 32)
