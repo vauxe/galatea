@@ -36,7 +36,7 @@ module Spawn =
     type Deps =
         { mind: Mind
           clock: Clock
-          budget: Budget
+          budget: unit -> Budget
           recentBound: int
           timeout: TimeSpan
           toolTimeout: TimeSpan
@@ -90,7 +90,7 @@ module Spawn =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
-                      constitution = (fun () -> []); profile = (fun () -> []); report = ignore }
+                      constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore } // a child is ephemeral — no budget calibration
                 let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
                 return (if out = "" then "(the spawned task produced no output)" else out)
@@ -140,4 +140,5 @@ module Spawn =
     let schema =
         { tool = spawnRef
           description =
-            "Delegate a bounded task to a fresh helper instance of yourself — it works on its own scratch (it does NOT see your memory) and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — it is isolated) and {\"session\": true} to run it in the background (its result reaches you as a message when it finishes) rather than waiting. You can run several at once, and a helper can itself spawn." }
+            "Delegate a bounded task to a fresh helper instance of yourself — it works on its own scratch (it does NOT see your memory) and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — it is isolated) and {\"session\": true} to run it in the background (its result reaches you as a message when it finishes) rather than waiting. You can run several at once, and a helper can itself spawn."
+          schema = Some """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — it is isolated)"},"session":{"type":"boolean","description":"run in the background; its result reaches you as a message"}},"required":["task"]}""" }

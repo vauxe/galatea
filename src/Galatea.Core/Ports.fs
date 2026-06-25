@@ -5,6 +5,13 @@ open System.Threading.Tasks
 // A system status (not the model's output) a face renders distinctly; never emitted as the model's spoken output.
 type Notice = MindUnreachable
 
+// Raised by a Mind adapter when the provider REJECTS the request because the prompt exceeds the model's context window.
+// The body keeps no tokenizer (it can only APPROXIMATE the limit with a char budget, which is blind to image payloads, the
+// tool catalog, and char-vs-token density), so an open-loop estimate can always overshoot. This closes the loop: the shell
+// catches it and re-thinks on a smaller tail (dropping the oldest turns) rather than faulting — so a mis-sized window can
+// never brick the being. Distinct from a generic provider fault precisely because it is RECOVERABLE by sending less.
+exception ContextWindowExceeded of string
+
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
 // Mind returns the model's Reply (text + tool calls + reasoning); the shell mints a CallId per call and folds it as a
 // Replied event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.

@@ -156,6 +156,21 @@ let ``an assistant turn's reasoning counts toward its length`` () =
     let t: Turn = { role = Assistant; content = [ Text "x" ]; reasoning = Some "rrrr" }
     Expect.equal (Assemble.turnLength t) (5) "should be equal" // 1 (content) + 4 (reasoning)
 
+let ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)`` () =
+    // signature: adaptChars current target inputChars observed
+    // no usage yet (bootstrap) → unchanged
+    Expect.equal (Assemble.adaptChars 24000 100000 0 0) (24000) "no observed tokens → budget unchanged"
+    // direct estimate within the ±50% damping band: ratio = 200000/200000 = 1.0 → desired = 190000 (in [75000,225000]) → 190000
+    Expect.equal (Assemble.adaptChars 150000 190000 200000 200000) (190000) "desired = target x (inputChars/observed), taken directly when within the ±50% band"
+    // DENSER content (e.g. CJK): same chars use MORE tokens → ratio 0.5 → desired = 190000*0.5 = 95000, but -50% damping floors it at current/2
+    Expect.equal (Assemble.adaptChars 200000 190000 200000 400000) (100000) "denser content (more tokens/char) shrinks the budget, damped to -50%/think"
+    // SPARSER content → ratio 2.0 → desired = 380000, +50% damping caps growth at current*1.5
+    Expect.equal (Assemble.adaptChars 200000 190000 400000 200000) (300000) "sparser content grows the budget, damped to +50%/think"
+    // floor: never collapses below 2000
+    Expect.equal (Assemble.adaptChars 2000 10 1000 100000) (2000) "the budget is floored, never collapses to nothing"
+    // a non-positive target is ignored (no contextWindow → no calibration)
+    Expect.equal (Assemble.adaptChars 24000 0 200000 200000) (24000) "no token target → budget unchanged"
+
 let tests =
     testList "Galatea.Core.Tests" [
         testList "unit" [
@@ -179,5 +194,6 @@ let tests =
             testCase "assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model" ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model``
             testCase "turnsLength measures the rendered tail (what compress sizes against)" ``turnsLength measures the rendered tail (what compress sizes against)``
             testCase "an assistant turn's reasoning counts toward its length" ``an assistant turn's reasoning counts toward its length``
+            testCase "adaptChars estimates the char budget from the returned usage (chars-per-token x token target)" ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)``
         ]
     ]

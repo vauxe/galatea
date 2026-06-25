@@ -46,6 +46,29 @@ module Assemble =
         frame "My constitution — the given I woke into, not rules imposed on me:" constitution
         @ frame "Who I am now — the profile I author and revise:" profile
 
+    // The total measurable char size of one assembled input (the WHOLE prompt: framed givens + recent tail + the tool
+    // catalog's names/descriptions/schemas). Paired with the provider's RETURNED input-token count it gives the actual
+    // chars↔tokens ratio for THIS content. Images count 0 (their bytes ride the wire but the body has no char measure for
+    // them — the residual blind spot the ratio absorbs directionally + the overflow recovery backstops).
+    let private catalogLength (c: ToolCatalog) : int =
+        c.tools |> List.sumBy (fun s -> let (ToolRef n) = s.tool in n.Length + s.description.Length + (match s.schema with Some j -> j.Length | None -> 0))
+    let inputChars (p: Prompt) : int = blocksLength p.system + turnsLength p.recent + catalogLength p.catalog
+
+    // Estimate the char budget toward a TOKEN target using the provider's RETURNED usage — closing the loop on the real
+    // context limit WITHOUT a local tokenizer (the body never tokenizes; it reads the count the provider returns). DIRECT
+    // estimate: `inputChars / observed` is the actual chars-per-token of the whole last input, so `target * ratio` is the
+    // char budget that would fit `target` input tokens (the ratio over the WHOLE input — frame + tail + catalog — captures
+    // the fixed overhead, unlike a tail-only scaling). The per-think CHANGE is damped to ±50%: the ratio is noisy (images
+    // count 0 chars), so don't slam the budget to a single estimate — converge over a think or two; the context-overflow
+    // recovery backstops any overshoot. `observed`/`inputChars` <= 0 (no usage yet, e.g. the first think) leaves it
+    // unchanged — the static config bootstraps it. Result floored/capped to sane bounds.
+    let adaptChars (current: int) (target: int) (inputChars: int) (observed: int) : int =
+        if observed <= 0 || inputChars <= 0 || target <= 0 then current
+        else
+            let desired = int (float target * float inputChars / float observed)
+            let damped = max (current / 2) (min (current + current / 2) desired) // at most ±50% per think
+            max 2000 (min 2_000_000 damped)
+
     // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
     // trims to, so compress and assemble agree to the char.
     let recentBudget (budget: Budget) (constitution: Block list) (profile: Block list) : int =

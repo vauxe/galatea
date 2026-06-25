@@ -83,7 +83,7 @@ let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> M
     let mind = mkMind blobs faces.stream (fun u -> usage.Add u) // faces first, so a streaming adapter surfaces live deltas + usage through it
     let memory = FileMemory.create dir clock
     Store.init dir
-    let budget: Budget = { chars = 24000 }
+    let budget: unit -> Budget = fun () -> { chars = 24000 }
     let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-think deadline (a real LLM call can take seconds; instant for a scripted mind)
     let toolTimeout = TimeSpan.FromSeconds 120.0 // the generous per-invoke backstop (separate from the think timeout)
 
@@ -110,7 +110,8 @@ let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> M
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
           profile = (fun () -> FileMemory.readProfile dir)
-          report = fun rs -> statusSnapshot.Value <- rs }
+          report = (fun rs -> statusSnapshot.Value <- rs)
+          notePromptChars = ignore }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
     { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
@@ -418,6 +419,36 @@ let private withFakeOpenAi (responses: string list) (f: string -> unit) = withFa
 let private withFakeResponses (responses: string list) (f: string -> unit) = withFakeProvider (responsesSay "(no scripted response)") responses f
 let private withFakeAnthropic (responses: string list) (f: string -> unit) = withFakeProvider (anthropicSay "(no scripted response)") responses f
 
+// serve HTTP 503 for the first `failures` requests, then the canned `success` SSE — drives the transient-retry path
+// (sendWithRetry must absorb the blip and recover within its budget, not fabricate a fault).
+let private withFlakyProvider (failures: int) (success: string) (f: string -> unit) =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let count = ref 0
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let n = System.Threading.Interlocked.Increment count
+                let body =
+                    if n <= failures then
+                        ctx.Response.StatusCode <- 503 // a momentary overload — retryable
+                        "{\"error\":\"overloaded\"}"
+                    else
+                        ctx.Response.ContentType <- "application/json"
+                        success
+                let bytes = Text.Encoding.UTF8.GetBytes body
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/'))
+    finally listener.Stop()
+
 // like withFakeResponses, but hands the callback the list of REQUEST bodies seen (in order) so a test can assert what
 // the adapter actually put on the wire (e.g. that a continuation replays the encrypted reasoning item).
 let private withFakeResponsesCapturing (responses: string list) (f: string -> ResizeArray<string> -> unit) =
@@ -445,10 +476,58 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     finally listener.Stop()
 
 // the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
-let private openAiMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.openAi "test-model" baseUrl "test-key" blobs None stream usage
-let private responsesMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None None stream usage
-let private responsesReasoningMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl "test-key" blobs None (Some "high") stream usage
-let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl "test-key" blobs 1024 None stream usage
+// serve a SCRIPTED sequence of (statusCode, body) — one per request, in order; `fallback` (200) once exhausted. Lets a
+// test drive a precise request-by-request script (e.g. 200, then a context-overflow 400, then 200 on the smaller retry).
+let private withScriptedProvider (script: (int * string) list) (fallback: string) (f: string -> unit) =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let q = System.Collections.Concurrent.ConcurrentQueue<int * string>(script)
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let status, body = match q.TryDequeue() with | true, sb -> sb | _ -> (200, fallback)
+                ctx.Response.StatusCode <- status
+                if status >= 200 && status < 300 then ctx.Response.ContentType <- "application/json"
+                let bytes = Text.Encoding.UTF8.GetBytes body
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/'))
+    finally listener.Stop()
+
+// serve the canned anthropic SSE, recording the Authorization header of each request into `sink` — to prove the key is
+// re-resolved per request (rotation), not captured once.
+let private withAuthCapturingAnthropic (sink: ResizeArray<string>) (f: string -> unit) =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                lock sink (fun () -> sink.Add(ctx.Request.Headers.["Authorization"] |> Option.ofObj |> Option.defaultValue ""))
+                let bytes = Text.Encoding.UTF8.GetBytes(anthropicSay "ok")
+                ctx.Response.ContentType <- "application/json"
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/'))
+    finally listener.Stop()
+
+let private openAiMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.openAi "test-model" baseUrl (fun () -> "test-key") blobs None stream usage
+let private responsesMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl (fun () -> "test-key") blobs None None stream usage
+let private responsesReasoningMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl (fun () -> "test-key") blobs None (Some "high") stream usage
+let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl (fun () -> "test-key") blobs 1024 None stream usage
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
@@ -616,6 +695,93 @@ let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a na
         Expect.equal (File.ReadAllText path) ("ANTHRO") "should be equal"
         Expect.contains (b.said) ("wrote it") "and the next think (over the tool result) replied")
 
+let ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest`` () =
+    // HTTP 200, a partial may stream, then delta.stop_reason="refusal": the streamed partial is DISCARDED and the turn
+    // surfaces as a Faulted + MindUnreachable notice — never a silent empty rest that would hide the decline.
+    let refusal =
+        sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
+        + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
+        + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jstr "I cannot"))
+        + sse """{"type":"content_block_stop","index":0}"""
+        + sse """{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}}"""
+        + sse """{"type":"message_stop"}"""
+    withFakeAnthropic [ refusal ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "do something disallowed"
+        Expect.isEmpty (b.said) "the streamed partial is discarded — no reply is fabricated for a classifier refusal"
+        Expect.contains (b.notices) (MindUnreachable) "a refusal surfaces as the honest unreachable notice, not an empty rest"
+        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+
+let ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply`` () =
+    // the SSE opens 200 then carries an in-band `error` event (e.g. overloaded) — must surface as a Faulted, never a
+    // silently-swallowed empty/partial reply (the Anthropic path now honors the boundary the Responses path already did).
+    let errored =
+        sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
+        + sse """{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"""
+    withFakeAnthropic [ errored ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "no words fabricated when the Anthropic stream carries an in-band error"
+        Expect.contains (b.notices) (MindUnreachable) "the in-band error surfaces as the honest unreachable notice"
+        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+
+let ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds`` () =
+    // the provider 503s once (a brief overload), then returns the real reply: sendWithRetry must ABSORB the blip and
+    // recover — the being gets its reply, no fabricated fault. Proves in-think retry rides out a momentary transient.
+    withFlakyProvider 1 (anthropicSay "recovered after a blip") (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("recovered after a blip") "the transient 503 was retried within budget and the reply came through")
+
+let ``E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once`` () =
+    // the key thunk returns a fresh value each call; two turns must carry DIFFERENT keys on the wire — proving the adapter
+    // re-reads the key per request (a key rotated in the env takes effect without a restart), never captures it once.
+    let auths = ResizeArray<string>()
+    let n = ref 0
+    withAuthCapturingAnthropic auths (fun baseUrl ->
+        let rotatingKey () = incr n; sprintf "rotating-key-%d" n.Value // simulate the env var being rotated between requests
+        let b = mkBeingF (fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl rotatingKey blobs 1024 None stream usage) [] ""
+        hears b "one" |> ignore
+        hears b "two" |> ignore)
+    Expect.isTrue (auths.Count >= 2) "two requests were made"
+    Expect.stringContains (auths.[0]) "rotating-key-" "the Authorization header carried the thunk's value"
+    Expect.notEqual (auths.[0]) (auths.[1]) "the key was re-resolved per request (rotation takes effect), not captured once"
+
+let private ctxOverflow = """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"""
+
+let ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks`` () =
+    // think 1 (200) grows the tail; think 2 hits a context-overflow 400 → the loop drops the oldest turns and re-thinks
+    // (request 3) on a smaller tail, which succeeds. Proves the being RECOVERS from an overflow (the char budget can't
+    // predict token cost) instead of faulting forever.
+    withScriptedProvider [ (200, anthropicSay "ok"); (400, ctxOverflow); (200, anthropicSay "fits now") ] (anthropicSay "extra") (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        hears b "one" |> ignore             // request 1 → 200 "ok" (tail: one, ok)
+        let live = hears b "two"            // request 2 → 400 overflow → drop oldest, re-think → request 3 → 200 "fits now"
+        Expect.contains (b.said) ("fits now") "the being recovered from the context overflow by re-thinking on a smaller tail"
+        Expect.isFalse (live.state.active) "and came to rest, not stuck faulting")
+
+let ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)`` () =
+    // a single-turn tail that overflows can't be shrunk below the newest turn → the loop stops shrinking and faults
+    // honestly (never an infinite drop-and-retry), surfaced as the unreachable notice, never a fabricated reply.
+    withScriptedProvider [ (400, ctxOverflow) ] ctxOverflow (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"             // 1 turn → overflow → can't drop below 1 → honest Faulted
+        Expect.isEmpty (b.said) "no fabricated reply when even the minimal tail overflows"
+        Expect.contains (b.notices) (MindUnreachable) "an unshrinkable overflow surfaces honestly"
+        Expect.isFalse (live.state.active) "and the loop comes to rest, not looping forever")
+
+let ``E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest`` () =
+    // a well-formed 200 stream with NO text and NO tool call (a stuck endpoint / empty body / stream dropped before content)
+    // is a non-answer, not a rest — it must surface as a Faulted + MindUnreachable, never an empty "the model said nothing"
+    // turn presented as real. (A real rest always says something or calls a tool.)
+    let empty = sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}""" + sse """{"type":"message_stop"}"""
+    withFakeAnthropic [ empty ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "no fabricated empty reply"
+        Expect.contains (b.notices) (MindUnreachable) "a content-less reply surfaces as the honest unreachable notice"
+        Expect.isFalse (live.state.active) "and the loop comes to rest, not stuck")
+
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
 // test runner's cwd is the test bin dir, so give an absolute path) whose active provider's key env var is set — exactly
@@ -681,6 +847,24 @@ let ``LIVE (opt-in): the model keeps the conversation thread across turns`` () =
         hears b "My name is Kai. Please remember it for this conversation." |> ignore
         hears b "What is my name?" |> ignore
         Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("Kai") "should contain"
+
+let ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg when cfg.active <> "anthropic" ->
+        // A cache READ hit is deterministic only on Anthropic, whose cache_control breakpoints Galatea sets EXPLICITLY
+        // (the thing under test). OpenAI prefix caching is automatic + best-effort and won't reliably hit on a short run,
+        // so asserting it here would be flaky — the OpenAI request correctness (prompt_cache_key) is covered elsewhere.
+        skiptest "prompt-cache READ hit is verified on Anthropic (explicit cache_control breakpoints); OpenAI prefix caching is automatic/best-effort"
+    | Some cfg ->
+        // Two turns over a STABLE prefix (tools + system frame, byte-identical each turn): turn 1 writes the cache, a
+        // later turn reads it. Proves the cache_control breakpoints actually produce hits on the real wire — not just
+        // that the field is on the request. The real tool catalog + frame clears the model's minimum cacheable size.
+        let b = liveBeing cfg [] ""
+        hears b "Hello. Please reply in one short sentence." |> ignore
+        hears b "Thanks. Please reply in one short sentence." |> ignore
+        let usage = String.concat " | " (List.ofSeq b.usage)
+        Expect.stringContains usage "cache_read=" (sprintf "a later turn must READ the cached prefix (prompt caching wired) — usage seen: [%s]" usage)
 
 // ---------------- MCP: the project's OWN Claude Code server, mounted through the REAL client ----------------
 // These spawn the real mcp/Galatea.Mcp.ClaudeCode server process and drive it through the production Mcp.mount client
@@ -779,6 +963,11 @@ let ``E2E (MCP): the real client mounts the Claude Code server subprocess and ro
             let names = toolNames entries
             Expect.contains names (ToolRef "cc.claude") "the claude tool should be listed (namespaced under the mount prefix)"
             Expect.contains names (ToolRef "cc.claude_reply") "the claude_reply tool should be listed"
+            // the server-advertised inputSchema flows through the real client into the catalog (not discarded → not accept-any)
+            let claudeSchema = entries |> List.pick (fun (n, (s, _)) -> if n = "cc.claude" then Some s.schema else None)
+            Expect.isSome claudeSchema "the MCP server's advertised inputSchema is captured onto the tool"
+            Expect.stringContains (Option.defaultValue "" claudeSchema) "prompt" "the captured schema carries the server's declared parameter"
+            Expect.stringContains (Option.defaultValue "" claudeSchema) "required" "and its required-fields constraint (proving it is the real schema, not accept-any)"
             // success: the prompt reaches claude over the real wire and its answer + a session id come back
             let ok = callText entries "cc.claude" "{\"prompt\":\"hello\"}"
             Expect.stringContains ok "echo:hello" "the prompt should round-trip to claude and its answer return"
@@ -894,6 +1083,13 @@ let tests =
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
+            testCase "E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest" ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest``
+            testCase "E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply``
+            testCase "E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds" ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds``
+            testCase "E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once" ``E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once``
+            testCase "E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks" ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks``
+            testCase "E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)" ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)``
+            testCase "E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest" ``E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest``
             testCase "E2E: the shipped galatea.config.example.json parses as JSONC" ``E2E: the shipped galatea.config.example.json parses as JSONC``
             testSequencedGroup "claude-mcp" (unixCase "E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
@@ -904,5 +1100,6 @@ let tests =
             testCase "LIVE (opt-in): the model writes a file when asked, using the fs tool" ``LIVE (opt-in): the model writes a file when asked, using the fs tool``
             testCase "LIVE (opt-in): the model remembers a fact and recalls it on a later turn" ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``
             testCase "LIVE (opt-in): the model keeps the conversation thread across turns" ``LIVE (opt-in): the model keeps the conversation thread across turns``
+            testCase "LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix" ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix``
         ]
     ]
