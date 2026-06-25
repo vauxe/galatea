@@ -756,6 +756,61 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
     Expect.equal (List.length all) (1) "should be equal" // kept once — never duplicated by a redrive
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
 
+let ``FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)`` () =
+    let events: (int64 * Event) list =
+        [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"alpha\"}") ], None)
+          150L, Replied([ Call(CallId 2, ToolRef "remember", Args "{\"content\":\"alpha\"}") ], None) // identical → idempotent
+          200L, Replied([ Call(CallId 3, ToolRef "remember", Args "{\"content\":\"beta\"}") ], None)
+          250L, Replied([ Call(CallId 4, ToolRef "revise", Args "{\"content\":\"who I am v1\"}") ], None)
+          300L, Replied([ Call(CallId 5, ToolRef "revise", Args "{\"content\":\"who I am v2\"}") ], None) ]
+    let items = FileMemory.foldEdits events
+    Expect.equal (List.length items) (3) "two distinct memories + the profile"
+    let alpha = items |> List.find (fun i -> Format.partsText i.content = "alpha")
+    Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first: the original ts stands, not the redrive's"
+    let prof = items |> List.find (fun i -> i.id = FileMemory.profileId)
+    Expect.equal (Format.partsText prof.content) ("who I am v2") "Revise: the last write wins"
+
+let ``FileMemory.foldEdits: a Retire removes the item from the head-set`` () =
+    let one = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"ephemeral\"}") ], None) ]
+    let (MemoryId eid) = (FileMemory.foldEdits one).[0].id
+    let withRetire = one @ [ 200L, Replied([ Call(CallId 2, ToolRef "retire", Args (sprintf "{\"id\":\"%s\"}" eid)) ], None) ]
+    Expect.isEmpty (FileMemory.foldEdits withRetire) "the retired memory is gone from the head-set"
+
+let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir (clockRef (ref 100L))
+    (mem.remember (Write [ Text "my recoverable memory" ])).Wait()
+    let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
+    File.WriteAllText(memFile, "corrupt — no fences") // the recoverable one (has a ledger source)
+    File.WriteAllText(Path.Combine(dir, "memory", "orphan.md"), "corrupt — no fences") // no ledger source
+    let events = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"my recoverable memory\"}") ], None) ]
+    let repaired, unrecoverable = FileMemory.reconcile dir events
+    Expect.equal (List.length repaired) (1) "the ledger-sourced file is repaired"
+    Expect.stringContains (String.concat "," unrecoverable) ("orphan.md") "the no-ledger-source corrupt file is reported, never silently dropped"
+    let all = (mem.readAll ()).Result
+    Expect.equal (List.length all) (1) "the repaired memory is readable again (orphan still skipped)"
+    Expect.equal (Format.partsText all.[0].content) ("my recoverable memory") "repaired content matches the ledger"
+
+let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir (clockRef (ref 100L))
+    (mem.remember (Write [ Text "a deleted memory" ])).Wait()
+    File.Delete((Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]) // out-of-band deletion (not corruption)
+    Expect.equal (List.length (mem.readAll ()).Result) (0) "the file is gone"
+    let events = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"a deleted memory\"}") ], None) ]
+    let repaired, _ = FileMemory.reconcile dir events
+    Expect.equal (List.length repaired) (1) "the deleted file is rebuilt from the ledger (a lost head, not only a corrupt one)"
+    Expect.equal (Format.partsText (mem.readAll ()).Result.[0].content) ("a deleted memory") "the memory is back"
+
+let ``readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty`` () =
+    let dir = tmpDir ()
+    Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
+    File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), "corrupt — no fences")
+    let p = FileMemory.readProfile dir
+    Expect.isNonEmpty (p) "a present-but-corrupt profile is not silent-empty"
+    Expect.stringContains (Format.partsText p) ("unreadable") "it reads as a corruption notice (distinguishable from absent)"
+    Expect.isEmpty (FileMemory.readProfile (tmpDir ())) "an absent profile is honestly empty"
+
 // ================= FileMemory: the profile (reserved, named, superseded in place) =================
 
 let ``Revise writes then supersedes the single named entry in place — one entry, latest content`` () =
@@ -983,6 +1038,26 @@ let ``renderHistory: a refused tool result renders honestly (noted channel); an 
         Expect.stringContains (t) ("fetch") "attributed to the tool via its Call's CallId"
         Expect.isFalse (t.Contains "] I:") "the empty-say reply contributes no 'said' line"
     | Refused e -> failwith e
+
+let ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)`` () =
+    // the file=head/ledger=history invariant made REACHABLE: a retire's Call carries only the id, but the original
+    // remember's Call carries the content, and both surface in the `called` channel — so a retired (or revised) memory's
+    // content stays reachable through recall scope:history, not just durable as raw ledger bytes.
+    let events: (int64 * Event) list =
+        [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"my cat is named Pixel\"}") ], None)
+          200L, Answered(CallId 1, Returned [ Text "remembered." ])
+          300L, Replied([ Call(CallId 2, ToolRef "retire", Args "{\"id\":\"abc123\"}") ], None)
+          400L, Answered(CallId 2, Returned [ Text "let go." ]) ]
+    let render f = match BuiltinTools.renderHistory events f with Returned p -> Format.partsText p | Refused e -> failwith e
+    let all = render histAll
+    Expect.stringContains (all) ("called") "the called channel appears"
+    Expect.stringContains (all) ("my cat is named Pixel") "a retired memory's content is reachable in the transcript"
+    let calls = render { histAll with kind = Some "called" }
+    Expect.stringContains (calls) ("my cat is named Pixel") "kind:called surfaces the edit content"
+    Expect.stringContains (calls) ("abc123") "the retire call's id is recorded too"
+    Expect.isFalse ((calls).Contains "remembered.") "kind:called excludes the tool RESULT (that is the noted channel)"
+    // the content is reachable by query, too — the point of making it surface
+    Expect.stringContains (render { histAll with query = Some "Pixel" }) ("my cat is named Pixel") "query reaches the edit content"
 
 let ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories`` () =
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult record) }
@@ -1923,6 +1998,7 @@ let tests =
             testCase "renderHistory: query matches across channels; limit keeps the most-recent N" ``renderHistory: query matches across channels; limit keeps the most-recent N``
             testCase "renderHistory: since/until bound the window (inclusive); honest-empty" ``renderHistory: since/until bound the window (inclusive); honest-empty``
             testCase "renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line" ``renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line``
+            testCase "renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)" ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)``
             testCase "recall scope:history routes to the wired reader; absent → unavailable; no scope → memories" ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories``
             testCase "recall with a huge limit reads all (no int overflow to empty)" ``recall with a huge limit reads all (no int overflow to empty)``
             testCase "every inward built-in is un-gateable: a world tool of the same name cannot shadow it" ``every inward built-in is un-gateable: a world tool of the same name cannot shadow it``
@@ -1959,6 +2035,11 @@ let tests =
             testCase "FileMemory does NOT evict — it is lossless; the body never deletes what was not retired" ``FileMemory does NOT evict — it is lossless; the body never deletes what was not retired``
             testCase "FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest" ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest``
             testCase "FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)" ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)``
+            testCase "FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)" ``FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)``
+            testCase "FileMemory.foldEdits: a Retire removes the item from the head-set" ``FileMemory.foldEdits: a Retire removes the item from the head-set``
+            testCase "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported" ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
+            testCase "FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one" ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one``
+            testCase "readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty" ``readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty``
             testCase "Revise writes then supersedes the single named entry in place — one entry, latest content" ``Revise writes then supersedes the single named entry in place — one entry, latest content``
             testCase "Revise is idempotent on identical content — a redrive does not re-stamp createdAt" ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt``
             testCase "readProfile returns the profile entry, [] when absent" ``readProfile returns the profile entry, [] when absent``
