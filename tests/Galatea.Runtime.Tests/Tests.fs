@@ -459,6 +459,17 @@ let ``Compress.apply falls back to a mechanical, lossless marker when the conden
         Expect.isTrue (head.content |> List.exists (function Text t -> t.Contains "recall" | _ -> false)) "should hold" // points the model at the verbatim source
     | _ -> failwith "expected a mechanical summary Turn marker"
 
+// The condensation doubles as an index into the verbatim past: the prompt must ask the mind to keep the concrete
+// locators recall keys on (names, ids, dates, paths, figures, quotes), not only the working thread — else a fact
+// outside the active thread loses the handle the model would need to direct an exact recall past the condensation.
+let ``Compress.condensePrompt preserves both the active thread and the concrete recall anchors`` () =
+    let p = Compress.condensePrompt [ userTurn "the cutover is ticket ZX-9 on 2026-07-01" ]
+    let sys = p.system |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
+    Expect.stringContains (sys) ("active thread") "preserves working continuity"
+    Expect.stringContains (sys) ("locators") "preserves the findability anchors recall keys on"
+    Expect.stringContains (sys) ("verbatim") "keeps those anchors verbatim despite the brevity ask"
+    Expect.isEmpty (p.catalog.tools) "the autonomic condensation is offered no tools"
+
 let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
     let recent = [ for i in 0..9 -> asstTurn (string i + String.replicate 100 "x") ]
     let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a condenser that returns more than the window
@@ -632,6 +643,7 @@ let tests =
             testCase "Compress.apply leaves a tail that fits untouched — the reflex does not fire" ``Compress.apply leaves a tail that fits untouched — the reflex does not fire``
             testCase "Compress.apply condenses the older prefix into a summary Turn, keeping the newest tail verbatim" ``Compress.apply condenses the older prefix into a summary Turn, keeping the newest tail verbatim``
             testCase "Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing" ``Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing``
+            testCase "Compress.condensePrompt preserves both the active thread and the concrete recall anchors" ``Compress.condensePrompt preserves both the active thread and the concrete recall anchors``
             testCase "Compress.apply bounds its own output so the reflex cannot re-fire on static content" ``Compress.apply bounds its own output so the reflex cannot re-fire on static content``
             testCase "Compress.apply never condenses away the newest turn, even on a tiny window" ``Compress.apply never condenses away the newest turn, even on a tiny window``
         ]

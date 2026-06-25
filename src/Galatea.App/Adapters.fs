@@ -435,7 +435,7 @@ module BuiltinTools =
                               do! memory.remember (Revise [ Text c ])
                               return Returned [ Text "revised." ]
                       })
-              mk "retire" "Let go of a memory: {\"id\": \"<the bracketed id shown in recall>\"}."
+              mk "retire" "Let go of a memory by its id — it leaves your curated self and stops appearing in recall (the record keeps the history underneath; this only curates what you carry): {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
                           match Format.jsonFieldOrBare "id" raw with

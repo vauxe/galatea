@@ -43,7 +43,7 @@ module Assemble =
     // (the labels + separators cost real chars — sizing compress against the raw givens would let assemble hard-trim a
     // turn compress believed it preserved).
     let frameSystem (constitution: Block list) (profile: Block list) : Block list =
-        frame "My constitution — the given I woke into, not rules imposed on me:" constitution
+        frame "My constitution — the given I woke into:" constitution
         @ frame "Who I am now — the profile I author and revise:" profile
 
     // The total measurable char size of one assembled input (the WHOLE prompt: framed givens + recent tail + the tool
