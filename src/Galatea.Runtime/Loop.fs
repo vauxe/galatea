@@ -59,9 +59,12 @@ module Loop =
     let private substrateWho = "substrate"
 
     // A neutral substrate notice (a Perceived — the same inbound path a person or the clock uses): the model cannot see the
-    // token budget, so the body, which can, tells it the bare fact as the window nears full. It carries no disposition, no
-    // template, no command (honor leaves the response the model's) — only the situation and how this body works, so a reply
-    // the model chooses to write can ride the tail past the drop. § The window.
+    // token budget, so the body, which can, states the bare fact as the window nears full. It carries ONLY the situation and
+    // this body's own mechanics (window filling, the dropped stay recall-able, a reply written now rides the tail) — never a
+    // structured form or a checkpoint practice. Not because a notice could compel a reply (it can't — the model is free to
+    // ignore it; honor governs the OUTPUT, the body never gates the reply), but because a form is behavior-shaping content,
+    // and behavior is authored by the seed and the model's cognition, never hardcoded in the body. A checkpoint form, if an
+    // owner wants one, lives in the constitution seed (or the model's profile), not here. § The window.
     let private nearFullNotice =
         "(the attention window is nearly full — the oldest turns will soon drop from your view. "
         + "They remain in the record, reachable by recall. A reply you write now stays in the recent tail.)"
