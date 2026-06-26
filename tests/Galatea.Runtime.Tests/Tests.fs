@@ -446,6 +446,51 @@ let ``the loop drops the oldest from the view by recency — no body summary, lo
     for i in 1..6 do
         Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived(_, bs) -> bs = [ Text(big i) ] | _ -> false)) (sprintf "message %d stays verbatim in the ledger" i)
 
+let ``the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind = mindAlways (reply "ok" [])
+    let big i = sprintf "m%d-%s" i (String.replicate 1700 "x") // ~1700 chars each; recentBudget is 8000, threshold ~6400
+    let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
+    let _ = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
+    // once the tail crosses ~80% of the budget, the body emits a near-overflow notice as a substrate Perceived
+    let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
+    // exactly once while the notice rides the count-bounded tail — no storm, and the notice's own think does not re-trigger it
+    Expect.equal (List.length signals) 1 "the body signals near-overflow exactly once"
+    // it is a plain Perceived (the model answers it like any inbound), journaled and lossless, telling the model the dropped turns stay recall-able
+    match signals with
+    | [ r ] ->
+        match r.event with
+        | Perceived (_, bs) -> Expect.isTrue (bs |> List.exists (function Text t -> t.Contains "recall" | _ -> false)) "the notice says the dropped turns stay recall-able"
+        | _ -> failwith "expected a Perceived"
+    | _ -> ()
+
+let ``the near-overflow signal re-fires over a sustained-full burst, not just once`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind = mindAlways (reply "ok" [])
+    let big i = sprintf "m%d-%s" i (String.replicate 2500 "x") // ~2500 chars each; an 8-turn tail holds ~4 of them (>6400, over)
+    let msgs = [ for i in 1..12 -> Perceived(msg (big i)) ]
+    // a small recentBound makes the signal spacing short (recentBound committed events); driving well past it must
+    // produce MORE THAN ONE signal — the rate-limit must not collapse to "once ever" (the failure mode of a guard that
+    // never resets). The cascade test above pins the other side (no storm).
+    let _ = (Loop.drive { env dir mind faces (tools "ok") with recentBound = 8 } s0 0 msgs).Result
+    let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
+    Expect.isTrue (List.length signals >= 2) (sprintf "the signal re-fires across a sustained-full burst, not once — saw %d" (List.length signals))
+
+let ``the near-overflow signal does not storm during a tool cascade — watermark rate-limited`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    // a mind whose FIRST think fans out a parallel set of tool calls (a long active cascade of folds), then rests. The
+    // tail stays permanently over threshold, so EVERY active fold re-tests it — a tail-presence guard would emit on
+    // nearly each one (the notice rides the queue unfolded). Watermark rate-limiting must hold it to one per window.
+    let mutable n = 0
+    let mind: Mind = { think = fun _ _ -> n <- n + 1; Task.FromResult(if n = 1 then reply "" [ call "a"; call "b"; call "c"; call "d" ] else reply "ok" []) }
+    let big = Perceived(msg (String.replicate 7000 "x")) // one perception already over the ~6400 threshold
+    let _ = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ big ]).Result
+    let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
+    Expect.equal (List.length signals) 1 "near-overflow signals are watermark-rate-limited — no storm across a cascade"
+
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
@@ -613,6 +658,9 @@ let tests =
             testCase "the recent tail carries the conversation just had (a User turn then an Assistant turn)" ``the recent tail carries the conversation just had (a User turn then an Assistant turn)``
             testCase "an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
             testCase "the loop drops the oldest from the view by recency — no body summary, lossless underneath" ``the loop drops the oldest from the view by recency — no body summary, lossless underneath``
+            testCase "the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint" ``the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint``
+            testCase "the near-overflow signal re-fires over a sustained-full burst, not just once" ``the near-overflow signal re-fires over a sustained-full burst, not just once``
+            testCase "the near-overflow signal does not storm during a tool cascade — watermark rate-limited" ``the near-overflow signal does not storm during a tool cascade — watermark rate-limited``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
             testCase "a tool slower than the think timeout still completes — the invoke backstop is separate and generous" ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous``
