@@ -6,11 +6,20 @@ open System.Threading.Channels
 open Galatea.Core
 open Galatea.Runtime
 
-// Where this being lives on disk: the first arg, else <cwd>/.galatea. One directory holds the whole durable self
-// (ledger, snapshot, memory, outbox, blobs) — self-hosted, on hardware the person keeps.
-let storeDir (argv: string[]) =
-    if argv.Length > 0 && not (String.IsNullOrWhiteSpace argv.[0]) then argv.[0]
-    else Path.Combine(Directory.GetCurrentDirectory(), ".galatea")
+// One directory holds the whole durable self (ledger, snapshot, memory, outbox, blobs) — self-hosted, on hardware
+// the person keeps. main resolves where it lives from --store / a back-compat positional arg / the (role, project)
+// convention / the cwd default; see the resolution block in main.
+//
+// Split argv into (flags, positionals): a `--key value` pair becomes flags.[key]; anything else is positional. A
+// trailing `--key` with no value is ignored (no boolean flags today). Pure — the resolution it feeds (store / role
+// / project / config layer) is unit-tested through this.
+let parseArgs (argv: string[]) : Map<string, string> * string list =
+    let rec go i flags pos =
+        if i >= argv.Length then (flags, List.rev pos)
+        elif argv.[i].StartsWith "--" && i + 1 < argv.Length then go (i + 2) (Map.add (argv.[i].Substring 2) argv.[i + 1] flags) pos
+        elif argv.[i].StartsWith "--" then go (i + 1) flags pos // a valueless trailing flag — ignored
+        else go (i + 1) flags (argv.[i] :: pos)
+    go 0 Map.empty []
 
 // Parse an `@image <path> [caption]` console line into (path, caption). Splits on the first space. Pure.
 let parseImageCommand (line: string) : string * string =
@@ -38,23 +47,70 @@ let private log (msg: string) = eprintfn "galatea: %s" msg
 
 [<EntryPoint>]
 let main argv =
-    let dir = storeDir argv
     let cwd = Directory.GetCurrentDirectory()
-    let cfgPath = Path.Combine(cwd, "galatea.config.json")
+    let flags, positionals = parseArgs argv
+    let flag k = Map.tryFind k flags
+
+    // The PROJECT this instance works for: --project, else the cwd. It locates the per-project config layer and, by
+    // convention, keys the store — so two projects under one role stay distinct selves.
+    let project = match flag "project" with Some p when p <> "" -> Path.GetFullPath p | _ -> cwd
+
+    // The ROLE (the model-agnostic seed: constitution + optional profile/skills): --role names one (a bare name under
+    // <configHome>/roles/, a path used verbatim). Absent: auto-pick a LONE role under <configHome>/roles/, else
+    // 'default' there, else fall back to <cwd>/seed — today's single-instance layout. roleName (when there is one)
+    // keys the store. (No world capability is granted by the role/project convention — reach stays default-none,
+    // granted only by the `tools` config; the auto-grant idea is rejected against that floor — see CONFIG-REDESIGN.)
+    let roleNameOpt, roleDir =
+        match flag "role" with
+        | Some r when r <> "" -> let (n, d) = Layout.roleNameAndDir r in (Some n, d)
+        | _ ->
+            let rolesDir = Layout.rolesDir ()
+            // a real role is a dir holding constitution.md — so a stray dir (.git, an editor backup, a tmp) under
+            // roles/ can't hijack the lone-pick and turn a no-role run into a genesis crash on a missing spine.
+            let isRole d = File.Exists(Path.Combine(d, "constitution.md"))
+            let entries = try (if Directory.Exists rolesDir then Directory.GetDirectories rolesDir |> Array.filter isRole else [||]) with _ -> [||]
+            let defaultRole = Path.Combine(rolesDir, "default")
+            if entries.Length = 1 then (Some(Path.GetFileName(entries.[0].TrimEnd(Path.DirectorySeparatorChar, '/'))), entries.[0])
+            elif isRole defaultRole then (Some "default", defaultRole)
+            else (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
+
+    // The STORE (this instance's whole durable self): --store, else a back-compat positional arg, else the
+    // convention-derived per-(role, project) path under <stateHome>, else today's <cwd>/.galatea.
+    let dir =
+        match flag "store", List.tryHead positionals with
+        | Some s, _ when s <> "" -> Path.GetFullPath s
+        | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // back-compat: a bare positional arg is the store
+        | _ -> match roleNameOpt with Some roleName -> Layout.derivedStore roleName project | None -> Path.Combine(cwd, ".galatea")
+
+    // The config STACK (CONFIG-REDESIGN §4; later overrides earlier): the shared user config, the per-project
+    // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
+    // consume (deep-merge / scalar-override / array concat+dedup). Existing files only; a missing layer is skipped.
+    let configLayers =
+        [ Layout.configFile ()
+          Path.Combine(project, "galatea.config.json")
+          Layout.configLocalFile ()
+          Path.Combine(project, "galatea.config.local.json") ]
+        @ (match flag "config" with Some c when c <> "" -> [ Path.GetFullPath c ] | _ -> [])
+    let anyConfig = configLayers |> List.exists File.Exists // any layer present → a real config (else the no-config stub)
+    let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
 
     let clock = SystemClock.create ()
     let blobs = FileBlobs.create dir
     let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
     let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
-    let paceMs = if File.Exists cfgPath then Config.loadPaceMs cfgPath else 0L
-    let mcpTimeoutSec = if File.Exists cfgPath then Config.loadMcpTimeoutSec cfgPath else 600.0
+    let paceMs = Config.parsePaceMs mergedCfg
+    let mcpTimeoutSec = Config.parseMcpTimeoutSec mergedCfg
     // The attention window's char budget. When the active provider has a contextWindow (an input-token target), this is
     // CALIBRATED toward it from the provider's RETURNED usage (see the reportUsage callback) — cc-style, no local tokenizer;
     // otherwise it stays the static default. Read fresh each think via the `budget` thunk (Loop.Env.budget).
     let effectiveChars = ref 24000
     let lastPromptChars = ref 0 // char size of the last assembled input (set via Loop.Env.notePromptChars); paired with the returned token count to estimate the budget
     let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
+    // The resolved layout (helps when running several instances): which role seeds this store and which project it
+    // serves. Only when a role is in play — the degenerate single-instance case (no role, store = <cwd>/.galatea) logs nothing.
+    (match roleNameOpt with Some rn -> log (sprintf "role — %s (%s); project %s" rn roleDir project) | None -> ())
+
     Store.init dir
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
@@ -68,8 +124,8 @@ let main argv =
     // Read the mind config ONCE and resolve the stub-vs-provider decision once: (cfg, is-a-recognized-provider,
     // has-a-resolvable-key). Both the mind adapter and the `status` model label derive from this — no second parse.
     let resolvedMind =
-        if File.Exists cfgPath then
-            let cfg = Config.load cfgPath
+        if anyConfig then
+            let cfg = Config.parse mergedCfg
             Some(cfg, [ "openai"; "openai-responses"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
         else
             None
@@ -102,8 +158,12 @@ let main argv =
 
     // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
     // (default none — the model reaches nothing in the world until granted).
-    let grants = if File.Exists cfgPath then Config.loadTools cfgPath else []
-    let skillsDir = if File.Exists cfgPath then Config.loadSkillsDir cfgPath else "" // the procedure-documents live here ("" = none)
+    let grants = Config.parseTools mergedCfg
+    // Procedure-documents: the config `skills` key wins; absent, the role's own `skills/` dir if it has one; else none.
+    let skillsDir =
+        match Config.parseSkillsDir mergedCfg with
+        | "" -> let rs = Path.Combine(roleDir, "skills") in if Directory.Exists rs then rs else ""
+        | s -> s
     let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
@@ -265,12 +325,11 @@ let main argv =
         // thereafter, and editing the seed later cannot rewrite it. Absent → the profile starts empty, grown at
         // runtime. Then anchor a genesis snapshot so later runs hydrate from snapshot + store and the seed is never re-read.
         if Store.readSnapshot dir |> Option.isNone then
-            let seedDir = Path.Combine(cwd, "seed")
-            Genesis.copyConstitution seedDir dir // constitution required — fails loud if absent
-            let standingSeed = Path.Combine(seedDir, "profile.md")
+            Genesis.copyConstitution roleDir dir // constitution required (from the resolved role dir) — fails loud if absent
+            let standingSeed = Path.Combine(roleDir, "profile.md")
             let seeded = File.Exists standingSeed
             if seeded then FileMemory.seedProfile dir clock (File.ReadAllText standingSeed)
-            log (sprintf "genesis — constitution copied; profile %s" (if seeded then "seeded from seed/profile.md" else "starts empty"))
+            log (sprintf "genesis — constitution copied from %s; profile %s" roleDir (if seeded then "seeded from the role's profile.md" else "starts empty"))
             Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now read once and never again
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)

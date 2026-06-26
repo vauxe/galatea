@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text.Json
+open System.Text.Json.Nodes
 
 // One cognition provider's settings. The key is NEVER stored here — only the name of the env var to read it
 // from at runtime (keyEnv), so no secret lives in any tracked file.
@@ -105,6 +106,70 @@ module Config =
     let private readOrEmpty (path: string) = try File.ReadAllText path with _ -> ""
 
     let load (path: string) : MindConfig = parse (readOrEmpty path)
+
+    // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parsers above
+    // consume. cc's mergeWith shape (verified in cc-src): objects DEEP-MERGE, arrays CONCAT then dedup-by-value,
+    // scalars (and any type mismatch) take the LATER layer. A blank or unparseable layer is SKIPPED — tolerant, like
+    // every parser here, so a bad override costs that one layer, never the whole stack. The result is plain JSON
+    // (comments / trailing commas gone), re-parsed strictly by the field parsers; the merge never inspects meaning.
+    let private nodeDocOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
+
+    // dedup key for an array element: its JSON text (so duplicate scalars AND TEXTUALLY-identical objects collapse —
+    // two objects with the same keys in a DIFFERENT order are kept as distinct, which is fine for the field-ordered
+    // grants here). A JSON null element is its own stable key.
+    let private elemKey (n: JsonNode) = if isNull n then "null" else n.ToJsonString()
+
+    // a detached copy (DeepClone leaves the source parented in its own layer); null (JSON null) stays null.
+    let private clone (n: JsonNode) : JsonNode = if isNull n then null else n.DeepClone()
+
+    // Force the whole parsed tree to materialize (System.Text.Json parses lazily, so a duplicate key surfaces only
+    // when its object's dictionary is first built). Walking every object/array here makes a malformed layer throw
+    // BEFORE it is merged into the accumulator, so a dup-key layer is skipped CLEANLY (root never half-applied).
+    let rec private realize (n: JsonNode) =
+        match n with
+        | :? JsonObject as o -> for kv in o do realize kv.Value
+        | :? JsonArray as a -> for e in a do realize e
+        | _ -> ()
+
+    let rec private mergeInto (target: JsonObject) (source: JsonObject) =
+        for kv in source do
+            let key = kv.Key
+            let sv = kv.Value
+            let mutable existing : JsonNode = null
+            if target.TryGetPropertyValue(key, &existing) then
+                match existing, sv with
+                | (:? JsonObject as tObj), (:? JsonObject as sObj) -> mergeInto tObj sObj // recurse: deep-merge objects
+                | (:? JsonArray as tArr), (:? JsonArray as sArr) ->
+                    // concat both, then keep the first occurrence of each distinct value (cc's uniq over the concatenation)
+                    let merged = JsonArray()
+                    let seen = System.Collections.Generic.HashSet<string>()
+                    let addAll (arr: JsonArray) =
+                        for e in arr do
+                            if seen.Add(elemKey e) then merged.Add(clone e)
+                    addAll tArr
+                    addAll sArr
+                    target[key] <- merged
+                | _ -> target[key] <- clone sv // scalar / type-mismatch: the later layer wins
+            else
+                target[key] <- clone sv // a key the earlier layers didn't have
+
+    // Merge the stack of JSONC layer TEXTS (earliest first; later overrides earlier) into one JSON string. A
+    // non-object root layer contributes no keys (skipped). Empty stack → "{}" (the parsers' defaults).
+    let mergeLayers (layers: string list) : string =
+        let root = JsonObject()
+        for layer in layers do
+            if not (String.IsNullOrWhiteSpace layer) then
+                try
+                    match JsonNode.Parse(layer, documentOptions = nodeDocOptions) with
+                    | :? JsonObject as obj ->
+                        realize obj // surface any duplicate-key fault HERE — before root is touched, so the merge stays atomic per layer
+                        mergeInto root obj
+                    | _ -> () // a top-level array / scalar can't contribute named keys to the config object
+                with _ -> () // an unparseable / duplicate-key layer is skipped whole, never fatal — symmetric with every parser here
+        root.ToJsonString()
+
+    // Read each path tolerantly (a missing / unreadable file → "" → skipped) and merge them as a stack.
+    let mergeFiles (paths: string list) : string = mergeLayers (paths |> List.map readOrEmpty)
 
     // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
     // now an exact-match (keyword / id / time) reader over the memory and the ledger, never a relevance ranking.
@@ -210,3 +275,62 @@ module Config =
         with _ -> []
 
     let loadTools (path: string) : ToolGrant list = parseTools (readOrEmpty path)
+
+// The on-disk layout (CONFIG-REDESIGN.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
+// per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the
+// caller decides what exists. Honors XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
+// ~/.local/state. Path separators are platform-native (Path.Combine).
+module Layout =
+
+    let private home () = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+
+    // Expand a leading "~" (the only shell-ism a config value is likely to carry — Environment doesn't do it).
+    let expandHome (p: string) : string =
+        if p = "~" then home ()
+        elif p.StartsWith "~/" || p.StartsWith("~" + string Path.DirectorySeparatorChar) then Path.Combine(home (), p.Substring 2)
+        else p
+
+    // An XDG base: the env var if set, else <home>/<fallback> (the XDG-default relative path).
+    let private xdgBase (var: string) (fallback: string) =
+        match Environment.GetEnvironmentVariable var with
+        | null | "" -> Path.Combine(home (), fallback)
+        | v -> v
+
+    let configHome () = Path.Combine(xdgBase "XDG_CONFIG_HOME" ".config", "galatea")
+    let stateHome () = Path.Combine(xdgBase "XDG_STATE_HOME" (Path.Combine(".local", "state")), "galatea")
+    let configFile () = Path.Combine(configHome (), "config.json")
+    let configLocalFile () = Path.Combine(configHome (), "config.local.json")
+    let rolesDir () = Path.Combine(configHome (), "roles")
+
+    // A role argument is a bare NAME (a role under <configHome>/roles/) unless it looks like a PATH — it contains a
+    // separator, or starts with "~" / "." (a literal directory, used verbatim). A name keeps the layout flat and
+    // addressable; a path is the escape hatch (a role kept anywhere). Forward-slash counts as a separator on every
+    // platform (the config is hand-written and a user may type "/" on Windows).
+    let looksLikePath (s: string) =
+        s.Contains(string Path.DirectorySeparatorChar) || s.Contains "/" || s.StartsWith "~" || s.StartsWith "."
+
+    // An absolute project path → one safe directory token: separators and the Windows drive colon become '-' (cc's
+    // scheme, e.g. /Users/x/proj → -Users-x-proj). Lossy like cc's: two paths differing ONLY in separator-vs-dash
+    // (/a/b-c vs /a/b/c) collide on one token. That is astronomically unlikely for real project paths, and matches
+    // the reference implementation, so it is accepted rather than hashed.
+    let sanitizeProject (projectDir: string) : string =
+        Path.GetFullPath projectDir |> String.map (fun c -> if c = '/' || c = '\\' || c = ':' then '-' else c)
+
+    // Resolve a role argument to (name, dir): a path → (its leaf, the literal dir); a name → (the name,
+    // <configHome>/roles/<name>). The NAME is what keys the store, so two projects under the same role share one role
+    // but get distinct stores.
+    let roleNameAndDir (roleArg: string) : string * string =
+        if looksLikePath roleArg then
+            let dir = Path.GetFullPath(expandHome roleArg)
+            let leaf = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, '/'))
+            // a degenerate path (e.g. "/") has no leaf — fall back to a sanitized token of the whole dir so the role
+            // name (which keys the store) is never empty
+            ((if leaf = "" then sanitizeProject dir else leaf), dir)
+        else
+            (roleArg, Path.Combine(rolesDir (), roleArg))
+
+    // The convention-derived store for a (roleName, projectDir): <stateHome>/<roleName>/<sanitized-project>. Re-running
+    // the same role in the same project lands on the same store (continuity); another project is another self; the same
+    // store opened twice is refused by the single-writer lock.
+    let derivedStore (roleName: string) (projectDir: string) : string =
+        Path.Combine(stateHome (), roleName, sanitizeProject projectDir)
