@@ -22,7 +22,7 @@ Exposes the **Claude Code** CLI as two delegable tools, so an instance can dispa
 It shells out to whatever `claude` the owner is logged into (subscription or API key) — it neither logs in nor
 impersonates; it just runs the official binary. `GALATEA_CLAUDE_BIN` overrides the binary path (default `claude`).
 
-Mount it from `galatea.config.json`'s `tools` (sibling to a built `claude_reply`-capable `claude`):
+Mount it from `galatea.config.json`'s `tools`:
 
 ```jsonc
 { "kind": "mcp", "prefix": "claude",
