@@ -43,7 +43,8 @@ type Env =
 type Live =
     { state: State
       wm: int
-      recent: Turn list }            // oldest-first, bounded to recentBound — the volatile short-term tail, projected from the ledger
+      recent: Turn list              // oldest-first, bounded to recentBound — the volatile short-term tail, projected from the ledger
+      lastSignal: int }              // the watermark at the last near-overflow signal — rate-limits it (shell bookkeeping; not journaled, recomputed on restart)
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is committed;
 // the durable outbox is dispatched through the ports; each result-bearing effect's resolution folds back as an event
@@ -53,6 +54,17 @@ module Loop =
 
     [<Literal>]
     let private clockWho = "clock"
+
+    [<Literal>]
+    let private substrateWho = "substrate"
+
+    // A neutral substrate notice (a Perceived — the same inbound path a person or the clock uses): the model cannot see the
+    // token budget, so the body, which can, tells it the bare fact as the window nears full. It carries no disposition, no
+    // template, no command (honor leaves the response the model's) — only the situation and how this body works, so a reply
+    // the model chooses to write can ride the tail past the drop. § The window.
+    let private nearFullNotice =
+        "(the attention window is nearly full — the oldest turns will soon drop from your view. "
+        + "They remain in the record, reachable by recall. A reply you write now stays in the recent tail.)"
 
     // what a folded event's outbox entry needs after its commit, carried through the work queue so the
     // single-writer loop stays the only thing that mutates the store.
@@ -198,7 +210,7 @@ module Loop =
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let tail = Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
         let recent = (([], tail) ||> List.fold (fun acc r -> acc @ turnsOf acc r.event)) |> trim env.recentBound
-        { state = state; wm = wm; recent = recent }
+        { state = state; wm = wm; recent = recent; lastSignal = wm - env.recentBound }
 
     // The CallId counter's resume point: past the max CallId BOTH in the recent ledger window AND in the still-open join
     // (`state.awaiting`). The awaiting set is restored verbatim from the snapshot and is NOT bounded by recentBound, so a
@@ -254,16 +266,30 @@ module Loop =
             | _ -> ()
 
             // the recency tail, count-bounded; the char overflow drops the oldest turns by recency at assemble time
-            // (lossless — the dropped turns stay in the ledger, reached by recall / search; the model can write a
-            // checkpoint turn before the drop, § The window)
+            // (lossless — the dropped turns stay in the ledger, reached by recall / search)
             let turns = if noop then [] else turnsOf live.recent ev
             let recent' = trim env.recentBound (live.recent @ turns)
 
-            let live' = { state = state'; wm = wm'; recent = recent' }
+            // near-overflow: when the rendered tail crosses ~80% of the char budget assemble trims to, the model can still
+            // see most of what is about to drop, so hand it a substrate Perceived noting so — its next reply MAY be a
+            // checkpoint that rides the tail (the body neither writes nor identifies it; § The window). Rate-limited by
+            // WATERMARK DISTANCE: at least recentBound committed events between signals (riding the recentBound window —
+            // a sane bound; a degenerate 1 cannot hold a Call+Result pair anyway), so a tool cascade or a perception
+            // flood — many active folds over a tail that stays full — yields at most one notice per window's worth of
+            // events, and the notice's own think cannot re-trigger it. Best-effort (recomputed, not recovered): a crash
+            // before it folds just re-evaluates after restart. (A lone oversized turn can overshoot the headroom; the
+            // char-trim floor + recall backstop it.)
+            let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
+            let over = not noop && state'.active && recentBudget > 0 && Assemble.turnsLength recent' > recentBudget / 5 * 4
+            let emitSignal = over && wm' - live.lastSignal >= env.recentBound
+            let lastSignal' = if emitSignal then wm' else live.lastSignal
+
+            let live' = { state = state'; wm = wm'; recent = recent'; lastSignal = lastSignal' }
             let! results = dispatchEligible env live' nextId false
             Store.pruneCompleted env.dir wm' // the outbox is now redrive-state only, so prune Done entries at-or-below the watermark
             env.report (statusOf live') // surface the live snapshot for the status built-in
-            return live', (results |> List.map (fun (id, e) -> AckOutbox id, e))
+            let extra = if emitSignal then [ AckNone, Perceived(Sender substrateWho, [ Text nearFullNotice ]) ] else []
+            return live', (results |> List.map (fun (id, e) -> AckOutbox id, e)) @ extra
         }
 
     // Drive a batch of events to rest (a turn's own cascade drains before the next queued event) — synchronous and
