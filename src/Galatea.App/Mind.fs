@@ -858,11 +858,47 @@ module MindAdapter =
                     else "(stub mind, not really thinking) I heard: " + last
                 Task.FromResult { say = say; calls = []; reasoning = None } }
 
-    let private defaultBaseUrl =
+    let defaultBaseUrl =
         function
         | "openai" | "openai-responses" -> "https://api.openai.com/v1"
         | "anthropic" -> "https://api.anthropic.com"
         | _ -> ""
+
+    // Discover a model's token limits from the provider's models endpoint, so the attention window is sized to the
+    // model's ACTUAL context — without a hardcoded per-model table (which goes stale) or a local tokenizer. Anthropic
+    // GET /v1/models/{id} reports max_input_tokens (the input window) and max_tokens (the output cap); OpenAI's
+    // /v1/models/{id} reports neither (id/object/created/owned_by only), so for OpenAI the owner must set contextWindow.
+    // Best-effort and bounded (10s): a non-2xx, a network/parse failure, a self-deployed gateway without the endpoint, or
+    // a missing field all yield None — the caller then falls to the stub and asks the owner to configure it explicitly.
+    // Returns (maxInputTokens, maxOutputTokens). The body still never GUESSES a limit — it reads the provider's own number.
+    let discoverModel (active: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
+        task {
+            try
+                let trimmed = baseUrl.TrimEnd('/')
+                let target =
+                    match active with
+                    | "anthropic" -> Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, anthropicAuth baseUrl key)
+                    | "openai" | "openai-responses" -> Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
+                    | _ -> None
+                match target with
+                | None -> return (None, None)
+                | Some(url, headers) ->
+                    use req = new HttpRequestMessage(HttpMethod.Get, url)
+                    for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
+                    use cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+                    let! resp = http.SendAsync(req, cts.Token)
+                    if not resp.IsSuccessStatusCode then return (None, None)
+                    else
+                        let! body = resp.Content.ReadAsStringAsync()
+                        use doc = JsonDocument.Parse body
+                        let root = doc.RootElement
+                        let intField (name: string) =
+                            match root.TryGetProperty name with
+                            | true, v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetInt32() with true, n -> Some n | _ -> None)
+                            | _ -> None
+                        return (intField "max_input_tokens", intField "max_tokens")
+            with _ -> return (None, None)
+        }
 
     // `stream` is the live-token sink (the shell's faces.stream): every adapter surfaces its spoken text deltas through it
     // as they arrive over SSE; the stub doesn't stream, so it never calls it. `reportUsage` carries the server's own token
