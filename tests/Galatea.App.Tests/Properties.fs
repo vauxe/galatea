@@ -46,5 +46,14 @@ let tests =
                     let twice = (Oversized.bound blobs once).Result
                     textLen once <= 16384 && once = twice
                 check s && check (String.replicate 600 (if s = "" then "x" else s)))
+
+            testPropertyWithConfig fsConfig "Config.mergeLayers: the later layer wins on a shared scalar key" (fun (a: int64) (b: int64) ->
+                let merged = Config.mergeLayers [ sprintf """{"paceMs":%d}""" a; sprintf """{"paceMs":%d}""" b ]
+                Config.parsePaceMs merged = b)
+
+            testPropertyWithConfig fsConfig "Config.mergeLayers: concat + dedup collapses a layer merged onto itself to one element" (fun (n: byte) ->
+                // an array key merged with an identical array stays a singleton (idempotent dedup), never grows
+                let layer = sprintf """{"tools":[{"kind":"fs","reads":["/w%d"]}]}""" (int n)
+                List.length (Config.parseTools (Config.mergeLayers [ layer; layer ])) = 1)
         ]
     ]

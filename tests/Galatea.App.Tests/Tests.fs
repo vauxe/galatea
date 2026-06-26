@@ -128,6 +128,74 @@ let ``Config parses JSONC: line / block comments and trailing commas are tolerat
     Expect.equal (Config.parseMcpTimeoutSec jsonc) 300.0 "mcpTimeoutSec is parsed through JSONC"
     Expect.equal (List.length (Config.parseTools jsonc)) 1 "tools are parsed through JSONC"
 
+// ================= Config.mergeLayers (the fixed config stack) =================
+
+let ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value`` () =
+    let merged =
+        Config.mergeLayers
+            [ """{"mind":{"active":"openai","providers":{"openai":{"model":"a","keyEnv":"K"}}},"paceMs":100,"tools":[{"kind":"fs","reads":["/w"]}]}"""
+              """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"b","keyEnv":"K2"}}},"paceMs":250,"tools":[{"kind":"fs","reads":["/w"]},{"kind":"run","unconfined":true}]}""" ]
+    let cfg = Config.parse merged
+    Expect.equal cfg.active "anthropic" "a scalar (mind.active) takes the later layer"
+    Expect.isTrue (cfg.providers.ContainsKey "openai" && cfg.providers.ContainsKey "anthropic") "objects deep-merge: providers from both layers survive"
+    Expect.equal (Config.parsePaceMs merged) 250L "a top-level scalar (paceMs) takes the later layer"
+    let tools = Config.parseTools merged
+    Expect.equal (List.length tools) 2 "arrays concat then dedup: the identical fs grant collapses, the run grant is added"
+    Expect.isTrue (tools |> List.exists (fun t -> t.kind = "run")) "the run grant contributed only by the later layer is present"
+
+let ``Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object`` () =
+    Expect.equal (Config.mergeLayers []) "{}" "an empty stack merges to the empty object (-> the parsers' defaults)"
+    let merged = Config.mergeLayers [ ""; "   "; "not json {"; """{"paceMs":7}""" ]
+    Expect.equal (Config.parsePaceMs merged) 7L "blank / whitespace / unparseable layers are skipped; the one valid layer survives"
+    Expect.equal (Config.mergeLayers [ "[1,2,3]"; """{"paceMs":9}""" ] |> Config.parsePaceMs) 9L "a non-object root (array) contributes no keys and is ignored"
+
+let ``Config.mergeLayers drops a duplicate-key layer ATOMICALLY — no half-applied key leaks into the merge`` () =
+    // System.Text.Json parses lazily, so a duplicate key faults only when its object materializes. The merge must
+    // surface that BEFORE touching the accumulator, so a malformed layer is skipped WHOLE (never partially applied).
+    let merged = Config.mergeLayers [ """{"paceMs":5,"mind":{"active":"openai","providers":{}}}"""; """{"paceMs":99,"mind":{"active":"a","active":"b"}}""" ]
+    Expect.equal (Config.parsePaceMs merged) 5L "the duplicate-key layer is dropped whole — its paceMs:99 never half-applies"
+    Expect.equal ((Config.parse merged).active) "openai" "the earlier valid layer is left intact by the dropped layer"
+
+// ================= Layout (the on-disk role / store derivation) =================
+
+let ``Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde`` () =
+    let proj = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "galatea-proj-x"))
+    let tok = Layout.sanitizeProject proj
+    Expect.isFalse (tok.Contains "/" || tok.Contains "\\" || tok.Contains ":") "no separator / drive colon survives in the store token"
+    Expect.stringContains tok "galatea-proj-x" "the project's own name is preserved in the token (distinct projects stay distinct)"
+    Expect.isFalse (Layout.looksLikePath "scholar") "a bare token is a role NAME"
+    Expect.isTrue (Layout.looksLikePath "./roles/x") "a dotted / relative arg is a PATH"
+    Expect.isTrue (Layout.looksLikePath "~/r") "a tilde arg is a PATH"
+    Expect.isTrue (Layout.looksLikePath "/abs/role") "an absolute arg is a PATH"
+    let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+    Expect.equal (Layout.expandHome "~/seed") (Path.Combine(home, "seed")) "a leading ~ expands to the user profile"
+    Expect.equal (Layout.expandHome "x/y") "x/y" "a path without a leading ~ is unchanged"
+
+let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)`` () =
+    let cfgRoot = tmpDir ()
+    let stRoot = tmpDir ()
+    let prevC = Environment.GetEnvironmentVariable "XDG_CONFIG_HOME"
+    let prevS = Environment.GetEnvironmentVariable "XDG_STATE_HOME"
+    try
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", cfgRoot)
+        Environment.SetEnvironmentVariable("XDG_STATE_HOME", stRoot)
+        let (n, d) = Layout.roleNameAndDir "scholar"
+        Expect.equal n "scholar" "a bare arg is the role name"
+        Expect.equal d (Path.Combine(cfgRoot, "galatea", "roles", "scholar")) "a name resolves under <configHome>/roles/"
+        let pRole = Path.GetFullPath(Path.Combine(tmpDir (), "myrole"))
+        let (n2, d2) = Layout.roleNameAndDir pRole
+        Expect.equal n2 "myrole" "a path's leaf is the role name (it keys the store)"
+        Expect.equal d2 pRole "a path role dir is used verbatim"
+        let (nRoot, _) = Layout.roleNameAndDir (Path.GetPathRoot(Path.GetFullPath ".") |> fun r -> if String.IsNullOrEmpty r then "/" else r)
+        Expect.notEqual nRoot "" "a degenerate path role (a filesystem root, no leaf) still yields a non-empty store-keying name"
+        let projA = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "projA"))
+        let projB = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "projB"))
+        Expect.equal (Layout.derivedStore "scholar" projA) (Path.Combine(stRoot, "galatea", "scholar", Layout.sanitizeProject projA)) "store = <stateHome>/<role>/<sanitized project>"
+        Expect.notEqual (Layout.derivedStore "scholar" projA) (Layout.derivedStore "scholar" projB) "a different project under the same role is a different store"
+    finally
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", prevC)
+        Environment.SetEnvironmentVariable("XDG_STATE_HOME", prevS)
+
 // ================= Genesis (constitution as a seeded given) =================
 
 let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
@@ -1878,10 +1946,16 @@ let ``Program.parseImageCommand splits the first space into (path, caption), tri
     Expect.equal (Program.parseImageCommand "@image /tmp/a.png") ("/tmp/a.png", "") "no caption → empty"
     Expect.equal (Program.parseImageCommand "@image   /p/q.jpg  hi ") ("/p/q.jpg", "hi") "surrounding space trimmed"
 
-let ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea`` () =
-    Expect.equal (Program.storeDir [| "/srv/being" |]) ("/srv/being") "the first non-blank arg wins"
-    Expect.isTrue ((Program.storeDir [||]).EndsWith ".galatea") "no arg → <cwd>/.galatea"
-    Expect.isTrue ((Program.storeDir [| "   " |]).EndsWith ".galatea") "a blank arg → <cwd>/.galatea"
+let ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored`` () =
+    let flags, pos = Program.parseArgs [| "--role"; "scholar"; "/srv/store"; "--project"; "/p"; "--config"; "/c.json" |]
+    Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
+    Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
+    Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
+    Expect.equal pos [ "/srv/store" ] "a bare arg is positional (the back-compat store)"
+    let flags2, pos2 = Program.parseArgs [| "/store"; "--store" |] // trailing valueless flag
+    Expect.equal pos2 [ "/store" ] "the positional still parses"
+    Expect.isFalse (Map.containsKey "store" flags2) "a trailing valueless flag is dropped, not assigned an empty value"
+    Expect.equal (Program.parseArgs [||]) (Map.empty, []) "no args → no flags, no positionals (today's default path)"
 
 let ``Program.classifyInput routes EOF / blank / image-command / speech`` () =
     Expect.equal (Program.classifyInput null) (Program.Eof) "null is EOF"
@@ -1930,7 +2004,7 @@ let tests =
             testCase "Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent``
             testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
             testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
-            testCase "Program.storeDir uses the first non-blank arg, else <cwd>/.galatea" ``Program.storeDir uses the first non-blank arg, else <cwd>/.galatea``
+            testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
             testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``
             testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
             testCase "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise" ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
@@ -1945,6 +2019,10 @@ let tests =
             testCase "Config.parsePaceMs reads the optional pace; 0 when absent or malformed" ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
             testCase "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive" ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
             testCase "Config parses JSONC: line / block comments and trailing commas are tolerated" ``Config parses JSONC: line / block comments and trailing commas are tolerated``
+            testCase "Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value" ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value``
+            testCase "Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object" ``Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object``
+            testCase "Config.mergeLayers drops a duplicate-key layer ATOMICALLY — no half-applied key leaks into the merge" ``Config.mergeLayers drops a duplicate-key layer ATOMICALLY — no half-applied key leaks into the merge``
+            testCase "Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde" ``Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
@@ -2020,6 +2098,7 @@ let tests =
         ]
         testList "integration" [
             testCase "Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes the wake)" ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes the wake)``
+            testCase "Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)" ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)``
             testCase "Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being" ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being``
             testCase "Genesis copies seed/constitution.md into the store once and is not re-read" ``Genesis copies seed/constitution.md into the store once and is not re-read``
             testCase "Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent" ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent``
