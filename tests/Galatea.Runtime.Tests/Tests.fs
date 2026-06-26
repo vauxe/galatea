@@ -429,13 +429,16 @@ let ``the loop drops the oldest from the view by recency — no body summary, lo
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     let mind = mindAlways (reply "ok" [])
-    let big i = sprintf "m%d" i
+    let big i = sprintf "m%d-%s" i (String.replicate 2000 "x") // ~2000 chars each, so a few exceed the char budget
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
-    // recentBound 4 → the view holds only the newest few turns; older ones drop FROM THE VIEW by recency (6 perceptions
-    // + 6 "ok" replies = 12 turns, so the earliest fall out of a 4-turn window)
-    let live = (Loop.drive { env dir mind faces (tools "ok") with recentBound = 4 } s0 0 msgs).Result
-    // count-bounded: the oldest turns left the view
-    Expect.isTrue (List.length live.recent <= 4) "the view is count-bounded — the oldest dropped from it"
+    // the tail is CHAR-bounded to the budget (env chars = 8000), NOT a turn count: 6 big perceptions + 6 "ok" replies far
+    // exceed 8000 chars, so the oldest drop FROM THE VIEW by recency while the newest ride the tail.
+    let e = env dir mind faces (tools "ok")
+    let live = (Loop.drive e s0 0 msgs).Result
+    let recentBudget = Assemble.recentBudget (e.budget ()) (e.constitution ()) (e.profile ())
+    // char-bounded: the kept tail fits the budget, and far fewer than all 12 turns survive
+    Expect.isTrue (Assemble.turnsLength live.recent <= recentBudget) "the view is char-bounded to the budget"
+    Expect.isTrue (List.length live.recent < 12) "the oldest turns left the view"
     // the body produced NO summary turn of its own — no synthetic "(earlier)" condensation stands in for the dropped span
     Expect.isFalse (live.recent |> List.exists (fun t -> t.role = User(Sender "(earlier)"))) "the body produces no summary turn"
     // the newest message survives verbatim in the view (continuity rides the recent tail)
@@ -446,6 +449,17 @@ let ``the loop drops the oldest from the view by recency — no body summary, lo
     for i in 1..6 do
         Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived(_, bs) -> bs = [ Text(big i) ] | _ -> false)) (sprintf "message %d stays verbatim in the ledger" i)
 
+let ``the view is char-bounded, not turn-count-capped — a big budget holds far more than the old 64-turn cap`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    let mind = mindAlways (reply "ok" [])
+    // 50 tiny perceptions, each → a perception turn + an "ok" reply turn = 100 tiny turns (~3 chars each), well within the
+    // 8000-char budget. A fixed turn-count cap (the old 64) would have dropped a third of them; the char budget keeps all.
+    let msgs = [ for i in 1..50 -> Perceived(msg (sprintf "m%d" i)) ]
+    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
+    Expect.isTrue (List.length live.recent > 64) "the char-bounded tail holds far more than the old 64-turn cap"
+    Expect.isTrue (live.recent |> List.exists (fun t -> t.content = [ Text "m1" ])) "even the oldest tiny turn survives within budget — no turn-count drop"
+
 let ``the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
@@ -455,7 +469,7 @@ let ``the loop signals near-overflow once when the tail fills — a substrate Pe
     let _ = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
     // once the tail crosses ~80% of the budget, the body emits a near-overflow notice as a substrate Perceived
     let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
-    // exactly once while the notice rides the count-bounded tail — no storm, and the notice's own think does not re-trigger it
+    // exactly once while the notice rides the char-bounded tail — no storm, and the notice's own think does not re-trigger it
     Expect.equal (List.length signals) 1 "the body signals near-overflow exactly once"
     // it is a plain Perceived (the model answers it like any inbound), journaled and lossless, telling the model the dropped turns stay recall-able
     match signals with
@@ -490,6 +504,22 @@ let ``the near-overflow signal does not storm during a tool cascade — watermar
     let _ = (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ big ]).Result
     let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
     Expect.equal (List.length signals) 1 "near-overflow signals are watermark-rate-limited — no storm across a cascade"
+
+let ``a turn whose call is still awaited survives the char-trim, so a parallel result keeps its tool attribution`` () =
+    let dir = tmpDir ()
+    let _, _, faces = recordingFaces ()
+    // the first think fans out two parallel calls; "big" returns a result far over the char budget, "small" a tiny one.
+    // The big result would char-trim the Call-bearing reply out of the tail before "small"'s Answered folds — but the
+    // reply is kept alive while ANY of its calls is still awaited, so "small"'s result is attributed to "small", not the
+    // generic "tool" default a vanished Call would force.
+    let mutable n = 0
+    let mind: Mind = { think = fun _ _ -> n <- n + 1; Task.FromResult(if n = 1 then reply "" [ call "big"; call "small" ] else reply "ok" []) }
+    let toolsByName: Tools =
+        { invoke = (fun (tc: ToolCall) -> let (ToolRef name) = tc.tool in Task.FromResult(Returned [ Text(if name = "big" then String.replicate 12000 "x" else "tiny") ]))
+          catalog = (fun () -> { tools = [] }) }
+    let live = (Loop.drive (env dir mind faces toolsByName) s0 0 [ Perceived(msg "go") ]).Result
+    Expect.isTrue (toolResults live.recent |> List.exists (fun (name, _) -> name = "small")) "the parallel result keeps its real tool attribution"
+    Expect.isFalse (toolResults live.recent |> List.exists (fun (name, _) -> name = "tool")) "no result fell back to the generic 'tool' default"
 
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
@@ -658,9 +688,11 @@ let tests =
             testCase "the recent tail carries the conversation just had (a User turn then an Assistant turn)" ``the recent tail carries the conversation just had (a User turn then an Assistant turn)``
             testCase "an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
             testCase "the loop drops the oldest from the view by recency — no body summary, lossless underneath" ``the loop drops the oldest from the view by recency — no body summary, lossless underneath``
+            testCase "the view is char-bounded, not turn-count-capped — a big budget holds far more than the old 64-turn cap" ``the view is char-bounded, not turn-count-capped — a big budget holds far more than the old 64-turn cap``
             testCase "the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint" ``the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint``
             testCase "the near-overflow signal re-fires over a sustained-full burst, not just once" ``the near-overflow signal re-fires over a sustained-full burst, not just once``
             testCase "the near-overflow signal does not storm during a tool cascade — watermark rate-limited" ``the near-overflow signal does not storm during a tool cascade — watermark rate-limited``
+            testCase "a turn whose call is still awaited survives the char-trim, so a parallel result keeps its tool attribution" ``a turn whose call is still awaited survives the char-trim, so a parallel result keeps its tool attribution``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
             testCase "a tool slower than the think timeout still completes — the invoke backstop is separate and generous" ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous``
