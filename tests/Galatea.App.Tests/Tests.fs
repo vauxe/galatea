@@ -522,18 +522,28 @@ let ``anthropic reasoning is replayed verbatim to the same model and dropped on 
     let swapped = MindAdapter.anthropicBody "other" "sys" ((MindAdapter.anthropicMessages blobs "other" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound thinking block"
 
-let ``the native request opens with a user message even when the window begins on an assistant turn`` () =
+let ``a window beginning on an assistant turn is sent as-is (current models accept it); only an emptied window is anchored`` () =
     let blobs = blobsTmp ()
-    // a long-conversation window whose oldest kept turn is an assistant reply — Anthropic requires a leading user message
+    // A long-conversation window whose oldest kept turn is an assistant reply. Anthropic (Opus 4.8 / Sonnet 4.6 /
+    // Haiku 4.5) and OpenAI all accept an assistant-first request, and the docs allow "multiple user and assistant
+    // messages" — so NO leading-user anchor is prepended; the request opens on the assistant turn verbatim. The only
+    // role constraint is the FINAL message (the 4.6+ family dropped assistant prefill), which the loop guarantees by
+    // only thinking when the newest turn is a perception or tool-result.
     let recent = [ { role = Assistant; content = [ Text "earlier reply" ]; reasoning = None }; uTurn "ada" "and now?" ]
     let an = (MindAdapter.anthropicMessages blobs "m" recent).Result
     match an with
-    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"user\"") "the first message must be a user message (a neutral anchor is prepended)"
+    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"assistant\"") "an assistant-first window opens on the assistant turn — no spurious anchor"
     | [] -> failwith "expected at least one message"
     let oa = (MindAdapter.openAiMessages blobs recent).Result
     match oa with
-    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"user\"") "the first message must be a user message"
+    | first :: _ -> Expect.stringContains (Json.serialize first) ("\"role\":\"assistant\"") "OpenAI likewise accepts an assistant-first request"
     | [] -> failwith "expected at least one message"
+    // repairPairs CAN drop the whole window to empty (here a lone orphaned tool-result, whose Call is outside the
+    // window). The providers reject an empty messages array, so ensureNonEmpty guarantees at least one user message.
+    let orphan = [ { role = Tool; content = [ Result(CallId 9, ToolRef "search", Returned [ Text "x" ]) ]; reasoning = None } ]
+    let anchored = (MindAdapter.anthropicMessages blobs "m" orphan).Result
+    Expect.isNonEmpty anchored "an emptied window is anchored to a non-empty payload"
+    Expect.stringContains (Json.serialize (List.head anchored)) ("\"role\":\"user\"") "the anchor is a neutral user message"
 
 let ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message`` () =
     let blobs = blobsTmp ()
@@ -2043,7 +2053,7 @@ let tests =
             testCase "an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire``
             testCase "an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair``
             testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
-            testCase "the native request opens with a user message even when the window begins on an assistant turn" ``the native request opens with a user message even when the window begins on an assistant turn``
+            testCase "a window beginning on an assistant turn is sent as-is (current models accept it); only an emptied window is anchored" ``a window beginning on an assistant turn is sent as-is (current models accept it); only an emptied window is anchored``
             testCase "a user message carries its sender (the API has no sender field), and consecutive senders merge into one message" ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
             testCase "an empty assistant reply does not render an empty content array (Anthropic rejects content:[])" ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])``
             testCase "perceived images carry a copyable handle marker into the native request (so the model can remember them)" ``perceived images carry a copyable handle marker into the native request (so the model can remember them)``
