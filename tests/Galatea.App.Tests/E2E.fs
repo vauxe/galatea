@@ -866,25 +866,6 @@ let ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached p
         let usage = String.concat " | " (List.ofSeq b.usage)
         Expect.stringContains usage "cache_read=" (sprintf "a later turn must READ the cached prefix (prompt caching wired) — usage seen: [%s]" usage)
 
-let ``LIVE (opt-in): the autonomic condensation keeps the concrete recall anchors, not just the gist`` () =
-    match liveCfg () with
-    | None -> noteSkipped ()
-    | Some cfg ->
-        // The change under test (Compress.condensePrompt asks the mind to keep the locators recall keys on). On the REAL
-        // model, a ticket id / date / file path planted in the span must survive the condensation verbatim — else a fact
-        // off the active thread loses the handle to direct an exact recall past the condensation. Behavioural: strict on
-        // the three unambiguous locators (a model that only kept the gist would drop them); the numerics are not asserted.
-        let blobs = FileBlobs.create (tmp ())
-        let mind = MindAdapter.fromConfig blobs ignore ignore cfg
-        let span =
-            [ { role = User(Sender "p"); content = [ Text "Plan: migrate the billing DB. Cutover is ticket ZX-9River, scheduled 2026-07-01, runbook at /ops/cutover.md; expected downtime 8675 seconds." ]; reasoning = None }
-              { role = Assistant; content = [ Text "Acknowledged — tracking the ZX-9River cutover on 2026-07-01 per /ops/cutover.md." ]; reasoning = None }
-              { role = User(Sender "p"); content = [ Text "We also raised the worker pool to 47 nodes. Proceed when ready." ]; reasoning = None } ]
-        let summary = (mind.think (Compress.condensePrompt span) System.Threading.CancellationToken.None).Result.say
-        Expect.isNonEmpty (summary) "the real model produced a condensation"
-        for anchor in [ "ZX-9River"; "2026-07-01"; "/ops/cutover.md" ] do
-            Expect.stringContains (summary) (anchor) (sprintf "the condensation must keep the locator %s — summary was: %s" anchor summary)
-
 // ---------------- MCP: the project's OWN Claude Code server, mounted through the REAL client ----------------
 // These spawn the real mcp/Galatea.Mcp.ClaudeCode server process and drive it through the production Mcp.mount client
 // over real stdio. The deterministic e2e points the server at a FAKE `claude` (a tiny script) so it runs in CI without
@@ -1120,6 +1101,5 @@ let tests =
             testCase "LIVE (opt-in): the model remembers a fact and recalls it on a later turn" ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``
             testCase "LIVE (opt-in): the model keeps the conversation thread across turns" ``LIVE (opt-in): the model keeps the conversation thread across turns``
             testCase "LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix" ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix``
-            testCase "LIVE (opt-in): the autonomic condensation keeps the concrete recall anchors, not just the gist" ``LIVE (opt-in): the autonomic condensation keeps the concrete recall anchors, not just the gist``
         ]
     ]

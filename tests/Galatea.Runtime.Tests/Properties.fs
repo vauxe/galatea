@@ -1,9 +1,8 @@
 module Galatea.Runtime.Properties
 
-// Property-based tests for the durable boundary and the compress reflex. The serialization round-trips earn their
-// keep: they exercise the generic FSharp.SystemTextJson converter across every generated shape (the Block↔Outcome
-// recursion, the awaiting set, deep fixed points) — far past the few hand-written examples. Compress is pinned to its
-// non-growing invariant.
+// Property-based tests for the durable boundary. The serialization round-trips earn their keep: they exercise the
+// generic FSharp.SystemTextJson converter across every generated shape (the Block↔Outcome recursion, the awaiting set,
+// deep fixed points) — far past the few hand-written examples.
 
 open Expecto
 open Galatea.TestSupport
@@ -22,11 +21,5 @@ let tests =
 
             testPropertyWithConfig fsConfig "an Effect round-trips through the outbox JSON" (fun (eff: Effect) ->
                 Json.deserialize<Effect> (Json.serialize eff) = eff)
-
-            testPropertyWithConfig fsConfig "Compress.apply never grows the recent tail" (fun (recent: Turn list) (headroom: int) ->
-                // The reflex only ever condenses or leaves the tail untouched — it must not produce more than it was
-                // given, for any headroom (including zero / negative, where it returns the tail unchanged).
-                let out = (Compress.apply (fun _ -> Task.FromResult [ Text "condensation" ]) headroom recent).Result
-                Assemble.turnsLength out <= Assemble.turnsLength recent)
         ]
     ]

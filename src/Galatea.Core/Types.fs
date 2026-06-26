@@ -78,9 +78,9 @@ type Budget = { chars: int }
 // definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
 // is the derivation's "one interpreter table" (ARCHITECTURE § The standing frame) made faithful.
 type Prompt =
-    { system: Block list     // the complete, already-framed standing frame (constitution + profile), or the autonomic-compress directive — rendered verbatim into the system field
+    { system: Block list     // the complete, already-framed standing frame (constitution + profile) — rendered verbatim into the system field
       recent: Turn list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native turns
-      catalog: ToolCatalog } // the tools offerable this turn → native tool definitions; empty for the autonomic compress (which only condenses to text)
+      catalog: ToolCatalog } // the tools offerable this turn → native tool definitions; empty when no tools are offerable
 
 type State =
     { thinking: bool                          // a Think is in flight (serial — at most one); set when decide emits Think, cleared on its Replied/Faulted
