@@ -29,7 +29,8 @@ type Env =
       faces: Faces
       clock: Clock
       budget: unit -> Budget       // the attention window assemble trims to, read FRESH each think — when a contextWindow is provisioned the shell calibrates it toward that token target from the provider's returned usage (cc-style), so it adapts per think; otherwise a constant
-      recentBound: int             // how many recent turns to carry as the volatile tail
+      recentBound: int             // NOT the tail size (the tail is char-bounded to the budget): the near-overflow signal's
+                                   // spacing (>= this many committed events between signals) and the callId-resume scan window
       timeout: TimeSpan            // OPTIONAL hard wall-clock cap on a single think (Timeout.InfiniteTimeSpan = none, the default — no ceiling). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled mind faults); a deployment sets a finite value here only to bound cost/latency
       toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools self-bound (run via its grant, mcp via its call timeout, spawn is a child being), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
@@ -43,7 +44,7 @@ type Env =
 type Live =
     { state: State
       wm: int
-      recent: Turn list              // oldest-first, bounded to recentBound — the volatile short-term tail, projected from the ledger
+      recent: Turn list              // oldest-first, CHAR-bounded to the budget — the volatile short-term tail, projected from the ledger
       lastSignal: int }              // the watermark at the last near-overflow signal — rate-limits it (shell bookkeeping; not journaled, recomputed on restart)
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Effects; the fold is committed;
@@ -81,12 +82,9 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    let private trim n xs =
-        let len = List.length xs
-        if len <= n then xs else xs |> List.skip (len - n)
-
-    // The ToolRef that issued a CallId, looked up from the recent record (the Call block always precedes its Answered
-    // in the ledger, so the attribution is present). Defensive default if the Call was trimmed away.
+    // The ToolRef that issued a CallId, looked up from the recent tail (its Call precedes its Answered). The Answered
+    // folds while the call is still AWAITED, and foldOnce keeps an awaited call's turn in the tail past the char budget,
+    // so the attribution is present when it is baked into the Tool turn. Defensive default if the Call is gone anyway.
     let private toolRefOf (cid: CallId) (recent: Turn list) : ToolRef =
         recent
         |> List.collect (fun t -> t.content)
@@ -208,11 +206,22 @@ module Loop =
             return List.ofSeq results
         }
 
-    // Rebuild the live context after a (re)start: the recent tail, projected from the last `recentBound` ledger events.
-    // A restart's tail is thin anyway — the dormancy ARCHITECTURE.md names.
+    // How far BACK to read the ledger when restoring the tail at boot — a necessary bounded-boot-memory floor (reading the
+    // whole ledger is O(life)), generous enough that for realistic turn sizes it over-reads and the char-trim below sizes
+    // the tail precisely to the budget. Only a being of very many TINY turns would under-restore (the older turns stay in
+    // the ledger, recall-reachable, and the tail re-grows forward). The exact resume point — a tail watermark persisted in
+    // the snapshot, read forward from — is the deferred "bound from-genesis replay" refinement (then this becomes exact).
+    [<Literal>]
+    let private bootScan = 8192
+
+    // Rebuild the live context after a (re)start: re-project the recent tail from the ledger and CHAR-bound it to the same
+    // budget the loop and assemble use, so a restart restores the whole window (not a fixed turn count).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
-        let tail = Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound))
-        let recent = (([], tail) ||> List.fold (fun acc r -> acc @ turnsOf acc r.event)) |> trim env.recentBound
+        let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
+        let tail = Store.readLedgerAfter env.dir (max 0 (wm - bootScan))
+        // build newest-first (prepend the <=1 projected turn) so the fold is O(n), not O(n^2) from repeated append; then
+        // reverse to oldest-first. toolRefOf scans by CallId, so acc order does not affect the attribution.
+        let recent = (([], tail) ||> List.fold (fun acc r -> turnsOf acc r.event @ acc)) |> List.rev |> Assemble.trimTurns recentBudget
         { state = state; wm = wm; recent = recent; lastSignal = wm - env.recentBound }
 
     // The CallId counter's resume point: past the max CallId BOTH in the recent ledger window AND in the still-open join
@@ -268,21 +277,31 @@ module Loop =
                 if say <> "" then do! env.faces.express say
             | _ -> ()
 
-            // the recency tail, count-bounded; the char overflow drops the oldest turns by recency at assemble time
-            // (lossless — the dropped turns stay in the ledger, reached by recall / search)
-            let turns = if noop then [] else turnsOf live.recent ev
-            let recent' = trim env.recentBound (live.recent @ turns)
-
-            // near-overflow: when the rendered tail crosses ~80% of the char budget assemble trims to, the model can still
-            // see most of what is about to drop, so hand it a substrate Perceived noting so — its next reply MAY be a
-            // checkpoint that rides the tail (the body neither writes nor identifies it; § The window). Rate-limited by
-            // WATERMARK DISTANCE: at least recentBound committed events between signals (riding the recentBound window —
-            // a sane bound; a degenerate 1 cannot hold a Call+Result pair anyway), so a tool cascade or a perception
-            // flood — many active folds over a tail that stays full — yields at most one notice per window's worth of
-            // events, and the notice's own think cannot re-trigger it. Best-effort (recomputed, not recovered): a crash
-            // before it folds just re-evaluates after restart. (A lone oversized turn can overshoot the headroom; the
-            // char-trim floor + recall backstop it.)
+            // the recency tail, CHAR-bounded to the same budget assemble trims the prompt to — the model carries the whole
+            // window, never an arbitrary turn count (a 64-turn cap would waste a 1M-token window). Lossless: the dropped
+            // oldest turns stay in the ledger, reached by recall. (recentBound no longer bounds the tail; it now only
+            // spaces the near-overflow signal and scopes the callId-resume scan.)
             let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
+            let turns = if noop then [] else turnsOf live.recent ev
+            let combined = live.recent @ turns
+            let trimmed = Assemble.trimTurns recentBudget combined
+            // Keep alive any turn whose Call is still AWAITED, even past the char budget: its Answered folds in a later
+            // step while the call is outstanding, and the tool attribution (toolRefOf, baked into the Tool turn then) must
+            // find the Call. Once every call in a turn is answered it trims normally. These are few (only in-flight calls);
+            // a protected turn is older than the kept suffix, so it leads (the order stays oldest-first).
+            let recent' =
+                let awaitsResult (t: Turn) = t.content |> List.exists (function Call (c, _, _) -> Set.contains c state'.awaiting | _ -> false)
+                match combined |> List.filter (fun t -> awaitsResult t && not (List.contains t trimmed)) with
+                | [] -> trimmed
+                | held -> held @ trimmed
+
+            // near-overflow: when the tail crosses ~80% of that char budget, the model can still see most of what is about
+            // to drop, so hand it a substrate Perceived noting so — its next reply MAY be a checkpoint that rides the tail
+            // (the body neither writes nor identifies it; § The window). Rate-limited by WATERMARK DISTANCE: at least
+            // recentBound committed events between signals, so a tool cascade or a perception flood — many active folds
+            // over a tail that stays full — yields at most one notice per that many events, and the notice's own think
+            // cannot re-trigger it. Best-effort (recomputed, not recovered): a crash before it folds just re-evaluates
+            // after restart. (A lone oversized turn can overshoot the headroom; the char-trim + recall backstop it.)
             let over = not noop && state'.active && recentBudget > 0 && Assemble.turnsLength recent' > recentBudget / 5 * 4
             let emitSignal = over && wm' - live.lastSignal >= env.recentBound
             let lastSignal' = if emitSignal then wm' else live.lastSignal
