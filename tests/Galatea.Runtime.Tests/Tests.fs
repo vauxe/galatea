@@ -424,86 +424,27 @@ let ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the record
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool turn in the tail
 
-// ---- compress: the autonomic working-context reflex (Compress.apply, pure but for the injected condenser) ----
 
-let private asstTurn (s: string) : Turn = { role = Assistant; content = [ Text s ]; reasoning = None }
-let private userTurn (s: string) : Turn = { role = User(Sender "p"); content = [ Text s ]; reasoning = None }
-
-let ``Compress.apply leaves a tail that fits untouched — the reflex does not fire`` () =
-    let recent = [ userTurn "hi"; asstTurn "hello" ]
-    let mutable called = false
-    let condense _ = called <- true; Task.FromResult [ Text "CONDENSED" ]
-    let out = (Compress.apply condense 1000 recent).Result
-    Expect.equal (out) (recent) "should be equal"
-    Expect.isFalse (called) "should not hold" // it fits → no condenser call (not a per-turn step)
-
-let ``Compress.apply condenses the older prefix into a summary Turn, keeping the newest tail verbatim`` () =
-    let recent = [ for i in 0..9 -> asstTurn (string i + String.replicate 100 "x") ] // 10 distinct ~101-char turns
-    let mutable seen: Turn list = []
-    let condense prefix = seen <- prefix; Task.FromResult [ Text "CONDENSED" ]
-    let out = (Compress.apply condense 300 recent).Result // headroom 300 → keep ~2/3*300 newest verbatim
-    match out with
-    | head :: tail when head.role = User(Sender "(earlier)") ->
-        Expect.isTrue (head.content |> List.exists (function Text t -> t.Contains "CONDENSED" | _ -> false)) "should hold" // the condensation, marked
-        Expect.isNonEmpty (tail) "should be non-empty"
-        let k = List.length tail
-        Expect.equal (tail) (recent |> List.skip (List.length recent - k)) "should be equal" // tail = newest turns, verbatim
-        Expect.equal (seen) (recent |> List.truncate (List.length recent - k)) "should be equal" // condenser saw the older prefix
-    | _ -> failwith "expected a summary Turn followed by the verbatim newest tail"
-
-let ``Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing`` () =
-    let recent = [ for _ in 0..9 -> asstTurn (String.replicate 100 "x") ]
-    let condense _ = Task.FromResult [] // e.g. the mind was unreachable
-    match (Compress.apply condense 300 recent).Result with
-    | head :: _ when head.role = User(Sender "(earlier)") ->
-        Expect.isTrue (head.content |> List.exists (function Text t -> t.Contains "recall" | _ -> false)) "should hold" // points the model at the verbatim source
-    | _ -> failwith "expected a mechanical summary Turn marker"
-
-// The condensation doubles as an index into the verbatim past: the prompt must ask the mind to keep the concrete
-// locators recall keys on (names, ids, dates, paths, figures, quotes), not only the working thread — else a fact
-// outside the active thread loses the handle the model would need to direct an exact recall past the condensation.
-let ``Compress.condensePrompt preserves both the active thread and the concrete recall anchors`` () =
-    let p = Compress.condensePrompt [ userTurn "the cutover is ticket ZX-9 on 2026-07-01" ]
-    let sys = p.system |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
-    Expect.stringContains (sys) ("active thread") "preserves working continuity"
-    Expect.stringContains (sys) ("locators") "preserves the findability anchors recall keys on"
-    Expect.stringContains (sys) ("verbatim") "keeps those anchors verbatim despite the brevity ask"
-    Expect.isEmpty (p.catalog.tools) "the autonomic condensation is offered no tools"
-
-let ``Compress.apply bounds its own output so the reflex cannot re-fire on static content`` () =
-    let recent = [ for i in 0..9 -> asstTurn (string i + String.replicate 100 "x") ]
-    let huge _ = Task.FromResult [ Text(String.replicate 5000 "S") ] // a condenser that returns more than the window
-    let headroom = 400
-    let once = (Compress.apply huge headroom recent).Result
-    Expect.isTrue (Assemble.turnsLength once <= headroom) "should hold" // clamped to fit — never larger than the window
-    // applying it again does NOT fire (it fits) — so no per-fold, condensation-of-condensation Mind calls on unchanged content
-    let mutable refired = false
-    let track p = refired <- true; huge p
-    let twice = (Compress.apply track headroom once).Result
-    Expect.equal (twice) (once) "should be equal"
-    Expect.isFalse (refired) "should not hold"
-
-let ``Compress.apply never condenses away the newest turn, even on a tiny window`` () =
-    let newest = asstTurn "the-current-open-task"
-    let recent = [ asstTurn (String.replicate 500 "old"); newest ] // older huge, newest small
-    let out = (Compress.apply (fun _ -> Task.FromResult [ Text "S" ]) 30 recent).Result
-    Expect.isTrue (out |> List.exists (fun t -> t.content = [ Text "the-current-open-task" ])) "should hold" // the live working thread survives verbatim
-
-let ``the loop compresses the recent tail when it outgrows the window — lossless underneath`` () =
+let ``the loop drops the oldest from the view by recency — no body summary, lossless underneath`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
-    let mind = mindAlways (reply "ok" []) // every think (incl. the autonomic condensation) is short, and rests
-    let big i = sprintf "m%d-%s" i (String.replicate 2000 "x") // unique, large; budget is 8000 chars
+    let mind = mindAlways (reply "ok" [])
+    let big i = sprintf "m%d" i
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
-    let live = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
-    // the reflex fired: an autonomic summary Turn (the "(earlier)" sender) is in the tail
-    Expect.isTrue (live.recent |> List.exists (fun t -> t.role = User(Sender "(earlier)"))) "should hold"
-    // the newest message survives VERBATIM (the live working thread is never condensed away)
-    Expect.isTrue (live.recent |> List.exists (fun t -> t.content = [ Text(big 6) ])) "should hold"
-    // condensation actually reduced the verbatim set (fewer than the 6 person turns remain raw)
-    Expect.isTrue ((live.recent |> List.filter (fun t -> t.role = User(Sender "ada")) |> List.length) < 6) "should hold"
-    // lossless underneath: the OLDEST message, condensed out of the tail, is still verbatim in the ledger (recall reaches it)
-    Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived(_, bs) -> bs = [ Text(big 1) ] | _ -> false)) "should hold"
+    // recentBound 4 → the view holds only the newest few turns; older ones drop FROM THE VIEW by recency (6 perceptions
+    // + 6 "ok" replies = 12 turns, so the earliest fall out of a 4-turn window)
+    let live = (Loop.drive { env dir mind faces (tools "ok") with recentBound = 4 } s0 0 msgs).Result
+    // count-bounded: the oldest turns left the view
+    Expect.isTrue (List.length live.recent <= 4) "the view is count-bounded — the oldest dropped from it"
+    // the body produced NO summary turn of its own — no synthetic "(earlier)" condensation stands in for the dropped span
+    Expect.isFalse (live.recent |> List.exists (fun t -> t.role = User(Sender "(earlier)"))) "the body produces no summary turn"
+    // the newest message survives verbatim in the view (continuity rides the recent tail)
+    Expect.isTrue (live.recent |> List.exists (fun t -> t.content = [ Text(big 6) ])) "the newest survives verbatim in the view"
+    // the oldest message has dropped FROM THE VIEW ...
+    Expect.isFalse (live.recent |> List.exists (fun t -> t.content = [ Text(big 1) ])) "the oldest dropped from the view"
+    // ... but lossless underneath: every message, the dropped-from-view ones included, stays verbatim in the ledger (recall reaches it)
+    for i in 1..6 do
+        Expect.isTrue (Store.readLedgerAfter dir 0 |> List.exists (fun r -> match r.event with Perceived(_, bs) -> bs = [ Text(big i) ] | _ -> false)) (sprintf "message %d stays verbatim in the ledger" i)
 
 let ``a hung port times out into an honest inability — the being never freezes`` () =
     let dir = tmpDir ()
@@ -640,12 +581,6 @@ let tests =
             testCase "an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe" ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe``
             testCase "each Effect kind round-trips through JSON" ``each Effect kind round-trips through JSON``
             testCase "each OutboxStatus round-trips — Held survives the durable form" ``each OutboxStatus round-trips — Held survives the durable form``
-            testCase "Compress.apply leaves a tail that fits untouched — the reflex does not fire" ``Compress.apply leaves a tail that fits untouched — the reflex does not fire``
-            testCase "Compress.apply condenses the older prefix into a summary Turn, keeping the newest tail verbatim" ``Compress.apply condenses the older prefix into a summary Turn, keeping the newest tail verbatim``
-            testCase "Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing" ``Compress.apply falls back to a mechanical, lossless marker when the condenser yields nothing``
-            testCase "Compress.condensePrompt preserves both the active thread and the concrete recall anchors" ``Compress.condensePrompt preserves both the active thread and the concrete recall anchors``
-            testCase "Compress.apply bounds its own output so the reflex cannot re-fire on static content" ``Compress.apply bounds its own output so the reflex cannot re-fire on static content``
-            testCase "Compress.apply never condenses away the newest turn, even on a tiny window" ``Compress.apply never condenses away the newest turn, even on a tiny window``
         ]
         testList "integration" [
             testCase "ledger append then readLedgerAfter returns only events past the watermark" ``ledger append then readLedgerAfter returns only events past the watermark``
@@ -677,7 +612,7 @@ let tests =
             testCase "a thought's several tool calls dispatch concurrently, not serially" ``a thought's several tool calls dispatch concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User turn then an Assistant turn)" ``the recent tail carries the conversation just had (a User turn then an Assistant turn)``
             testCase "an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
-            testCase "the loop compresses the recent tail when it outgrows the window — lossless underneath" ``the loop compresses the recent tail when it outgrows the window — lossless underneath``
+            testCase "the loop drops the oldest from the view by recency — no body summary, lossless underneath" ``the loop drops the oldest from the view by recency — no body summary, lossless underneath``
             testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
             testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
             testCase "a tool slower than the think timeout still completes — the invoke backstop is separate and generous" ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous``

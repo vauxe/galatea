@@ -20,7 +20,7 @@ open Galatea.Runtime // Json (FSharp.SystemTextJson) for the provider request bo
 // Robustness is to the OFFICIAL contracts, not the lenient gateway: verbatim reasoning REPLAY (Anthropic extended
 // thinking — the signed thinking block leads a continued tool-use turn; OpenAI Responses — the encrypted_content
 // reasoning item leads it, owner-enabled) with drop-on-model/credential change (replayReasoning), and defensive repair
-// of an orphaned tool-use/result pair the bounded/condensed window can leave
+// of an orphaned tool-use/result pair the bounded window can leave
 // (repairPairs). The only remaining cross-version concern is the OLD-kernel ledger migration reader (Serialization.fs),
 // deferred because no in-production store crosses that boundary yet. ARCHITECTURE § The dialect each adapter speaks.
 module MindAdapter =
@@ -89,11 +89,10 @@ module MindAdapter =
         |> List.rev
 
     // Repair tool-call pairing for the wire (cc's ensureToolResultPairing / codex's normalize_history — run every
-    // request): the count-bounded / compress-condensed window can split a Call from its Result. Following both
+    // request): the count-bounded / char-trimmed window can split a Call from its Result. Following both
     // references:
     //   - an orphaned Result (an answer whose Call is gone) is DROPPED — a dangling result with no visible call only
-    //     confuses the model; the ledger keeps it and recall reaches the verbatim, and the older context is carried
-    //     coherently by the compress summary.
+    //     confuses the model; the ledger keeps it and recall reaches the verbatim.
     //   - an orphaned Call (a tool_use whose Result is gone) keeps the call and gets a synthetic error result, so the
     //     pair is complete and the model sees its action was interrupted (unreachable here — a Result always follows its
     //     Call — kept correct).
@@ -138,7 +137,7 @@ module MindAdapter =
             | _ -> t)
 
     // Anthropic requires the first message to be a user message (both providers dislike opening on assistant/tool). The
-    // bounded / condensed window can begin on an assistant turn; prepend a neutral user anchor so the payload is valid.
+    // bounded / char-trimmed window can begin on an assistant turn; prepend a neutral user anchor so the payload is valid.
     let private anchorUserFirst (recent: Turn list) : Turn list =
         let neutral = { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None }
         match recent with
@@ -802,7 +801,7 @@ module MindAdapter =
     // non-answer (a stuck endpoint, an empty/garbled body, a stream dropped before any content). A real rest always says
     // something or calls a tool, so an empty reply FAULTS (→ the shell folds Faulted, never a fabricated empty turn shown as
     // the model resting). Reasoning-only counts as empty (hidden thought, no output). cc likewise treats a content-less
-    // stream as an error. The autonomic compress path catches this throw and falls back mechanically, so it is unaffected.
+    // stream as an error.
     let private orFaultIfEmpty (reply: Reply) : Reply =
         if reply.say = "" && List.isEmpty reply.calls then failwith "provider returned an empty reply (no text, no tool call)"
         else reply

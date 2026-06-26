@@ -333,7 +333,7 @@ let ``native tool definitions render every catalog tool (incl. the body capabili
     Expect.stringContains (oa) ("\"role\":\"system\"") "should contain"
     for n in [ "recall"; "remember"; "wake" ] do Expect.stringContains (oa) (n) ("native tool " + n)
     Expect.isFalse ((oa).Contains "response_format") "no json-mode — native tool-calling replaces the JSON wire"
-    // the autonomic compress passes an empty catalog → no tools field at all (it only condenses to text)
+    // an empty catalog → no tools field at all (e.g. a being granted no tools)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "should not contain"
     // Anthropic: native tool defs carry input_schema; tools omitted when empty
     let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 false None
@@ -483,7 +483,7 @@ let ``a tool result image renders natively to Anthropic and as a hashed handle t
     Expect.stringContains (oa) (sprintf "[image %s image/png]" b.hash) "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
 
 let ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire`` () =
-    // a window that opens with a Result whose Call fell outside it (the recentBound / compress-boundary case). Both
+    // a window that opens with a Result whose Call fell outside it (the recentBound / char-trim boundary case). Both
     // providers' official APIs reject a dangling tool_result; like cc/codex, the orphan is dropped (recall keeps it).
     let blobs = blobsTmp ()
     let recent =
@@ -654,7 +654,7 @@ let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned
     Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
     Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
     Expect.isFalse ((withTools).Contains "\"function\":{") "Responses declares tools FLAT (name at top level), not nested under a function object"
-    // empty catalog → no tools field at all (the autonomic compress only condenses to text)
+    // empty catalog → no tools field at all (a being granted no tools)
     Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) None).Contains "\"tools\"") "tools omitted when empty"
     // max_output_tokens: omitted when None (the server's own max), sent when set
     Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) None None).Contains "max_output_tokens") "Responses omits max_output_tokens when the owner provisioned none"

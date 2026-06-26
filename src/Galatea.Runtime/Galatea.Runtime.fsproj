@@ -8,7 +8,6 @@
     <Compile Include="Serialization.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Persistence.fs" />
-    <Compile Include="Compress.fs" />
     <Compile Include="Loop.fs" />
   </ItemGroup>
 

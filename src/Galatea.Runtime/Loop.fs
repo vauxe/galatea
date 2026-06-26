@@ -102,27 +102,6 @@ module Loop =
     let private sayOf (blocks: Block list) : string =
         blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
 
-    // The autonomic compress reflex, wired to this being-instance: the char headroom assemble leaves for the recent tail,
-    // and a condenser = the rented Mind under the deadline (no answer → mechanical marker, the loop never freezes). The
-    // mind call here is autonomic and NEVER journaled — it shapes the view, not the record.
-    let private compressRecent (env: Env) (recent: Turn list) : Task<Turn list> =
-        // the SAME budget assemble trims the recent tail to (framed givens, labels + separators included) — so a tail
-        // compress declares "fits" is never then hard-trimmed by assemble, dropping a turn compress believed it kept.
-        let headroom = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
-        let condense (span: Turn list) : Task<Block list> =
-            task {
-                use cts = new CancellationTokenSource()
-                cts.CancelAfter env.timeout // no-op at the default (Infinite); a finite hard-cap cancels the request/stream
-                try
-                    // The autonomic compress think is bounded like any think: the adapter's stream-idle backstop faults a
-                    // stalled mind (→ the mechanical fallback below), and an optional finite env.timeout adds a hard cap.
-                    // WaitAsync mirrors the same deadline so the await returns even if a mind ignores the token.
-                    let! reply = (env.mind.think (Compress.condensePrompt span) cts.Token).WaitAsync env.timeout
-                    return (if String.IsNullOrWhiteSpace reply.say then [] else [ Text reply.say ])
-                with _ -> return [] // mind unreachable/timeout → mechanical fallback in Compress.apply (still lossless)
-            }
-        Compress.apply condense headroom recent
-
     // Dispatch one outbox effect. Both effects are result-bearing and return the event they fold to (NOT marked Done
     // here — the loop does that once it's journaled). A throwing/timing-out port becomes an honest result (mind →
     // Faulted; tool → an attributed Answered Refused), never a hang. The Think branch is where the shell mints the
@@ -274,9 +253,11 @@ module Loop =
                 if say <> "" then do! env.faces.express say
             | _ -> ()
 
-            // the recency tail, count-bounded, then autonomically compressed if it outgrew the attention window
+            // the recency tail, count-bounded; the char overflow drops the oldest turns by recency at assemble time
+            // (lossless — the dropped turns stay in the ledger, reached by recall / search; the model can write a
+            // checkpoint turn before the drop, § The window)
             let turns = if noop then [] else turnsOf live.recent ev
-            let! recent' = compressRecent env (trim env.recentBound (live.recent @ turns))
+            let recent' = trim env.recentBound (live.recent @ turns)
 
             let live' = { state = state'; wm = wm'; recent = recent' }
             let! results = dispatchEligible env live' nextId false
