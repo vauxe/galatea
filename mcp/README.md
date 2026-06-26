@@ -1,6 +1,6 @@
 # mcp — the project's own MCP servers
 
-MCP (Model Context Protocol) servers this project ships so a Galatea being can reach a capability as plain world tools
+MCP (Model Context Protocol) servers this project ships so a Galatea instance can reach a capability as plain world tools
 behind the one `Invoke` verb. These are **world adapters, not the body**: they live outside `src/` and reference no
 core. The runtime mounts them with its existing MCP client (`Galatea.App/Mcp.fs`) via an `mcp` tool grant — zero core
 change. Like any world reach, they are owner-provisioned and bounded by the `Capability` membrane, and a mounted server
@@ -14,7 +14,7 @@ first server below; factor it into a shared library when a second server needs i
 
 ### Galatea.Mcp.ClaudeCode
 
-Exposes the **Claude Code** CLI as two delegable tools, so a being can dispatch work to a Claude Code agent:
+Exposes the **Claude Code** CLI as two delegable tools, so an instance can dispatch work to a Claude Code agent:
 
 - `claude` — run a one-shot task; returns the answer and a `session_id: <id>` line.
 - `claude_reply` — continue a session by its `session_id`.
