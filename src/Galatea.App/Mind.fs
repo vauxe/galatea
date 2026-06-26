@@ -136,18 +136,23 @@ module MindAdapter =
                 | content -> { t with content = Text(who + ": ") :: content } // image-first / empty → a bare label
             | _ -> t)
 
-    // Anthropic requires the first message to be a user message (both providers dislike opening on assistant/tool). The
-    // bounded / char-trimmed window can begin on an assistant turn; prepend a neutral user anchor so the payload is valid.
-    let private anchorUserFirst (recent: Turn list) : Turn list =
-        let neutral = { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None }
+    // repairPairs can drop the whole bounded window to empty (a lone orphaned tool-result, or an empty assistant reply),
+    // and the providers reject an empty messages array — so guarantee at least one message. A non-empty window may
+    // legitimately BEGIN on an assistant/tool turn: current Anthropic (Opus 4.8 / Sonnet 4.6 / Haiku 4.5) and OpenAI
+    // models all accept an assistant-first request, and the docs allow it ("you can include multiple user and assistant
+    // messages"), so no leading-user anchor is needed. The real hard constraints are (a) a non-empty array, (b) a
+    // user-role FINAL message on the 4.6+ family that dropped assistant prefill — the single-writer loop guarantees it,
+    // thinking only when the newest turn is a perception or tool-result, never a bare reply (a no-tool reply is a rest, so
+    // an assistant turn is never sent as the tail) — and (c) tool-call pairing (repairPairs). View-only; ledger untouched.
+    let private ensureNonEmpty (recent: Turn list) : Turn list =
         match recent with
-        | t :: _ when (match t.role with User _ -> true | _ -> false) -> recent
-        | _ -> neutral :: recent
+        | [] -> [ { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None } ]
+        | _ -> recent
 
-    // The view-shaping pipeline shared by both adapters: repair orphaned tool pairs, ensure a leading user message, fold
+    // The view-shaping pipeline shared by both adapters: repair orphaned tool pairs, guarantee a non-empty payload, fold
     // senders into the text, then coalesce same-class runs into one message each. Pure; the ledger is untouched.
     let private prepare (recent: Turn list) : Turn list =
-        recent |> repairPairs |> anchorUserFirst |> prefixSenders |> mergeTurns
+        recent |> repairPairs |> ensureNonEmpty |> prefixSenders |> mergeTurns
 
     let private textBlock (x: string) : obj = box {| ``type`` = "text"; text = x |}             // OpenAI Chat / Anthropic text part
     let private inputTextBlock (x: string) : obj = box {| ``type`` = "input_text"; text = x |}  // OpenAI Responses text part
