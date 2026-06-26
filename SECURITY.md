@@ -1,6 +1,6 @@
 # Security
 
-Galatea is **self-hosted**: you clone the code and run a being on hardware you keep. There is no
+Galatea is **self-hosted**: you clone the code and run an instance on hardware you keep. There is no
 service, no shared instance, and no telemetry. The notes below describe the security model and how
 to report a vulnerability.
 
@@ -10,9 +10,9 @@ to report a vulnerability.
   provider's `keyEnv`; they are never written to any tracked file and never logged. `galatea.config.json`
   is gitignored and holds only env-var *names* — never raw secrets. Keep your real config and your env
   out of version control.
-- **World reach is owner-provisioned, default none.** A fresh being reaches nothing in the world until
+- **World reach is owner-provisioned, default none.** A fresh instance reaches nothing in the world until
   you grant tools in `galatea.config.json`. Each grant is bounded by a `Capability` membrane, and the
-  being's own store is never grantable.
+  instance's own store is never grantable.
 - **`run` and mounted `mcp` servers are UNCONFINED, by design (for now).** There is no OS-sandbox backend
   yet, so a shell command or a mounted MCP server runs with this process's full privileges and can reach
   the store. `run` therefore stays **off** until you explicitly set `"unconfined": true`, and you are
