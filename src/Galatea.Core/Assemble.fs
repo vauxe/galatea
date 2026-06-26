@@ -21,8 +21,9 @@ module Assemble =
     // Trim the recent tail to a char budget at TURN granularity: keep the newest turns (the list is oldest-first) whose
     // cumulative cost fits, always keeping at least the newest (the live working thread). Older turns are dropped WHOLE
     // by recency — lossless (they stay in the ledger, reached by recall / search; § The window), and the model can write
-    // a checkpoint turn before the drop. This trim is the mechanical bound.
-    let private trimTurns (budget: int) (recent: Turn list) : Turn list =
+    // a checkpoint turn before the drop. This trim is the mechanical bound. Public so the loop bounds its in-memory tail
+    // (and rehydrate restores it) to the SAME budget the prompt is trimmed to — one bound, not an arbitrary turn count.
+    let trimTurns (budget: int) (recent: Turn list) : Turn list =
         let rec take acc used =
             function
             | t :: older ->

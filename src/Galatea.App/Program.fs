@@ -223,7 +223,7 @@ let main argv =
     // stream faults), which never cuts a long-but-active think; a deployment that wants a hard cap for cost/latency sets a
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
-    let recentBound = 64
+    let recentBound = 64 // near-overflow signal spacing + callId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
     let thinkHardCap = System.Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
     // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool which self-bounds (run via its grant
@@ -356,7 +356,7 @@ let main argv =
           faces = faces
           clock = clock
           budget = budget
-          recentBound = recentBound  // how many recent moments to carry as the volatile tail
+          recentBound = recentBound  // signal spacing + callId-scan window (the tail itself is char-bounded to the budget)
           timeout = thinkHardCap
           toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
