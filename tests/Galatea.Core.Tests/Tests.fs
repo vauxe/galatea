@@ -148,7 +148,7 @@ let ``assemble renders a multimodal tool result: an Image in a Returned outcome 
     let p = Assemble.assemble { chars = 1000 } [] [] [ toolTurn ] { tools = [] }
     Expect.equal (p.recent) ([ toolTurn ]) "should be equal" // the tool result (image included) flows through to the tail
 
-let ``turnsLength measures the rendered tail (what compress sizes against)`` () =
+let ``turnsLength measures the rendered tail (what assemble trims against)`` () =
     let recent = [ user "hi"; asst "yo" ]
     Expect.equal (Assemble.turnsLength recent) (4) "should be equal" // "hi"=2 + "yo"=2
 
@@ -192,7 +192,7 @@ let tests =
             testCase "assemble keeps the two givens as distinct sections, both whole, omitting an empty one" ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
             testCase "assemble passes image content through the trim" ``assemble passes image content through the trim``
             testCase "assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model" ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model``
-            testCase "turnsLength measures the rendered tail (what compress sizes against)" ``turnsLength measures the rendered tail (what compress sizes against)``
+            testCase "turnsLength measures the rendered tail (what assemble trims against)" ``turnsLength measures the rendered tail (what assemble trims against)``
             testCase "an assistant turn's reasoning counts toward its length" ``an assistant turn's reasoning counts toward its length``
             testCase "adaptChars estimates the char budget from the returned usage (chars-per-token x token target)" ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)``
         ]

@@ -13,14 +13,15 @@ module Assemble =
         | Result (_, ToolRef t, outcome) ->
             t.Length + (match outcome with Returned bs -> List.sumBy blockLen bs | Refused r -> r.Length)
 
-    // Exposed so the shell's compress reflex sizes the recent tail against the same measure assemble trims to.
+    // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § The window).
     let blocksLength (bs: Block list) : int = List.sumBy blockLen bs
     let turnLength (t: Turn) : int = blocksLength t.content + (match t.reasoning with Some r -> r.Length | None -> 0)
     let turnsLength (ts: Turn list) : int = List.sumBy turnLength ts
 
     // Trim the recent tail to a char budget at TURN granularity: keep the newest turns (the list is oldest-first) whose
-    // cumulative cost fits, always keeping at least the newest (the live working thread). Older turns are dropped WHOLE —
-    // the autonomic compress reflex (Runtime) condenses an overflow losslessly; this is only the final backstop bound.
+    // cumulative cost fits, always keeping at least the newest (the live working thread). Older turns are dropped WHOLE
+    // by recency — lossless (they stay in the ledger, reached by recall / search; § The window), and the model can write
+    // a checkpoint turn before the drop. This trim is the mechanical bound.
     let private trimTurns (budget: int) (recent: Turn list) : Turn list =
         let rec take acc used =
             function
@@ -39,9 +40,8 @@ module Assemble =
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
     // seeded given, the spine) and the profile (grown, self-authored, revisable by the mind), each framed with its
-    // label. Exposed so the shell's compress reflex sizes its headroom against the SAME framed length assemble trims to
-    // (the labels + separators cost real chars — sizing compress against the raw givens would let assemble hard-trim a
-    // turn compress believed it preserved).
+    // label. Exposed so the shell's near-overflow sizing (§ The window) measures against the SAME framed length assemble
+    // trims to (the labels + separators cost real chars, so sizing against the raw givens would mis-measure the bound).
     let frameSystem (constitution: Block list) (profile: Block list) : Block list =
         frame "My constitution — the given I woke into:" constitution
         @ frame "Who I am now — the profile I author and revise:" profile
@@ -70,7 +70,7 @@ module Assemble =
             max 2000 (min 2_000_000 damped)
 
     // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
-    // trims to, so compress and assemble agree to the char.
+    // trims to (and the shell's near-overflow sizing measures against, § The window).
     let recentBudget (budget: Budget) (constitution: Block list) (profile: Block list) : int =
         max 0 (budget.chars - blocksLength (frameSystem constitution profile))
 
