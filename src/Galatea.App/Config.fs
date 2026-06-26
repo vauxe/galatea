@@ -11,14 +11,16 @@ type ProviderConfig =
     { model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option   // owner-provisioned output cap. The body knows no model's limit, so it imposes none:
-                              // OpenAI omits the field when None (the server enforces the model's own max); Anthropic
-                              // REQUIRES it, so None there leaves the provider unconfigured → the stub mind (like a missing key).
+      maxTokens: int option   // owner-provisioned output cap. The body never GUESSES a limit: OpenAI omits the field when
+                              // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
+                              // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
+                              // provider fall to the stub mind (like a missing key).
       reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
-      contextWindow: int option } // owner-provisioned TARGET for input tokens per think (set it to the model's window minus
-                                  // your maxTokens output and a safety margin). When set, the attention char budget is
-                                  // CALIBRATED toward it using the provider's RETURNED token usage (cc-style; no local
-                                  // tokenizer) — the being fills toward it and compacts near it; None → the static char budget.
+      contextWindow: int option } // owner-provisioned TARGET for input tokens per think. When None it is DISCOVERED from the
+                                  // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
+                                  // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
+                                  // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
+                                  // the being fills toward it and compacts near it. The body never guesses, it reads or asks.
                               // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
                               // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
                               // which the API requires). None → reasoning is not requested (the body never guesses a model's

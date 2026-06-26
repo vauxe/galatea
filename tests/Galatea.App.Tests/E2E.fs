@@ -819,6 +819,23 @@ let ``LIVE (opt-in): the model produces a spoken reply to a greeting`` () =
         hears b "Hello — please greet me back in one short sentence." |> ignore
         Expect.isNonEmpty (b.said) "should be non-empty" // the real model actually produced words
 
+let ``LIVE (opt-in): the models endpoint discovers the window (Anthropic) or honestly reports none (OpenAI)`` () =
+    match liveCfg () with
+    | None -> noteSkipped ()
+    | Some cfg ->
+        let p = Config.activeProvider cfg |> Option.get
+        let key = Config.resolveKey p |> Option.defaultValue ""
+        let baseUrl = p.baseUrl |> Option.defaultValue (MindAdapter.defaultBaseUrl cfg.active)
+        let (maxIn, maxOut) = (MindAdapter.discoverModel cfg.active baseUrl key p.model).Result
+        match cfg.active with
+        | "anthropic" ->
+            // Anthropic GET /v1/models/{id} reports max_input_tokens (the input window) AND max_tokens (the output cap)
+            Expect.isTrue (maxIn |> Option.exists (fun w -> w >= 100000)) "anthropic discovery yields a real, large input window"
+            Expect.isSome maxOut "anthropic discovery yields the output cap (so maxTokens need not be hand-set)"
+        | _ ->
+            // OpenAI's /v1/models/{id} reports neither, so discovery is honestly empty — there the owner must set contextWindow
+            Expect.isNone maxIn "openai discovery yields no window (the owner must set contextWindow explicitly)"
+
 let ``LIVE (opt-in): the model writes a file when asked, using the fs tool`` () =
     match liveCfg () with
     | None -> noteSkipped ()
@@ -1097,6 +1114,7 @@ let tests =
             testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly" ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly``)
             testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)" ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)``)
             testCase "LIVE (opt-in): the model produces a spoken reply to a greeting" ``LIVE (opt-in): the model produces a spoken reply to a greeting``
+            testCase "LIVE (opt-in): the models endpoint discovers the window (Anthropic) or honestly reports none (OpenAI)" ``LIVE (opt-in): the models endpoint discovers the window (Anthropic) or honestly reports none (OpenAI)``
             testCase "LIVE (opt-in): the model writes a file when asked, using the fs tool" ``LIVE (opt-in): the model writes a file when asked, using the fs tool``
             testCase "LIVE (opt-in): the model remembers a fact and recalls it on a later turn" ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``
             testCase "LIVE (opt-in): the model keeps the conversation thread across turns" ``LIVE (opt-in): the model keeps the conversation thread across turns``
