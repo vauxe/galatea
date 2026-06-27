@@ -28,7 +28,7 @@ The load-bearing steps are:
 - **The body is a loop.** Assemble context, call the model, interpret tokens, perform effects, fold results into the record, repeat.
 - **The loop owns time.** The model has no next call. The loop runs when something is perceived, or when the agent has scheduled its own wake. There is no imposed heartbeat.
 - **No ceiling by default.** More thought means another model call. A reply with tool calls continues after their join; a reply with no tool calls rests. Step caps are deployment knobs, not substrate defaults.
-- **The window is bounded mechanically.** `assemble` provides the standing frame plus the recent tail. Near overflow, the body gives the model a turn so the model may write a checkpoint: ordinary reply text synthesizing its working context. The body does not summarize, template, or judge importance. Dropped verbatim remains in the log and is reachable through `recall`; semantic `search` is deferred in implementation, but recall-by-meaning is load-bearing for a long-lived agent.
+- **The window is bounded mechanically.** `assemble` provides the standing frame plus the recent tail. Near overflow, the body gives the model a turn so the model may write a checkpoint: ordinary reply text synthesizing its working context. The body does not summarize, template, or judge importance. Dropped verbatim remains in the log and is reachable through exact `recall`; semantic `search` is a deferred derived index.
 - **The record is append-only under the all-capable premise.** A stateless model cannot recover deleted experience. Corrections are journaled edits to the current head, never erasure of history.
 - **The boundary is honest.** The record separates what happened from what the model claimed. A missing, refused, timed-out, or throwing tool answer returns `Answered(... Refused ...)`; a tool's own failed result remains `Answered(... Returned ...)`. Only a model call that gives no honest reply returns `Faulted`. The body never fabricates success.
 - **Core is pure; shell is impure.** `decide` and `assemble` are pure and total. IO, time, persistence, providers, and tools live in the shell. Replay is possible because effects return as events.
@@ -139,7 +139,7 @@ World adapters are provided in this order:
 - **`run`:** the universal local actuator through the platform shell. It handles commands, search, processes, network, text, and shell sequencing. It can run synchronously or as a session. Until OS sandboxing lands, it is explicit opt-in and unconfined.
 - **Structured built-ins:** `fs_read`, `fs_write`, and `fs_edit` for bounded, structured file and multimodal IO where shell text is too noisy or unsafe to escape.
 - **Skills:** procedure documents under `skills/`, read on demand. A skill is context the model follows, not a new tool and not resident in every frame.
-- **MCP mounts:** external tools/resources/prompts over stdio or HTTP/SSE. Mounted servers are currently unconfined external processes or trusted endpoints. Mount sparingly because catalog schemas consume frame budget; long-tail schemas should be found by exact match.
+- **MCP mounts:** external tools/resources/prompts over stdio or HTTP/SSE. Mounted servers are currently unconfined external processes or trusted endpoints. Mount sparingly because tool schemas consume frame budget; long-tail tools should be found through `find_tool`.
 
 A `run` session opens a process and streams output back as tagged `Perceived` events. Interactive peers, REPLs, debuggers, and another instance are all sessions. Pipes are current substrate; PTY support is deferred.
 
@@ -159,7 +159,7 @@ The invariant is append-only event sourcing, not a particular storage engine. A 
 - `wakes/`: durable scheduled wake occasions.
 - copied seed files such as the constitution.
 
-The role/self/config layout is derived in [CONFIG-REDESIGN.md](CONFIG-REDESIGN.md). The current single-instance default is the degenerate case: config and seed at the current directory, store at `argv` or `cwd/.galatea`.
+The role/self/config layout is specified in [docs/layout-and-config.md](docs/layout-and-config.md). The cwd seed, project config, and `cwd/.galatea` store are fallback cases in that layout, not a separate source of truth.
 
 Recovery re-folds the ledger tail past the watermark. In-flight effects are at-least-once: idempotent memory writes are safe; non-idempotent world effects may repeat. `run` sessions do not survive restart; writes to dead sessions are refused. A wake remains armed until its fired `Perceived` commits, so crashes make wakes late, not silently lost.
 
