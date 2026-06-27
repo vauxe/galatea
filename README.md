@@ -8,6 +8,7 @@ Read next:
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) - compact design derivation.
 - [AGENTS.md](AGENTS.md) - engineering rules for agents and contributors.
+- [docs/README.md](docs/README.md) - longer design notes.
 
 ## Core Ideas
 
@@ -39,10 +40,11 @@ Deferred:
 ```sh
 ./run-tests.sh
 ./run-tests.sh --filter-test-list unit
-dotnet run --project src/Galatea.App [-- <store-dir>]
+dotnet run --project src/Galatea.App -- --role <role>
+dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
 ```
 
-Without any config layer, the app uses the honest stub mind. To use a provider, copy `galatea.config.example.json` to a project or XDG config file, choose a recognized provider, set `keyEnv` to an environment variable name, and set that variable outside the repo. The runtime also needs a known `contextWindow`; OpenAI usually requires setting it explicitly, while Anthropic can discover it and still needs `maxTokens` if discovery cannot. Never commit real config or secrets.
+Without any config layer, the app uses the honest stub mind. To use a provider, copy `galatea.config.example.json` to `<project>/galatea.config.json` or `~/.config/galatea/config.json`, choose a recognized provider, set `keyEnv` to an environment variable name, and set that variable outside the repo. Project-local overrides live at `<project>/galatea.config.local.json` and are ignored by this repo; XDG config files must be excluded from any dotfiles or backup repository separately. OpenAI providers require `contextWindow` because their models endpoint does not report one. Anthropic can discover the input window; `maxTokens` is its output cap and can be set manually when discovery is unavailable. Never commit real config or secrets.
 
 Runtime input:
 

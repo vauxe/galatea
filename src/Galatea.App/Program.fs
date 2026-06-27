@@ -59,7 +59,7 @@ let main argv =
     // <configHome>/roles/, a path used verbatim). Absent: auto-pick a LONE role under <configHome>/roles/, else
     // 'default' there, else fall back to <cwd>/seed — today's single-instance layout. roleName (when there is one)
     // keys the store. (No world capability is granted by the role/project convention — reach stays default-none,
-    // granted only by the `tools` config; the auto-grant idea is rejected against that floor — see CONFIG-REDESIGN.)
+    // granted only by the `tools` config; the auto-grant idea is rejected against that floor — see docs/layout-and-config.md.)
     let roleNameOpt, roleDir =
         match flag "role" with
         | Some r when r <> "" -> let (n, d) = Layout.roleNameAndDir r in (Some n, d)
@@ -82,7 +82,7 @@ let main argv =
         | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // back-compat: a bare positional arg is the store
         | _ -> match roleNameOpt with Some roleName -> Layout.derivedStore roleName project | None -> Path.Combine(cwd, ".galatea")
 
-    // The config STACK (CONFIG-REDESIGN §4; later overrides earlier): the shared user config, the per-project
+    // The config STACK (docs/layout-and-config.md §4; later overrides earlier): the shared user config, the per-project
     // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
     // consume (deep-merge / scalar-override / array concat+dedup). Existing files only; a missing layer is skipped.
     let configLayers =

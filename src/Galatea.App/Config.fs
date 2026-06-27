@@ -32,13 +32,13 @@ type MindConfig =
       providers: Map<string, ProviderConfig> }
 
 // One owner-provisioned world tool, as plain config data. The Capability membrane is built from this in WorldTools
-// (which is compiled after Sandbox, where Capability lives). egress = [] means no network; the store is never
-// grantable (validated where the Capability is built). Default: no tools — the being-instance reaches nothing until provisioned.
+// (which is compiled after Sandbox, where Capability lives). The store is never grantable (validated where the
+// Capability is built). Default: no tools — the being-instance reaches nothing until provisioned.
 type ToolGrant =
     { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
-      egress: string list     // allowed hosts ("*.suffix" ok); [] = no network
+      egress: string list     // reserved allowlist for the future sandbox backend; not enforced for current run/MCP reach
       timeoutSec: float
       command: string         // mcp: the server command to spawn
       commandArgs: string list // mcp: its arguments
@@ -278,7 +278,7 @@ module Config =
 
     let loadTools (path: string) : ToolGrant list = parseTools (readOrEmpty path)
 
-// The on-disk layout (CONFIG-REDESIGN.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
+// The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the
 // caller decides what exists. Honors XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
 // ~/.local/state. Path separators are platform-native (Path.Combine).
