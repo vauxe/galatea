@@ -1,35 +1,38 @@
 # Contributing
 
-Galatea is built from a single derivation: every structure is forced by a fact about the model, and the
-runtime is the **body** — it animates a continuous life and never steers the model. Read
-[ARCHITECTURE.md](ARCHITECTURE.md) (the complete design) and [AGENTS.md](AGENTS.md) (the engineering rules)
-before changing anything; on any conflict between a doc and the code, the code wins and the doc is fixed.
+Start with [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md). If documentation and code disagree, the code wins and the docs are fixed; suspected code violations are reviewed as bugs.
 
-## Build, test, run
+## Local Checks
 
-- `./run-tests.sh` — the whole Expecto suite (Core + Runtime + App), built once then run as three native
-  runners. Filter by kind: `./run-tests.sh --filter-test-list unit` (fast, CI), or `integration` / `e2e`.
-- The **live** opt-in tests are Ignored unless their env gate is set (`GALATEA_E2E_LLM=1` +
-  `GALATEA_E2E_CONFIG`; `GALATEA_E2E_AGENTS=1` for the claude / codex MCP tools) — they spend real provider
-  usage. The `run` / session tests are Unix-only (Ignored off a Unix host).
-- `dotnet run --project src/Galatea.App [-- <store-dir>]` starts an instance. With no `galatea.config.json` it
-  runs the honest stub mind; copy `galatea.config.example.json` (JSONC — comments allowed), set the
-  provider's key env var, to let it think.
-- The .NET SDK is pinned by `global.json`; `Directory.Build.props` makes compiler warnings errors. Keep the
-  build warning-free.
+```sh
+./run-tests.sh
+./run-tests.sh --filter-test-list unit
+dotnet run --project src/Galatea.App [-- <store-dir>]
+```
 
-## How to change things
+Notes:
 
-- **Each change is implemented, then independently reviewed (a fresh, context-free adversarial review), the
-  root cause fixed, and only then committed** — green and, where it touches a provider wire, live-verified.
-- **Add a capability = a tool behind `Invoke`** (world reach, or an un-gateable inward/self tool) — never a
-  new `Effect`, never an override edge (an approver / critic / setter in the act-path), never a counterfeit
-  of a disposition, never a touch to the pure core. Project-owned MCP servers live under `mcp/`.
-- Comments, docs, and test names are **English and neutral-engineering** (document the machine — the
-  model / loop / record — not an anthropomorphic "she/her"; docs and comments alike stay neutral).
-- Prefer **removing a concept to adding a feature**; correct, concise, elegant.
+- The .NET SDK is pinned by `global.json`.
+- `Directory.Build.props` treats compiler warnings as errors.
+- Live tests are ignored unless their env gates are set: `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools. They spend real provider usage.
+- `run`/session tests use Unix shell commands and are ignored off Unix.
 
-## Commits
+## Change Rules
 
-Write clear, conventional commit subjects (`feat(...)`, `fix(...)`, `refactor(...)`, `test(...)`). Never
-commit `galatea.config.json` or any real secret. Open a PR against `main`.
+- Preserve the body shape: pure `decide`/`assemble`, one writer, `Think`/`Invoke`, honest tool results.
+- Add capability as a tool behind `Invoke`; do not add a new core effect.
+- Put project-owned MCP servers under `mcp/`.
+- Keep inward/self/delegation tools out of world grants: memory, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
+- Do not add an override edge to the build. A deployment may add one at the edge.
+- Keep comments, docs, and test names English, neutral, and mechanism-focused. `seed/constitution.md` is the exception: it is first-person seed text.
+- Prefer deleting an unnecessary concept over adding machinery.
+
+## Review and Commits
+
+Before committing:
+
+- Run the relevant tests; the full suite should be green before commit.
+- For provider-wire changes, live-verify against the real provider when practical, or state why it was not run.
+- Review from a fresh-context, adversarial stance and fix root causes, not symptoms.
+
+Use clear conventional commit subjects such as `feat(...)`, `fix(...)`, `refactor(...)`, or `test(...)`. Never commit `galatea.config.json`, real secrets, or generated local stores.
