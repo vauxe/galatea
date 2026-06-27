@@ -2,11 +2,11 @@
 research/
 .DS_Store
 
-# Local runtime config holding provider keys — NEVER commit. Fill galatea.config.json
-# from galatea.config.example.json; only the example (no keys) is tracked. The .local override
-# (the gitignored half of the committed-vs-local split, CONFIG-REDESIGN §4) is never committed either.
+# Local runtime config holding provider key env-var names. Only the example is tracked.
+# Local overrides are never committed.
 galatea.config.json
 galatea.config.local.json
+.galatea/
 *.secrets.json
 
 ## Ignore Visual Studio temporary files, build results, and
@@ -16,6 +16,8 @@ galatea.config.local.json
 
 # dotenv files
 .env
+.env.local
+.env.*.local
 
 # User-specific files
 *.rsuser

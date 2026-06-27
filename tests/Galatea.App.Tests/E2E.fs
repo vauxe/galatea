@@ -1217,7 +1217,10 @@ let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
         let cfg = Config.parse json
         Expect.equal cfg.active "anthropic" "the example's active provider parses (JSONC comments tolerated)"
         Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
-        Expect.isNonEmpty (Config.parseTools json) "the example's tools array parses"
+        for name in [ "anthropic"; "openai"; "openai-responses" ] do
+            let provider = Map.find name cfg.providers
+            Expect.isTrue (provider.keyEnv.StartsWith "REPLACE_WITH_") "the example uses placeholder key env names until filled in"
+        Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no world tools"
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
 
 let tests =

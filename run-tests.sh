@@ -19,7 +19,7 @@ for i in "${!args[@]}"; do
     esac
   fi
 done
-dotnet build galatea.slnx -v quiet || exit 1
+dotnet build galatea.slnx -v quiet -m:1 || exit 1
 code=0
 for proj in Core Runtime App; do
   echo "── Galatea.$proj.Tests ──"

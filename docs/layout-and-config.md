@@ -16,7 +16,7 @@ This note records the role/self/config layout now wired through `Config.fs` and 
 | artifact | purpose |
 |---|---|
 | code | the cloned repo |
-| role | `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md`, `skills/`, `faces/` |
+| role | `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md`, `skills/`, and future `faces/` assets |
 | store | per-instance state: ledger, snapshot, memory, blobs, outbox, wakes, lock, copied seed |
 | config | owner wiring: provider, grants, paths, key env var names; no raw secrets |
 
@@ -30,7 +30,7 @@ This note records the role/self/config layout now wired through `Config.fs` and 
     constitution.md
     profile.md
     skills/
-    faces/
+    faces/        # reserved for future faces
 
 ~/.local/state/galatea/<role>/<sanitized-project>/
 
@@ -57,8 +57,8 @@ Merge rules:
 
 - objects deep-merge,
 - scalars use the more specific value,
-- arrays concat and deduplicate,
-- `Capability.validate` runs after merge,
+- arrays concatenate and deduplicate by JSON text,
+- capability-backed grants are validated after merge,
 - no walk-up search, `extends`, or `root:true`.
 
 ## Resolution
@@ -76,7 +76,7 @@ The derived store key uses the normalized absolute project path. Symlink spellin
 
 - `fs`: bounded reads/writes.
 
-Dimensions include reads, writes, egress, timeout, shell, command, and args as applicable. For capability-enforced tools, `egress: []` means deny; the egress backend is still deferred.
+Dimensions include reads, writes, egress, timeout, shell, command, and args as applicable. Today `fs` enforces path bounds. `egress` is reserved for the sandbox backend and does not constrain current `run` or MCP reach.
 
 Unconfined grants:
 

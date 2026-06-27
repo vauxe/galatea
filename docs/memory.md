@@ -1,6 +1,6 @@
 # Memory Design
 
-This note records the simplified memory model: one lossless log, a model-curated file head, and derived reads. It replaces supersession-edge machinery and side-channel summarization.
+This note records the current memory model: one lossless log, a model-curated file head, and derived reads.
 
 ## Principle
 
@@ -70,7 +70,7 @@ The standing frame furnishes the reserved `profile` head so a cold or dormant mi
 - `recall scope:history` surfaces memory-edit content.
 - `FileMemory.foldEdits` / `reconcile` rebuild missing or corrupt curated files at boot when possible.
 - Corrupt profile state surfaces as a notice instead of silent emptiness.
-- Side-channel `Compress.fs` summarization is removed.
+- No side-channel body summarization is implemented.
 - Near-overflow substrate signaling is implemented and rate-limited.
 - Overflow still has the mechanical floor: trim oldest whole turns by recency, lossless underneath.
 

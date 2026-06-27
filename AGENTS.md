@@ -1,27 +1,46 @@
 # Galatea - Agent Guide
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing code. It is the design derivation; the F# types are the executable spec. [README.md](README.md) is the short overview.
+This file is for contributor and agent workflow. It is not the design spec.
 
-## Non-Negotiable Shape
+Read first:
 
-- **The body animates; the model cognizes.** Keep `decide` and `assemble` pure and total. Runtime code routes and records; it does not reason for the model.
-- **No default ceiling.** A reply with tool calls continues after the join; a reply with no calls rests. Cost/latency caps are deployment knobs, not body defaults.
-- **One effect table.** Effects are `Think` and `Invoke`. Speaking is reply text surfaced by the shell, not an effect. Do not add `Express`, `Cease`, `Remember`, `Wake`, `Fork`, or another special effect.
-- **All acts are tools behind `Invoke`.** World reach, memory writes, `recall`, `status`, `wake`, skill reading, and `spawn` all use the same tool path.
-- **Self/inward tools are built in.** Do not gate `recall`, `status`, `find_tool`, memory tools, `wake`, or skill reading through world `Capability`. Capabilities bound world effects only.
-- **Honor by default.** The build wires no approver, critic, guardrail, reset path, or body-side profile setter. A deployment that wants override adds it at the edge.
-- **One writer per store.** The loop is the store writer. Parallel work is `spawn`, not kernel parallel cognition.
-- **Lossless record, curated head.** The ledger is append-only. Memory/profile files are the current head, rebuilt from journaled memory edits when possible. Never silently erase or return corrupt state as empty.
-- **Honest boundary.** Missing/refused/timed-out tool answers are `Answered(... Refused ...)`; a tool's own failed result stays `Answered(... Returned ...)`. Only a model call with no honest reply is `Faulted`. Never fabricate success.
-- **No disposition in code.** Persona, goals, care, warmth, and refusal live in the model plus seed/profile, not in runtime machinery.
+- [ARCHITECTURE.md](ARCHITECTURE.md) - design derivation and invariants.
+- [README.md](README.md) - short project overview.
+- [docs/README.md](docs/README.md) - longer design notes.
 
-## Conventions
+## Working Contract
 
-- Core and shell are F#. C# is only for a future Unity face.
-- Developer docs and code comments are English, neutral, and mechanism-focused. Say model, loop, record, agent, body; do not use gendered or anthropomorphic developer prose.
+Keep the architecture in one place: if a rule needs a full explanation, put it in `ARCHITECTURE.md` and link to it here.
+
+Before changing design-sensitive code, preserve these guardrails:
+
+- `decide` and `assemble` stay pure and total.
+- Effects stay `Think` and `Invoke`; add capabilities as tools behind `Invoke`, not as new effects.
+- The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
+- The loop is the single writer for a store. Parallel work goes through `spawn`.
+- Inward/self tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
+- `Capability` gates world reach only. The store, including `memory/`, is not raw fs-grantable.
+- Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the body never fabricates success.
+- The build wires no approver, critic, guardrail mind, override edge, or body-side profile setter.
+- Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
+
+## Code Boundaries
+
+- `src/Galatea.Core`: algebra, ports, `assemble`, `decide`.
+- `src/Galatea.Runtime`: loop, store, persistence, serialization.
+- `src/Galatea.App`: config, provider adapters, built-in/world tools, MCP mounting, spawn, and process wiring.
+- `mcp/`: project-owned MCP servers. They are world adapters, not body core.
+- `seed/`: runtime seed material, not developer documentation.
+- `docs/`: detailed design notes that are not first-read entry points.
+
+Prefer removing a concept to adding machinery. Keep changes close to the layer that owns the behavior.
+
+## Documentation
+
+- Developer docs and code comments are English, neutral, and mechanism-focused.
+- Say model, loop, record, agent, or body. Do not use gendered or anthropomorphic developer prose.
 - `seed/constitution.md` is the exception: it is first-person seed text for the agent.
-- Prefer removing concepts to adding features. Correct, concise, elegant.
-- Add capability by adding a tool behind `Invoke`, not by changing core shape.
+- Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
 
 ## Build, Test, Run
 
@@ -31,7 +50,8 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing code. It is the design d
 dotnet run --project tests/Galatea.Core.Tests
 dotnet run --project tests/Galatea.Runtime.Tests
 dotnet run --project tests/Galatea.App.Tests
-dotnet run --project src/Galatea.App [-- <store-dir>]
+dotnet run --project src/Galatea.App -- --role <role>
+dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
 ```
 
 Test kinds:
@@ -43,4 +63,4 @@ Test kinds:
 
 `run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.
 
-Provider keys are read only from environment variables named by `keyEnv`. `galatea.config.json` is gitignored and must never contain raw secrets.
+Provider keys are read only from environment variables named by `keyEnv`. Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.
