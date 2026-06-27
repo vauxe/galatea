@@ -101,7 +101,7 @@ let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> M
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
               recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
-              world = provisioned; deferred = Set.empty; skillsDir = skillsDir
+              world = provisioned; grants = grants; parentStore = dir; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =

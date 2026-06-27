@@ -342,7 +342,7 @@ let main argv =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
               recentBound = recentBound; timeout = thinkHardCap; toolTimeout = toolTimeout
-              world = worldEntries; deferred = mcpDeferred; skillsDir = skillsDir
+              world = worldEntries; grants = (grants |> List.filter (fun g -> g.kind <> "mcp")); parentStore = dir; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let worldCount = Map.count provisioned + List.length mcpEntries
     if worldCount > 0 then

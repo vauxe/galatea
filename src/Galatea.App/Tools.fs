@@ -17,6 +17,16 @@ open Galatea.Core
 // (Search / network / sequencing are `run` — `a && b | c` via the resolved shell; an external service is `mcp`.)
 module WorldTools =
 
+    let private toEgress hosts = if List.isEmpty hosts then NoNetwork else Domains hosts
+
+    let validForStore (storeDir: string) (g: ToolGrant) : bool =
+        let cap: Capability =
+            { reads = g.reads
+              writes = g.writes
+              egress = toEgress g.egress
+              timeout = TimeSpan.FromSeconds g.timeoutSec }
+        match Capability.validate storeDir cap with Ok _ -> true | Error _ -> false
+
     // ---- arg parsing: a tool's opaque Args string is a JSON object OR a bare single value ----
 
     // The value of `name` from a JSON-object args string. `bareOk`: when the args aren't a JSON object, take the
@@ -212,7 +222,6 @@ module WorldTools =
         (grants: ToolGrant list)
         : Map<string, ToolSchema * ToolRegistry.Handler> * string list =
         let warnings = ResizeArray<string>()
-        let toEgress hosts = if List.isEmpty hosts then NoNetwork else Domains hosts
         let entry name desc schema h : string * (ToolSchema * ToolRegistry.Handler) =
             name, ({ tool = ToolRef name; description = desc; schema = schema }, h)
 
