@@ -385,16 +385,15 @@ let main argv =
         let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
-        // Memory integrity (file = head, ledger = history): replay the ledger's edit calls and repair any curated file
-        // that is MISSING or unreadable — so a deleted / corrupt / wiped-dir head recovers (not only corruption); intact
-        // files ARE the head, left untouched. Anything the ledger can't reconstruct is surfaced LOUDLY, never silently
-        // empty. Runs every boot and only WRITES on a discrepancy (a clean boot repairs nothing); it replays from
+        // Memory integrity (file = head, ledger = history): replay the ledger's edit calls, repair any curated file
+        // that is MISSING, unreadable, or drifted, and move extra files out of the current head. Anything the ledger can't
+        // prove current is surfaced LOUDLY, never silently current. Runs every boot and only WRITES on a discrepancy; it replays from
         // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
-        let repaired, unrecoverable = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
+        let repaired, unreconciled = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
         if not (List.isEmpty repaired) then
-            log (sprintf "memory — repaired %d missing/unreadable file(s) from the ledger: %s" (List.length repaired) (String.concat ", " repaired))
-        if not (List.isEmpty unrecoverable) then
-            eprintfn "galatea: %d memory file(s) UNREADABLE and not reconstructable from the ledger (corruption): %s — bytes kept on disk; recall scope:history holds any edit record" (List.length unrecoverable) (String.concat ", " unrecoverable)
+            log (sprintf "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s" (List.length repaired) (String.concat ", " repaired))
+        if not (List.isEmpty unreconciled) then
+            eprintfn "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds any edit record" (List.length unreconciled) (String.concat ", " unreconciled)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.

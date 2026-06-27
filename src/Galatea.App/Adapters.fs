@@ -12,11 +12,22 @@ module Format =
     let hex (bytes: byte[]) : string =
         System.Security.Cryptography.SHA256.HashData bytes |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
 
+    let isBlobHash (hash: string) =
+        hash.Length = 64 && hash |> Seq.forall (fun c -> ('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))
+
+    let isImageMediaType (mediaType: string) =
+        match mediaType with
+        | "image/png"
+        | "image/jpeg"
+        | "image/gif"
+        | "image/webp" -> true
+        | _ -> false
+
     let partsText (parts: Block list) : string =
         parts
         |> List.map (function
             | Text t -> t
-            | Image b -> "[image " + b.mediaType + "]"
+            | Image b -> "[image " + b.hash + " " + b.mediaType + "]"
             | Call (_, ToolRef t, _) -> "[call " + t + "]"
             | Result (_, ToolRef t, _) -> "[result " + t + "]")
         |> String.concat ""
@@ -63,7 +74,7 @@ module Format =
                             let s = e.GetString().Trim().TrimStart('[').Trim()
                             let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
                             match s.Split(' ') with
-                            | [| h; mt |] when h <> "" && mt <> "" -> yield Image { hash = h; mediaType = mt }
+                            | [| h; mt |] when isBlobHash h && isImageMediaType mt -> yield Image { hash = h; mediaType = mt }
                             | _ -> () ]
                 | _ -> []
             with _ -> []
@@ -114,8 +125,11 @@ module FileBlobs =
                 }
           get =
             fun hash ->
-                let path = Path.Combine(blobDir dir, hash)
-                Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
+                if not (Format.isBlobHash hash) then
+                    Task.FromResult None
+                else
+                    let path = Path.Combine(blobDir dir, hash)
+                    Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
 
 // File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the runtime NEVER evicts;
 // only the mind lets go, via Retire (delete the active item; the ledger keeps the history). readAll is full
@@ -180,11 +194,15 @@ module FileMemory =
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
     let private idOf (content: Block list) : MemoryId =
-        let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash) |> String.concat ",")
+        let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ",")
         MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
 
     let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
     let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")
+
+    let private readItem (path: string) =
+        try Some(ofMarkdown (File.ReadAllText path))
+        with _ -> None
 
     // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not hide
     // the rest.
@@ -218,63 +236,126 @@ module FileMemory =
         | "retire" -> (match Format.jsonFieldOrBare "id" rawArgs with "" -> None | id -> Some(Retire(MemoryId id)))
         | _ -> None
 
-    // Replay the ledger's memory-edit calls into the expected curated head-set, each item carrying its COMMIT timestamp
-    // — the pure reconstruction the rebuild rests on (file = head, ledger = history). Write is content-addressed +
-    // idempotent-first (the first occurrence's ts stands, matching the live no-op-on-existing); Revise overwrites the
-    // profile (last wins); Retire removes. So this yields the live head-set (retired items excluded), oldest-first —
-    // content / id / images exact; `createdAt` is the edit's COMMIT ts (the live dispatch-time stamp is not journaled,
-    // so a rebuild approximates it — a cosmetic, id-tiebroken-in-sort difference, only on a reconciled file).
-    let foldEdits (events: (int64 * Event) list) : MemoryItem list =
-        ((Map.empty: Map<string, MemoryItem>), events)
-        ||> List.fold (fun acc (ts, ev) ->
-            match ev with
-            | Replied (blocks, _) ->
-                (acc, blocks)
-                ||> List.fold (fun acc b ->
-                    match b with
-                    | Call (_, ToolRef t, Args a) ->
-                        match editOf t a with
-                        | Some(Write content) ->
-                            let (MemoryId id) = idOf content
-                            if Map.containsKey id acc then acc // idempotent-first: keep the original ts
-                            else Map.add id { id = MemoryId id; content = content; createdAt = Instant ts } acc
-                        | Some(Revise content) ->
-                            let (MemoryId pid) = profileId
-                            Map.add pid { id = profileId; content = content; createdAt = Instant ts } acc // last revise wins
-                        | Some(Retire(MemoryId id)) -> Map.remove id acc
-                        | None -> acc
-                    | _ -> acc)
-            | _ -> acc)
-        |> Map.toList |> List.map snd
+    type private FoldState =
+        { heads: Map<string, MemoryItem>
+          calls: Map<int, MemoryEdit>
+          profileEdited: bool }
+
+    let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
+        match edit with
+        | Write content ->
+            let it = { id = idOf content; content = content; createdAt = Instant ts }
+            let (MemoryId id) = it.id
+            if Map.containsKey id state.heads then state
+            else { state with heads = Map.add id it state.heads }
+        | Revise content ->
+            let it = { id = profileId; content = content; createdAt = Instant ts }
+            let (MemoryId id) = profileId
+            { state with heads = Map.add id it state.heads; profileEdited = true }
+        | Retire id ->
+            let (MemoryId key) = id
+            { state with heads = Map.remove key state.heads; profileEdited = state.profileEdited || id = profileId }
+
+    let private sortedHeads (heads: Map<string, MemoryItem>) : MemoryItem list =
+        heads
+        |> Map.toList
+        |> List.map snd
         |> List.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
 
-    // The names of memory files that EXIST but won't parse — present-but-corrupt (distinct from absent). Used by
-    // `reconcile` to report what the ledger could not reconstruct (a corrupt file with no edit-call source).
-    let unreadableMemoryFiles (dir: string) : string list =
-        let d = memDir dir
-        if not (Directory.Exists d) then []
-        else
-            Directory.GetFiles(d, "*.md")
-            |> Array.filter (fun f -> try ofMarkdown (File.ReadAllText f) |> ignore; false with _ -> true)
-            |> Array.map Path.GetFileName
-            |> List.ofArray
+    let private foldEditState (events: (int64 * Event) list) : MemoryItem list * bool =
+        let initial = { heads = Map.empty; calls = Map.empty; profileEdited = false }
+        let final =
+            (initial, events)
+            ||> List.fold (fun state (ts, ev) ->
+                match ev with
+                | Replied (blocks, _) ->
+                    let calls =
+                        (state.calls, blocks)
+                        ||> List.fold (fun calls b ->
+                            match b with
+                            | Call (CallId id, ToolRef t, Args a) ->
+                                match editOf t a with
+                                | Some edit -> Map.add id edit calls
+                                | None -> calls
+                            | _ -> calls)
+                    { state with calls = calls }
+                | Answered(CallId id, Returned _) ->
+                    let edit = Map.tryFind id state.calls
+                    let state = { state with calls = Map.remove id state.calls }
+                    match edit with
+                    | Some edit -> applyCommit state ts edit
+                    | None -> state
+                | Answered(CallId id, Refused _) ->
+                    { state with calls = Map.remove id state.calls }
+                | _ -> state)
+        sortedHeads final.heads, final.profileEdited
 
-    // Reconcile memory/ against the ledger: the file is the head, the ledger the edit history, so a missing or corrupt
-    // head is repaired by replaying its edit calls (intact files are the head, left untouched). Returns
-    // (repaired ids, unrecoverable filenames): unrecoverable = a present-but-unreadable file the ledger cannot
-    // reconstruct (e.g. a genesis-seeded profile never revised) — the caller surfaces it loudly, never silently empty.
+    // Replay the ledger's SUCCESSFUL memory edits into the expected curated head-set. A Call is only intent; the commit is
+    // the matching Answered(Returned ...), stamped by the ledger's commit time. Write remains content-addressed +
+    // idempotent-first; Revise overwrites the profile; Retire removes. Failed/refused calls never become current memory.
+    let foldEdits (events: (int64 * Event) list) : MemoryItem list =
+        foldEditState events |> fst
+
+    let private quarantineMemoryFile (dir: string) (path: string) : string =
+        let qdir = Path.Combine(memDir dir, "unreconciled")
+        Directory.CreateDirectory qdir |> ignore
+        let name = Path.GetFileName path
+        let stem = Path.GetFileNameWithoutExtension name
+        let ext = Path.GetExtension name
+        let rec target n =
+            let candidate =
+                if n = 0 then Path.Combine(qdir, name)
+                else Path.Combine(qdir, sprintf "%s.%d%s" stem n ext)
+            if File.Exists candidate then target (n + 1) else candidate
+        File.Move(path, target 0)
+        name
+
+    // Reconcile memory/ against the ledger: the file is the head, the ledger the edit history, so a missing, corrupt, or
+    // drifted ledger-backed head is repaired by replaying its edit calls, and any extra file is moved out of the current
+    // head. Before the first successful profile edit, a parseable profile.md is already the current head.
+    // Returns
+    // (repaired ids, unreconciled filenames): unreconciled = a memory/*.md file that is not current,
+    // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
     let reconcile (dir: string) (events: (int64 * Event) list) : string list * string list =
-        let expected = foldEdits events
-        let isReadable (path: string) = File.Exists path && (try ofMarkdown (File.ReadAllText path) |> ignore; true with _ -> false)
+        let expected, profileEditedInLedger = foldEditState events
+        let currentProfile =
+            if profileEditedInLedger then
+                None
+            else
+                match readItem (fileOf dir profileId) with
+                | Some item when item.id = profileId -> Some item
+                | _ -> None
+        let expectedHeads =
+            match currentProfile with
+            | Some profile -> expected @ [ profile ]
+            | None -> expected
+        let expectedFiles =
+            expectedHeads
+            |> List.map (fun it -> Path.GetFileName(fileOf dir it.id))
+            |> Set.ofList
+        let agreesWith (expected: MemoryItem) (path: string) =
+            match readItem path with
+            | Some current -> current.id = expected.id && current.content = expected.content && current.createdAt = expected.createdAt
+            | None -> false
         let repaired =
-            [ for it in expected do
+            [ for it in expectedHeads do
                 let path = fileOf dir it.id
-                if not (isReadable path) then
+                if not (agreesWith it path) then
                     writeDurable path (toMarkdown it)
                     yield (let (MemoryId id) = it.id in id) ]
-        repaired, unreadableMemoryFiles dir // anything STILL unreadable after repair has no ledger source
+        let unreconciled =
+            let d = memDir dir
+            if not (Directory.Exists d) then
+                []
+            else
+                Directory.GetFiles(d, "*.md")
+                |> Array.choose (fun f ->
+                    let name = Path.GetFileName f
+                    if expectedFiles.Contains name then None else Some(quarantineMemoryFile dir f))
+                |> List.ofArray
+        repaired, unreconciled
 
     // Read the profile — the reserved, named entry — as raw content parts ([] when none has been authored).
     // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
@@ -296,7 +377,8 @@ module FileMemory =
         if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
             Directory.CreateDirectory(memDir dir) |> ignore
             let (Instant ms) = clock.now ()
-            writeDurable path (toMarkdown { id = profileId; content = [ Text text ]; createdAt = Instant ms })
+            let item = { id = profileId; content = [ Text text ]; createdAt = Instant ms }
+            writeDurable path (toMarkdown item)
 
     let create (dir: string) (clock: Clock) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
@@ -331,8 +413,7 @@ module FileMemory =
                             writeDurable path (toMarkdown item)
                     | Retire id ->
                         // the mind lets go: drop the active item. The ledger keeps the history.
-                        try File.Delete(fileOf dir id)
-                        with _ -> ()
+                        File.Delete(fileOf dir id)
                 }
           readAll = fun () -> Task.FromResult(items dir) }
 
@@ -403,14 +484,18 @@ module BuiltinTools =
     let statusRef = ToolRef "status"
     let findToolRef = ToolRef "find_tool"
 
-    // Render the curated memory, oldest-first, each item tagged with its id so the mind can Retire it.
-    let renderSelf (items: MemoryItem list) : string =
+    // Render the curated memory, oldest-first, each item tagged with its id so the mind can Retire it. Keep content as
+    // Blocks, so a recalled multimodal memory re-enters the model as a native Image where the provider supports it; the
+    // text fallback still carries a copyable [image <hash> <mediaType>] handle.
+    let renderSelfBlocks (items: MemoryItem list) : Block list =
         if List.isEmpty items then
-            "(your memory is empty)"
+            [ Text "(your memory is empty)" ]
         else
             items
-            |> List.map (fun i -> let (MemoryId id) = i.id in sprintf "- [%s] %s" id (Format.partsText i.content))
-            |> String.concat "\n"
+            |> List.mapi (fun idx i ->
+                let (MemoryId id) = i.id
+                [ Text(sprintf "%s- [%s] " (if idx = 0 then "" else "\n") id) ] @ i.content)
+            |> List.concat
 
     // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — the curated grown self) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
@@ -487,33 +572,35 @@ module BuiltinTools =
     // rides through `remember`'s optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
     let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc; schema = None }, h)
+        let memoryReturned message edit =
+            task {
+                try
+                    do! memory.remember edit
+                    return Returned [ Text message ]
+                with ex ->
+                    return Refused("memory edit failed: " + ex.Message)
+            }
         Map.ofList
             [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your profile is separate — use revise.)"
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "remember" raw with
                           | None -> return Returned [ Text "(remember needs content)" ]
-                          | Some e ->
-                              do! memory.remember e
-                              return Returned [ Text "remembered." ]
+                          | Some e -> return! memoryReturned "remembered." e
                       })
               mk "revise" "Revise your profile — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "revise" raw with
                           | None -> return Returned [ Text "(revise needs content)" ]
-                          | Some e ->
-                              do! memory.remember e
-                              return Returned [ Text "revised." ]
+                          | Some e -> return! memoryReturned "revised." e
                       })
               mk "retire" "Let go of a memory by its id — it leaves your curated self and stops appearing in recall (the record keeps the history underneath; this only curates what you carry): {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "retire" raw with
                           | None -> return Returned [ Text "(retire needs an id)" ]
-                          | Some e ->
-                              do! memory.remember e
-                              return Returned [ Text "let go." ]
+                          | Some e -> return! memoryReturned "let go." e
                       })
               mk "wake" "Arm your own next rousing: come to rest now and be roused again later: {\"seconds\": <number from now>}."
                   (fun (Args raw) ->
@@ -541,7 +628,7 @@ module BuiltinTools =
             { s with schema = sc }, h)
 
     // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
-    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `called` (a tool call she made — who =
+    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `called` (a tool call the model made — who =
     // the tool, text = its args; so a memory edit's CONTENT is reachable here), `noted` (a tool result — who = the
     // tool name `Invoked` carries), `faulted` (a MIND fault, who = "—"; a tool's no-answer is an Invoked Refused, not
     // this). `id` selects a memory, so it has no match here → honestly empty. Pure; Program supplies the ledger.
@@ -560,7 +647,7 @@ module BuiltinTools =
                 | Replied (blocks, _) ->
                     let say = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
                     let said = if say = "" then [] else [ ts, "said", "I", say ]
-                    // every tool call she made, with its args — so a memory edit's CONTENT (remember / revise content,
+                    // every tool call the model made, with its args — so a memory edit's CONTENT (remember / revise content,
                     // retire id) is reachable here: the verbatim past behind the curated head.
                     let called = blocks |> List.choose (function Call (_, ToolRef t, Args a) -> Some(ts, "called", t, a) | _ -> None)
                     said @ called
@@ -613,11 +700,11 @@ module BuiltinTools =
                         let! all = memory.readAll ()
                         let kept = all |> List.filter (matchesMemory f) |> takeRecent f.limit
                         // honest emptiness: distinguish "no matching memory" (a filter found nothing) from the
-                        // whole-self empty case ("(your memory is empty)") renderSelf already states.
-                        let body =
-                            if List.isEmpty kept && not (List.isEmpty all) then "(no matching memory)"
-                            else renderSelf kept
-                        return Returned [ Text body ]
+                        // whole-self empty case ("(your memory is empty)") renderSelfBlocks already states.
+                        if List.isEmpty kept && not (List.isEmpty all) then
+                            return Returned [ Text "(no matching memory)" ]
+                        else
+                            return Returned (renderSelfBlocks kept)
                 }
         // recall layered on top of the world tools so none can shadow it; then find_tool; then status — all
         // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
