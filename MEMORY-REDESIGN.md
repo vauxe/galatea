@@ -1,69 +1,83 @@
-<!-- PROPOSAL — first-principles derivation of the memory mechanism; not yet wired into the code.
-     ONE lossless source: the append-only EVENT LOG (the ledger), which holds every event INCLUDING
-     every memory-editing tool call (with content). The CURATED SELF is legible files the model
-     curates via the memory tools (remember/revise/retire) — the FILE is the head, the LEDGER (the edit calls) is the
-     history; lossless because every edit is journaled, rebuildable by replaying the edit calls,
-     no-stale-as-current for free (the file is the head). No supersession edges. Derived FROM the
-     log: the Turn view, recent window, and recent window. When the view fills, the model writes a CHECKPOINT SUMMARY as a normal turn
-     (a ledger event) synthesizing the whole working context; the body then drops the old verbatim it subsumes (lossless, still in the log). NOT a body-produced derived view. Deferred (build when load-bearing,
-     NOT wired now): semantic search. The structural map is dropped (recall filters + status cover it). -->
+# Memory Design
 
-# Memory — one lossless log, a tool-curated head
+This note records the simplified memory model: one lossless log, a model-curated file head, and derived reads. It replaces supersession-edge machinery and side-channel summarization.
 
-## 0. Principle & scope
-North star: the agent is to be **all-capable** (overrides on conflict; test any limit by "more capable, or less?"). This round: **let the curated self be legible files the model curates via the memory tools** (`remember` / `revise` / `retire`), every edit journaled so it stays lossless; **keep** lossless / honest-boundary / model-in-control; **drop** the supersession-edge machinery (over-engineering — "file = head" gives the one property that mattered) **and the autonomic-summary APPARATUS** (the side-channel `Mind`-call → non-event derived view → recompute-on-restart) — the overflow summary itself STAYS, but as a **normal turn the model writes inline — a synthesis of the whole working context** (an ordinary ledger event), the body only signalling the approaching drop then dropping the old verbatim it subsumes; **defer** semantic `search` (build when load-bearing); **drop the structural `map`** (`recall` filters + `status` cover orientation); **exclude** an autonomous reflection engine.
+## Principle
 
-## 1. Root axioms (what memory rests on)
-- **A1 stateless** — nothing persists in the model; deleted is unrecoverable; the agent must *fetch* what it needs, and a cold mind re-inhabits only what is furnished or luckily found.
-- **A2/A3 token-only, finite window `W`** — each call sees only a bounded view.
-- **A4 fallible** — reasoning on lost / distorted / stale data errs, so faithfulness is correctness.
-- **G — a continuous agent over unbounded time** — `T` grows without bound, so eventually `T ≫ W`.
-- *(A consequence, not an axiom: corrections happen — it asserts X, later ¬X. This is what "file = head, ledger = history" handles, with no edge machinery.)*
+The model is stateless and the context window is finite. Therefore:
 
-## 2. The hard core (forced, unconditional — independent of window size)
+- deleted experience cannot be recovered by the model,
+- the ledger is the lossless source,
+- the curated self must be rebuildable from journaled edits,
+- reads must return real content or honest emptiness,
+- the body must not summarize or rank importance on the model's behalf.
 
-1. **A lossless, append-only event log — the ledger** (A1: deleted is gone). The record of *what happened* only grows, never erased. It holds every event, **including every memory-editing tool call with its content** — so the curated self's whole **edit history lives here** (and is the floor everything else rests on).
+## Shape
 
-2. **A curated self the model authors as legible files** — distilled facts and the reserved `profile`. The model curates them through the **memory tools** (`remember` append, `revise` the profile, `retire`) — curation is an **act of cognition**, the model's, never the body's. The discipline is just: **every edit goes through the journaled tool path**, so the **file is the head** (the current curated state) and the **ledger — the edit calls — is the history**. This is **lossless** (every version is journaled), **rebuildable** (replay the edit calls — §6), and **agent-reachable** (`recall scope:history` surfaces the edit content — §6); a corrected / removed memory's prior value is recoverable, not just durable bytes. It gives **no-stale-as-current for free** (a corrected value is gone from the head the moment it is rewritten; only the ledger holds the old version). **No supersession edges** — the edit log *is* the supersession record.
+| layer | role |
+|---|---|
+| ledger | append-only event log; every event and every memory-editing tool call |
+| curated head | legible files under `memory/` plus `profile`, authored through memory tools |
+| projected turns | model-facing view derived from ledger events |
+| recent window | bounded tail assembled for the next model call |
+| search index | deferred derived index; never source of truth |
 
-3. **A bounded view over the log** (A3). On overflow the oldest turns simply **leave the view** (losslessly — they stay in the log, reachable by retrieval). For continuity the model writes a **checkpoint as a normal turn — a synthesis of its whole working context** (§3) — an ordinary ledger event, not a body-produced view; the body only signals, then drops the old verbatim the checkpoint subsumes.
+The file is the current head. The ledger is the edit history. A correction rewrites the head through a journaled call; the old value remains reachable through history.
 
-4. **Honest, agent-directed retrieval** (A1 + A4) — because a fabricated, missed, or stale answer is all false data in the self:
-   - real content or **honest emptiness**, never fabricated;
-   - **no stale-as-current** — a read of the curated self returns the **head** (the current file); an old / removed version never surfaces as current (it lives only in the ledger's edit history — reachable via `recall scope:history`, which surfaces the edit calls, §6);
-   - **no silent miss** — a retrieval must never report empty because a *derived index* was stale or corrupt. Exact `recall` reads the log and the curated files directly and needs none; any future index states the ledger offset it is current to (§3).
+## Tools
 
-**Furnishing rule (forced, by A1 cold-mind + A3).** The standing frame furnishes the **reserved `profile`** (the current file = the head), so a cold or dormant mind re-inhabits **identity** without a lucky first search. The **working thread** is *not* separately furnished — the recent verbatim tail carries it while live, and a **checkpoint turn** (§3) — a synthesis of the whole working context, written before the drop — preserves its gist past an overflow.
+- `remember`: append a memory fact.
+- `revise`: rewrite the profile. In-place editing of arbitrary memory items would require an id-taking extension and is not current behavior.
+- `retire`: remove a current curated item.
+- `recall`: read current heads or raw history by exact filters.
 
-**No compression, no index, no map is forced here.**
+Raw fs grants cannot edit the store or `memory/`; curation goes through memory tools so the ledger remains authoritative.
 
-## 3. The `T ≫ W` regime — optimizations, all conditional
-Everything below exists **only because** `T ≫ W` **and** attention dilutes with filler — the latter *empirical*, not an axiom. **All of §3 dissolves if a window holds the whole record at flat attention.** Two remain (a third, a structural *map*, is **dropped** — `recall`'s time / sender / keyword filters + `status` cover orientation): **continuity** at overflow, and **addressing** via semantic `search` (**deferred — built when load-bearing, not wired speculatively**):
+## Recall
 
-- **Continuity at overflow — an inline checkpoint *turn*, not a side-channel engine.** Because `T ≫ W`, the recent tail eventually fills *mid-work*. The trigger is the body's (only it sees the budget). As the view nears full it **hands the model a turn** (a substrate signal — the same `Perceived` path a substrate notice uses — that history is about to be dropped; `status` also reports the watermark). The model's reply is a **checkpoint — a synthesis of its whole current working context** (what's established, open, next): **plain reply text, not a tool call and not a body-produced view** — an ordinary `Replied` event the body needn't even identify (it survives as the most-recent turn when the body drops the old verbatim it subsumes; the checkpoint and recent tail stay, the dropped stays in the log, reachable by `recall` / `search`). Its content — or whether to write one at all — is the model's (honor); the body imposes **no template** (a structured form, like cc's coding sections, lives in the constitution seed, not the neutral body). Because it is an ordinary turn, the old over-engineering falls away — **no side-channel `Mind`-call, no separate summarization context, no "never a ledger event" carve-out, no A/B persistence question, no recompute-on-restart**: journaled like any turn (deterministic replay), rides in the tail, ages out, the verbatim recall-able behind it. Naturally hierarchical: the next checkpoint re-synthesizes the prior plus all since. (Distinct from a **durable insight**, which the model `remember`s into the head whenever it judges — a separate act from this transient bridge.) A cheaper accelerator — **microcompact**, eliding the oldest bulky tool-output (by recency, lossless, no model call) — is **deferred and cache-gated**: like any context removal it rewrites the prefix and busts the prompt cache, so it fires only when the cache is already cold (a rest gap) and batched, never per-fill mid-burst.
-- **Awareness — a structural map: dropped, not deferred.** A purely structural map (time / volume histogram, session & turn boundaries, senders, counts) would help a *time- or sender-scoped* query form — but `recall`'s time / sender / keyword filters + `status` already let that query form, and the recent tail covers orientation. It adds a concept for a need already covered, so it earns no place: **dropped, not merely deferred.**
-- **Addressing — semantic `search` (deferred in full).** `recall` (exact: id / time / string) is the irreducible read and, with `run`'s `grep` / `rg`, covers lexical reach. Semantic `search` adds recall-by-meaning that exact match misses — a real capability, but the **thinnest-justified** here, and the embedding stack **has been retired in code** (`Config.fs:109`). **Do not re-add a speculative port for an absent backend.** If it ever proves load-bearing, add **port + tool + backend together**: **local-by-default** (a remote embedder ships the whole record to a vendor — a second full-self egress beyond `Mind`), index per memory-item & per turn, carries a ledger-offset watermark (behind → scan; corrupt → rebuild).
+`recall` is exact and transparent:
 
-**Dropped — the LOD pyramid** (= map + retrieval repackaged).
+- current curated head by default,
+- `scope:history` for memory-edit calls and transcript history,
+- filters by id, keyword query, time range, limit, and, for `scope:history`, kind or source,
+- honest empty result when nothing matches.
 
-## 4. The synthesis — one lossless source, a materialized head, derived views
+Semantic `search` is deferred. Do not add a speculative embedding port without the tool and backend. If added, it must be local by default, derived from the ledger, watermark its ledger offset, scan when behind, and rebuild when corrupt.
 
-> **One thing is the source: the lossless append-only EVENT LOG (the ledger), which holds every event *and* every memory edit (with content). The CURATED SELF is the materialized current **head** — legible files the model curates via the memory tools — rebuildable from the ledger's edit calls; the file is the head, the ledger the history. Everything else — the Turn view, the recent window, and the deferred `search` index — is *derived from the log*, rebuildable, none authoritative.**
+## Overflow
 
-So retrieval is two reads, both by directed, transparent `recall`: the **curated head** (the model's distilled files + `profile`) and the **raw log** (verbatim experience, including the edit history). **Nothing is lost** (the log is append-only; every memory edit is journaled); **nothing is counterfeit** (a read returns the model's own current file, or a pointer into the verbatim log).
+When the view nears the context budget, current code emits a substrate `Perceived` signal. The model may answer with a checkpoint as plain reply text: a synthesis of the current working context. The body does not create or identify checkpoint content; it only trims old verbatim from the prompt view, not from the ledger.
 
-## 5. Invariants preserved
-- **Lossless & consistent** — the log is append-only, never erased; **every memory edit is a journaled call**, so the curated self's full history is in the log and the files are **rebuildable** from it (replay the edit calls). The files are the materialized **head** (overwriting a file loses nothing — the prior version is the prior edit call in the log). The *derived* views (Turn view, recent window, deferred `search` index) are rebuildable from the log and never the source; a derived index states the ledger offset it is current to (behind → scan; corrupt → rebuild) so it never causes a silent miss. Every durable artifact is **as protected at rest as the log** (crash-safe; bit-rot-checked).
-- **Honest, including staleness** — real content or honest emptiness; a ranking is labelled a ranking; a read of the curated self returns the head (the old version never surfaces as current, but is reachable in the log's edit history — `recall scope:history` surfaces the edit calls, §6). *Soft edge: that a fact **was** corrected is not auto-attached to a recall of its head — it is in the edit history if it looks.*
-- **Model-in-control** — the curated self is the model's *authored* curation (the body folds nothing into it, infers no importance, engineers no disposition); an inline checkpoint summary turn never replaces the record (it can always `recall` the verbatim past behind it); ranking, if/when `search` lands, is its instrument — invoked, seen, overridable.
+The checkpoint is:
 
-## 6. Code delta (current → this)
-- **Curated self = legible files curated through the memory tools.** Drop the structured-supersession framing: the model curates `memory/` through `remember` (append a fact), `revise` (rewrite the profile), `retire` (remove) — each a **journaled call**, so the file is the head and the ledger's edit calls are the history. **No supersession edges.** (Raw `fs_edit` / `fs_write` of `memory/` is **not** the path and is **not possible**: the store, `memory/` included, is deliberately un-grantable to fs tools — it protects the ledger / single-writer / lossless invariants. Fuller in-place editing of *any* memory would extend `revise` to take an id; a possible future, not built.)
-- **The three reads that make lossless-*reachable* true — now DELIVERED** (the prior value of a `revise` / `retire` was durable in the ledger but unreachable; these close that):
-  - **(1) `recall scope:history` surfaces memory-edit content** — `renderHistory` emits a **`called`** entry per tool call (tool + verbatim args), so a corrected / retired memory's content is **agent-reachable** (queryable), not just durable bytes. *(Done.)*
-  - **(2) `memory/` rebuild-from-ledger** — `FileMemory.foldEdits` / `reconcile` replay the edit calls **from genesis**; the boot path (`Program.fs`) repairs any **missing or corrupt** curated file and leaves intact files untouched. *(Done; a memory snapshot/watermark to bound the full replay is the deferred optimization.)*
-  - **(3) corrupt / missing surfaces, never silent** — boot reconcile repairs what the ledger can and **loud-reports** what it can't; `readProfile` returns a **notice** (not `[]`) on a corrupt profile, so a furnished identity never silently vanishes. *(Done. Residual: a NON-profile file corrupted MID-RUN is still skipped by `items` to stderr only — owner-visible, reachable via `recall scope:history`, repaired next boot; folding it into the model's mid-run view is a named gap.)*
-- **Furnishing**: the frame furnishes the `profile` file (the head); the working thread is not separately furnished.
-- **Overflow** (code delta — phased; `Compress.fs` retired). **Phase 1 (DONE)**: removed the side-channel summarizer; overflow lands on the mechanical floor (count-bound + `Assemble.trimTurns` drops oldest-WHOLE-by-recency, lossless). **Phase 3**: the **inline checkpoint turn** — as the view nears full the loop hands the model a turn (a substrate signal that history is about to be dropped) and the model's reply is the **checkpoint — a whole-context synthesis as PLAIN REPLY TEXT (a normal `Replied` event, not a tool call, not a derived view)**; the body then drops the old verbatim it subsumes (lossless; in the log). Journaled like any turn: **no derived view, no A/B, no recompute-on-restart**; the body imposes no template (a structured form lives in the seed). **microcompact (deferred, cache-gated)**: eliding the oldest bulky tool-output (by recency, lossless, no model call) is an accelerator built when tool-output bloat is load-bearing — and only when the prompt cache is COLD (a rest gap) + batched, since like any removal it busts the prefix cache. (Validated against cc's `/compact` — whole-conversation summary, retains the full transcript, points to it — and cc's cache-aware time-based microcompact; cc's separate summarization CALL is a workaround for lacking our turn/event model, so we keep the inline turn.)
-- **`search` — do NOT wire now** (no speculative embedding port; the stack is retired at `Config.fs:109`). **map — do NOT build now.** Add either only when load-bearing.
-- **`spawn`**: a child's curated self + log are **its own** (isolated), as today.
+- a normal `Replied` event,
+- model-authored,
+- not a tool call,
+- not a body summary,
+- not a template unless the seed asks for one.
+
+Microcompaction of bulky old tool output is deferred and should be cache-gated.
+
+## Furnishing
+
+The standing frame furnishes the reserved `profile` head so a cold or dormant mind can re-inhabit identity without a lucky first recall. The working thread is not separately furnished; recent turns and any model-authored checkpoint carry it.
+
+`spawn` children have their own log and curated self. Parent memory is not implicitly shared.
+
+## Implemented
+
+- Memory edit calls are journaled.
+- `recall scope:history` surfaces memory-edit content.
+- `FileMemory.foldEdits` / `reconcile` rebuild missing or corrupt curated files at boot when possible.
+- Corrupt profile state surfaces as a notice instead of silent emptiness.
+- Side-channel `Compress.fs` summarization is removed.
+- Near-overflow substrate signaling is implemented and rate-limited.
+- Overflow still has the mechanical floor: trim oldest whole turns by recency, lossless underneath.
+
+## Deferred
+
+- Semantic `search`.
+- Search/index watermarks and rebuild policy.
+- In-place revision of arbitrary memory items.
+- Mid-run surfacing for non-profile memory-file corruption.
+- Snapshot/watermark optimization to avoid replaying memory edits from genesis forever.

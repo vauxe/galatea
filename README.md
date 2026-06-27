@@ -1,41 +1,55 @@
 # Galatea
 
-A runtime that closes a stateless large model into a continuous, persistent agent. The runtime is a **body** — **derived** from what a model is (a stateless, opaque, token-only function): it **animates** a continuous life over a lossless record, renting the model as one `Think` effect and acting on the world via `Invoke`. No scripted turn, no conversational ceiling.
+Galatea is a self-hosted runtime that gives a stateless large model a continuous body: a lossless record, a pure decision loop, and honest tools for reaching the world.
 
-Its governing principle is to make the agent **all-capable** — every part earns its place by making it *more* capable, never less; the few limits kept (a lossless record, an honest boundary, the model in control of its own context) are the floor that capability rests on, not restraint. What it *becomes in use* — a **tool**, a **companion**, or a continuous **being** — remains the user's, set by how you run, seed, and wire it. Whatever self, persona, or care appears is **emergent** — the body has nowhere to engineer or fake it; any persona you want lives in the constitution seed you provide, not in a body engine. Self-hosted, open source you clone and run your own.
+The model stays the cognizer. The body stores experience, assembles context, dispatches effects, records results, and never fabricates success. What an instance becomes in use is set by the owner through the seed, model, tools, and honor/override edge.
 
-- The derivation (complete design): [ARCHITECTURE.md](ARCHITECTURE.md)
-- Working rules: [AGENTS.md](AGENTS.md)
+Read next:
 
-## What it is
+- [ARCHITECTURE.md](ARCHITECTURE.md) - compact design derivation.
+- [AGENTS.md](AGENTS.md) - engineering rules for agents and contributors.
 
-- **A continuous loop the model governs.** The model owns the control flow — it thinks, acts, recalls, and decides when to **rest**; the body sustains and rouses it on a new perception or its own clock. By default there is no step ceiling: it can pursue a task across many steps with no turn cap, bounded only by the real substrate (context, compute) surfaced honestly. The body renders no verdict on depth or progress and imposes no anti-repeat reflex — cadence is derived (a reply that calls tools carries on, one that calls nothing rests). An integrator who wants a hard cap for cost or latency can set one; the substrate does not impose one.
-- **A lossless record the agent reaches itself.** The event log is append-only — never *deleted*; the curated self (memories + profile) is the model-edited head over it. The agent reaches the record — its own reasoning included — by recency and the exact `recall` it directs (keyword / id / time, or the transcript), never a body-side relevance guess. Letting go is the agent's, never a runtime eviction.
-- **Multimodal perception & memory.** It perceives images natively, and the record holds and re-sees them. (Multimodal *output* awaits the faces that render it.)
-- **Its own time.** It arms its own next rousing — to reflect, revise its profile, or return to an open task — self-scheduled; the body imposes no rhythm of its own. A purely reactive tool deployment can simply leave own-time unused.
-- **The whole world.** One honest door — files, code, network, any tool, the open universe of MCP — owner-granted, default none.
-- **Refuse and rest, honored by default.** By default the interpreter honors the model's stop / refuse / decide rather than overriding it — "stopping" is dormancy (it rests, schedules nothing, waits), not a hard seal. Whether to wire an approval or override edge — to run it as a controlled tool — is the integrator's choice; the substrate neither requires nor forbids it.
-- **Honest at the boundary.** The one thing the body always enforces is the honest boundary: a tool can't fabricate success, and fact is kept distinct from claim. Persona, warmth, and judgment are the model's and the seed's — never manufactured or policed by the body.
+## Core Ideas
 
-**One bit slides the same machine along the tool ↔ being spectrum:** whether the interpreter honors or overrides the model's stop / refuse / decide. The build leaves it at *honor* by default and wires no override edge; the deployment decides.
+- **Lossless record:** the ledger is append-only; the curated self is a model-authored head over it.
+- **Model-owned cadence:** tool calls continue the loop; a reply with no calls rests. No step cap is built in by default.
+- **One effect table:** `Think` calls the model; `Invoke` runs every tool, including memory, recall, status, wake, world tools, and spawn.
+- **Honor by default:** the build does not wire an override edge. A deployment can add one at the edge for controlled-tool use.
+- **Honest boundary:** an unregistered, refused, timed-out, or throwing tool is reported as refusal; a tool's own failed result is still an attributed result. Only a failed model call faults. The body never fakes success.
 
-## Status
+## Current Status
 
-**The design is the derivation** ([ARCHITECTURE.md](ARCHITECTURE.md)); **the kernel runs** (core + runtime + app, green). Wired today:
+Implemented:
 
-- **Memory** — a lossless event log with a model-curated head (`remember` / `revise` / `retire`, every edit journaled, the head rebuilt from the log at boot); `recall` reads it by recency / keyword / id / time, and `scope:history` over the full transcript.
-- **Standing frame** — a seeded constitution rendered beside a self-authored **profile**; self-scheduled own-time (`wake`).
-- **World** (behind `Invoke`) — `run` (a shell: search / net / processes / sequencing, sync or as a session), self-implemented `fs_read` / `fs_write` / `fs_edit`, an `mcp` mount (stdio or HTTP) with `find_tool` over the catalog, `spawn` for a child instance; plus the inward `recall` / `status`, the `skill` reader, and the near-overflow checkpoint signal (as the view fills, the model may write an inline checkpoint *turn* — a synthesis of the whole working context — and the body then drops the old verbatim it subsumes, lossless underneath — see ARCHITECTURE § The window).
-- **Mind** — three native dialects (OpenAI Chat Completions, Anthropic Messages, OpenAI Responses) over any compatible base URL, streaming live, with owner-provisioned reasoning knobs.
+- Core/runtime/app test suites.
+- Append-only ledger, snapshots, blobs, outbox, wakes, and model-curated memory files.
+- `recall`, `status`, `wake`, `remember`, `revise`, `retire`, and near-overflow checkpoint signaling.
+- Tools behind `Invoke`: world reach via `run`, `fs_read`, `fs_write`, `fs_edit`, and MCP mounts; inward/context/delegation tools via `recall`, `status`, `find_tool`, memory tools, the skill reader, and `spawn`.
+- Native provider adapters for OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses.
 
-Deferred by design: the OS sandbox for `run`, semantic `search` and an at-scale recall index, and an authenticated peer bus. Anything further composes on existing seams — see ARCHITECTURE § Beyond the kernel.
+Deferred:
+
+- OS sandbox for `run`.
+- Semantic `search` and large-scale recall indexing.
+- Authenticated peer bus.
+- Rich web / 3D faces.
 
 ## Run
 
-`./run-tests.sh` runs the suite (Expecto; `--filter-test-list unit` for the fast pure subset). `dotnet run --project src/Galatea.App [-- <store-dir>]` starts it: talk over stdin, Ctrl-D to let it rest, `@image <path> [caption]` to show it a picture. With no `galatea.config.json` it runs an honest stub mind; copy `galatea.config.example.json` and set the provider's key env var to let it think (the real config holds keys — gitignored, never committed).
+```sh
+./run-tests.sh
+./run-tests.sh --filter-test-list unit
+dotnet run --project src/Galatea.App [-- <store-dir>]
+```
 
-`seed/constitution.md` is the seeded given (the irreducible facts of its making — neutral by default; an owner may shape the use and any persona here). Optionally drop a `seed/profile.md` to give it a **starting self** it then revises freely at runtime (seeded once at genesis; absent, the profile begins empty and is grown as it runs).
+Without any config layer, the app uses the honest stub mind. To use a provider, copy `galatea.config.example.json` to a project or XDG config file, choose a recognized provider, set `keyEnv` to an environment variable name, and set that variable outside the repo. The runtime also needs a known `contextWindow`; OpenAI usually requires setting it explicitly, while Anthropic can discover it and still needs `maxTokens` if discovery cannot. Never commit real config or secrets.
 
-## Next
+Runtime input:
 
-The deferred-by-design substrate above, then the web / 3D faces — and the § Beyond the kernel composition: a society of instances, each person running their own, reaching one another as peers. All on existing seams; none touches the core.
+- Type text on stdin.
+- Use `@image <path> [caption]` for image input.
+- Send Ctrl-D to let the instance rest.
+
+## Seed
+
+`seed/constitution.md` is the default given. It states only facts about the body and should stay first-person. An owner may provide a richer role seed or optional `seed/profile.md`; the runtime copies the starting profile once and the model revises its runtime profile after that.

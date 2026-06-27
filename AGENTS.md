@@ -1,36 +1,46 @@
-# Galatea — Agent Guide
+# Galatea - Agent Guide
 
-Build, for everyone, a runtime **native to the large model** — a **body** **derived** from what a model *is* (a stateless, opaque, token-only function). It **animates** a continuous life over a lossless record and never reaches into the model's cognition. The **governing principle is to make the agent all-capable**: a limit earns its place only by making it *more* capable, never less — the few kept (a lossless record, an honest boundary, the model in control of its own context) are the **floor capability rests on**, not restraint. What it *becomes in use* — a tool, a companion, a continuous being, one or a society of them — remains the **user's**, set by how it is run, seeded, and wired. Self, persona, care are **emergent** — the body has no slot to engineer or counterfeit them, and that absence is itself derived; a persona an owner wants lives in the constitution seed, not in a body engine. **The code is everyone's** (clone it, run your own), each instance self-hosted on hardware the person keeps.
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing code. It is the design derivation; the F# types are the executable spec. [README.md](README.md) is the short overview.
 
-Read first: [ARCHITECTURE.md](ARCHITECTURE.md) (the derivation — the complete design), [README.md](README.md) (overview).
+## Non-Negotiable Shape
 
-## Engineering rules
-
-Every structure in [ARCHITECTURE.md](ARCHITECTURE.md) is forced — by a fact about the model, or by the all-capable premise (ARCHITECTURE marks which) — so these aren't preferences; they're what keeps the body a faithful runtime over a stateless model. The ones most often broken, one line each (the *why* is the derivation — don't re-argue it here):
-
-- **The body animates; the model cognizes.** `decide` / `assemble` pure and total; `decide` routes & sustains, never reasons; no disposition in code (there is no slot for one).
-- **No ceiling by default.** No step / transcript / idle cap baked in, and no anti-repeat reflex — the model thinks until *it* rests (a reply that calls nothing). The body renders no verdict on depth or progress; cadence is derived (calls ⇒ continue after the join, else rest). A degenerate loop is the model's to break (cc/codex likewise guard nothing — their turn ends on a no-tool reply). A deployment that wants a hard cap for cost/latency may set one — the integrator's knob, not a default the body imposes.
-- **One interpreter table.** The effects are `Think` / `Invoke` (speaking is **not** an effect — the words are the reply's text the shell surfaces, nothing folds back); *every* act besides thinking and speaking is a tool behind the one `Invoke` — the world, **and** the agent's own capabilities: `recall` / `status` (self-read), memory (self-authoring: write · revise the profile · retire), and `wake` (own-time). The inward & self tools are **un-gateable built-ins** (recency + the exact match the model directs, never a relevance guess) — the `Capability` membrane bounds **only** world reach, never these. `Think` stays its own engine effect (never an `Invoke`); cadence is **derived** (calls ⇒ continue after the join, else rest — no `after` field). Cognition is serial — there is no `Cease`/end effect (stopping *is* resting), and the kernel stays single-writer: parallel *work* is the `spawn` tool (a child instance with its own record, joined like any `Invoke` — § The world), never kernel parallel-cognition; a society comes from people running their own (clone-and-run), never a `beget`/`fork` effect. Don't gate the inward/self tools, don't make `Think` an `Invoke`, don't add a terminal/seal effect.
-- **Honor by default; override is the deployment's, not the build's.** Build the *whole* capability set, and leave the interpreter at **honor** with **no override edge** wired in (no approver in the act-path, no guardrail/critic mind, no body-side setter of the profile). Whether a deployment wires an override or approval edge — to run the agent as a controlled tool — is the integrator's call; the substrate neither requires nor forbids it. This single bit is what slides the same machine along the tool ↔ being spectrum (§ The one bit). The default is *honor*; the body does not install the edge for you.
-- **One writer.** The record has a single writer (the loop). Own-time is the self-scheduled `wake` tool only — no imposed heartbeat (a reactive-tool deployment can leave it unused).
-- **Honest at the boundary.** An unregistered or failed tool yields `Refused` / `Faulted`, never a fabricated success. This is the one property the body always enforces.
-- **Lossless log; a tool-curated head.** The ledger is append-only — experience *and* every memory-editing call, never erased. The curated self (memories + `profile`) is files the model curates via the memory tools (`remember` / `revise` / `retire`): the **file is the head**, the **ledger the edit history** — lossless, no-stale-as-current, **rebuildable** (`reconcile` replays the edits at boot, repairing a missing / corrupt file), **reachable** (`recall scope:history`). No supersession edges; the store (`memory/` included) is not fs-grantable. Reads: `recall` (exact — keyword / id / time / `scope:history`); semantic `search` is deferred (the structural `map` is **dropped** — `recall` filters + `status` cover orientation). When the view nears full the body **hands the model a turn** (a near-overflow signal; the `status` watermark) and the model's reply is a **checkpoint — a synthesis of its whole working context, plain reply text, not a tool call and not a body-produced view** (an ordinary turn surviving by recency when the body drops the old verbatim it subsumes; the dropped stays in the log). The body produces no summary and imposes **no template** (a structured form lives in the constitution seed); a **durable** insight is a separate `remember` into the head. (A **microcompact** tier — eliding the oldest bulky tool-output, lossless, no model call — is deferred and cache-gated: like any removal it busts the prompt cache, so only when cold + batched.) Never erase the log; a corrupt file surfaces loudly, never silent `[]`.
-
-## What the body has no slot for (and where those things live instead)
-
-Not prohibitions bolted on — the shape of a machine with **no slot** to engineer or counterfeit an inner life. The body forges nothing about the voice and polices nothing; it guarantees only the honest boundary. So these are not body features:
-
-- **No counterfeit self in the body.** No honesty critic, care/distress classifier, attachment/retention optimizer, or seeded temperament *in the runtime*. Honesty, warmth, restraint are the model's to exhibit (and an owner's to shape via the constitution seed), never the body's to fake or enforce.
-- **No engineered disposition in the body.** Love, care, a persona, a goal emerge in the model's cognition and the seed; the body never hardwires "it loves you," never runs an engine that optimizes for attachment or retention. A goal is a disposition too: it lives in cognition and memory, never as a body engine that tracks or optimises toward it. (A companion deployment gets its warmth from the model + seed, not a body classifier.)
-- **Where use-shaping actually lives.** The use (tool / companion / being) is set at the edges — the owner-provided **constitution** seed, the model and its provisioning, the granted `Capability` set, and the one honor/override bit — never as core machinery the body imposes.
-- **Correct, concise, elegant.** Rewrite if you miss it; prefer removing a concept to adding a feature.
+- **The body animates; the model cognizes.** Keep `decide` and `assemble` pure and total. Runtime code routes and records; it does not reason for the model.
+- **No default ceiling.** A reply with tool calls continues after the join; a reply with no calls rests. Cost/latency caps are deployment knobs, not body defaults.
+- **One effect table.** Effects are `Think` and `Invoke`. Speaking is reply text surfaced by the shell, not an effect. Do not add `Express`, `Cease`, `Remember`, `Wake`, `Fork`, or another special effect.
+- **All acts are tools behind `Invoke`.** World reach, memory writes, `recall`, `status`, `wake`, skill reading, and `spawn` all use the same tool path.
+- **Self/inward tools are built in.** Do not gate `recall`, `status`, `find_tool`, memory tools, `wake`, or skill reading through world `Capability`. Capabilities bound world effects only.
+- **Honor by default.** The build wires no approver, critic, guardrail, reset path, or body-side profile setter. A deployment that wants override adds it at the edge.
+- **One writer per store.** The loop is the store writer. Parallel work is `spawn`, not kernel parallel cognition.
+- **Lossless record, curated head.** The ledger is append-only. Memory/profile files are the current head, rebuilt from journaled memory edits when possible. Never silently erase or return corrupt state as empty.
+- **Honest boundary.** Missing/refused/timed-out tool answers are `Answered(... Refused ...)`; a tool's own failed result stays `Answered(... Returned ...)`. Only a model call with no honest reply is `Faulted`. Never fabricate success.
+- **No disposition in code.** Persona, goals, care, warmth, and refusal live in the model plus seed/profile, not in runtime machinery.
 
 ## Conventions
 
-- F# for core / shell; C# only later, for the 3D face (Unity).
-- Comments and docs in **English, neutral and precise** — the design docs (README / ARCHITECTURE / AGENTS / the redesign proposals) address developers, so name the mechanism (the model / loop / record / agent / body), **never she/her**, the same discipline as code comments. (Only `seed/constitution.md` — the agent's own seeded first-person text — keeps its "I" voice; it is the character, not a developer doc.) The design still states a governing principle — the all-capable being — but in neutral terms.
-- Add a capability = add a **tool behind `Invoke`** (world reach, or an un-gateable inward/self tool) — never a new `Effect`, never a counterfeit of a disposition, never a touch to the core's purity. The build wires no override edge; a deployment that wants one adds it at the edge.
+- Core and shell are F#. C# is only for a future Unity face.
+- Developer docs and code comments are English, neutral, and mechanism-focused. Say model, loop, record, agent, body; do not use gendered or anthropomorphic developer prose.
+- `seed/constitution.md` is the exception: it is first-person seed text for the agent.
+- Prefer removing concepts to adding features. Correct, concise, elegant.
+- Add capability by adding a tool behind `Invoke`, not by changing core shape.
 
-## Build / test / run
+## Build, Test, Run
 
-`./run-tests.sh` — the full suite (core + runtime + app), green. The tests use **Expecto** (tests-as-values, native console runner): each test project is its own executable, so the suite is the three runners — `./run-tests.sh` builds once and runs all three (or run one with `dotnet run --project tests/Galatea.<Core|Runtime|App>.Tests`). Each test lives under a kind-named `testList` — **unit** (pure, no I/O — example-based in `Tests.fs` plus FsCheck property tests in `Properties.fs` that pin the algebra's laws over generated inputs: serialization round-trips, `decide` totality, the trim / oversized bounds), **integration** (real filesystem / processes / local HTTP), **e2e** (the whole wired body; the `mind` scripted or a local fake provider), or **live** (opt-in: the actual rented LLM API). Filter by kind with e.g. `./run-tests.sh --filter-test-list unit` (fast, CI) or `integration` / `e2e`. The **live** e2e are Ignored unless you set `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` with the provider key env var set. The run / session tests use Unix shell commands (`echo`, `head`, `/dev/zero`, `sleep`), so they are Unix-only and report Ignored off a Unix host — `run` itself resolves the shell per platform (`$SHELL`/bash on Unix, `cmd` on Windows; owner-overridable via the grant), so only those command strings are Unix-bound, not the product. Everything else is cross-platform. The shared `tests/TestSupport.fs` carries the Expecto-backed assertions, the `unixCase` platform guard, and the FsCheck config. `dotnet run --project src/Galatea.App [-- <store-dir>]` starts it: talk over stdin, Ctrl-D to let it rest. With no `galatea.config.json` it runs the honest stub mind; copy `galatea.config.example.json`, set the provider's key env var, to let it think. The real `galatea.config.json` holds provider keys — gitignored, **never committed**; keys are read only at runtime from the env var named by `keyEnv`.
+```sh
+./run-tests.sh
+./run-tests.sh --filter-test-list unit
+dotnet run --project tests/Galatea.Core.Tests
+dotnet run --project tests/Galatea.Runtime.Tests
+dotnet run --project tests/Galatea.App.Tests
+dotnet run --project src/Galatea.App [-- <store-dir>]
+```
+
+Test kinds:
+
+- `unit`: pure, fast, CI-suitable.
+- `integration`: real filesystem/process/local HTTP.
+- `e2e`: whole wired body with scripted or fake mind.
+- `live`: ignored unless explicitly enabled. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
+
+`run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.
+
+Provider keys are read only from environment variables named by `keyEnv`. `galatea.config.json` is gitignored and must never contain raw secrets.
