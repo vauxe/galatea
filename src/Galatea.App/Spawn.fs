@@ -35,7 +35,10 @@ module Spawn =
     // tool map, and needs that same map (incl. spawn) to build the child's registry — so a child can act and spawn.
     type Deps =
         { mind: Mind
+          blobs: Blobs
           clock: Clock
+          grants: ToolGrant list
+          parentStore: string
           budget: unit -> Budget
           recentBound: int
           timeout: TimeSpan
@@ -64,8 +67,9 @@ module Spawn =
         else false
 
     // Run a child to rest on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
-    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of the parent's) and the SHARED
-    // world tools (so it can act, and itself spawn). Its store is deleted when it rests.
+    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of the parent's). Capability-
+    // enforced world tools are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
+    // Its store is deleted when it rests.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir = Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
         task {
@@ -77,15 +81,25 @@ module Spawn =
             try
                 Store.init childDir
                 // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
-                // is never fs-grantable (Capability.validate), so the child can't reach the parent's memory via fs/run
-                // either — the isolation boundary is the parent's curated record. No status (the child is ephemeral); the shared
-                // world tools (incl. spawn → recursion) come from `world`.
+                // is never fs-grantable (Capability.validate), so the child can't reach its own scratch by inheriting
+                // a parent-validated fs handler whose grant happens to cover /tmp. No status (the child is ephemeral);
+                // shared world adapters (incl. spawn → recursion and mounted MCP) come from `world`. Tool-output blobs
+                // use the parent's blob store: the child rents the parent mind adapter, and its final result is joined
+                // back into the parent's record after the ephemeral child store is deleted.
+                let childGrants = d.grants |> List.filter (WorldTools.validForStore d.parentStore)
+                let childProvisioned, _ = WorldTools.provision childDir d.blobs childGrants
+                let childWorld =
+                    (childProvisioned, d.world.Value)
+                    ||> Map.fold (fun acc k v -> if Map.containsKey k acc then acc else Map.add k v acc)
                 let childMem = FileMemory.create childDir d.clock
                 let childFaces: Faces =
                     { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
                       stream = ignore // a child's words are collected whole on rest, not streamed live
                       notify = (fun _ -> Task.FromResult()) }
-                let childTools = BuiltinTools.registry childMem d.clock (Store.armWake childDir) None None d.world.Value // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
+                let childTools =
+                    BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childWorld
+                    |> Map.map (fun _ (s, h) -> s, Oversized.wrap d.blobs h)
+                    |> ToolRegistry.create // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound

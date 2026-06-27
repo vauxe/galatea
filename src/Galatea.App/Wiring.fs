@@ -23,22 +23,28 @@ module Wiring =
           timeout: TimeSpan
           toolTimeout: TimeSpan    // the generous per-invoke backstop (Loop.Env.toolTimeout), passed to a spawned child's loop
           world: Map<string, ToolSchema * ToolRegistry.Handler>   // provisioned fs / run (+ mcp), merged by the caller
+          grants: ToolGrant list                                  // capability-enforced grants, revalidated for each child store
+          parentStore: string                                     // store that grants must not touch before any child revalidation
           deferred: Set<string>                                   // MCP tool names kept out of the always-rendered frame
           skillsDir: string                                       // "" = no skill tool
           status: (unit -> Outcome) option                        // the live-situation reader (the status built-in)
           recall: (BuiltinTools.RecallFilter -> Outcome) option } // the ledger-history reader (recall scope:history)
 
-    // `spawn` is always available — a fresh child instance of the body, given the same bounded world so it can act and
+    let private capabilityToolNames = Set.ofList [ "fs_read"; "fs_write"; "fs_edit"; "run" ]
+
+    // `spawn` is always available — a fresh child instance of the body, given the same owner grants so it can act and
     // itself spawn (recursion, depth-bounded in Spawn). `skill` only when a skills dir is configured. The UNWRAPPED
-    // `we` feeds the loop's own Oversized.wrap below, so each handler is bounded EXACTLY once — wrapping twice would
-    // re-blob an already-bounded result behind a truncated ref. The child world is bounded the same way.
+    // `we` feeds the loop's own Oversized.wrap below, so each parent handler is bounded EXACTLY once — wrapping twice
+    // would re-blob an already-bounded result behind a truncated ref. A child re-provisions capability tools against
+    // its own store before wrapping them.
     let buildTools (t: Tooling) : Tools =
         let spawnWorld: Map<string, ToolSchema * ToolRegistry.Handler> ref = ref Map.empty
         let spawnDeps: Spawn.Deps =
-            { mind = t.spawnMind; clock = t.clock; budget = t.budget; recentBound = t.recentBound; timeout = t.timeout; toolTimeout = t.toolTimeout; world = spawnWorld }
+            { mind = t.spawnMind; blobs = t.blobs; clock = t.clock; grants = t.grants; budget = t.budget
+              parentStore = t.parentStore; recentBound = t.recentBound; timeout = t.timeout; toolTimeout = t.toolTimeout; world = spawnWorld }
         let we = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.world
         let we = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) we else we
-        spawnWorld.Value <- (we |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h))
+        spawnWorld.Value <- we |> Map.filter (fun name _ -> not (Set.contains name capabilityToolNames))
         BuiltinTools.handlers t.memory t.clock t.armWake t.status t.recall we
         |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h)
         |> ToolRegistry.createDeferring t.deferred
