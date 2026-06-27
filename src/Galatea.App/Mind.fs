@@ -202,19 +202,27 @@ module MindAdapter =
         | Refused why -> "refused — " + why
         | Returned ps -> ps |> List.map (function Text t -> t | Image b -> imageMarker b | b -> Format.partsText [ b ]) |> String.concat ""
 
-    // For the Anthropic tool_result (whose `content` may be a block ARRAY): when the outcome carries images, render a
-    // NATIVE image block per image (the bytes reach the model), with text blocks for the rest; a text-only / refused
-    // outcome stays a plain string (simplest, always valid).
+    // For the Anthropic tool_result (whose `content` may be a block ARRAY): when the outcome carries images, render the
+    // copyable handle plus a NATIVE image block per image (the bytes reach the model); a text-only / refused outcome stays a
+    // plain string (simplest, always valid).
     let private anthropicToolResultContent (blobs: Blobs) (o: Outcome) : Task<obj> =
         task {
             match o with
             | Refused why -> return box ("refused — " + why)
             | Returned ps when ps |> List.exists (function Image _ -> true | _ -> false) ->
-                let! blocks =
+                let! chunks =
                     ps
-                    |> List.map (fun b -> task { match b with Text x -> return box {| ``type`` = "text"; text = x |} | Image im -> return! anthropicImg blobs im | _ -> return box {| ``type`` = "text"; text = Format.partsText [ b ] |} })
+                    |> List.map (fun b ->
+                        task {
+                            match b with
+                            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
+                            | Image im ->
+                                let! native = anthropicImg blobs im
+                                return [| box {| ``type`` = "text"; text = imageMarker im |}; native |]
+                            | _ -> return [| box {| ``type`` = "text"; text = Format.partsText [ b ] |} |]
+                        })
                     |> List.toArray |> Task.WhenAll
-                return box blocks
+                return box (Array.concat chunks)
             | Returned ps -> return box (Format.partsText ps)
         }
     let private argsObj (a: string) : obj = try (use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a) in box (d.RootElement.Clone())) with _ -> box {| |}
@@ -464,9 +472,9 @@ module MindAdapter =
             }
         attempt 1
 
-    // Read a Server-Sent-Events stream, calling `onData` with each `data:` payload (the opaque JSON of one event), so a
-    // streaming adapter can surface text deltas live and assemble the reply as items complete. `[DONE]` and blank data
-    // are skipped. The connection is established with the same transient retry; a mid-stream read fault throws (→ Faulted).
+    // Read a Server-Sent-Events stream, calling `onData` with each non-blank `data:` payload (the opaque JSON of one event,
+    // or Chat's `[DONE]` terminal marker), so a streaming adapter can surface text deltas live and prove completion. The
+    // connection is established with the same transient retry; a mid-stream read or parse fault throws (→ Faulted).
     // An idle deadline (streamIdle) fires only on INACTIVITY — re-armed before each read, so a flowing stream pushes it
     // out indefinitely (no total-duration ceiling) and only a genuine stall tears the read down. It is linked to `ct`, so
     // the caller's cancellation (a deployment hard-cap, shutdown) still tears the stream down promptly past its deadline.
@@ -484,7 +492,7 @@ module MindAdapter =
                 | null -> go <- false
                 | l when l.StartsWith "data:" ->
                     let payload = l.Substring(5).Trim()
-                    if payload <> "" && payload <> "[DONE]" then onData payload
+                    if payload <> "" then onData payload
                 | _ -> ()
         }
 
@@ -506,9 +514,16 @@ module MindAdapter =
             |> List.map (fun c -> strProp c "text" "")
             |> String.concat ""
         let calls =
+            let requiredCallString field (it: JsonElement) =
+                match tryProp it field with
+                | Some v when v.ValueKind = JsonValueKind.String ->
+                    let value = v.GetString()
+                    if System.String.IsNullOrWhiteSpace value then failwithf "responses function_call missing %s" field
+                    else value
+                | _ -> failwithf "responses function_call missing %s" field
             output
             |> List.filter (fun it -> strProp it "type" "" = "function_call")
-            |> List.choose (fun it -> let name = strProp it "name" "" in if name = "" then None else Some { tool = ToolRef name; args = Args(strProp it "arguments" "") })
+            |> List.map (fun it -> { tool = ToolRef(requiredCallString "name" it); args = Args(requiredCallString "arguments" it) })
         let reasoning =
             output
             |> List.filter (fun it -> strProp it "type" "" = "reasoning")
@@ -522,54 +537,134 @@ module MindAdapter =
         { say = say; calls = calls; reasoning = reasoning }
 
     // Stream the Responses SSE: surface each `output_text.delta` live via `stream` (the spoken words, as they form), and
-    // collect each completed `output_item.done` item; on the terminal `response.completed` the stream ends. The collected
-    // items are exactly the non-streaming `output[]` shape, so the assembled Reply reuses `extractResponses` verbatim — no
-    // second parser. A malformed event line is skipped (never fatal mid-stream); reasoning deltas aren't surfaced (the
-    // encrypted reasoning rides the completed item, captured by extractResponses). The kernel still folds one atomic reply.
+    // collect each completed `output_item.done` item; `response.completed` and `response.incomplete` are terminal, with
+    // incomplete committing the partial turn instead of faulting. The collected items are exactly the non-streaming
+    // `output[]` shape, so the assembled Reply reuses `extractResponses` verbatim — no second parser. A malformed event
+    // line faults at the provider boundary; reasoning deltas aren't surfaced (the encrypted reasoning rides the completed
+    // item, captured by extractResponses). The kernel still folds one atomic reply.
     let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
         task {
             let items = System.Collections.Generic.List<string>()
-            let mutable failure = None // an in-band provider failure (status != completed) — surfaced honestly, never a fabricated partial
-            let onData (payload: string) =
-                try
-                    use d = JsonDocument.Parse payload
-                    let root = d.RootElement
-                    match strProp root "type" "" with
-                    | "response.output_text.delta" -> stream (strProp root "delta" "") // the spoken words, live
-                    | "response.output_item.done" -> (match tryProp root "item" with Some it -> items.Add(it.GetRawText()) | None -> ())
-                    | "response.completed" ->
-                        match tryProp root "response" |> Option.bind (fun r -> tryProp r "usage") with
-                        | Some u ->
-                            let cached = tryProp u "input_tokens_details" |> Option.map (fun d -> intProp d "cached_tokens") |> Option.defaultValue 0 // OpenAI automatic prefix caching, read portion
-                            reportUsage (sprintf "in=%d out=%d%s" (intProp u "input_tokens") (intProp u "output_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
-                        | None -> ()
-                    | "response.failed" | "error" ->
-                        // a genuine provider failure mid-stream — NOT a truncation (response.incomplete is a partial the
-                        // model still sees, so it assembles normally). Capture a best-effort reason; raised after the stream drains.
-                        let strAt (path: string list) =
-                            (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
-                            |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
-                        failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
+            let outputText = StringBuilder()
+            let mutable outputTextDone = None
+            let refusalText = StringBuilder()
+            let mutable refusalTextDone = None
+            let mutable hasMessageItem = false
+            let mutable pendingFunctionCall = false
+            let mutable terminal = false
+            let mutable failure = None // an in-band provider failure — surfaced honestly, never a fabricated partial
+            let messageItem text =
+                sprintf """{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}""" (JsonSerializer.Serialize text)
+            let addItem (it: JsonElement) =
+                let kind = strProp it "type" ""
+                if kind = "message" then hasMessageItem <- true
+                if kind = "function_call" then pendingFunctionCall <- false
+                items.Add(it.GetRawText())
+            let terminalResponse (root: JsonElement) =
+                terminal <- true
+                match tryProp root "response" with
+                | Some r ->
+                    match tryProp r "usage" with
+                    | Some u ->
+                        let cached = tryProp u "input_tokens_details" |> Option.map (fun d -> intProp d "cached_tokens") |> Option.defaultValue 0 // OpenAI automatic prefix caching, read portion
+                        reportUsage (sprintf "in=%d out=%d%s" (intProp u "input_tokens") (intProp u "output_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
+                    | None -> ()
+                    match tryProp r "output" with
+                    | Some output when output.ValueKind = JsonValueKind.Array ->
+                        if output.GetArrayLength() > 0 then
+                            items.Clear()
+                            hasMessageItem <- false
+                            for it in output.EnumerateArray() do addItem it
+                            pendingFunctionCall <- false
                     | _ -> ()
-                with _ -> ()
+                | None -> ()
+            let incompleteReason (root: JsonElement) =
+                tryProp root "response"
+                |> Option.bind (fun r -> tryProp r "incomplete_details")
+                |> Option.bind (fun d -> tryProp d "reason")
+                |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+            let onData (payload: string) =
+                use d = JsonDocument.Parse payload
+                let root = d.RootElement
+                match strProp root "type" "" with
+                | "response.output_text.delta" ->
+                    let delta = strProp root "delta" ""
+                    outputText.Append delta |> ignore
+                    stream delta // the spoken words, live
+                | "response.output_text.done" ->
+                    let text =
+                        match tryProp root "text" with
+                        | Some t when t.ValueKind = JsonValueKind.String -> t.GetString()
+                        | _ -> outputText.ToString()
+                    outputTextDone <- Some text
+                | "response.output_item.added" ->
+                    match tryProp root "item" with
+                    | Some it when strProp it "type" "" = "function_call" -> pendingFunctionCall <- true
+                    | _ -> ()
+                | "response.function_call_arguments.delta" | "response.function_call_arguments.done" ->
+                    pendingFunctionCall <- true
+                | "response.output_item.done" ->
+                    match tryProp root "item" with
+                    | Some it -> addItem it
+                    | None -> failure <- Some "response output_item.done was missing item"
+                | "response.refusal.delta" | "response.refusal.done" ->
+                    let text =
+                        match tryProp root "refusal" with
+                        | Some r when r.ValueKind = JsonValueKind.String -> r.GetString()
+                        | _ -> strProp root "delta" ""
+                    if text <> "" then
+                        if strProp root "type" "" = "response.refusal.done" then
+                            refusalTextDone <- Some text
+                        else
+                            refusalText.Append text |> ignore
+                            stream text
+                | "response.completed" ->
+                    terminalResponse root
+                | "response.incomplete" ->
+                    terminalResponse root
+                    match incompleteReason root with
+                    | Some "max_output_tokens" -> ()
+                    | Some reason -> failure <- Some("responses stream incomplete: " + reason)
+                    | None -> failure <- Some "responses stream incomplete without a usable reason"
+                | "response.failed" | "error" ->
+                    // a genuine provider failure mid-stream. Capture a best-effort reason; raised after the stream drains.
+                    let strAt (path: string list) =
+                        (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
+                        |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+                    failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
+                | _ -> ()
             do! readSse url headers body onData ct
             match failure with
             | Some why -> return failwithf "responses stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
-            | None -> return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," items))
+            | None when pendingFunctionCall -> return failwith "responses stream ended with an incomplete function_call"
+            | None when not terminal -> return failwith "responses stream ended before a terminal response event"
+            | None ->
+                let text =
+                    let output = outputTextDone |> Option.defaultValue (outputText.ToString())
+                    if output <> "" then output
+                    else refusalTextDone |> Option.defaultValue (refusalText.ToString())
+                let finalItems =
+                    [ if text <> "" && not hasMessageItem then yield messageItem text
+                      for it in items -> it ]
+                return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," finalItems))
         }
 
     // Stream the OpenAI Chat Completions SSE. Unlike Responses (whole items), Chat delivers FRAGMENTS: `delta.content`
     // accrues the spoken text (surfaced live), `delta.tool_calls[]` fragments accrue per `index` (name early, arguments
     // across chunks), `delta.reasoning_content` accrues the reasoning (captured for recall, never spoken). The terminal
-    // `[DONE]` is skipped by readSse. Assembled into one atomic Reply.
+    // `[DONE]` is forwarded by readSse and marks completion here. Assembled into one atomic Reply.
     let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
         task {
             let say = StringBuilder()
             let reasoning = StringBuilder()
             let calls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>() // index → (name, args)
+            let mutable completed = false
+            let mutable finishReasonToolCalls = false
             let mutable failure = None // an in-band provider failure (a 200 stream that then carries {"error":...}) — surfaced honestly, never a fabricated partial
             let onData (payload: string) =
-                try
+                if payload = "[DONE]" then
+                    completed <- true
+                else
                     use d = JsonDocument.Parse payload
                     (match tryProp d.RootElement "error" with Some e when e.ValueKind = JsonValueKind.Object -> failure <- Some(strProp e "message" "stream error") | _ -> ()) // honest at the boundary, same as the Responses path
                     (match tryProp d.RootElement "usage" with
@@ -579,9 +674,16 @@ module MindAdapter =
                      | _ -> ()) // final chunk, when stream_options.include_usage
                     match arrProp d.RootElement "choices" with
                     | first :: _ ->
+                        match tryProp first "finish_reason" with
+                        | Some fr when fr.ValueKind = JsonValueKind.String && fr.GetString() = "content_filter" ->
+                            failure <- Some "content omitted by provider content filter"
+                        | Some fr when fr.ValueKind = JsonValueKind.String && fr.GetString() = "tool_calls" ->
+                            finishReasonToolCalls <- true
+                        | _ -> ()
                         match tryProp first "delta" with
                         | Some delta ->
                             (match strProp delta "content" "" with "" -> () | c -> say.Append c |> ignore; stream c)
+                            (match strProp delta "refusal" "" with "" -> () | r -> say.Append r |> ignore; stream r)
                             reasoning.Append(strProp delta "reasoning_content" "") |> ignore
                             for tc in arrProp delta "tool_calls" do
                                 let idx = match tryProp tc "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
@@ -591,10 +693,14 @@ module MindAdapter =
                                 | None -> ()
                         | None -> ()
                     | [] -> ()
-                with _ -> ()
             do! readSse url headers body onData ct
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None when not completed -> return failwith "openai stream ended before [DONE]"
+            | None when calls |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0) ->
+                return failwith "openai stream ended with an incomplete tool_call"
+            | None when finishReasonToolCalls && calls.Count = 0 ->
+                return failwith "openai stream ended with tool_calls finish_reason but no tool call"
             | None ->
                 let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
                 return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
@@ -610,57 +716,70 @@ module MindAdapter =
             let say = StringBuilder()
             let mutable usageIn, usageOut = 0, 0 // input on message_start, output on message_delta — reported together at the end
             let mutable cacheRead, cacheWrite = 0, 0 // prompt-cache read/creation tokens (message_start) — display-only, surfaces cache effectiveness like cc
+            let mutable completed = false
+            let mutable sawMessageDelta = false
             let mutable failure = None // an in-band provider failure (a mid-stream `error` event, or a classifier refusal) — surfaced honestly, never a fabricated partial
             // index → (kind, toolName, toolId, accumulator: text/json, thinkingSig)
             let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
             let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
             let onData (payload: string) =
-                try
-                    use d = JsonDocument.Parse payload
-                    let root = d.RootElement
-                    let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
-                    match strProp root "type" "" with
-                    | "message_start" ->
-                        match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with
-                        | Some u ->
-                            usageIn <- intProp u "input_tokens"
-                            cacheRead <- intProp u "cache_read_input_tokens"
-                            cacheWrite <- intProp u "cache_creation_input_tokens"
-                        | None -> ()
-                    | "message_delta" ->
-                        (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
-                        // a safety-classifier refusal arrives as delta.stop_reason="refusal" (HTTP 200; the streamed partial is
-                        // discarded): surface it as a fault, never a silent empty rest — the body renders no reply the model didn't give.
-                        match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
-                        | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
-                        | _ -> ()
-                    | "content_block_start" ->
-                        match tryProp root "content_block" with
-                        | Some cb ->
-                            let (_, _, _, acc, _) = ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
-                            if strProp cb "type" "" = "redacted_thinking" then acc.Append(strProp cb "data" "") |> ignore // redacted blocks carry `data` at start, no deltas
-                        | None -> ()
-                    | "content_block_delta" ->
-                        match tryProp root "delta" with
-                        | Some delta ->
-                            let (_, _, _, acc, sg) = ensure idx "" "" ""
-                            match strProp delta "type" "" with
-                            | "text_delta" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
-                            | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
-                            | "input_json_delta" -> acc.Append(strProp delta "partial_json" "") |> ignore
-                            | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
-                            | _ -> ()
-                        | None -> ()
-                    | "error" ->
-                        // a genuine provider failure mid-stream (e.g. overloaded_error) — captured here, raised after the
-                        // stream drains, so the shell folds a Faulted rather than a fabricated empty/partial reply.
-                        let why = match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with Some m when m.ValueKind = JsonValueKind.String -> m.GetString() | _ -> "stream error"
-                        failure <- Some why
+                use d = JsonDocument.Parse payload
+                let root = d.RootElement
+                let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                match strProp root "type" "" with
+                | "message_start" ->
+                    match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with
+                    | Some u ->
+                        usageIn <- intProp u "input_tokens"
+                        cacheRead <- intProp u "cache_read_input_tokens"
+                        cacheWrite <- intProp u "cache_creation_input_tokens"
+                    | None -> ()
+                | "message_delta" ->
+                    sawMessageDelta <- true
+                    (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
+                    // a safety-classifier refusal arrives as delta.stop_reason="refusal" (HTTP 200; the streamed partial is
+                    // discarded): surface it as a fault, never a silent empty rest — the body renders no reply the model didn't give.
+                    match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
+                    | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
                     | _ -> ()
-                with _ -> ()
+                | "content_block_start" ->
+                    match tryProp root "content_block" with
+                    | Some cb ->
+                        let (_, _, _, acc, _) = ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
+                        if strProp cb "type" "" = "tool_use" && strProp cb "name" "" = "" then
+                            failure <- Some "anthropic tool_use block missing name"
+                        if strProp cb "type" "" = "redacted_thinking" then acc.Append(strProp cb "data" "") |> ignore // redacted blocks carry `data` at start, no deltas
+                    | None -> ()
+                | "content_block_delta" ->
+                    match tryProp root "delta" with
+                    | Some delta ->
+                        let current = match blocks.TryGetValue idx with | true, e -> Some e | _ -> None
+                        let (_, _, _, acc, sg) = ensure idx "" "" ""
+                        match strProp delta "type" "" with
+                        | "text_delta" ->
+                            match current with
+                            | Some(k, _, _, _, _) when k = "text" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
+                            | _ -> failure <- Some "anthropic text delta without text block"
+                        | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
+                        | "input_json_delta" ->
+                            match current with
+                            | Some(k, _, _, _, _) when k = "tool_use" -> acc.Append(strProp delta "partial_json" "") |> ignore
+                            | _ -> failure <- Some "anthropic tool args delta without tool_use block"
+                        | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
+                        | _ -> ()
+                    | None -> ()
+                | "message_stop" -> completed <- true
+                | "error" ->
+                    // a genuine provider failure mid-stream (e.g. overloaded_error) — captured here, raised after the
+                    // stream drains, so the shell folds a Faulted rather than a fabricated empty/partial reply.
+                    let why = match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with Some m when m.ValueKind = JsonValueKind.String -> m.GetString() | _ -> "stream error"
+                    failure <- Some why
+                | _ -> ()
             do! readSse url headers body onData ct
             match failure with
             | Some why -> return failwithf "anthropic stream failed: %s" why // → the shell folds Faulted, never a fabricated reply
+            | None when not completed -> return failwith "anthropic stream ended before message_stop"
+            | None when not sawMessageDelta -> return failwith "anthropic stream ended before message_delta"
             | None ->
                 if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
                     let cache = (if cacheRead > 0 then sprintf " cache_read=%d" cacheRead else "") + (if cacheWrite > 0 then sprintf " cache_write=%d" cacheWrite else "")
@@ -802,23 +921,13 @@ module MindAdapter =
     let private envelopeReasoning (model: string) (reply: Reply) : Reply =
         { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
 
-    // Honest at the boundary: a well-formed 200 stream that yields NO text AND NO tool call is not a "rest" — it is a
-    // non-answer (a stuck endpoint, an empty/garbled body, a stream dropped before any content). A real rest always says
-    // something or calls a tool, so an empty reply FAULTS (→ the shell folds Faulted, never a fabricated empty turn shown as
-    // the model resting). Reasoning-only counts as empty (hidden thought, no output). cc likewise treats a content-less
-    // stream as an error.
-    let private orFaultIfEmpty (reply: Reply) : Reply =
-        if reply.say = "" && List.isEmpty reply.calls then failwith "provider returned an empty reply (no text, no tool call)"
-        else reply
-
     let openAi (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
         { think =
             fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
                     let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
-                    let! reply = openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key () ] body ct
-                    return orFaultIfEmpty reply
+                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key () ] body ct
                 } }
 
     let anthropic (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
@@ -829,7 +938,7 @@ module MindAdapter =
                     let! msgs = anthropicMessages blobs model prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem reasoningEffort
                     let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl (key ())) body ct
-                    return envelopeReasoning model (orFaultIfEmpty reply)
+                    return envelopeReasoning model reply
                 } }
 
     let responses (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
@@ -839,7 +948,7 @@ module MindAdapter =
                     let! input = responsesInput blobs model prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
                     let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key () ] body ct
-                    return envelopeReasoning model (orFaultIfEmpty reply)
+                    return envelopeReasoning model reply
                 } }
 
     // A deterministic, no-network mind for when no key is configured. Honestly flags it's the stub and echoes the last
@@ -849,8 +958,7 @@ module MindAdapter =
             fun prompt _ct ->
                 let last =
                     prompt.recent
-                    |> List.filter (fun t -> match t.role with User _ -> true | _ -> false)
-                    |> List.tryLast
+                    |> List.tryFindBack (fun t -> match t.role with User _ -> true | _ -> false)
                     |> Option.map (fun t -> textOf t.content)
                     |> Option.defaultValue ""
                 let say =
@@ -905,20 +1013,17 @@ module MindAdapter =
     // usage (in=/out=) for the `status` tool — display-only observability, never a body-imposed budget (that stays chars).
     let fromConfig (blobs: Blobs) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
         match Config.activeProvider cfg with
-        | None -> stub
-        | Some p ->
-            match Config.resolveKey p with
-            | None -> stub // no key at startup → stub (an unconfigured mind, surfaced honestly)
-            | Some _ ->
-                // a thunk re-read on every request, so a key rotated in the env takes effect without a restart (the
-                // long-uptime concern for a continuous being); an empty re-read → an honest 401 → Faulted, never a crash.
-                let key () = Config.resolveKey p |> Option.defaultValue ""
-                let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
-                match cfg.active with
-                | "openai" -> openAi p.model baseUrl key blobs p.maxTokens stream reportUsage // Chat Completions; None → the field is omitted (the server's own max)
-                | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage // Responses API; reasoning enabled iff reasoningEffort set
-                | "anthropic" ->
-                    match p.maxTokens with
-                    | Some mt -> anthropic p.model baseUrl key blobs mt p.reasoningEffort stream reportUsage // adaptive thinking enabled iff reasoningEffort set
-                    | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
-                | _ -> stub
+        | Some p when Option.isSome (Config.resolveKey p) ->
+            // a thunk re-read on every request, so a key rotated in the env takes effect without a restart (the
+            // long-uptime concern for a continuous being); an empty re-read → an honest 401 → Faulted, never a crash.
+            let key () = Config.resolveKey p |> Option.defaultValue ""
+            let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl cfg.active)
+            match cfg.active with
+            | "openai" -> openAi p.model baseUrl key blobs p.maxTokens stream reportUsage // Chat Completions; None → the field is omitted (the server's own max)
+            | "openai-responses" -> responses p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage // Responses API; reasoning enabled iff reasoningEffort set
+            | "anthropic" ->
+                match p.maxTokens with
+                | Some mt -> anthropic p.model baseUrl key blobs mt p.reasoningEffort stream reportUsage // adaptive thinking enabled iff reasoningEffort set
+                | None -> stub // Anthropic requires max_tokens and the body never guesses it → unconfigured, like a missing key
+            | _ -> stub
+        | _ -> stub // no active provider or no key at startup → stub (an unconfigured mind, surfaced honestly)

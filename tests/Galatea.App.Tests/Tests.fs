@@ -42,7 +42,7 @@ let private waitUntil (pred: unit -> bool) =
 
 let ``Format.partsText renders text and marks images`` () =
     Expect.equal (Format.partsText [ Text "hello" ]) ("hello") "should be equal"
-    Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image image/png]") "should contain"
+    Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image h image/png]") "the marker carries the hash so a recalled image remains addressable"
 
 // ================= Config (key only ever from an env var) =================
 
@@ -272,6 +272,29 @@ let ``the retire tool lets go of a memory by id; an empty id is a no-op`` () =
     selfTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) |> ignore
     Expect.isEmpty ((mem.readAll ()).Result) "the item was let go"
 
+let ``self memory tools return Refused when the memory edit fails`` () =
+    let mem: Memory =
+        { remember =
+            fun edit ->
+                match edit with
+                | Retire _ -> Task.FromException<unit>(System.IO.IOException "locked")
+                | _ -> Task.FromResult()
+          readAll = fun () -> Task.FromResult([]) }
+    match selfTool mem ignore "retire" """{"id":"stuck"}""" with
+    | Refused why -> Expect.stringContains why "memory edit failed" "a failed edit is a refused tool result, not a fabricated success"
+    | Returned parts -> failwithf "failed memory edit must not return success: %s" (Format.partsText parts)
+
+let ``self memory tools report success from the edit itself, without rereading the head`` () =
+    let wrote = ref false
+    let mem: Memory =
+        { remember = fun _ -> wrote.Value <- true; Task.FromResult()
+          readAll = fun () -> Task.FromException<MemoryItem list>(System.IO.IOException "head unavailable") }
+    match selfTool mem ignore "remember" """{"content":"durable enough"}""" with
+    | Returned parts ->
+        Expect.isTrue wrote.Value "the edit ran"
+        Expect.equal (Format.partsText parts) "remembered." "success does not depend on a follow-up readAll"
+    | Refused why -> failwithf "a successful edit must not be refused because readAll is unavailable: %s" why
+
 let ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now`` () =
     let mem = FileMemory.create (tmpDir ()) clock
     let arm secs =
@@ -466,7 +489,7 @@ let ``the OpenAI body carries a stable prompt_cache_key derived from the standin
     Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key (stable across turns)"
     Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key (derived from the frame)"
 
-let ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI`` () =
+let ``a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect`` () =
     let blobs = blobsTmp ()
     let bytes = [| 1uy; 2uy; 3uy |]
     let b = (blobs.put "image/png" bytes).Result
@@ -478,6 +501,7 @@ let ``a tool result image renders natively to Anthropic and as a hashed handle t
     let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" recent).Result) (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (an) ("\"type\":\"image\"") "the tool-result image is sent as a native Anthropic image block"
     Expect.stringContains (an) (Convert.ToBase64String bytes) "...with the actual bytes (the model can see the image)"
+    Expect.stringContains (an) (sprintf "[image %s image/png]" b.hash) "Anthropic also keeps the copyable handle so the model can remember the image later"
     // OpenAI: tool content is a string, but the image marker carries the FULL hash (recallable), not just the media type
     let oa = MindAdapter.openAiBody "m" "sys" ((MindAdapter.openAiMessages blobs recent).Result) (MindAdapter.openAiTools { tools = [] }) None
     Expect.stringContains (oa) (sprintf "[image %s image/png]" b.hash) "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
@@ -575,10 +599,15 @@ let ``perceived images carry a copyable handle marker into the native request (s
 let ``the remember tool keeps a perceived image via its handle (multimodal authoring)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
+    let hash = String.replicate 64 "a"
     // the handle the adapter showed: "<hash> <mediaType>" (brackets / "image " prefix tolerated)
-    selfTool mem ignore "remember" """{"content":"the red bicycle","images":["deadbeef image/png"]}""" |> ignore
-    let item = (mem.readAll ()).Result |> List.head
-    Expect.equal (item.content) ([ Text "the red bicycle"; Image { hash = "deadbeef"; mediaType = "image/png" } ]) "should be equal"
+    selfTool mem ignore "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png"]}""" hash) |> ignore
+    selfTool mem ignore "remember" """{"content":"not an image","images":["deadbeef image/png","../secret image/png"]}""" |> ignore
+    let items = (mem.readAll ()).Result
+    let item = items |> List.find (fun i -> Format.partsText i.content |> fun text -> text.Contains "red bicycle")
+    let invalid = items |> List.find (fun i -> Format.partsText i.content = "not an image")
+    Expect.equal (item.content) ([ Text "the red bicycle"; Image { hash = hash; mediaType = "image/png" } ]) "a valid content-addressed handle is kept"
+    Expect.equal (invalid.content) ([ Text "not an image" ]) "invalid image handles are ignored rather than becoming blob refs"
 
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url = MindAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
@@ -834,25 +863,46 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
     Expect.equal (List.length all) (1) "should be equal" // kept once — never duplicated by a redrive
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
 
+let ``FileMemory.remember includes image mediaType in the content-addressed id`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    (mem.remember (Write [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/png" } ])).Wait()
+    (mem.remember (Write [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/jpeg" } ])).Wait()
+    let all = (mem.readAll ()).Result
+    Expect.equal (List.length all) 2 "same hash with different media type is different memory content"
+    Expect.equal (all |> List.collect (fun i -> i.content) |> List.choose (function Image b -> Some b.mediaType | _ -> None) |> Set.ofList)
+        (set [ "image/png"; "image/jpeg" ])
+        "both media types remain reachable"
+
+let private memorySucceeded callTs cid tool args answerTs =
+    [ callTs, Replied([ Call(CallId cid, ToolRef tool, Args args) ], None)
+      answerTs, Answered(CallId cid, Returned [ Text "ok" ]) ]
+
 let ``FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)`` () =
     let events: (int64 * Event) list =
-        [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"alpha\"}") ], None)
-          150L, Replied([ Call(CallId 2, ToolRef "remember", Args "{\"content\":\"alpha\"}") ], None) // identical → idempotent
-          200L, Replied([ Call(CallId 3, ToolRef "remember", Args "{\"content\":\"beta\"}") ], None)
-          250L, Replied([ Call(CallId 4, ToolRef "revise", Args "{\"content\":\"who I am v1\"}") ], None)
-          300L, Replied([ Call(CallId 5, ToolRef "revise", Args "{\"content\":\"who I am v2\"}") ], None) ]
+        [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"alpha\"}" 100L
+          yield! memorySucceeded 140L 2 "remember" "{\"content\":\"alpha\"}" 150L // identical → idempotent
+          yield! memorySucceeded 190L 3 "remember" "{\"content\":\"beta\"}" 200L
+          yield! memorySucceeded 240L 4 "revise" "{\"content\":\"who I am v1\"}" 250L
+          yield! memorySucceeded 290L 5 "revise" "{\"content\":\"who I am v2\"}" 300L ]
     let items = FileMemory.foldEdits events
     Expect.equal (List.length items) (3) "two distinct memories + the profile"
     let alpha = items |> List.find (fun i -> Format.partsText i.content = "alpha")
-    Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first: the original ts stands, not the redrive's"
+    Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first by successful answer time, not attempted-call time"
     let prof = items |> List.find (fun i -> i.id = FileMemory.profileId)
     Expect.equal (Format.partsText prof.content) ("who I am v2") "Revise: the last write wins"
 
 let ``FileMemory.foldEdits: a Retire removes the item from the head-set`` () =
-    let one = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"ephemeral\"}") ], None) ]
+    let one = memorySucceeded 90L 1 "remember" "{\"content\":\"ephemeral\"}" 100L
     let (MemoryId eid) = (FileMemory.foldEdits one).[0].id
-    let withRetire = one @ [ 200L, Replied([ Call(CallId 2, ToolRef "retire", Args (sprintf "{\"id\":\"%s\"}" eid)) ], None) ]
+    let withRetire = one @ memorySucceeded 190L 2 "retire" (sprintf "{\"id\":\"%s\"}" eid) 200L
     Expect.isEmpty (FileMemory.foldEdits withRetire) "the retired memory is gone from the head-set"
+
+let ``FileMemory.foldEdits ignores refused memory calls because only a successful Answered commits`` () =
+    let events =
+        [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"not committed\"}") ], None)
+          200L, Answered(CallId 1, Refused "disk failed") ]
+    Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
 
 let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
     let dir = tmpDir ()
@@ -861,7 +911,7 @@ let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledg
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     File.WriteAllText(memFile, "corrupt — no fences") // the recoverable one (has a ledger source)
     File.WriteAllText(Path.Combine(dir, "memory", "orphan.md"), "corrupt — no fences") // no ledger source
-    let events = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"my recoverable memory\"}") ], None) ]
+    let events = memorySucceeded 90L 1 "remember" "{\"content\":\"my recoverable memory\"}" 100L
     let repaired, unrecoverable = FileMemory.reconcile dir events
     Expect.equal (List.length repaired) (1) "the ledger-sourced file is repaired"
     Expect.stringContains (String.concat "," unrecoverable) ("orphan.md") "the no-ledger-source corrupt file is reported, never silently dropped"
@@ -869,13 +919,93 @@ let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledg
     Expect.equal (List.length all) (1) "the repaired memory is readable again (orphan still skipped)"
     Expect.equal (Format.partsText all.[0].content) ("my recoverable memory") "repaired content matches the ledger"
 
+let ``FileMemory.reconcile repairs a parseable but drifted head from the ledger`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir (clockRef (ref 100L))
+    (mem.remember (Write [ Text "ledger truth" ])).Wait()
+    let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
+    let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
+    let drifted = { original with content = [ Text "tampered but parseable" ] }
+    File.WriteAllText(memFile, FileMemory.toMarkdown drifted)
+    let events = memorySucceeded 90L 1 "remember" "{\"content\":\"ledger truth\"}" 100L
+    let repaired, _ = FileMemory.reconcile dir events
+    Expect.equal (List.length repaired) (1) "a parseable head that disagrees with the ledger is repaired, not kept as current"
+    Expect.equal (Format.partsText (mem.readAll ()).Result.[0].content) ("ledger truth") "the ledger-authored content is current again"
+
+let ``FileMemory.reconcile repairs a parseable head whose timestamp drifted from the ledger`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir (clockRef (ref 100L))
+    (mem.remember (Write [ Text "ledger time" ])).Wait()
+    let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
+    let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
+    let drifted = { original with createdAt = Instant 999L }
+    File.WriteAllText(memFile, FileMemory.toMarkdown drifted)
+    let events = memorySucceeded 90L 1 "remember" "{\"content\":\"ledger time\"}" 100L
+    let repaired, _ = FileMemory.reconcile dir events
+    Expect.equal (List.length repaired) (1) "a timestamp drift changes recall ordering/time filters, so it is repaired too"
+    Expect.equal (mem.readAll ()).Result.[0].createdAt (Instant 100L) "the ledger commit timestamp is restored"
+
+let ``FileMemory.reconcile removes a parseable ledger-orphan from the current head`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir (clockRef (ref 100L))
+    (mem.remember (Write [ Text "retired truth" ])).Wait()
+    let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
+    let item = FileMemory.ofMarkdown (File.ReadAllText memFile)
+    (mem.remember (Retire item.id)).Wait()
+    File.WriteAllText(memFile, FileMemory.toMarkdown item)
+    let (MemoryId id) = item.id
+    let events =
+        [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"retired truth\"}" 100L
+          yield! memorySucceeded 190L 2 "retire" (sprintf "{\"id\":\"%s\"}" id) 200L ]
+    let _, unreconciled = FileMemory.reconcile dir events
+    Expect.stringContains (String.concat "," unreconciled) (Path.GetFileName memFile) "a parseable file with no current ledger source is reported"
+    Expect.isEmpty ((mem.readAll ()).Result) "the orphan is not kept as current memory after boot reconcile"
+
+let ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise`` () =
+    let dir = tmpDir ()
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    let _, unreconciled = FileMemory.reconcile dir []
+    Expect.isEmpty unreconciled "the reserved seed profile is current even before the model has revised it into the ledger"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded self" ]) "the seeded profile remains furnished"
+
+let ``FileMemory.reconcile keeps a parseable profile head before any successful profile edit`` () =
+    let dir = tmpDir ()
+    Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
+    let current = { id = FileMemory.profileId; content = [ Text "current self" ]; createdAt = Instant 100L }
+    File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), FileMemory.toMarkdown current)
+    let _, unreconciled = FileMemory.reconcile dir []
+    Expect.isEmpty unreconciled "before a successful profile edit, the current profile file is already the head"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "current self" ]) "the profile remains furnished"
+
+let ``FileMemory.reconcile removes a stale profile once the ledger retired profile`` () =
+    let dir = tmpDir ()
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    let profileFile = Path.Combine(dir, "memory", "profile.md")
+    let seeded = File.ReadAllText profileFile
+    File.Delete profileFile
+    File.WriteAllText(profileFile, seeded)
+    let events = memorySucceeded 190L 1 "retire" "{\"id\":\"profile\"}" 200L
+    let _, unreconciled = FileMemory.reconcile dir events
+    Expect.stringContains (String.concat "," unreconciled) ("profile.md") "a profile retired in the ledger is not protected by the pre-edit current-head rule"
+    Expect.equal (FileMemory.readProfile dir) ([]) "the retired profile is no longer furnished as current"
+
+let ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile`` () =
+    let dir = tmpDir ()
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    let events =
+        [ 200L, Replied([ Call(CallId 1, ToolRef "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
+          250L, Answered(CallId 1, Refused "disk failed") ]
+    let _, unreconciled = FileMemory.reconcile dir events
+    Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current head"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded self" ]) "the current profile remains furnished until a successful profile edit"
+
 let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
     (mem.remember (Write [ Text "a deleted memory" ])).Wait()
     File.Delete((Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]) // out-of-band deletion (not corruption)
     Expect.equal (List.length (mem.readAll ()).Result) (0) "the file is gone"
-    let events = [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"a deleted memory\"}") ], None) ]
+    let events = memorySucceeded 90L 1 "remember" "{\"content\":\"a deleted memory\"}" 100L
     let repaired, _ = FileMemory.reconcile dir events
     Expect.equal (List.length repaired) (1) "the deleted file is rebuilt from the ledger (a lost head, not only a corrupt one)"
     Expect.equal (Format.partsText (mem.readAll ()).Result.[0].content) ("a deleted memory") "the memory is back"
@@ -945,11 +1075,11 @@ let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one ho
     | Refused miss -> Expect.stringContains (miss) ("no such tool") "should contain" // honest, never a fabricated success
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
 
-let ``BuiltinTools.renderSelf renders a flat id-tagged list of the whole memory; empty says so`` () =
-    Expect.equal (BuiltinTools.renderSelf []) ("(your memory is empty)") "should be equal"
+let ``BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so`` () =
+    Expect.equal (Format.partsText (BuiltinTools.renderSelfBlocks [])) ("(your memory is empty)") "should be equal"
     let item id content : MemoryItem =
         { id = MemoryId id; content = [ Text content ]; createdAt = Instant 0L }
-    let r = BuiltinTools.renderSelf [ item "a" "I noticed the rain."; item "b" "I like dawn." ]
+    let r = Format.partsText (BuiltinTools.renderSelfBlocks [ item "a" "I noticed the rain."; item "b" "I like dawn." ])
     Expect.stringContains (r) ("[a]") "should contain" // the id, so it can be passed to Retire
     Expect.stringContains (r) ("I noticed the rain.") "should contain"
     Expect.stringContains (r) ("[b]") "should contain"
@@ -963,6 +1093,24 @@ let ``the recall tool lists in the catalog and returns the whole memory`` () =
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.recallRef) "should contain"
     match (tools.invoke { tool = BuiltinTools.recallRef; args = Args "" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("I belong to no one.") "should contain"
+    | Refused _ -> failwith "the recall must return the memory"
+
+let ``the recall tool returns remembered images as native Image blocks with copyable handles`` () =
+    let mem: Memory =
+        { remember = (fun _ -> Task.FromResult())
+          readAll =
+            fun () ->
+                Task.FromResult
+                    [ { id = MemoryId "bike"
+                        content = [ Text "the red bicycle"; Image { hash = String.replicate 64 "d"; mediaType = "image/png" } ]
+                        createdAt = Instant 100L } ] }
+    let tools = BuiltinTools.registry mem clock ignore None None Map.empty
+    match (tools.invoke { tool = BuiltinTools.recallRef; args = Args "" }).Result with
+    | Returned parts ->
+        let hash = String.replicate 64 "d"
+        let hasImage = parts |> List.exists (function Image b -> b.hash = hash && b.mediaType = "image/png" | _ -> false)
+        Expect.isTrue hasImage "the recalled memory carries the native Image block, not only text"
+        Expect.stringContains (Format.partsText parts) (sprintf "[image %s image/png]" hash) "the text fallback is still a copyable handle"
     | Refused _ -> failwith "the recall must return the memory"
 
 // ---- the filtered recall: one un-gateable built-in over readAll, exact + deterministic (no scope, no ranking) ----
@@ -2036,6 +2184,8 @@ let tests =
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
             testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
+            testCase "self memory tools return Refused when the memory edit fails" ``self memory tools return Refused when the memory edit fails``
+            testCase "self memory tools report success from the edit itself, without rereading the head" ``self memory tools report success from the edit itself, without rereading the head``
             testCase "the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now``
             testCase "renderSystem renders the framed system verbatim" ``renderSystem renders the framed system verbatim``
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
@@ -2049,7 +2199,7 @@ let tests =
             testCase "the Anthropic body enables adaptive thinking + effort only when reasoningEffort is set (current Claude shape, no budget_tokens)" ``the Anthropic body enables adaptive thinking + effort only when reasoningEffort is set (current Claude shape, no budget_tokens)``
             testCase "Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)" ``Anthropic merges a tool-result turn adjacent to a user turn into one user message (no consecutive same-role)``
             testCase "the OpenAI body carries a stable prompt_cache_key derived from the standing frame" ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
-            testCase "a tool result image renders natively to Anthropic and as a hashed handle to OpenAI" ``a tool result image renders natively to Anthropic and as a hashed handle to OpenAI``
+            testCase "a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect" ``a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect``
             testCase "an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its Call trimmed out of the window) is dropped — no dangling pair on the wire``
             testCase "an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its Result outside the window) keeps the call and gets a synthetic result, completing the pair``
             testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
@@ -2070,7 +2220,7 @@ let tests =
             testCase "FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)" ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)``
             testCase "FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact" ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact``
             testCase "ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly" ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly``
-            testCase "BuiltinTools.renderSelf renders a flat id-tagged list of the whole memory; empty says so" ``BuiltinTools.renderSelf renders a flat id-tagged list of the whole memory; empty says so``
+            testCase "BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so" ``BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so``
             testCase "recall with empty args returns the whole self" ``recall with empty args returns the whole self``
             testCase "recall with a keyword filter returns only matching items (case-insensitive substring)" ``recall with a keyword filter returns only matching items (case-insensitive substring)``
             testCase "recall with an id returns the one item" ``recall with an id returns the one item``
@@ -2124,9 +2274,18 @@ let tests =
             testCase "FileMemory does NOT evict — it is lossless; the body never deletes what was not retired" ``FileMemory does NOT evict — it is lossless; the body never deletes what was not retired``
             testCase "FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest" ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest``
             testCase "FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)" ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)``
+            testCase "FileMemory.remember includes image mediaType in the content-addressed id" ``FileMemory.remember includes image mediaType in the content-addressed id``
             testCase "FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)" ``FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-first ts; Revise last-wins)``
             testCase "FileMemory.foldEdits: a Retire removes the item from the head-set" ``FileMemory.foldEdits: a Retire removes the item from the head-set``
+            testCase "FileMemory.foldEdits ignores refused memory calls because only a successful Answered commits" ``FileMemory.foldEdits ignores refused memory calls because only a successful Answered commits``
             testCase "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported" ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
+            testCase "FileMemory.reconcile repairs a parseable but drifted head from the ledger" ``FileMemory.reconcile repairs a parseable but drifted head from the ledger``
+            testCase "FileMemory.reconcile repairs a parseable head whose timestamp drifted from the ledger" ``FileMemory.reconcile repairs a parseable head whose timestamp drifted from the ledger``
+            testCase "FileMemory.reconcile removes a parseable ledger-orphan from the current head" ``FileMemory.reconcile removes a parseable ledger-orphan from the current head``
+            testCase "FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise" ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise``
+            testCase "FileMemory.reconcile keeps a parseable profile head before any successful profile edit" ``FileMemory.reconcile keeps a parseable profile head before any successful profile edit``
+            testCase "FileMemory.reconcile removes a stale profile once the ledger retired profile" ``FileMemory.reconcile removes a stale profile once the ledger retired profile``
+            testCase "FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile" ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile``
             testCase "FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one" ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one``
             testCase "readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty" ``readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty``
             testCase "Revise writes then supersedes the single named entry in place — one entry, latest content" ``Revise writes then supersedes the single named entry in place — one entry, latest content``
@@ -2134,6 +2293,7 @@ let tests =
             testCase "readProfile returns the profile entry, [] when absent" ``readProfile returns the profile entry, [] when absent``
             testCase "seedProfile writes the initial profile once, never clobbering a later revision" ``seedProfile writes the initial profile once, never clobbering a later revision``
             testCase "the recall tool lists in the catalog and returns the whole memory" ``the recall tool lists in the catalog and returns the whole memory``
+            testCase "the recall tool returns remembered images as native Image blocks with copyable handles" ``the recall tool returns remembered images as native Image blocks with copyable handles``
             testCase "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined" ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
             testCase "Skills.handle never reads through a symlink dropped in the directory" ``Skills.handle never reads through a symlink dropped in the directory``
             testCase "Capability.validate rejects the being's store, its ancestors, and its children — never grantable" ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable``

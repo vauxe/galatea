@@ -387,9 +387,12 @@ let private anthropicSay (text: string) =
     + sse """{"type":"message_delta","usage":{"output_tokens":7}}"""
     + sse """{"type":"message_stop"}"""
 let private anthropicToolUse (tool: string) (argsJson: string) =
-    sse (sprintf """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":%s}}""" (jstr tool))
+    sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
+    + sse (sprintf """{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":%s}}""" (jstr tool))
     + sse (sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%s}}""" (jstr argsJson))
-    + sse """{"type":"content_block_stop","index":0}""" + sse """{"type":"message_stop"}"""
+    + sse """{"type":"content_block_stop","index":0}"""
+    + sse """{"type":"message_delta","usage":{"output_tokens":7}}"""
+    + sse """{"type":"message_stop"}"""
 
 // serve canned `responses` (one per think, in order) from a localhost listener; the request body is drained and
 // ignored. `fallback` is returned (provider-shaped) once the queue is exhausted, so a stray think can't deadlock.
@@ -646,6 +649,40 @@ let ``E2E (real adapter, fake provider): a mid-stream response.failed faults hon
         Expect.contains (b.notices) (MindUnreachable) "the in-band failure surfaces as the honest unreachable notice"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
 
+let ``E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault`` () =
+    let partial =
+        sse """{"type":"response.output_text.delta","delta":"partial"}"""
+        + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"max_output_tokens"}}}"""
+    withFakeResponses [ partial ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.contains (b.said) ("partial") "the provider gave terminal delta text without a completed item, so the partial turn is still committed"
+        Expect.isEmpty (b.notices) "response.incomplete is a terminal truncation, not provider unreachable"
+        Expect.isFalse (live.state.active) "and cadence derives from the partial reply")
+
+let ``E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly`` () =
+    let filtered =
+        sse """{"type":"response.output_text.delta","delta":"partial"}"""
+        + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"content_filter"}}}"""
+    withFakeResponses [ filtered ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "filtered partial output is not committed as a model turn"
+        Expect.contains (b.notices) (MindUnreachable) "content-filtered incomplete output faults at the boundary"
+        Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary fault")
+
+let ``E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly`` () =
+    let partialTool =
+        sse """{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"fs_write"}}"""
+        + sse """{"type":"response.function_call_arguments.delta","delta":"{\"path\""}"""
+        + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"max_output_tokens"}}}"""
+    withFakeResponses [ partialTool ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "write a note"
+        Expect.isEmpty (b.said) "an incomplete tool call is not treated as silent rest"
+        Expect.contains (b.notices) (MindUnreachable) "the incomplete tool-call stream faults at the boundary"
+        Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary fault")
+
 let ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "reason-note.txt")
@@ -770,17 +807,136 @@ let ``E2E (real adapter, fake provider): a context overflow the newest turn can'
         Expect.contains (b.notices) (MindUnreachable) "an unshrinkable overflow surfaces honestly"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not looping forever")
 
-let ``E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest`` () =
-    // a well-formed 200 stream with NO text and NO tool call (a stuck endpoint / empty body / stream dropped before content)
-    // is a non-answer, not a rest — it must surface as a Faulted + MindUnreachable, never an empty "the model said nothing"
-    // turn presented as real. (A real rest always says something or calls a tool.)
-    let empty = sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}""" + sse """{"type":"message_stop"}"""
+let ``E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault`` () =
+    // A complete provider turn with no text and no tool call is the native expression of rest: the model chose no act and
+    // no words. In-band provider errors/refusals still fault elsewhere; a clean message_stop is not one.
+    let empty =
+        sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
+        + sse """{"type":"message_delta","usage":{"output_tokens":0}}"""
+        + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ empty ] (fun baseUrl ->
         let b = mkBeingF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "no fabricated empty reply"
-        Expect.contains (b.notices) (MindUnreachable) "a content-less reply surfaces as the honest unreachable notice"
+        Expect.isEmpty (b.said) "no words are fabricated"
+        Expect.isEmpty (b.notices) "a clean silent rest is not a provider fault"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not stuck")
+
+let ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest`` () =
+    withFakeOpenAi [ chatDone ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "Chat: no words are fabricated"
+        Expect.isEmpty (b.notices) "Chat: a clean [DONE] rest is not a provider fault"
+        Expect.isFalse (live.state.active) "Chat: the loop comes to rest")
+    withFakeResponses [ sse """{"type":"response.completed","response":{}}""" ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "Responses: no words are fabricated"
+        Expect.isEmpty (b.notices) "Responses: a clean response.completed rest is not a provider fault"
+        Expect.isFalse (live.state.active) "Responses: the loop comes to rest")
+
+let ``E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest`` () =
+    let chatPartial = sse """{"choices":[{"delta":{"content":"partial"}}]}"""
+    withFakeOpenAi [ chatPartial ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "Chat: an unterminated stream is not committed as speech"
+        Expect.contains (b.notices) (MindUnreachable) "Chat: missing [DONE] faults at the boundary"
+        Expect.isFalse (live.state.active) "Chat: the loop stops instead of treating EOF as rest")
+    let responsesPartial =
+        sse """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}"""
+    withFakeResponses [ responsesPartial ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "Responses: an unterminated stream is not committed as speech"
+        Expect.contains (b.notices) (MindUnreachable) "Responses: missing response.completed faults at the boundary"
+        Expect.isFalse (live.state.active) "Responses: the loop stops instead of treating EOF as rest")
+    let anthropicPartial = sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
+    withFakeAnthropic [ anthropicPartial ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "Anthropic: an unterminated stream is not committed as speech"
+        Expect.contains (b.notices) (MindUnreachable) "Anthropic: missing message_stop faults at the boundary"
+        Expect.isFalse (live.state.active) "Anthropic: the loop stops instead of treating EOF as rest")
+
+let ``E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults`` () =
+    let terminalOnly =
+        sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
+        + sse """{"type":"message_stop"}"""
+    withFakeAnthropic [ terminalOnly ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "a stream missing the required message_delta is not committed as a silent reply"
+        Expect.contains (b.notices) (MindUnreachable) "the incomplete Anthropic stream faults at the boundary"
+        Expect.isFalse (live.state.active) "the loop stops after the boundary fault")
+
+let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly`` () =
+    let chatToolWithoutName =
+        sse """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"""
+        + chatDone
+    withFakeOpenAi [ chatToolWithoutName ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "call a tool"
+        Expect.isEmpty (b.said) "Chat: a malformed tool call is not treated as silent rest"
+        Expect.contains (b.notices) (MindUnreachable) "Chat: malformed terminal tool-call stream faults"
+        Expect.isFalse (live.state.active) "Chat: the loop stops after the boundary fault")
+    let responsesToolWithoutName =
+        sse """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","arguments":"{}"}}"""
+        + sse """{"type":"response.completed","response":{}}"""
+    withFakeResponses [ responsesToolWithoutName ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "call a tool"
+        Expect.isEmpty (b.said) "Responses: a malformed tool call is not treated as silent rest"
+        Expect.contains (b.notices) (MindUnreachable) "Responses: malformed terminal tool-call stream faults"
+        Expect.isFalse (live.state.active) "Responses: the loop stops after the boundary fault")
+    let anthropicArgsWithoutToolStart =
+        sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
+        + sse """{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"""
+        + sse """{"type":"message_delta","usage":{"output_tokens":1}}"""
+        + sse """{"type":"message_stop"}"""
+    withFakeAnthropic [ anthropicArgsWithoutToolStart ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "call a tool"
+        Expect.isEmpty (b.said) "Anthropic: tool args without a tool_use block are not treated as silent rest"
+        Expect.contains (b.notices) (MindUnreachable) "Anthropic: malformed terminal tool-call stream faults"
+        Expect.isFalse (live.state.active) "Anthropic: the loop stops after the boundary fault")
+
+let ``E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows`` () =
+    let garbledThenStop = sse "{not-json}" + sse """{"type":"message_stop"}"""
+    withFakeAnthropic [ garbledThenStop ] (fun baseUrl ->
+        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "malformed provider data is not committed as a silent reply"
+        Expect.contains (b.notices) (MindUnreachable) "malformed data faults honestly"
+        Expect.isFalse (live.state.active) "the loop stops after the boundary fault")
+
+let ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults`` () =
+    let refusal = sse """{"choices":[{"delta":{"refusal":"I cannot comply."}}]}""" + chatDone
+    withFakeOpenAi [ refusal ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.contains (b.said) "I cannot comply." "Chat refusal is model text, so it is surfaced as speech"
+        Expect.isEmpty (b.notices) "Chat refusal text is not a provider fault"
+        Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
+    let filtered = sse """{"choices":[{"delta":{},"finish_reason":"content_filter"}]}""" + chatDone
+    withFakeOpenAi [ filtered ] (fun baseUrl ->
+        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "filtered content is not treated as a silent reply"
+        Expect.contains (b.notices) (MindUnreachable) "content_filter faults honestly at the boundary"
+        Expect.isFalse (live.state.active) "the loop stops after the content-filter fault")
+
+let ``E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech`` () =
+    let refusal =
+        sse """{"type":"response.refusal.delta","delta":"I cannot"}"""
+        + sse """{"type":"response.refusal.done","refusal":"I cannot comply."}"""
+        + sse """{"type":"response.completed","response":{}}"""
+    withFakeResponses [ refusal ] (fun baseUrl ->
+        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.contains (b.said) "I cannot comply." "Responses refusal text is model output, so it is surfaced as speech"
+        Expect.isEmpty (b.notices) "Responses refusal text is not a provider fault"
+        Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
 
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
@@ -1096,6 +1252,9 @@ let tests =
             testCase "E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face" ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face``
             testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
             testCase "E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply``
+            testCase "E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault" ``E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault``
+            testCase "E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly" ``E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly``
+            testCase "E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly" ``E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly``
             testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
@@ -1106,7 +1265,14 @@ let tests =
             testCase "E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once" ``E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once``
             testCase "E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks" ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks``
             testCase "E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)" ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)``
-            testCase "E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest" ``E2E (real adapter, fake provider): a content-less 200 stream faults honestly, never a fabricated empty rest``
+            testCase "E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault" ``E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault``
+            testCase "E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest" ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest``
+            testCase "E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest" ``E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest``
+            testCase "E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults" ``E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults``
+            testCase "E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly" ``E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly``
+            testCase "E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows" ``E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows``
+            testCase "E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults" ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults``
+            testCase "E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech" ``E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech``
             testCase "E2E: the shipped galatea.config.example.json parses as JSONC" ``E2E: the shipped galatea.config.example.json parses as JSONC``
             testSequencedGroup "claude-mcp" (unixCase "E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
