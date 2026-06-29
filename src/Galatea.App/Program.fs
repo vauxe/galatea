@@ -6,7 +6,7 @@ open System.Threading.Channels
 open Galatea.Core
 open Galatea.Runtime
 
-// One directory holds the whole durable self (ledger, snapshot, memory, outbox, blobs) — self-hosted, on hardware
+// One directory holds the whole durable instance (`state.sqlite`, memory projections, status, logs, blobs, seed) — self-hosted, on hardware
 // the person keeps. main resolves where it lives from --store / a back-compat positional arg / the (role, project)
 // convention / the cwd default; see the resolution block in main.
 //
@@ -95,8 +95,6 @@ let main argv =
     let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
 
     let clock = SystemClock.create ()
-    let blobs = FileBlobs.create dir
-    let memory = FileMemory.create dir clock
     let faces = ConsoleFaces.create ()
     let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = Config.parsePaceMs mergedCfg
@@ -111,8 +109,6 @@ let main argv =
     // serves. Only when a role is in play — the degenerate single-instance case (no role, store = <cwd>/.galatea) logs nothing.
     (match roleNameOpt with Some rn -> log (sprintf "role — %s (%s); project %s" rn roleDir project) | None -> ())
 
-    Store.init dir
-
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
     let storeLock =
         match Store.acquireLock dir with
@@ -120,6 +116,11 @@ let main argv =
         | None ->
             log (sprintf "another process already holds the store %s — refusing to run (one being per store)" dir)
             exit 1
+
+    Store.init dir
+
+    let blobs = FileBlobs.create dir
+    let memory = FileMemory.create dir clock
 
     // Read the mind config ONCE and resolve provider reach, discovery, and stub-vs-provider gating once. The live
     // provider tests use the same resolver, so they cannot drift from the production startup path.
@@ -306,8 +307,8 @@ let main argv =
                       "tokens (last think): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
                       "substrate: disk " + disk ]) ]
 
-    // recall scope:history — the ledger transcript (what was heard / the model said / tool results), by recency + the exact
-    // filter the model directs. A linear ledger scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
+    // recall scope:history — the event transcript (what was heard / the model said / tool results), by recency + the exact
+    // filter the model directs. A linear event scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
     let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
@@ -364,8 +365,8 @@ let main argv =
         let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
-        // Memory integrity (file = head, ledger = history): replay the ledger's edit calls, repair any curated file
-        // that is MISSING, unreadable, or drifted, and move extra files out of the current head. Anything the ledger can't
+        // Memory integrity (file = head, event history = source): replay memory edit calls, repair any curated file
+        // that is MISSING, unreadable, or drifted, and move extra files out of the current head. Anything the event history can't
         // prove current is surfaced LOUDLY, never silently current. Runs every boot and only WRITES on a discrepancy; it replays from
         // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
         let repaired, unreconciled = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))

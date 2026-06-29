@@ -184,9 +184,9 @@ module Loop =
     //
     // A thought's several `Invoke`s are a parallel SET (joined by `awaiting`, which `decide` discharges
     // order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock instead of serializing,
-    // while the being-instance stays one continuous self: only the slow IO overlaps; State and the ledger are the loop's
+    // while the being-instance stays one continuous self: only the slow IO overlaps; State and the event record are the loop's
     // alone to write, and the results fold back one event at a time. A lone Think keeps the ordered (serial) path, so its
-    // CallId minting is race-free. Concurrency is safe at the store: each outbox entry is its own file.
+    // CallId minting is race-free. Concurrency is safe at the store: the single-writer loop alone mutates outbox state.
     let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
