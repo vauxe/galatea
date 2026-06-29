@@ -121,44 +121,17 @@ let main argv =
             log (sprintf "another process already holds the store %s — refusing to run (one being per store)" dir)
             exit 1
 
-    // Read the mind config ONCE and resolve the stub-vs-provider decision once: (cfg, is-a-recognized-provider,
-    // has-a-resolvable-key). Both the mind adapter and the `status` model label derive from this — no second parse.
+    // Read the mind config ONCE and resolve provider reach, discovery, and stub-vs-provider gating once. The live
+    // provider tests use the same resolver, so they cannot drift from the production startup path.
     let resolvedMind =
         if anyConfig then
-            let cfg = Config.parse mergedCfg
-            Some(cfg, [ "openai"; "openai-responses"; "anthropic" ] |> List.contains cfg.active, Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome)
+            Some(MindAdapter.resolve (Config.parse mergedCfg))
         else
             None
 
-    // Size the attention window to the model's ACTUAL context. Priority: the owner's explicit contextWindow / maxTokens;
-    // else DISCOVER them from the provider's models endpoint (Anthropic reports max_input_tokens + max_tokens; OpenAI
-    // reports neither). No blind default window, no hardcoded per-model table, no local tokenizer — and the body still
-    // never GUESSES, it reads the provider's own number or asks the owner. Discovery runs once at startup, bounded; it is
-    // skipped when both fields are already configured (no needless call). A missing window leaves contextTarget None.
     let effectiveCfg, contextTarget =
         match resolvedMind with
-        | Some(cfg, known, keyed) when known && keyed ->
-            match Config.activeProvider cfg with
-            | Some p ->
-                let key = Config.resolveKey p |> Option.defaultValue ""
-                let baseUrl = p.baseUrl |> Option.defaultValue (MindAdapter.defaultBaseUrl cfg.active)
-                let discIn, discOut =
-                    if p.contextWindow.IsSome && p.maxTokens.IsSome then (None, None) // both configured → no startup call
-                    else (MindAdapter.discoverModel cfg.active baseUrl key p.model).Result
-                // discovered window minus a small safety margin (char-vs-token ratio drift; the reactive ContextWindowExceeded
-                // recovery backstops any residual overshoot). Owner config always wins over discovery.
-                // Floor the resolved window at a sane minimum: a 0 / tiny / garbage value (a misconfigured gateway, a
-                // partial response) must NOT be trusted — it would pin the budget to a 1-turn tail with no recovery
-                // (adaptChars cannot grow from a <=0 target). Below the floor it is treated as undetermined, so the
-                // provider falls to the stub with the "set contextWindow" message rather than thinking against garbage.
-                let cw =
-                    p.contextWindow
-                    |> Option.orElse (discIn |> Option.map (fun w -> w - w / 20))
-                    |> Option.filter (fun w -> w >= 1000)
-                let mt = p.maxTokens |> Option.orElse discOut
-                ({ cfg with providers = Map.add cfg.active { p with contextWindow = cw; maxTokens = mt } cfg.providers }, cw)
-            | None -> (cfg, None)
-        | Some(cfg, _, _) -> (cfg, None) // a stub provider (unknown / no key) — the window target is moot
+        | Some r -> (r.effectiveCfg, r.contextTarget)
         | None -> ({ active = ""; providers = Map.empty }, None)
 
     // Initialize the attention char budget from the token target (a conservative chars/token estimate; adaptChars then
@@ -170,27 +143,33 @@ let main argv =
     // The SINGLE stub-vs-thinking decision, mirroring fromConfig's own (recognized + keyed + a known window, and — for
     // Anthropic, whose API requires it — an output cap). The log line, the `status` model label, and the adapter all
     // derive from this, so they can never disagree (no "mind — anthropic" while fromConfig in fact ran the stub).
-    let effMaxTokens = Config.activeProvider effectiveCfg |> Option.bind (fun p -> p.maxTokens)
+    let effMaxTokens = resolvedMind |> Option.bind (fun r -> r.effMaxTokens)
+    let activeKindName = resolvedMind |> Option.bind (fun r -> r.activeKindName)
+    let providerLabel () =
+        match activeKindName with
+        | Some kind when kind <> effectiveCfg.active -> sprintf "%s (%s)" effectiveCfg.active kind
+        | Some kind -> kind
+        | None -> effectiveCfg.active
     let canThink =
         match resolvedMind with
-        | Some(_, known, keyed) -> known && keyed && Option.isSome contextTarget && (effectiveCfg.active <> "anthropic" || Option.isSome effMaxTokens)
+        | Some r -> r.canThink
         | None -> false
 
     let mind =
         match resolvedMind with
-        | Some(_, known, keyed) ->
+        | Some r ->
             let model () = Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?"
-            if not keyed then (log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" effectiveCfg.active); MindAdapter.stub)
-            elif not known then (log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); MindAdapter.stub)
+            if not r.keyed then (log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" (providerLabel ())); MindAdapter.stub)
+            elif not r.known then (log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); MindAdapter.stub)
             elif Option.isNone contextTarget then
-                log (sprintf "mind — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to let it think)" (model ()) effectiveCfg.active)
+                log (sprintf "mind — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to let it think)" (model ()) (providerLabel ()))
                 MindAdapter.stub
-            elif effectiveCfg.active = "anthropic" && Option.isNone effMaxTokens then
+            elif activeKindName = Some "anthropic" && Option.isNone effMaxTokens then
                 log (sprintf "mind — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to let it think)" (model ()))
                 MindAdapter.stub
             else
-                log ("mind — " + effectiveCfg.active)
-                MindAdapter.fromConfig blobs faces.stream
+                log ("mind — " + providerLabel ())
+                MindAdapter.fromResolvedConfig blobs faces.stream
                     (fun u ->
                         lastUsage.Value <- u
                         // cc-style context management: parse the RETURNED input-token count ("in=N", our own usage format)

@@ -356,6 +356,12 @@ let private freePort () =
 // native OpenAI Chat Completions responses are now an SSE stream (the adapter assembles delta fragments): a text reply
 // is a content delta + [DONE]; a tool call is a tool_calls[index] fragment + [DONE]. `arguments` is a JSON *string*.
 let private jstr (s: string) = System.Text.Json.JsonSerializer.Serialize s
+let private withEnv (name: string) (value: string) (f: unit -> unit) =
+    let previous = Environment.GetEnvironmentVariable name
+    Environment.SetEnvironmentVariable(name, value)
+    try f()
+    finally Environment.SetEnvironmentVariable(name, previous)
+
 let private sse (json: string) = sprintf "data: %s\n\n" json
 let private chatDone = sse "[DONE]"
 let private openAiSay (text: string) =
@@ -704,14 +710,50 @@ let ``E2E (real adapter, fake provider): the Responses reasoning path replays th
         Expect.stringContains (captured.[captured.Count - 1]) ("reasoning.encrypted_content") "...and still requests encrypted reasoning on the continuation")
 
 let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path`` () =
-    Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", "sk-test")
-    withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
-        // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
-        let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY"}}}}""" (jstr baseUrl))
-        let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
-        hears b "hi" |> ignore
-        Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran")
-    Environment.SetEnvironmentVariable("GALATEA_E2E_RESP_KEY", null)
+    withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
+        withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
+            // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
+            let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","contextWindow":200000}}}}""" (jstr baseUrl))
+            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            hears b "hi" |> ignore
+            Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran"))
+
+let ``E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name`` () =
+    withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
+        withFakeResponses [ responsesSay "routed by kind" ] (fun baseUrl ->
+            let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","contextWindow":200000}}}}""" (jstr baseUrl))
+            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            hears b "hi" |> ignore
+            Expect.contains (b.said) ("routed by kind") "fromConfig selected the Responses provider from kind while active remained a profile name"))
+
+let ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window`` () =
+    withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
+        withFakeProvider """{"id":"m"}""" [] (fun baseUrl ->
+            let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","maxTokens":1024}}}}""" (jstr baseUrl))
+            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            hears b "hi" |> ignore
+            Expect.isTrue (b.said |> Seq.exists (fun s -> s.Contains "stub mind")) "fromConfig shares production resolver gating"
+            Expect.isEmpty (b.streamed) "the stub does not stream provider deltas"
+            Expect.isEmpty (b.usage) "the stub does not report provider usage"))
+
+let ``E2E (real adapter, fake provider): resolve applies production discovery and gating`` () =
+    withEnv "GALATEA_E2E_RESOLVE_KEY" "sk-test" (fun () ->
+        withFakeProvider """{"id":"m"}""" [] (fun baseUrl ->
+            let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESOLVE_KEY","maxTokens":1024}}}}""" (jstr baseUrl))
+            let resolved = MindAdapter.resolve cfg
+            Expect.equal resolved.activeKindName (Some "openai-responses") "kind still selects the wire dialect"
+            Expect.isTrue (resolved.known && resolved.keyed) "the profile is recognized and keyed"
+            Expect.isFalse resolved.canThink "production startup refuses OpenAI-compatible profiles without a contextWindow"
+            Expect.isNone resolved.contextTarget "the fake OpenAI models endpoint reports no input window")
+        withFakeProvider """{"max_input_tokens":200000,"max_tokens":4096}""" [] (fun baseUrl ->
+            let cfg = Config.parse (sprintf """{"mind":{"active":"claude-work","providers":{"claude-work":{"kind":"anthropic","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESOLVE_KEY"}}}}""" (jstr baseUrl))
+            let resolved = MindAdapter.resolve cfg
+            let provider = Config.activeProvider resolved.effectiveCfg |> Option.get
+            Expect.equal resolved.activeKindName (Some "anthropic") "kind selects Anthropic even when the profile has a custom name"
+            Expect.equal resolved.contextTarget (Some 190000) "discovery applies the same 5 percent input-window margin as Program startup"
+            Expect.equal provider.contextWindow (Some 190000) "the effective config carries the discovered input window"
+            Expect.equal provider.maxTokens (Some 4096) "the effective config carries the discovered Anthropic output cap"
+            Expect.isTrue resolved.canThink "the discovered Anthropic config can think"))
 
 let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live`` () =
     withFakeAnthropic [ anthropicSay "hello from Anthropic" ] (fun baseUrl ->
@@ -956,12 +998,14 @@ let private liveCfg () : MindConfig option =
             | null | "" -> Path.Combine(Directory.GetCurrentDirectory(), "galatea.config.json")
             | p -> p
         if not (File.Exists path) then
-            None
+            failwithf "LIVE e2e config not found: %s" path
         else
             let cfg = Config.load path
-            match Config.activeProvider cfg with
-            | Some p when List.contains cfg.active [ "openai"; "openai-responses"; "anthropic" ] && Option.isSome (Config.resolveKey p) -> Some cfg
-            | _ -> None
+            let resolved = MindAdapter.resolve cfg
+            if resolved.canThink then
+                Some resolved.effectiveCfg
+            else
+                failwithf "LIVE e2e config resolved to the stub: active=%s kind=%A keyed=%b contextTarget=%A maxTokens=%A" cfg.active resolved.activeKindName resolved.keyed resolved.contextTarget resolved.effMaxTokens
 
 let private liveBeing cfg grants skills = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
@@ -981,9 +1025,10 @@ let ``LIVE (opt-in): the models endpoint discovers the window (Anthropic) or hon
     | Some cfg ->
         let p = Config.activeProvider cfg |> Option.get
         let key = Config.resolveKey p |> Option.defaultValue ""
-        let baseUrl = p.baseUrl |> Option.defaultValue (MindAdapter.defaultBaseUrl cfg.active)
-        let (maxIn, maxOut) = (MindAdapter.discoverModel cfg.active baseUrl key p.model).Result
-        match cfg.active with
+        let kindName = MindAdapter.activeKindName cfg |> Option.defaultValue cfg.active
+        let baseUrl = p.baseUrl |> Option.defaultValue (MindAdapter.defaultBaseUrl kindName)
+        let (maxIn, maxOut) = (MindAdapter.discoverModel kindName baseUrl key p.model).Result
+        match kindName with
         | "anthropic" ->
             // Anthropic GET /v1/models/{id} reports max_input_tokens (the input window) AND max_tokens (the output cap)
             Expect.isTrue (maxIn |> Option.exists (fun w -> w >= 100000)) "anthropic discovery yields a real, large input window"
@@ -1024,7 +1069,7 @@ let ``LIVE (opt-in): the model keeps the conversation thread across turns`` () =
 let ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached prefix`` () =
     match liveCfg () with
     | None -> noteSkipped ()
-    | Some cfg when cfg.active <> "anthropic" ->
+    | Some cfg when MindAdapter.activeKindName cfg <> Some "anthropic" ->
         // A cache READ hit is deterministic only on Anthropic, whose cache_control breakpoints Galatea sets EXPLICITLY
         // (the thing under test). OpenAI prefix caching is automatic + best-effort and won't reliably hit on a short run,
         // so asserting it here would be flaky — the OpenAI request correctness (prompt_cache_key) is covered elsewhere.
@@ -1219,6 +1264,7 @@ let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
         Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
         for name in [ "anthropic"; "openai"; "openai-responses" ] do
             let provider = Map.find name cfg.providers
+            Expect.equal provider.kind (Some name) "the example uses explicit provider kind even when profile names are legacy-compatible"
             Expect.isTrue (provider.keyEnv.StartsWith "REPLACE_WITH_") "the example uses placeholder key env names until filled in"
         Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no world tools"
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
@@ -1260,6 +1306,9 @@ let tests =
             testCase "E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly" ``E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly``
             testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
             testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
+            testCase "E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name" ``E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name``
+            testCase "E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window" ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window``
+            testCase "E2E (real adapter, fake provider): resolve applies production discovery and gating" ``E2E (real adapter, fake provider): resolve applies production discovery and gating``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
             testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
             testCase "E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest" ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest``

@@ -30,9 +30,10 @@ dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store pat
 
 Without provider config, the app uses the honest stub model adapter. To use a real
 provider, copy `galatea.config.example.json` to
-`<project>/galatea.config.json` or `~/.config/galatea/config.json`, choose a
-provider, set `keyEnv` to an environment variable name, and set that variable
-outside the repo.
+`<project>/galatea.config.json` or `~/.config/galatea/config.json`, choose an
+active provider profile, set that profile's `kind` to the native wire dialect,
+set `keyEnv` to an environment variable name, and set that variable outside the
+repo.
 
 Runtime input:
 
@@ -97,9 +98,9 @@ commit raw secrets. Project-local overrides live at
 `<project>/galatea.config.local.json` and are ignored by this repo; XDG config
 files must be excluded from any dotfiles or backup repository separately.
 
-OpenAI providers require `contextWindow` because their models endpoint does not
-report one. Anthropic can discover the input window. `maxTokens` is an output cap
-and can be set manually when discovery is unavailable.
+OpenAI provider kinds require `contextWindow` because their models endpoint does
+not report one. Anthropic can discover the input window. `maxTokens` is an
+output cap and can be set manually when discovery is unavailable.
 
 Tool grants are opt-in. See [docs/tool-grants.md](docs/tool-grants.md) before
 enabling filesystem, shell, or MCP reach.

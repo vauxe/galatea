@@ -11,7 +11,12 @@
     <Compile Include="Sandbox.fs" />
     <Compile Include="Tools.fs" />
     <Compile Include="Mcp.fs" />
-    <Compile Include="Mind.fs" />
+    <Compile Include="Mind/Common.fs" />
+    <Compile Include="Mind/OpenAiChat.fs" />
+    <Compile Include="Mind/OpenAiResponses.fs" />
+    <Compile Include="Mind/Anthropic.fs" />
+    <Compile Include="Mind/Registry.fs" />
+    <Compile Include="Mind/Facade.fs" />
     <Compile Include="Genesis.fs" />
     <Compile Include="Spawn.fs" />
     <Compile Include="Wiring.fs" />
