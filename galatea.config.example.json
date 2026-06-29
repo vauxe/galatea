@@ -4,15 +4,19 @@
 // options). Config files hold only the NAMES of env vars to read keys from (keyEnv) - never a secret.
 {
   "mind": {
-    // The active provider NAME selects which native wire dialect the adapter speaks:
+    // The active provider NAME selects a profile below. Each profile's `kind` selects the native wire dialect:
     //   "openai"           = OpenAI Chat Completions
     //   "openai-responses" = the OpenAI Responses API (/v1/responses; stateless, store:false)
     //   "anthropic"        = Anthropic Messages
+    // For backward compatibility, profiles named exactly "openai", "openai-responses", or "anthropic" may omit `kind`,
+    // but new profiles should set it explicitly so profile names can describe deployment purpose (work, local gateway,
+    // fast, reasoning, etc.) instead of doubling as protocol names.
     // Each speaks any compatible baseUrl (incl. self-hosted / gateways). Define as many profiles as you like; exactly
     // one is active.
     "active": "anthropic",
     "providers": {
       "anthropic": {
+        "kind": "anthropic",
         "model": "replace-with-anthropic-model-id", // choose a model id supported by the Anthropic Messages API
         "baseUrl": null, // null = the provider's default endpoint
         "keyEnv": "REPLACE_WITH_ANTHROPIC_API_KEY_ENV", // replace with e.g. ANTHROPIC_API_KEY; the placeholder prevents accidental provider calls
@@ -33,6 +37,7 @@
         // backstops either way.
       },
       "openai": {
+        "kind": "openai",
         // Set a model id supported by your OpenAI-compatible Chat Completions endpoint.
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
@@ -43,6 +48,7 @@
         "contextWindow": 256000
       },
       "openai-responses": {
+        "kind": "openai-responses",
         "model": "replace-with-openai-responses-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",

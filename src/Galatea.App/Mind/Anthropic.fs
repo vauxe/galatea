@@ -1,0 +1,220 @@
+namespace Galatea.App
+
+open System
+open System.Text
+open System.Text.Json
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.Runtime
+
+module Anthropic =
+
+    open MindCommon
+
+    let private anthropicToolResultContent (blobs: Blobs) (o: Outcome) : Task<obj> =
+        task {
+            match o with
+            | Refused why -> return box ("refused — " + why)
+            | Returned ps when ps |> List.exists (function Image _ -> true | _ -> false) ->
+                let! chunks =
+                    ps
+                    |> List.map (fun b ->
+                        task {
+                            match b with
+                            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
+                            | Image im ->
+                                let! native = anthropicImg blobs im
+                                return [| box {| ``type`` = "text"; text = imageMarker im |}; native |]
+                            | _ -> return [| box {| ``type`` = "text"; text = Format.partsText [ b ] |} |]
+                        })
+                    |> List.toArray |> Task.WhenAll
+                return box (Array.concat chunks)
+            | Returned ps -> return box (Format.partsText ps)
+        }
+
+    let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+        task {
+            let blockOf = blockPart textBlock (anthropicImg blobs)
+            let entries = System.Collections.Generic.List<string * bool * obj[]>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
+                    entries.Add("assistant", false, Array.concat [ replayReasoning model t; Array.concat textParts; List.toArray tus ])
+                | Tool ->
+                    let trs = System.Collections.Generic.List<obj>()
+                    for (id, _, o) in resultsOf t.content do
+                        let! content = anthropicToolResultContent blobs o
+                        trs.Add(box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = content |})
+                    entries.Add("user", true, trs.ToArray())
+                | User _ ->
+                    let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    entries.Add("user", false, Array.concat parts)
+            let groups =
+                ([], List.ofSeq entries)
+                ||> List.fold (fun acc (role, isTr, content) ->
+                    match acc with
+                    | (pr, items) :: rest when pr = role -> (pr, (isTr, content) :: items) :: rest
+                    | _ -> (role, [ (isTr, content) ]) :: acc)
+                |> List.rev
+                |> List.map (fun (role, items) -> role, List.rev items)
+            return
+                groups
+                |> List.map (fun (role, items) ->
+                    let content =
+                        if role = "assistant" then items |> List.collect (fun (_, c) -> List.ofArray c) |> List.toArray
+                        else
+                            let toolBlocks = items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
+                            let otherBlocks = items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
+                            (toolBlocks @ otherBlocks) |> List.toArray
+                    box {| role = role; content = content |})
+        }
+
+    let anthropicTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools
+        |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = schemaObj s |})
+        |> List.toArray
+
+    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
+        task {
+            let say = StringBuilder()
+            let mutable usageIn, usageOut = 0, 0
+            let mutable cacheRead, cacheWrite = 0, 0
+            let mutable completed = false
+            let mutable sawMessageDelta = false
+            let mutable failure = None
+            let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
+            let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
+            let onData (payload: string) =
+                use d = JsonDocument.Parse payload
+                let root = d.RootElement
+                let idx = match tryProp root "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
+                match strProp root "type" "" with
+                | "message_start" ->
+                    match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with
+                    | Some u ->
+                        usageIn <- intProp u "input_tokens"
+                        cacheRead <- intProp u "cache_read_input_tokens"
+                        cacheWrite <- intProp u "cache_creation_input_tokens"
+                    | None -> ()
+                | "message_delta" ->
+                    sawMessageDelta <- true
+                    (match tryProp root "usage" with Some u -> usageOut <- intProp u "output_tokens" | None -> ())
+                    match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
+                    | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
+                    | _ -> ()
+                | "content_block_start" ->
+                    match tryProp root "content_block" with
+                    | Some cb ->
+                        let (_, _, _, acc, _) = ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
+                        if strProp cb "type" "" = "tool_use" && strProp cb "name" "" = "" then
+                            failure <- Some "anthropic tool_use block missing name"
+                        if strProp cb "type" "" = "redacted_thinking" then acc.Append(strProp cb "data" "") |> ignore
+                    | None -> ()
+                | "content_block_delta" ->
+                    match tryProp root "delta" with
+                    | Some delta ->
+                        let current = match blocks.TryGetValue idx with | true, e -> Some e | _ -> None
+                        let (_, _, _, acc, sg) = ensure idx "" "" ""
+                        match strProp delta "type" "" with
+                        | "text_delta" ->
+                            match current with
+                            | Some(k, _, _, _, _) when k = "text" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
+                            | _ -> failure <- Some "anthropic text delta without text block"
+                        | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
+                        | "input_json_delta" ->
+                            match current with
+                            | Some(k, _, _, _, _) when k = "tool_use" -> acc.Append(strProp delta "partial_json" "") |> ignore
+                            | _ -> failure <- Some "anthropic tool args delta without tool_use block"
+                        | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
+                        | _ -> ()
+                    | None -> ()
+                | "message_stop" -> completed <- true
+                | "error" ->
+                    let why = match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with Some m when m.ValueKind = JsonValueKind.String -> m.GetString() | _ -> "stream error"
+                    failure <- Some why
+                | _ -> ()
+            do! readSse url headers body onData ct
+            match failure with
+            | Some why -> return failwithf "anthropic stream failed: %s" why
+            | None when not completed -> return failwith "anthropic stream ended before message_stop"
+            | None when not sawMessageDelta -> return failwith "anthropic stream ended before message_delta"
+            | None ->
+                if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
+                    let cache = (if cacheRead > 0 then sprintf " cache_read=%d" cacheRead else "") + (if cacheWrite > 0 then sprintf " cache_write=%d" cacheWrite else "")
+                    reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
+                let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+                let thinking =
+                    [ for kv in blocks do
+                        let (k, _, _, acc, sg) = kv.Value
+                        match k with
+                        | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
+                        | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString()))
+                        | _ -> () ]
+                return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
+        }
+
+    let private cacheLastBlock (msgs: obj list) : obj list =
+        match List.rev msgs with
+        | last :: rest ->
+            let augmented =
+                try
+                    use d = JsonDocument.Parse(Json.serialize last)
+                    let root = d.RootElement
+                    let content = arrProp root "content" |> List.toArray
+                    if content.Length = 0 then last
+                    else
+                        let i = content.Length - 1
+                        let blocks =
+                            content
+                            |> Array.mapi (fun j (el: JsonElement) ->
+                                if j <> i then box (el.Clone())
+                                else
+                                    match strProp el "type" "" with
+                                    | "thinking" | "redacted_thinking" -> box (el.Clone())
+                                    | _ ->
+                                        let m = System.Collections.Generic.Dictionary<string, obj>()
+                                        for p in el.EnumerateObject() do m.[p.Name] <- box (p.Value.Clone())
+                                        m.["cache_control"] <- box {| ``type`` = "ephemeral" |}
+                                        box m)
+                        box {| role = strProp root "role" ""; content = blocks |}
+                with _ -> last
+            List.rev (augmented :: rest)
+        | [] -> msgs
+
+    let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (reasoningEffort: string option) : string =
+        let msgs = if cacheSystem then cacheLastBlock msgs else msgs
+        let systemVal: obj =
+            if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
+            else box system
+        [ "model", box model
+          "max_tokens", box maxTokens
+          "stream", box true
+          "messages", box (List.toArray msgs) ]
+        @ (if system <> "" then [ "system", systemVal ] else [])
+        @ (match reasoningEffort with
+           | Some eff -> [ "thinking", box {| ``type`` = "adaptive"; display = "summarized" |}; "output_config", box {| effort = eff |} ]
+           | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
+    let isOfficialAnthropic (baseUrl: string) : bool =
+        match Uri.TryCreate(baseUrl, UriKind.Absolute) with
+        | true, u -> u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase) || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+
+    let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
+        [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
+
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+        let cacheSystem = isOfficialAnthropic baseUrl
+        { think =
+            fun prompt ct ->
+                task {
+                    let! msgs = anthropicMessages blobs model prompt.recent
+                    let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem reasoningEffort
+                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl (key ())) body ct
+                    return envelopeReasoning model reply
+                } }

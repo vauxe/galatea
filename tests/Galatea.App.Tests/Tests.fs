@@ -57,8 +57,19 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Expect.equal (cfg.providers.["openai"].baseUrl) (Some "http://x/v3") "should be equal"
     Expect.equal (cfg.providers.["openai"].keyEnv) ("FOO") "should be equal"
     Expect.equal (cfg.providers.["openai"].maxTokens) (Some 8000) "should be equal"          // owner-provisioned cap parsed
+    Expect.equal (cfg.providers.["openai"].kind) (None) "legacy provider profiles can omit kind"
     Expect.equal (cfg.providers.["anthropic"].baseUrl) (None) "should be equal"
     Expect.equal (cfg.providers.["anthropic"].maxTokens) (None) "should be equal"             // absent → None (the body imposes none)
+
+let ``Config.parse accepts explicit provider kind so profile names do not select the wire dialect`` () =
+    let cfg =
+        Config.parse
+            """{"mind":{"active":"claude-work","providers":{
+                 "claude-work":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000},
+                 "fast-oai":{"kind":"openai-responses","model":"r","keyEnv":"R"}}}}"""
+    Expect.equal (cfg.active) "claude-work" "the active value remains a profile name"
+    Expect.equal (cfg.providers.["claude-work"].kind) (Some "anthropic") "kind selects the provider dialect"
+    Expect.equal (cfg.providers.["fast-oai"].kind) (Some "openai-responses") "kind is parsed per profile"
 
 let ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)`` () =
     let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
@@ -77,8 +88,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { kind = None; model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { kind = None; model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -639,7 +650,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
     let blobs = FileBlobs.create (tmpDir ())
     // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
-    let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","baseUrl":"https://x/","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
+    let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","baseUrl":"http://127.0.0.1:1","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
     Expect.stringContains (((MindAdapter.fromConfig blobs ignore ignore cfg).think p System.Threading.CancellationToken.None).Result.say) ("stub") "anthropic without maxTokens → stub"
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
@@ -2261,6 +2272,7 @@ let tests =
             testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
+            testCase "Config.parse accepts explicit provider kind so profile names do not select the wire dialect" ``Config.parse accepts explicit provider kind so profile names do not select the wire dialect``
             testCase "Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)" ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)``
             testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)``
             testCase "Config.resolveKey reads the key from the named env var, None when unset" ``Config.resolveKey reads the key from the named env var, None when unset``
