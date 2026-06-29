@@ -42,7 +42,7 @@ This note records the role, project, config, seed, and store layout wired throug
   status/
   blobs/
   logs/
-  seed/
+  constitution.md
 
 <project>/
   galatea.config.json
