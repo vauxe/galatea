@@ -28,8 +28,8 @@ compact metaphor, but the concrete parts are below.
 | runtime / body | The host around the model: loop, persistence, provider adapters, tool execution, and faces. Prefer `runtime` in new prose when the metaphor is not needed. | `Galatea.Runtime`, `Galatea.App` |
 | model / mind | The provider-backed LLM call. It returns reply text, tool calls, and optional opaque reasoning. | `Mind` port |
 | loop | The single writer that folds events, dispatches effects, records results, and repeats when needed. | `Loop` |
-| record / ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `ledger.jsonl` |
-| store | One instance's durable directory: ledger, snapshot, memory heads, blobs, outbox, wakes, lock, and copied seed. | `Store` |
+| record / ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
+| store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and copied seed. | `Store` |
 | memory head / profile | Model-authored current files derived from journaled memory tools. They are not raw filesystem grants. | `Memory`, memory tools |
 | turn | The model-facing projection assembled from ledger events. | `Turn`, `Assemble` |
 | effect | A dispatch request emitted by the pure core. | `Think`, `Invoke` |
@@ -176,9 +176,10 @@ The ledger is the lossless source. The curated head is the current file state
 under `memory/` plus `profile`, authored through memory tools (`remember`,
 `revise`, `retire`) whose calls are journaled.
 
-The store, including `memory/`, is not raw fs-grantable. Curation must pass
-through the journaled tool path. Boot reconciliation rebuilds missing or corrupt
-heads from the ledger when possible.
+The store is not raw fs-grantable, including `state.sqlite`, `memory/`,
+`status/`, `blobs/`, and `logs/`. Curation must pass through the journaled tool
+path. Boot reconciliation rebuilds missing or corrupt heads from the ledger when
+possible.
 
 Reads go through `recall`: exact filters by `id`, keyword query, time range, and
 `limit`; `scope:history` adds `kind` and `source`. Semantic `search` is a
@@ -298,22 +299,34 @@ return like parallel tool calls; session children report through `Perceived`.
 
 `recall` reads the past. `status` reads the present: model/store identity, time,
 cadence, in-flight effects, sessions, wakes, watermark, and substrate notices. It
-is own-condition-only; detailed system queries go through `run`. `find_tool` and
-the skill reader keep large catalogs and procedure bodies out of the standing
-frame until requested.
+is own-condition-only; detailed system queries go through `run`. The same current
+condition should also be exportable as human-readable status projections; those
+exports are transparent views, not authority. `find_tool` and the skill reader
+keep large catalogs and procedure bodies out of the standing frame until
+requested.
 
 ## Persistence And Recovery
 
-The invariant is append-only event sourcing, not a particular storage engine. A
-store contains:
+The invariant is append-only event sourcing. The authoritative core store should
+be embedded SQLite, while the store remains a directory so transparent
+projections, blobs, logs, and copied seed files stay inspectable. SQLite is the
+authority/control plane; filesystem artifacts outside it are either large
+content or rebuildable views.
 
-- `ledger.jsonl`: every committed event, including tool outcomes.
-- `snapshot.json`: recovery checkpoint and watermark.
-- `memory/`: curated heads rebuilt from journaled memory edits.
+A store contains:
+
+- `state.sqlite`: the authoritative structured store. It contains append-only
+  `events`, recovery `snapshots`, durable `outbox` effects, durable `wakes`,
+  schema/metadata, and projection watermarks.
+- `memory/`: human-readable curated heads rebuilt from journaled memory edits.
+  These files are transparent current projections, not a second source of truth.
+- `status/`: human-readable current-condition projections such as in-flight
+  effects, armed wakes, open sessions, grants, and substrate notices. These files
+  are inspectable views and can be regenerated.
 - `blobs/`: content-addressed media, large tool outputs, and oversized
   reasoning.
-- `outbox/`: in-flight effects.
-- `wakes/`: durable scheduled wake occasions.
+- `logs/`: operational logs and optional prompt/provider request snapshots for
+  debugging. These are not authority.
 - copied seed files such as the constitution.
 
 The role, project, config, seed, and store layout is specified in
@@ -321,15 +334,16 @@ The role, project, config, seed, and store layout is specified in
 config, and `cwd/.galatea` store are fallback cases in that layout, not a
 separate source of truth.
 
-Recovery re-folds the ledger tail past the watermark. In-flight effects are
+Recovery reads the last SQLite snapshot and re-folds the event tail past the
+watermark. In-flight effects are recovered from the durable outbox and are
 at-least-once: idempotent memory writes are safe; non-idempotent world effects
 may repeat. `run` sessions do not survive restart; writes to dead sessions are
 refused. A wake remains armed until its fired `Perceived` commits, so crashes
 make wakes late, not silently lost.
 
 Point-in-time state is a fold over a ledger prefix. Going back means cloning a
-prefix to a new store, never erasing the old store. This does not undo
-already-committed world effects.
+prefix to a new store, including the referenced blobs and copied seed, never
+erasing the old store. This does not undo already-committed world effects.
 
 Implementation contract:
 
@@ -338,7 +352,12 @@ Implementation contract:
 - Each dispatched effect resolves to exactly one return event.
 - Stored `CallId`s are read, not regenerated.
 - One process owns one store lock.
-- Writes use fsync and atomic rename discipline.
+- Authoritative writes to `state.sqlite` are transactional and durable. Event
+  append, outbox staging, snapshot watermark movement, and wake state changes
+  must not leave contradictory committed state.
+- Filesystem projections and blobs use fsync and atomic rename discipline.
+  Projection write failure is surfaced and repaired by regeneration; it does not
+  override SQLite authority.
 
 ## Honest Limits
 

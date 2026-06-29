@@ -11,7 +11,7 @@ reading, and `spawn` are built in and are not enabled through these grants.
 ## Files
 
 `fs` grants bounded file reads and writes. It cannot grant the store, including
-`memory/`.
+`state.sqlite`, `memory/`, `status/`, `blobs/`, or `logs/`.
 
 ```jsonc
 {

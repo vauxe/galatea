@@ -47,7 +47,7 @@ Runtime input:
 person / peer / clock
         |
         v
-append-only event ledger -> assemble prompt -> model
+append-only event record -> assemble prompt -> model
         ^                         |
         |                         v
 tool results <- Invoke tools <- model reply
@@ -55,7 +55,8 @@ tool results <- Invoke tools <- model reply
 
 Core rules:
 
-- **Durable record:** every committed event is kept in an append-only ledger.
+- **Durable record:** every committed event is kept in an append-only event
+  store.
 - **Pure core:** `decide` and `assemble` are pure and total; IO stays in the
   runtime shell.
 - **Two effects:** `Think` calls the model; `Invoke` runs every tool.
@@ -74,8 +75,8 @@ Core rules:
 Implemented:
 
 - Core/runtime/app test suites.
-- Append-only ledger, snapshots, blobs, outbox, wakes, and model-curated memory
-  files.
+- Append-only event record, snapshots, blobs, outbox, wakes, and
+  model-curated memory files.
 - `recall`, `status`, `wake`, `remember`, `revise`, `retire`, and near-overflow
   checkpoint signaling.
 - Tools behind `Invoke`: world reach through `run`, `fs_read`, `fs_write`,
