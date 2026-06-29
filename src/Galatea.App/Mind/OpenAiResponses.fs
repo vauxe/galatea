@@ -1,0 +1,199 @@
+namespace Galatea.App
+
+open System.Text
+open System.Text.Json
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.Runtime
+
+module OpenAiResponses =
+
+    open MindCommon
+
+    let responsesInput (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+        task {
+            let userPart = blockPart inputTextBlock (responsesImg blobs)
+            let out = System.Collections.Generic.List<obj>()
+            for t in prepare recent do
+                match t.role with
+                | Assistant ->
+                    for r in replayReasoning model t do out.Add r
+                    let say = textOf t.content
+                    if say <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = say |} |] |})
+                    for (id, name, a) in callsOf t.content do
+                        out.Add(box {| ``type`` = "function_call"; call_id = wireId id; name = name; arguments = a |})
+                | Tool ->
+                    for (id, _, o) in resultsOf t.content do
+                        out.Add(box {| ``type`` = "function_call_output"; call_id = wireId id; output = outcomeWireText o |})
+                | User _ ->
+                    let! parts = t.content |> List.map userPart |> List.toArray |> Task.WhenAll
+                    out.Add(box {| ``type`` = "message"; role = "user"; content = Array.concat parts |})
+            return List.ofSeq out
+        }
+
+    let responsesTools (catalog: ToolCatalog) : obj[] =
+        catalog.tools
+        |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = schemaObj s; strict = false |})
+        |> List.toArray
+
+    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
+        [ "model", box model
+          "input", box (List.toArray input)
+          "store", box false
+          "stream", box true
+          "prompt_cache_key", box (cacheKeyOf instructions) ]
+        @ (if instructions <> "" then [ "instructions", box instructions ] else [])
+        @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
+        @ (match reasoningEffort with Some eff -> [ "reasoning", box {| effort = eff; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
+        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        |> Map.ofList
+        |> Json.serialize
+
+    let extractResponses (txt: string) : Reply =
+        use doc = JsonDocument.Parse txt
+        let output = arrProp doc.RootElement "output"
+        let say =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "message")
+            |> List.collect (fun it -> arrProp it "content")
+            |> List.filter (fun c -> strProp c "type" "" = "output_text")
+            |> List.map (fun c -> strProp c "text" "")
+            |> String.concat ""
+        let calls =
+            let requiredCallString field (it: JsonElement) =
+                match tryProp it field with
+                | Some v when v.ValueKind = JsonValueKind.String ->
+                    let value = v.GetString()
+                    if System.String.IsNullOrWhiteSpace value then failwithf "responses function_call missing %s" field
+                    else value
+                | _ -> failwithf "responses function_call missing %s" field
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "function_call")
+            |> List.map (fun it -> { tool = ToolRef(requiredCallString "name" it); args = Args(requiredCallString "arguments" it) })
+        let reasoning =
+            output
+            |> List.filter (fun it -> strProp it "type" "" = "reasoning")
+            |> List.choose (fun it ->
+                match tryProp it "encrypted_content" with
+                | Some ec when ec.ValueKind = JsonValueKind.String ->
+                    let summary = match tryProp it "summary" with Some s when s.ValueKind = JsonValueKind.Array -> s.GetRawText() | _ -> "[]"
+                    Some(sprintf "{\"type\":\"reasoning\",\"summary\":%s,\"encrypted_content\":%s}" summary (ec.GetRawText()))
+                | _ -> None)
+            |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]")
+        { say = say; calls = calls; reasoning = reasoning }
+
+    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
+        task {
+            let items = System.Collections.Generic.List<string>()
+            let outputText = StringBuilder()
+            let mutable outputTextDone = None
+            let refusalText = StringBuilder()
+            let mutable refusalTextDone = None
+            let mutable hasMessageItem = false
+            let mutable pendingFunctionCall = false
+            let mutable terminal = false
+            let mutable failure = None
+            let messageItem text =
+                sprintf """{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}""" (JsonSerializer.Serialize text)
+            let addItem (it: JsonElement) =
+                let kind = strProp it "type" ""
+                if kind = "message" then hasMessageItem <- true
+                if kind = "function_call" then pendingFunctionCall <- false
+                items.Add(it.GetRawText())
+            let terminalResponse (root: JsonElement) =
+                terminal <- true
+                match tryProp root "response" with
+                | Some r ->
+                    match tryProp r "usage" with
+                    | Some u ->
+                        let cached = tryProp u "input_tokens_details" |> Option.map (fun d -> intProp d "cached_tokens") |> Option.defaultValue 0
+                        reportUsage (sprintf "in=%d out=%d%s" (intProp u "input_tokens") (intProp u "output_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
+                    | None -> ()
+                    match tryProp r "output" with
+                    | Some output when output.ValueKind = JsonValueKind.Array ->
+                        if output.GetArrayLength() > 0 then
+                            items.Clear()
+                            hasMessageItem <- false
+                            for it in output.EnumerateArray() do addItem it
+                            pendingFunctionCall <- false
+                    | _ -> ()
+                | None -> ()
+            let incompleteReason (root: JsonElement) =
+                tryProp root "response"
+                |> Option.bind (fun r -> tryProp r "incomplete_details")
+                |> Option.bind (fun d -> tryProp d "reason")
+                |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+            let onData (payload: string) =
+                use d = JsonDocument.Parse payload
+                let root = d.RootElement
+                match strProp root "type" "" with
+                | "response.output_text.delta" ->
+                    let delta = strProp root "delta" ""
+                    outputText.Append delta |> ignore
+                    stream delta
+                | "response.output_text.done" ->
+                    let text =
+                        match tryProp root "text" with
+                        | Some t when t.ValueKind = JsonValueKind.String -> t.GetString()
+                        | _ -> outputText.ToString()
+                    outputTextDone <- Some text
+                | "response.output_item.added" ->
+                    match tryProp root "item" with
+                    | Some it when strProp it "type" "" = "function_call" -> pendingFunctionCall <- true
+                    | _ -> ()
+                | "response.function_call_arguments.delta" | "response.function_call_arguments.done" ->
+                    pendingFunctionCall <- true
+                | "response.output_item.done" ->
+                    match tryProp root "item" with
+                    | Some it -> addItem it
+                    | None -> failure <- Some "response output_item.done was missing item"
+                | "response.refusal.delta" | "response.refusal.done" ->
+                    let text =
+                        match tryProp root "refusal" with
+                        | Some r when r.ValueKind = JsonValueKind.String -> r.GetString()
+                        | _ -> strProp root "delta" ""
+                    if text <> "" then
+                        if strProp root "type" "" = "response.refusal.done" then
+                            refusalTextDone <- Some text
+                        else
+                            refusalText.Append text |> ignore
+                            stream text
+                | "response.completed" ->
+                    terminalResponse root
+                | "response.incomplete" ->
+                    terminalResponse root
+                    match incompleteReason root with
+                    | Some "max_output_tokens" -> ()
+                    | Some reason -> failure <- Some("responses stream incomplete: " + reason)
+                    | None -> failure <- Some "responses stream incomplete without a usable reason"
+                | "response.failed" | "error" ->
+                    let strAt (path: string list) =
+                        (Some root, path) ||> List.fold (fun el k -> el |> Option.bind (fun e -> tryProp e k))
+                        |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
+                    failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
+                | _ -> ()
+            do! readSse url headers body onData ct
+            match failure with
+            | Some why -> return failwithf "responses stream failed: %s" why
+            | None when pendingFunctionCall -> return failwith "responses stream ended with an incomplete function_call"
+            | None when not terminal -> return failwith "responses stream ended before a terminal response event"
+            | None ->
+                let text =
+                    let output = outputTextDone |> Option.defaultValue (outputText.ToString())
+                    if output <> "" then output
+                    else refusalTextDone |> Option.defaultValue (refusalText.ToString())
+                let finalItems =
+                    [ if text <> "" && not hasMessageItem then yield messageItem text
+                      for it in items -> it ]
+                return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," finalItems))
+        }
+
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+        { think =
+            fun prompt ct ->
+                task {
+                    let! input = responsesInput blobs model prompt.recent
+                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
+                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key () ] body ct
+                    return envelopeReasoning model reply
+                } }

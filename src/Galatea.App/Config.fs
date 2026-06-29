@@ -8,23 +8,24 @@ open System.Text.Json.Nodes
 // One cognition provider's settings. The key is NEVER stored here — only the name of the env var to read it
 // from at runtime (keyEnv), so no secret lives in any tracked file.
 type ProviderConfig =
-    { model: string
+    { kind: string option // Optional native wire dialect. When absent, the legacy profile name selects the dialect.
+      model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option   // owner-provisioned output cap. The body never GUESSES a limit: OpenAI omits the field when
-                              // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
-                              // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
-                              // provider fall to the stub mind (like a missing key).
+      maxTokens: int option // owner-provisioned output cap. The body never GUESSES a limit: OpenAI omits the field when
+                            // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
+                            // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
+                            // provider fall to the stub mind (like a missing key).
       reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
+                                     // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
+                                     // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
+                                     // which the API requires). None → reasoning is not requested (the body never guesses a model's
+                                     // capability). A resource knob, never a disposition; needs a model that supports the chosen effort.
       contextWindow: int option } // owner-provisioned TARGET for input tokens per think. When None it is DISCOVERED from the
                                   // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
                                   // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
                                   // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
                                   // the being fills toward it and compacts near it. The body never guesses, it reads or asks.
-                              // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
-                              // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
-                              // which the API requires). None → reasoning is not requested (the body never guesses a model's
-                              // capability). A resource knob, never a disposition; needs a model that supports the chosen effort.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
@@ -96,7 +97,7 @@ module Config =
                                     | _ -> None
                             | _ -> None
                         match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
+                        | Some model, Some keyEnv -> providers <- Map.add p.Name { kind = str "kind"; model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
                         | _ -> () // a provider missing model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }
