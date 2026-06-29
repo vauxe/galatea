@@ -21,7 +21,7 @@ This note records the role, project, config, seed, and store layout wired throug
 |---|---|
 | code | the cloned repo |
 | role | reusable seed material under `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md`, `skills/`, and future `faces/` assets |
-| store | per-instance state: ledger, snapshot, memory heads, blobs, outbox, wakes, lock, and copied seed |
+| store | per-instance state: `state.sqlite` authority/control data, human-readable memory/status projections, blobs, logs, lock, and copied seed |
 | config | owner wiring: provider, grants, paths, and key env var names; no raw secrets |
 
 ## Default Layout
@@ -37,6 +37,12 @@ This note records the role, project, config, seed, and store layout wired throug
     faces/        # reserved for future faces
 
 ~/.local/state/galatea/<role>/<sanitized-project>/
+  state.sqlite
+  memory/
+  status/
+  blobs/
+  logs/
+  seed/
 
 <project>/
   galatea.config.json
