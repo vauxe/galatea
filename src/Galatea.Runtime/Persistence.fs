@@ -2,9 +2,9 @@ namespace Galatea.Runtime
 
 open Galatea.Core
 
-// Commit + recovery. The ledger append is the single commit point; because `decide` is pure, every other
-// artifact (snapshot, outbox) is a deterministic function of the folded event — so a crash is repaired by
-// re-folding the ledger tail past the watermark and re-applying the outbox idempotently. No DB transaction.
+// Commit + recovery. The normal commit path records the event, stages its effects, and advances the snapshot in one
+// SQLite transaction. Because `decide` is pure, recovery can still repair an older or externally interrupted store by
+// re-folding the event tail past the watermark and re-applying the outbox idempotently.
 module Persistence =
 
     // Stage a fold's effects in the durable outbox (idempotent on `id` = "seq:index"). Every effect goes here —
@@ -15,13 +15,10 @@ module Persistence =
         |> List.iteri (fun i eff ->
             Store.putOutboxIfAbsent dir { id = sprintf "%d:%d" seq i; effect = eff; status = Queued })
 
-    // Commit one fold: append the event (the commit point); stage its effects; write the snapshot LAST — so a
-    // crash between append and snapshot leaves the watermark behind the event, and tail-replay repairs it.
+    // Commit one fold: event + emitted outbox entries + snapshot watermark move together.
     let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (effs: Effect list) : int =
         let seq = watermark + 1
-        Store.appendEvent dir seq ts ev
-        stage dir seq effs
-        Store.writeSnapshot dir seq state'
+        Store.commitFold dir seq ts ev state' effs
         seq
 
     // Recover after a (re)start: load the latest snapshot (or genesis), re-fold the ledger tail strictly past its

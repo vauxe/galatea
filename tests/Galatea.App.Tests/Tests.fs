@@ -1434,7 +1434,7 @@ let ``Capability.within fully resolves an intermediate symlink — a path throug
     let link = Path.Combine(work, "peek") // work/peek → store: a symlinked INTERMEDIATE dir inside the grant
     Directory.CreateSymbolicLink(link, store) |> ignore
     Expect.isTrue (Capability.within [ work ] (Path.Combine(work, "ok.txt"))) "should hold" // a real path in the grant is fine
-    Expect.isFalse (Capability.within [ work ] (Path.Combine(link, "ledger.jsonl"))) "should not hold" // through the link into the store: outside
+    Expect.isFalse (Capability.within [ work ] (Path.Combine(link, "state.sqlite"))) "should not hold" // through the link into the store: outside
 
 let ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem`` () =
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux) then

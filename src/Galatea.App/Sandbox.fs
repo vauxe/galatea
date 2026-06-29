@@ -81,7 +81,7 @@ module Capability =
     // between check and use. (The residual leaf-symlink race awaits the OS-sandbox backend's O_NOFOLLOW-equivalent.)
     let canonical (p: string) : string = canon p
 
-    // Reject a capability that would let a tool reach the being's own store — the ledger / seed / memory are never
+    // Reject a capability that would let a tool reach the being's own store — event record / seed / memory are never
     // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
