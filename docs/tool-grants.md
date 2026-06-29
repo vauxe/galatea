@@ -1,10 +1,17 @@
 # Tool Grants
 
-`galatea.config.example.json` adds no world-tool grants by itself. Config layers merge arrays, so grants from earlier layers still apply. Add entries to `tools` only when you accept the reach described here.
+Tool grants are explicit owner decisions about world reach. The example config
+adds no world-tool grants by itself. Config layers merge arrays, so grants from
+earlier layers still apply. Add entries to `tools` only when you accept the reach
+described here.
+
+Inward tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, skill
+reading, and `spawn` are built in and are not enabled through these grants.
 
 ## Files
 
-`fs` is path-bounded and cannot grant the store.
+`fs` grants bounded file reads and writes. It cannot grant the store, including
+`memory/`.
 
 ```jsonc
 {
@@ -16,7 +23,8 @@
 
 ## Shell
 
-`run` is unconfined until OS sandboxing exists. Enable it only on a machine where arbitrary command execution is acceptable.
+`run` is unconfined until OS sandboxing exists. Enable it only on a machine where
+arbitrary command execution is acceptable.
 
 ```jsonc
 {
@@ -28,7 +36,9 @@
 
 ## MCP
 
-Stdio MCP servers are local unconfined processes. HTTP/SSE MCP servers are trusted endpoints and are not egress-allowlist-vetted.
+Stdio MCP servers are local unconfined processes. HTTP/SSE MCP servers are
+trusted endpoints and are not egress-allowlist-vetted. Mount only servers you
+trust with the effective privileges of the Galatea process.
 
 ```jsonc
 {
