@@ -10,4 +10,4 @@ let main argv =
     // Runtime suite, not here.
     match validateKnownTestFilter argv with
     | Some code -> code
-    | None -> runTestsWithCLIArgs [ Sequenced ] argv (testList "Galatea.Core" [ Galatea.Core.UnitTests.tests; Galatea.Core.PropertyTests.tests ])
+    | None -> runTestsWithCLIArgs expectoDefaults argv (testList "Galatea.Core" [ Galatea.Core.UnitTests.tests; Galatea.Core.PropertyTests.tests ])
