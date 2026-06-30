@@ -7,9 +7,9 @@ open Galatea.Core
 // The ONE assembly of the tool surface — Program and the test harness both call this, so the wiring can't drift
 // between them. Given the owner's provisioned world tools (+ any mounted MCP, already merged by the caller), it
 // layers `spawn` and `skill` on, bounds every world-tool output exactly once, defers the MCP long tail from the
-// always-rendered frame, and puts the inward built-ins (recall / status / find_tool) on top. The variable edges —
-// the faces, the mind source, the status / recall readers, the Env record itself — stay with each caller (and the
-// Env's fields are compiler-checked, so they can't silently drift the way the assembly logic below could).
+// always-rendered frame, and puts the inward built-ins (recall / status / find_tool) on top. The caller-supplied
+// boundaries — the faces, the mind source, the status / recall readers, the Env record itself — stay with each caller
+// (and the Env's fields are compiler-checked, so they can't silently drift the way the assembly logic below could).
 module Wiring =
 
     type Tooling =

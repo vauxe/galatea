@@ -21,7 +21,7 @@ Before changing design-sensitive code, preserve these guardrails:
 - Inward/self tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
 - `Capability` gates world reach only. The store, including `memory/`, is not raw fs-grantable.
 - Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the body never fabricates success.
-- The build wires no approver, critic, guardrail mind, override edge, or body-side profile setter.
+- The build wires no approver, critic, guardrail mind, override path, or body-side profile setter.
 - Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
 
 ## Code Boundaries
