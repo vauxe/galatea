@@ -2,37 +2,37 @@ namespace Galatea.Core
 
 open System.Threading.Tasks
 
-// A system status (not the model's output) a face renders distinctly; never emitted as the model's spoken output.
-type Notice = MindUnreachable
+// A system status (not the model's output) rendered distinctly; never emitted as the model's spoken output.
+type Notice = ModelUnavailable
 
-// Raised by a Mind adapter when the provider REJECTS the request because the prompt exceeds the model's context window.
+// Raised by a Model adapter when the provider REJECTS the request because the prompt exceeds the model's context window.
 // The runtime keeps no tokenizer (it can only APPROXIMATE the limit with a char budget, which is blind to image payloads, the
 // tool catalog, and char-vs-token density), so an open-loop estimate can always overshoot. This closes the loop: the shell
-// catches it and re-thinks on a smaller tail (dropping the oldest turns) rather than faulting — so a mis-sized window
-// cannot leave the runtime stuck. Distinct from a generic provider fault precisely because it is RECOVERABLE by sending less.
+// catches it and retries on a smaller tail (dropping the oldest messages) rather than failing — so a mis-sized window
+// cannot leave the runtime stuck. Distinct from a generic provider error precisely because it is RECOVERABLE by sending less.
 exception ContextWindowExceeded of string
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
-// Mind returns the model's Reply (text + tool calls + reasoning); the shell mints a CallId per call and folds it as a
-// Replied event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.
-// The CancellationToken cancels a timed-out (or shutting-down) think so the underlying request / SSE stream is TORN
+// Model returns a ModelResponse (text + tool calls + reasoning); the shell mints a ToolCallId per call and folds it as a
+// Reply event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.
+// The CancellationToken cancels a timed-out (or shutting-down) model call so the underlying request / SSE stream is TORN
 // DOWN, not just abandoned — without it a hung provider call leaks its socket + stream until its own backstop fires,
-// and the late fault is unobserved. The loop cancels it at the per-think deadline.
-type Mind = { think: Prompt -> System.Threading.CancellationToken -> Task<Reply> }
+// and the late exception is unobserved. The loop cancels it at the per-model-call deadline.
+type Model = { respond: Prompt -> System.Threading.CancellationToken -> Task<ModelResponse> }
 
 type Tools =
-    { invoke: ToolCall -> Task<Outcome>        // unregistered → Refused, never a fabricated success
+    { call: ToolRequest -> Task<ToolOutcome>       // unregistered → Refused, never a fabricated success
       catalog: unit -> ToolCatalog }
 
-type Faces =
-    { express: string -> Task<unit>      // the canonical surfacing of the reply's words (after the fold), or — when the
+type Ui =
+    { display: string -> Task<unit>      // the canonical surfacing of the reply's words (after the fold), or — when the
                                          // reply streamed live — the finalizer of the already-shown line
-      stream: string -> unit             // a live text delta as it arrives mid-think (a progressive preview; the adapter
-                                         // calls it, a non-streaming mind never does); `express` reconciles the two
+      stream: string -> unit             // a live text delta as it arrives during a model call (a progressive preview; the adapter
+                                         // calls it, a non-streaming model never does); `display` reconciles the two
       notify: Notice -> Task<unit> }
 
 type Clock = { now: unit -> Instant }
 
-type Blobs =
+type BlobStore =
     { put: string -> byte[] -> Task<BlobRef>   // (mediaType, bytes) → a content-addressed ref; the put sets the ref's mediaType
       get: string -> Task<byte[] option> }

@@ -10,25 +10,25 @@ open System.Threading.Tasks
 
 // A reusable Model Context Protocol (MCP) server over stdio: newline-delimited JSON-RPC 2.0, one message per line on
 // stdin/stdout, diagnostics on stderr only. It speaks exactly the subset Galatea's MCP client drives — initialize,
-// notifications/initialized, tools/list, tools/call, ping — so any server written with it mounts as world tools with
-// ZERO client change. This lives outside src/ and references no core: it is a world adapter the owner runs and trusts,
+// notifications/initialized, tools/list, tools/call, ping — so any server written with it mounts as external tools with
+// ZERO client change. This lives outside src/ and references no core: it is an external adapter the owner runs and trusts,
 // not part of the core runtime. A second server in this directory reuses this module unchanged.
 module Server =
 
-    // A content block of a tool result. Text is the common case; Image carries a base64 payload + mime for a native
-    // image part (the client decodes it through its Blobs port).
-    type Block =
+    // A content part of a tool result. Text is the common case; Image carries a base64 payload + mime for a native
+    // image part (the client decodes it through its BlobStore port).
+    type Part =
         | Text of string
         | Image of mime: string * data: string
 
     // One tool the server offers. `run` receives the call's `arguments` object (an empty object if the caller sent
-    // none) and returns the content blocks to surface. Raising signals the tool's OWN failure: the loop maps it to an
+    // none) and returns the content parts to surface. Raising signals the tool's OWN failure: the loop maps it to an
     // `isError` result (honest and attributed), never a fabricated success and never a transport-level error.
     type Tool =
         { name: string
           description: string
           inputSchema: obj // a JSON Schema object for the arguments
-          run: JsonElement -> Task<Block list> }
+          run: JsonElement -> Task<Part list> }
 
     [<Literal>]
     let private ProtocolVersion = "2025-11-25" // current stable; only the fallback — initialize echoes the client's requested version
@@ -37,8 +37,8 @@ module Server =
     let private emptyArgsDoc = JsonDocument.Parse "{}" // held so its RootElement (below) stays valid for the process's life
     let private emptyArgs = emptyArgsDoc.RootElement // a stable empty arguments element
 
-    let private blockObj (b: Block) : obj =
-        match b with
+    let private partObj (part: Part) : obj =
+        match part with
         | Text s -> box {| ``type`` = "text"; text = s |}
         | Image (mime, data) -> box {| ``type`` = "image"; data = data; mimeType = mime |}
 
@@ -122,15 +122,15 @@ module Server =
                                 | _ -> emptyArgs
                             | None -> emptyArgs
                         // Compute the result payload FIRST (a tool's own failure → an isError payload), then write it
-                        // exactly ONCE. Keeping the write outside the tool's try/with means a transport write fault can't
+                        // exactly ONCE. Keeping the write outside the tool's try/with means a transport write error can't
                         // be misread as a tool error, and the same id can never get a second response.
                         let! payload =
                             task {
                                 match byName.TryGetValue name with
                                 | true, tool ->
                                     try
-                                        let! blocks = tool.run argsEl
-                                        return box {| content = blocks |> List.map blockObj |> List.toArray; isError = false |}
+                                        let! parts = tool.run argsEl
+                                        return box {| content = parts |> List.map partObj |> List.toArray; isError = false |}
                                     with ex ->
                                         return isErrorText ex.Message // attributed, untrusted — the model sees it, never a stall
                                 | _ -> return isErrorText (sprintf "unknown tool '%s'" name)
@@ -166,7 +166,7 @@ module Server =
                                 None
                         match parsed with
                         | Some (Some method, Some idEl, paramsEl) ->
-                            // detached + self-contained error swallow: a write fault while shutting down can't surface as unobserved
+                            // detached + self-contained error swallow: a write error while shutting down can't surface as unobserved
                             (task {
                                 try
                                     do! handle idEl method paramsEl

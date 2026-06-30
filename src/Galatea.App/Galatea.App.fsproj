@@ -7,16 +7,22 @@
 
   <ItemGroup>
     <Compile Include="Config.fs" />
-    <Compile Include="Adapters.fs" />
+    <Compile Include="Format.fs" />
+    <Compile Include="FileStores.fs" />
+    <Compile Include="ToolRegistry.fs" />
+    <Compile Include="Oversized.fs" />
+    <Compile Include="BuiltinTools.fs" />
+    <Compile Include="Skills.fs" />
+    <Compile Include="ConsoleUi.fs" />
     <Compile Include="Sandbox.fs" />
-    <Compile Include="Tools.fs" />
+    <Compile Include="ExternalTools.fs" />
     <Compile Include="Mcp.fs" />
-    <Compile Include="Mind/Common.fs" />
-    <Compile Include="Mind/OpenAiChat.fs" />
-    <Compile Include="Mind/OpenAiResponses.fs" />
-    <Compile Include="Mind/Anthropic.fs" />
-    <Compile Include="Mind/Registry.fs" />
-    <Compile Include="Mind/Facade.fs" />
+    <Compile Include="Model/Common.fs" />
+    <Compile Include="Model/OpenAiChat.fs" />
+    <Compile Include="Model/OpenAiResponses.fs" />
+    <Compile Include="Model/Anthropic.fs" />
+    <Compile Include="Model/Registry.fs" />
+    <Compile Include="Model/Facade.fs" />
     <Compile Include="Genesis.fs" />
     <Compile Include="Spawn.fs" />
     <Compile Include="Wiring.fs" />

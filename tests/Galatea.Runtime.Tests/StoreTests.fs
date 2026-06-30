@@ -17,21 +17,21 @@ open Galatea.Runtime.UnitTestSupport
 let ``state.sqlite is created as the authoritative structured store`` () =
     let dir = tmpDir ()
     Expect.isTrue (File.Exists(Store.statePath dir)) "state.sqlite should exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "legacy ledger.jsonl should not exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "legacy snapshot.json should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "legacy outbox directory should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "legacy wakes directory should not exist"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
+    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "file-backed outbox directory should not exist"
+    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "file-backed wakes directory should not exist"
 
-let ``init refuses a legacy file-backed authority instead of creating an empty SQLite store`` () =
+let ``init refuses a file-backed authority instead of creating an empty SQLite store`` () =
     let dir = rawTmpDir ()
     Directory.CreateDirectory dir |> ignore
     File.WriteAllText(Path.Combine(dir, "ledger.jsonl"), "{}")
-    Expect.throws (fun () -> Store.init dir) "legacy authority must not be silently replaced by state.sqlite"
+    Expect.throws (fun () -> Store.init dir) "file-backed authority must not be silently replaced by state.sqlite"
 
-let ``init refuses legacy file-backed authority even when state.sqlite also exists`` () =
+let ``init refuses file-backed authority even when state.sqlite also exists`` () =
     let dir = tmpDir ()
     File.WriteAllText(Path.Combine(dir, "ledger.jsonl"), "{}")
-    Expect.throws (fun () -> Store.init dir) "coexisting legacy and SQLite authorities must fail loudly"
+    Expect.throws (fun () -> Store.init dir) "coexisting file-backed and SQLite authorities must fail loudly"
 
 let ``init refuses an empty state.sqlite instead of treating corruption as first boot`` () =
     let dir = rawTmpDir ()
@@ -59,25 +59,25 @@ let ``init refuses a SQLite authority missing required schema`` () =
 
 let ``event append then readLedgerAfter returns only events past the watermark`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(Sender "clock", [ Text "tick" ]))
-    Store.appendEvent dir 2 0L (Perceived(msg "a"))
+    Store.appendEvent dir 1 0L (Input(Sender "clock", [ Text "tick" ]))
+    Store.appendEvent dir 2 0L (Input(msg "a"))
     Expect.equal ((Store.readLedgerAfter dir 0).Length) (2) "should be equal"
     Expect.equal (Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq)) ([ 2 ]) "should be equal"
 
 let ``snapshot writes and reads back with its watermark`` () =
     let dir = tmpDir ()
     for i in 1..5 do
-        Store.appendEvent dir i 0L (Perceived(msg (string i)))
-    Store.writeSnapshot dir 5 { s0 with rouse = true }
+        Store.appendEvent dir i 0L (Input(msg (string i)))
+    Store.writeSnapshot dir 5 { s0 with continueRequested = true }
     match Store.readSnapshot dir with
     | Some s ->
         Expect.equal (s.watermark) (5) "should be equal"
-        Expect.isTrue (s.state.rouse) "should hold"
+        Expect.isTrue (s.state.continueRequested) "should hold"
     | None -> failwith "no snapshot"
 
 let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "hi"))
+    Store.appendEvent dir 1 0L (Input(msg "hi"))
     Store.writeSnapshot dir 1 s0
     setSnapshotJson dir "{ corrupt -- not valid json"
     let threw =
@@ -85,18 +85,18 @@ let ``a present-but-corrupt snapshot fails loudly — never a silent None that w
             Store.readSnapshot dir |> ignore
             false
         with _ -> true
-    Expect.isTrue (threw) ("a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned effect)")
+    Expect.isTrue (threw) ("a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned command)")
 
 let ``readLedgerAfter fails loudly on a missing event seq`` () =
     let dir = tmpDir ()
     for i in 1..3 do
-        Store.appendEvent dir i 0L (Perceived(msg (string i)))
+        Store.appendEvent dir i 0L (Input(msg (string i)))
     deleteEvent dir 2
-    Expect.throws (fun () -> Store.readLedgerAfter dir 0 |> ignore) "a gap in the append-only event record must fail loudly"
+    Expect.throws (fun () -> Store.readLedgerAfter dir 0 |> ignore) "a gap in the append-only event ledger must fail loudly"
 
-let ``readSnapshot fails loudly when its watermark exceeds the event record`` () =
+let ``readSnapshot fails loudly when its watermark exceeds the event ledger`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "one"))
+    Store.appendEvent dir 1 0L (Input(msg "one"))
     Store.writeSnapshot dir 1 s0
     setSnapshotWatermark dir 2
     Expect.throws (fun () -> Store.readSnapshot dir |> ignore) "an impossible snapshot watermark must fail loudly"
@@ -104,19 +104,19 @@ let ``readSnapshot fails loudly when its watermark exceeds the event record`` ()
 let ``readLedgerAfter validates the whole event sequence even when the watermark skips past a gap`` () =
     let dir = tmpDir ()
     for i in 1..3 do
-        Store.appendEvent dir i 0L (Perceived(msg (string i)))
+        Store.appendEvent dir i 0L (Input(msg (string i)))
     deleteEvent dir 2
     Expect.throws (fun () -> Store.readLedgerAfter dir 2 |> ignore) "a high watermark must not hide an earlier gap"
 
 let ``init refuses event payload corruption`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "one"))
+    Store.appendEvent dir 1 0L (Input(msg "one"))
     setEventJson dir 1 "{\"Case\":\"Nonsense\"}"
     Expect.throws (fun () -> Store.init dir) "event payload corruption must fail at init"
 
 let ``init refuses snapshot payload corruption`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "one"))
+    Store.appendEvent dir 1 0L (Input(msg "one"))
     Store.writeSnapshot dir 1 s0
     setSnapshotJson dir "{ corrupt -- not valid json"
     Expect.throws (fun () -> Store.init dir) "snapshot payload corruption must fail at init"
@@ -124,8 +124,8 @@ let ``init refuses snapshot payload corruption`` () =
 let ``init refuses outbox payload corruption`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Think; status = Queued }
-    setOutboxEffectJson dir "1:0" "{\"Case\":\"Nonsense\"}"
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
+    setOutboxCommandJson dir "1:0" "{\"Case\":\"Nonsense\"}"
     Expect.throws (fun () -> Store.init dir) "outbox payload corruption must fail at init"
 
 let ``init refuses schema without the required primary keys`` () =
@@ -138,7 +138,7 @@ let ``init refuses schema without the required primary keys`` () =
             """
             CREATE TABLE events(seq INTEGER, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER, watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT, seq INTEGER NOT NULL, idx INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL);
+            CREATE TABLE outbox(id TEXT, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL);
             CREATE TABLE wakes(ms INTEGER);
             CREATE TABLE metadata(key TEXT, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -156,7 +156,7 @@ let ``init refuses schema without required not null constraints`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER, event_json TEXT);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER, state_json TEXT);
-            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, effect_json TEXT, status TEXT CHECK(status IN('Queued','Held','Started','Done')));
+            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Held','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -174,7 +174,7 @@ let ``init refuses schema without required check constraints`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY, watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL);
+            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL);
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -192,7 +192,7 @@ let ``init refuses fake check constraints that do not express the v1 invariant``
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id <> 2), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status <> 'Bogus'));
+            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status <> 'Bogus'));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -210,7 +210,7 @@ let ``init accepts equivalent check constraint formatting`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Held','Started','Done')));
+            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Held','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -228,7 +228,7 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
             """
             CREATE TABLE Events(Seq INTEGER PRIMARY KEY, Ts INTEGER NOT NULL, Event_Json TEXT NOT NULL);
             CREATE TABLE Snapshots(Id INTEGER PRIMARY KEY CHECK(Id=1), Watermark INTEGER NOT NULL, State_Json TEXT NOT NULL);
-            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Effect_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Held','Started','Done')));
+            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Held','Started','Done')));
             CREATE TABLE Wakes(Ms INTEGER PRIMARY KEY);
             CREATE TABLE Metadata(Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL);
             INSERT INTO Metadata(Key, Value) VALUES ('schema_version', '1');
@@ -239,7 +239,7 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
 let ``init refuses invalid stored outbox status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Think; status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
     do
         use conn = sqliteConnection dir
         use cmd = conn.CreateCommand()
@@ -252,7 +252,7 @@ let ``init refuses invalid stored outbox status`` () =
 
 let ``init refuses snapshot watermark corruption`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "one"))
+    Store.appendEvent dir 1 0L (Input(msg "one"))
     Store.writeSnapshot dir 1 s0
     setSnapshotWatermark dir 2
     Expect.throws (fun () -> Store.init dir) "snapshot watermark corruption must fail at init"
@@ -260,26 +260,26 @@ let ``init refuses snapshot watermark corruption`` () =
 let ``init refuses outbox id and stored order mismatch`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    Store.putOutboxIfAbsent dir { id = "2:0"; effect = Think; status = Done }
+    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallModel; status = Done }
     setOutboxStoredOrder dir "2:0" 1 0
     Expect.throws (fun () -> Store.init dir) "outbox id must match stored seq/index"
 
 let ``init refuses outbox rows whose event seq does not exist`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "2:0" 2 0 (Json.serialize Think) "Queued"
+    insertRawOutbox dir "2:0" 2 0 (Json.serialize CallModel) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox seq beyond max event seq must fail at init"
 
 let ``init refuses non-canonical outbox ids`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "01:0" 1 0 (Json.serialize Think) "Queued"
+    insertRawOutbox dir "01:0" 1 0 (Json.serialize CallModel) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox ids must be canonical seq:index keys"
 
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    let e = { id = "1:0"; effect = Think; status = Queued }
+    let e = { id = "1:0"; command = CallModel; status = Queued }
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
@@ -290,23 +290,23 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
     appendEvents dir 10
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
     for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
-        Store.putOutboxIfAbsent dir { id = id; effect = Think; status = Queued }
+        Store.putOutboxIfAbsent dir { id = id; command = CallModel; status = Queued }
     Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0"; "1:1"; "2:0"; "10:0" ]) "should be equal"
 
-let ``structured store writes do not create legacy file artifacts`` () =
+let ``structured store writes do not create file-backed authority artifacts`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "x"))
+    Store.appendEvent dir 1 0L (Input(msg "x"))
     Store.writeSnapshot dir 1 s0
-    Store.putOutboxIfAbsent dir { id = "1:0"; effect = Think; status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
     Store.armWake dir (Instant 1000L)
-    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "legacy ledger.jsonl should not exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "legacy snapshot.json should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "legacy outbox directory should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "legacy wakes directory should not exist"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
+    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "file-backed outbox directory should not exist"
+    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "file-backed wakes directory should not exist"
 
 let ``structured store does not leave SQLite WAL sidecars as extra authority files`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "x"))
+    Store.appendEvent dir 1 0L (Input(msg "x"))
     Store.writeSnapshot dir 1 s0
     Store.armWake dir (Instant 1000L)
     Expect.isFalse (File.Exists(Store.statePath dir + "-wal")) "WAL sidecar should not exist"
@@ -315,7 +315,7 @@ let ``structured store does not leave SQLite WAL sidecars as extra authority fil
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    let mk id = { id = id; effect = Think; status = Queued }
+    let mk id = { id = id; command = CallModel; status = Queued }
     Store.putOutboxIfAbsent dir (mk "1:0")
     Store.putOutboxIfAbsent dir (mk "2:0")
     Store.updateOutbox dir { mk "1:0" with status = Done }
@@ -343,31 +343,31 @@ let ``disarmWake removes one occasion, others remain; an absent disarm is a no-o
 
 // ================= commit =================
 
-let ``commit appends the event, snapshots state', and stages every effect to the outbox`` () =
+let ``commit appends the event, snapshots state', and stages every command to the outbox`` () =
     let dir = tmpDir ()
-    let ev = Perceived(msg "hello")
-    let state', effs = Decide.decide s0 ev // effs = [ Think ]
-    let seq = Persistence.commit dir 0 0L ev state' effs
+    let ev = Input(msg "hello")
+    let state', commands = Decide.decide s0 ev // commands = [ CallModel ]
+    let seq = Persistence.commit dir 0 0L ev state' commands
     Expect.equal (seq) (1) "should be equal"
     Expect.equal ((Store.readLedgerAfter dir 0).Length) (1) "should be equal"
     Expect.equal (Store.readSnapshot dir |> Option.map (fun s -> s.watermark)) (Some 1) "should be equal"
-    Expect.equal ((Store.readOutbox dir).Length) (effs.Length) "should be equal"
+    Expect.equal ((Store.readOutbox dir).Length) (commands.Length) "should be equal"
 
-let ``commit stages a memory-tool call to the outbox like any other Invoke (at-least-once, not committed-with-the-fold)`` () =
+let ``commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)`` () =
     let dir = tmpDir ()
-    // a reply that calls the `remember` memory tool: it stages as an Invoke, identical to any world tool — memory is a
-    // tool behind Invoke, never a special effect the fold commits with it.
-    let perceived = Perceived(msg "tea")
-    let s1, e1 = Decide.decide s0 perceived
-    Persistence.commit dir 0 0L perceived s1 e1 |> ignore
+    // a reply that calls the `remember` memory tool: it stages as a CallTool, identical to any other tool — memory is a
+    // tool behind CallTool, never a special command the fold commits with it.
+    let input = Input(msg "tea")
+    let s1, e1 = Decide.decide s0 input
+    Persistence.commit dir 0 0L input s1 e1 |> ignore
     Store.markDone dir "1:0"
     Store.pruneCompleted dir 1
-    let reply = Replied([ Call(CallId 1, ToolRef "remember", Args "{}") ], None)
+    let reply = Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{}") ], None)
     let s2, e2 = Decide.decide s1 reply
     Persistence.commit dir 1 0L reply s2 e2 |> ignore
     let outbox = Store.readOutbox dir
     Expect.equal (outbox.Length) (1) "should be equal"
-    Expect.isTrue (outbox |> List.exists (fun e -> match e.effect with Invoke(_, ToolRef "remember", _) -> true | _ -> false)) "should hold"
+    Expect.isTrue (outbox |> List.exists (fun e -> match e.command with CallTool(_, ToolName "remember", _) -> true | _ -> false)) "should hold"
 
 // ================= recovery (the kill -9 story) =================
 
@@ -381,11 +381,11 @@ let ``recover on genesis returns the genesis state at watermark 0`` () =
 
 let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
     let dir = tmpDir ()
-    let ev1 = Perceived(msg "a")
+    let ev1 = Input(msg "a")
     let s1, e1 = Decide.decide s0 ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // full commit → snapshot at 1
     // fold 2: simulate kill -9 AFTER the ledger append, BEFORE the snapshot
-    let ev2 = Perceived(msg "b")
+    let ev2 = Input(msg "b")
     let s2, _ = Decide.decide s1 ev2
     Store.appendEvent dir 2 0L ev2 // event durable; snapshot still at 1
     let wm, st = Persistence.recover dir genesis
@@ -394,7 +394,7 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
 
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
-    let ev1 = Perceived(msg "a")
+    let ev1 = Input(msg "a")
     let s1, e1 = Decide.decide s0 ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
@@ -404,7 +404,7 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
 
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
-    let ev1 = Perceived(msg "a")
+    let ev1 = Input(msg "a")
     let s1, e1 = Decide.decide s0 ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done } // the dispatcher ran it
@@ -412,11 +412,11 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
     Persistence.recover dir genesis |> ignore
     Expect.equal ((Store.readOutbox dir |> List.head).status) (Done) "should be equal" // re-emitting on replay preserves Done
 
-let ``deterministic effect ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
+let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
-    let ev1 = Perceived(msg "a")
+    let ev1 = Input(msg "a")
     let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (a Think)
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (a CallModel)
     let before = Store.readOutbox dir |> List.length
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
@@ -435,16 +435,16 @@ let ``the store lock allows one holder, refuses a second, and frees on release``
         | Some l2 -> l2.Dispose() // freed → re-acquirable
         | None -> failwith "the lock must be re-acquirable after release"
 
-let ``a ledger record carries the per-event timestamp`` () =
+let ``a ledger event carries the per-event timestamp`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 1_700_000_000_000L (Perceived(msg "hi"))
+    Store.appendEvent dir 1 1_700_000_000_000L (Input(msg "hi"))
     match Store.readLedgerAfter dir 0 with
     | [ r ] -> Expect.equal (r.ts) (1_700_000_000_000L) "should be equal"
-    | other -> failwithf "expected one record, got %d" (List.length other)
+    | other -> failwithf "expected one ledger event, got %d" (List.length other)
 
-let ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)`` () =
+let ``a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Perceived(msg "hi"))
+    Store.appendEvent dir 1 0L (Input(msg "hi"))
     setEventJson dir 1 "{\"Case\":\"Nonsense\"}"
     Expect.throws (fun () -> Store.readLedgerAfter dir 0 |> ignore) "an unknown event case must fail loudly, never be silently dropped"
 
@@ -453,8 +453,8 @@ let tests =
     testList "Galatea.Runtime.StoreTests" [
         testList "integration" [
             testCase "state.sqlite is created as the authoritative structured store" ``state.sqlite is created as the authoritative structured store``
-            testCase "init refuses a legacy file-backed authority instead of creating an empty SQLite store" ``init refuses a legacy file-backed authority instead of creating an empty SQLite store``
-            testCase "init refuses legacy file-backed authority even when state.sqlite also exists" ``init refuses legacy file-backed authority even when state.sqlite also exists``
+            testCase "init refuses a file-backed authority instead of creating an empty SQLite store" ``init refuses a file-backed authority instead of creating an empty SQLite store``
+            testCase "init refuses file-backed authority even when state.sqlite also exists" ``init refuses file-backed authority even when state.sqlite also exists``
             testCase "init refuses an empty state.sqlite instead of treating corruption as first boot" ``init refuses an empty state.sqlite instead of treating corruption as first boot``
             testCase "init refuses SQLite WAL sidecars before opening the authority" ``init refuses SQLite WAL sidecars before opening the authority``
             testCase "init refuses a SQLite authority missing required schema" ``init refuses a SQLite authority missing required schema``
@@ -462,7 +462,7 @@ let tests =
             testCase "snapshot writes and reads back with its watermark" ``snapshot writes and reads back with its watermark``
             testCase "a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero" ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero``
             testCase "readLedgerAfter fails loudly on a missing event seq" ``readLedgerAfter fails loudly on a missing event seq``
-            testCase "readSnapshot fails loudly when its watermark exceeds the event record" ``readSnapshot fails loudly when its watermark exceeds the event record``
+            testCase "readSnapshot fails loudly when its watermark exceeds the event ledger" ``readSnapshot fails loudly when its watermark exceeds the event ledger``
             testCase "readLedgerAfter validates the whole event sequence even when the watermark skips past a gap" ``readLedgerAfter validates the whole event sequence even when the watermark skips past a gap``
             testCase "init refuses event payload corruption" ``init refuses event payload corruption``
             testCase "init refuses snapshot payload corruption" ``init refuses snapshot payload corruption``
@@ -480,20 +480,20 @@ let tests =
             testCase "init refuses non-canonical outbox ids" ``init refuses non-canonical outbox ids``
             testCase "outbox insert is idempotent — never resets an existing entry's status" ``outbox insert is idempotent — never resets an existing entry's status``
             testCase "readOutbox returns entries in (seq, index) emission order, not filesystem order" ``readOutbox returns entries in (seq, index) emission order, not filesystem order``
-            testCase "structured store writes do not create legacy file artifacts" ``structured store writes do not create legacy file artifacts``
+            testCase "structured store writes do not create file-backed authority artifacts" ``structured store writes do not create file-backed authority artifacts``
             testCase "structured store does not leave SQLite WAL sidecars as extra authority files" ``structured store does not leave SQLite WAL sidecars as extra authority files``
             testCase "pruneCompleted deletes only Done entries at-or-below the watermark" ``pruneCompleted deletes only Done entries at-or-below the watermark``
             testCase "armWake / readWakes round-trip, sorted; arming is idempotent by Instant" ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant``
             testCase "disarmWake removes one occasion, others remain; an absent disarm is a no-op" ``disarmWake removes one occasion, others remain; an absent disarm is a no-op``
-            testCase "commit appends the event, snapshots state', and stages every effect to the outbox" ``commit appends the event, snapshots state', and stages every effect to the outbox``
-            testCase "commit stages a memory-tool call to the outbox like any other Invoke (at-least-once, not committed-with-the-fold)" ``commit stages a memory-tool call to the outbox like any other Invoke (at-least-once, not committed-with-the-fold)``
+            testCase "commit appends the event, snapshots state', and stages every command to the outbox" ``commit appends the event, snapshots state', and stages every command to the outbox``
+            testCase "commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)" ``commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)``
             testCase "recover on genesis returns the genesis state at watermark 0" ``recover on genesis returns the genesis state at watermark 0``
             testCase "recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)" ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)``
             testCase "recover preserves a Started outbox entry — re-staging never resets it" ``recover preserves a Started outbox entry — re-staging never resets it``
             testCase "recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)" ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)``
-            testCase "deterministic effect ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries" ``deterministic effect ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries``
+            testCase "deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries" ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries``
             testCase "the store lock allows one holder, refuses a second, and frees on release" ``the store lock allows one holder, refuses a second, and frees on release``
-            testCase "a ledger record carries the per-event timestamp" ``a ledger record carries the per-event timestamp``
-            testCase "a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)" ``a complete but unparseable ledger record fails loudly — never silently dropped (no lost turn)``
+            testCase "a ledger event carries the per-event timestamp" ``a ledger event carries the per-event timestamp``
+            testCase "a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)" ``a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)``
         ]
     ]

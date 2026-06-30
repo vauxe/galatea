@@ -7,25 +7,25 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-// The runtime's provisionable world-reach: a minimal set of world-effect primitives — fs (structured / multimodal file
-// I/O over a granted workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
-// behind the one Invoke verb, bounded by a Capability boundary (Sandbox.fs). Owner-provisioned; default none, so the
-// runtime instance reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
-// (timeout / unreachable) raises → the shell folds it to an attributed Invoked Refused (a tool gave no answer; Faulted
-// is reserved for MIND faults), never a fabricated success. A multimodal result
-// (an image file) comes back as an Image part through the Blobs port — the reason Outcome carries Part list.
+// The runtime's provisionable external tools: a minimal set of external primitives — fs (structured / multimodal file
+// I/O over an allowed workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
+// behind the one CallTool verb, bounded by ToolAccess (Sandbox.fs). Owner-provisioned; default none, so the
+// runtime instance reaches no external system until configured. Honest at the tool outcome boundary: outside ToolAccess it refuses; no answer at all
+// (timeout / unreachable) raises → the shell folds it to an attributed ToolCompleted Refused (a tool gave no answer; ModelError
+// is reserved for model-call failures), never a fabricated success. A multimodal result
+// (an image file) comes back as an Image part through the BlobStore port — the reason ToolOutcome carries Part list.
 // (Search / network / sequencing are `run` — `a && b | c` via the resolved shell; an external service is `mcp`.)
-module WorldTools =
+module ExternalTools =
 
-    let private toEgress hosts = if List.isEmpty hosts then NoNetwork else Domains hosts
+    let private toNetworkAccess hosts = if List.isEmpty hosts then NoNetwork else AllowedHosts hosts
 
-    let validForStore (storeDir: string) (g: ToolGrant) : bool =
-        let cap: Capability =
+    let validForStore (storeDir: string) (g: ToolAccessConfig) : bool =
+        let access: ToolAccess =
             { reads = g.reads
               writes = g.writes
-              egress = toEgress g.egress
+              allowedHosts = toNetworkAccess g.allowedHosts
               timeout = TimeSpan.FromSeconds g.timeoutSec }
-        match Capability.validate storeDir cap with Ok _ -> true | Error _ -> false
+        match ToolAccess.validate storeDir access with Ok _ -> true | Error _ -> false
 
     // ---- arg parsing: a tool's opaque Args string is a JSON object OR a bare single value ----
 
@@ -73,24 +73,24 @@ module WorldTools =
             with _ -> None
         else None
 
-    // ---- fs: a granted workspace (NOT the store — Capability.validate excludes it) ----
+    // ---- fs: an allowed workspace (NOT the store — ToolAccess.validate excludes it) ----
 
     [<Literal>]
     let private maxRead = 262144 // 256 KiB — bound one file read into one attention window
 
-    let fsRead (blobs: Blobs) (cap: Capability) : ToolRegistry.Handler =
+    let fsRead (blobs: BlobStore) (access: ToolAccess) : ToolRegistry.Handler =
         fun args ->
             task {
                 let path = arg "path" args
                 let offset = argInt "offset" args // 1-based first line (default 1)
-                let limit = argInt "limit" args   // max lines (default: to the byte cap)
+                let limit = argInt "limit" args   // max lines (default: to the byte limit)
                 if path = "" then
                     return Refused "bad args: expected a path"
                 else
-                // operate on the resolved real path (the one `within` validates), not the raw arg — see Capability.canonical
-                let real = Capability.canonical path
-                if not (Capability.within cap.reads real) then
-                    return Refused "not permitted: path is outside the granted reads"
+                // operate on the resolved real path (the one `within` validates), not the raw arg — see ToolAccess.canonical
+                let real = ToolAccess.canonical path
+                if not (ToolAccess.within access.reads real) then
+                    return Refused "not permitted: path is outside the allowed reads"
                 elif not (File.Exists real) then
                     return Returned [ Text "(no such file)" ] // the boundary allowed it; the file simply isn't there
                 else
@@ -102,7 +102,7 @@ module WorldTools =
                         | None ->
                             let bytes = File.ReadAllBytes real
                             let headLen = min bytes.Length 8192
-                            // a NUL in the head ⇒ binary (a PDF / archive / executable): say so honestly rather than
+                            // a NUL in the preview ⇒ binary (a PDF / archive / executable): say so honestly rather than
                             // decode it to mojibake. (A native non-image document part awaits a core Part case.)
                             if bytes.Length > 0 && Array.exists ((=) 0uy) bytes.[0 .. headLen - 1] then
                                 return Returned [ Text(sprintf "(binary file — %d bytes; not shown as text)" bytes.Length) ]
@@ -131,7 +131,7 @@ module WorldTools =
                         return Returned [ Text("(read failed: " + ex.Message + ")") ] // the tool's own failure, opaque
             }
 
-    let fsWrite (cap: Capability) : ToolRegistry.Handler =
+    let fsWrite (access: ToolAccess) : ToolRegistry.Handler =
         fun args ->
             task {
                 let path = argStrict "path" args // object-only: a bare string must not alias path = content
@@ -139,9 +139,9 @@ module WorldTools =
                 if path = "" then
                     return Refused "bad args: expected {path, content}"
                 else
-                let real = Capability.canonical path // write to the resolved path `within` validated (see Capability.canonical)
-                if not (Capability.within cap.writes real) then
-                    return Refused "not permitted: path is outside the granted writes"
+                let real = ToolAccess.canonical path // write to the resolved path `within` validated (see ToolAccess.canonical)
+                if not (ToolAccess.within access.writes real) then
+                    return Refused "not permitted: path is outside the allowed writes"
                 else
                     try
                         let parent = Path.GetDirectoryName real
@@ -152,7 +152,7 @@ module WorldTools =
                         return Returned [ Text("(write failed: " + ex.Message + ")") ]
             }
 
-    let fsEdit (cap: Capability) : ToolRegistry.Handler =
+    let fsEdit (access: ToolAccess) : ToolRegistry.Handler =
         fun args ->
             task {
                 let path = argStrict "path" args // object-only: a bare string must not alias the three fields
@@ -161,9 +161,9 @@ module WorldTools =
                 if path = "" || oldS = "" then
                     return Refused "bad args: expected {path, old, new} with a non-empty old"
                 else
-                let real = Capability.canonical path // operate on the resolved path `within` validated (see Capability.canonical)
-                if not (Capability.within cap.writes real) then
-                    return Refused "not permitted: path is outside the granted writes"
+                let real = ToolAccess.canonical path // operate on the resolved path `within` validated (see ToolAccess.canonical)
+                if not (ToolAccess.within access.writes real) then
+                    return Refused "not permitted: path is outside the allowed writes"
                 elif not (File.Exists real) then
                     return Returned [ Text "(no such file)" ]
                 else
@@ -180,15 +180,15 @@ module WorldTools =
                         return Returned [ Text("(edit failed: " + ex.Message + ")") ]
             }
 
-    // ---- run: a shell command (UNCONFINED — the OS sandbox is set aside; the Capability is advisory here) ----
-    // Three forms, one tool (matching ARCHITECTURE § The world — `run` sync OR session):
-    //   sync     {command [, cwd]}                  → block via the resolved shell, one bounded Resolved (search / net / text / sequencing).
+    // ---- run: a shell command (UNCONFINED — the OS sandbox is set aside; the ToolAccess is advisory here) ----
+    // Three forms, one tool: `run` sync OR session.
+    //   sync     {command [, cwd]}                  → wait via the resolved shell, one bounded Returned outcome (search / net / text / sequencing).
     //   session  {command, interactive:true [, cwd]} → open a long / interactive process; returns its id at once; its
-    //                                                  output streams back as Perceived (coalesced). A long task is one you don't write to.
+    //                                                  output streams back as Input (coalesced). A long task is one you don't write to.
     //   write    {session, input}                   → write to a session's stdin, verbatim.
     //   close    {session, close:true}              → close (cancel) a session.
 
-    let run (cap: Capability) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
+    let run (access: ToolAccess) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
         let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs // resolve once at build time; the same shell for sync + session
         fun args ->
             task {
@@ -201,46 +201,46 @@ module WorldTools =
                     else
                         let input = argStrict "input" args
                         if input = "" then return Refused "expected {session, input} (verbatim) or {session, close:true}"
-                        else return! Sessions.writeSession cap.timeout session input
+                        else return! Sessions.writeSession access.timeout session input
                 elif command = "" then
                     return Refused "bad args: expected {command} (sync), {command, interactive:true} (session), or {session, input|close} (write/close)"
                 elif argBool "interactive" args then
-                    return Sessions.openSession shellProg shellArgv (argStrict "cwd" args) command // non-blocking; output returns as Perceived
+                    return Sessions.openSession shellProg shellArgv (argStrict "cwd" args) command // non-blocking; output returns as Input
                 else
-                    return! Sandbox.run cap shellProg (shellArgv @ [ command ]) (argStrict "cwd" args)
+                    return! Sandbox.run access shellProg (shellArgv @ [ command ]) (argStrict "cwd" args)
             }
 
 
-    // ---- provisioning: owner grants → registry entries, each validated against the store ----
+    // ---- provisioning: owner tool access → registry entries, each validated against the store ----
 
-    // Build the registry entries for the owner's grants. Each grant's Capability is validated (the store is never
-    // grantable); an invalid or unknown grant is skipped with a warning rather than failing the loop's startup. A duplicate
+    // Build the registry entries for the owner's tool access config. Each entry's ToolAccess is validated (the store is never
+    // exposed through fs tools); an invalid or unknown entry is skipped with a warning rather than failing the loop's startup. A duplicate
     // tool name keeps the first. Returns (entries, warnings).
     let provision
         (storeDir: string)
-        (blobs: Blobs)
-        (grants: ToolGrant list)
-        : Map<string, ToolSchema * ToolRegistry.Handler> * string list =
+        (blobs: BlobStore)
+        (toolAccess: ToolAccessConfig list)
+        : Map<string, ToolDefinition * ToolRegistry.Handler> * string list =
         let warnings = ResizeArray<string>()
-        let entry name desc schema h : string * (ToolSchema * ToolRegistry.Handler) =
-            name, ({ tool = ToolRef name; description = desc; schema = schema }, h)
+        let entry name desc schema h : string * (ToolDefinition * ToolRegistry.Handler) =
+            name, ({ tool = ToolName name; description = desc; schema = schema }, h)
 
-        let entriesFor (g: ToolGrant) : (string * (ToolSchema * ToolRegistry.Handler)) list =
-            let cap: Capability =
+        let entriesFor (g: ToolAccessConfig) : (string * (ToolDefinition * ToolRegistry.Handler)) list =
+            let access: ToolAccess =
                 { reads = g.reads
                   writes = g.writes
-                  egress = toEgress g.egress
+                  allowedHosts = toNetworkAccess g.allowedHosts
                   timeout = TimeSpan.FromSeconds g.timeoutSec }
-            match Capability.validate storeDir cap with
+            match ToolAccess.validate storeDir access with
             | Error e ->
-                warnings.Add(sprintf "tool '%s' rejected: %s" g.kind e)
+                warnings.Add(sprintf "tool '%s' refused: %s" g.kind e)
                 []
-            | Ok cap ->
+            | Ok access ->
                 match g.kind with
                 | "fs" ->
-                    [ entry "fs_read" "Read a file in the granted workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (Some """{"type":"object","properties":{"path":{"type":"string","description":"path within the granted workspace"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines"}},"required":["path"]}""") (fsRead blobs cap)
-                      entry "fs_write" "Write a file in the granted workspace, creating it or overwriting it whole. args: {\"path\": \"...\", \"content\": \"...\"}. (To change part of an existing file, fs_edit a snippet instead.)" (Some """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}""") (fsWrite cap)
-                      entry "fs_edit" "Replace an exact, unique snippet in a file in the granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (Some """{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"the exact, unique snippet to replace"},"new":{"type":"string","description":"its replacement"}},"required":["path","old","new"]}""") (fsEdit cap) ]
+                    [ entry "fs_read" "Read a file in the allowed workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (Some """{"type":"object","properties":{"path":{"type":"string","description":"path within the allowed workspace"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines"}},"required":["path"]}""") (fsRead blobs access)
+                      entry "fs_write" "Write a file in the allowed workspace, creating it or overwriting it whole. args: {\"path\": \"...\", \"content\": \"...\"}. (To change part of an existing file, fs_edit a snippet instead.)" (Some """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}""") (fsWrite access)
+                      entry "fs_edit" "Replace an exact, unique snippet in a file in the allowed workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (Some """{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"the exact, unique snippet to replace"},"new":{"type":"string","description":"its replacement"}},"required":["path","old","new"]}""") (fsEdit access) ]
                 | "run" ->
                     // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned command has
                     // this process's full privileges and can reach the store, voiding the whole boundary. So it is
@@ -250,14 +250,14 @@ module WorldTools =
                         warnings.Add "tool 'run' skipped — it cannot be confined in-process (no OS sandbox yet); set \"unconfined\": true to register it anyway, only on a machine where you accept arbitrary code execution that can reach the store"
                         []
                     else
-                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach the store"
-                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and streams output as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run cap g.shell g.shellArgs) ]
+                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/allowedHosts are NOT enforced; a command it runs has this process's full privileges and can reach the store"
+                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} waits and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and streams output as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run access g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []
 
         let entries =
-            (Map.empty, grants |> List.collect entriesFor)
+            (Map.empty, toolAccess |> List.collect entriesFor)
             ||> List.fold (fun m (name, v) ->
                 if Map.containsKey name m then
                     warnings.Add(sprintf "tool '%s' already provisioned — keeping the first" name)

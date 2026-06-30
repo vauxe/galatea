@@ -1,16 +1,17 @@
-# Tool Grants
+# Tool Access
 
-Tool grants are explicit owner decisions about world reach. The example config
-adds no world-tool grants by itself. Config layers merge arrays, so grants from
+Tool access entries are explicit owner decisions about external reach. The example config
+adds no external tool access by itself. Config layers merge arrays, so entries from
 earlier layers still apply. Add entries to `tools` only when you accept the reach
 described here.
 
-Inward tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, skill
-reading, and `spawn` are built in and are not enabled through these grants.
+Inward tools such as `recall`, `status`, `find_tool`, memory tools, `wake`,
+configured skill reading, and `spawn` are built in and are not enabled through
+these entries.
 
 ## Files
 
-`fs` grants bounded file reads and writes. It cannot grant the store, including
+`fs` gives bounded file reads and writes. It cannot expose the store, including
 `state.sqlite`, `memory/`, `status/`, `blobs/`, or `logs/`.
 
 ```jsonc
@@ -36,9 +37,10 @@ arbitrary command execution is acceptable.
 
 ## MCP
 
-Stdio MCP servers are local unconfined processes. HTTP/SSE MCP servers are
-trusted endpoints and are not egress-allowlist-vetted. Mount only servers you
-trust with the effective privileges of the Galatea process.
+Stdio MCP servers are local unconfined processes. MCP Streamable HTTP endpoints
+are trusted endpoints and are not constrained by `allowedHosts`. Mount only
+servers you trust with the effective privileges of the Galatea process. Use
+exactly one of `command` or `url`; `args` applies only to stdio `command`.
 
 ```jsonc
 {
@@ -64,5 +66,13 @@ trust with the effective privileges of the Galatea process.
   "command": "codex",
   "args": ["mcp-server"],
   "prefix": "codex"
+}
+```
+
+```jsonc
+{
+  "kind": "mcp",
+  "url": "http://127.0.0.1:8765/mcp",
+  "prefix": "local"
 }
 ```

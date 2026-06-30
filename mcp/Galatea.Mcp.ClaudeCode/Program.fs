@@ -9,9 +9,9 @@ open System.Threading.Tasks
 open Galatea.Mcp
 
 // An MCP server that exposes the Claude Code CLI as two delegable tools — `claude` (one-shot task) and `claude_reply`
-// (continue a session) — so a Galatea instance can dispatch work to a Claude Code agent as plain world reach behind the
-// one Invoke verb. It shells out to whatever `claude` the OWNER is logged into (subscription or API key); this server
-// neither logs in nor impersonates — it just runs the official binary. It is NOT the agent's mind: the model chooses
+// (continue a session) — so a Galatea instance can dispatch work to a Claude Code agent as plain external reach behind the
+// one CallTool verb. It shells out to whatever `claude` the OWNER is logged into (subscription or API key); this server
+// neither logs in nor impersonates — it just runs the official binary. It is NOT the agent's model: the model chooses
 // when to call it and freely interprets what comes back, exactly as for any tool.
 
 // In-flight `claude` processes, so a clean shutdown (stdin EOF) can kill any still running rather than orphan them.
@@ -25,7 +25,7 @@ let private claudeBin () =
     | "" -> "claude"
     | p -> p
 
-// Per-call wall-clock bound for a `claude` subprocess (transport hygiene, like the `run` grant's timeout — not a
+// Per-call wall-clock bound for a `claude` subprocess (transport hygiene, like the `run` timeout — not a
 // cognition ceiling): a runaway or client-abandoned delegation is killed rather than left to burn quota forever.
 // GALATEA_CLAUDE_TIMEOUT_SECONDS overrides; default 600s (generous, since agent tasks legitimately run long).
 let private timeoutSeconds () =
@@ -83,7 +83,7 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
     }
 
 // The fields of `claude --output-format json`'s single result object that matter here. Parsed ONCE (not via repeated
-// independent parses); `is_error` is read because the CLI can report a failure WITH exit code 0 (e.g. max-turns) — the
+// independent parses); `is_error` is read because the CLI can report a failure WITH exit code 0 (e.g. max-messages) — the
 // server must not surface that as a success.
 type private ClaudeResult =
     { result: string option
@@ -106,10 +106,10 @@ let private parseResult (s: string) : ClaudeResult =
     with _ ->
         { result = None; sessionId = None; isError = false }
 
-// Map a claude run to result blocks. Failure = a non-zero exit OR the CLI's own is_error; either RAISES (→ the server's
-// honest isError result), never a fabricated success. The session id is kept recoverable even on failure, so the being
-// can `claude_reply` to retry. Success → the assistant text + a `session_id: <id>` block.
-let private toBlocks (code: int, out: string, err: string) : Server.Block list =
+// Map a claude run to result parts. Failure = a non-zero exit OR the CLI's own is_error; either RAISES (→ the server's
+// honest isError result), never a fabricated success. The session id is kept recoverable even on failure, so the caller
+// can `claude_reply` to retry. Success → the assistant text + a `session_id: <id>` part.
+let private toParts (code: int, out: string, err: string) : Server.Part list =
     let parsed = parseResult out
     if code <> 0 || parsed.isError then
         let primary =
@@ -128,7 +128,7 @@ let private toBlocks (code: int, out: string, err: string) : Server.Block list =
             | None -> out.Trim() // an unexpected shape: surface the raw output rather than fabricate
         [ yield Server.Text text
           match parsed.sessionId with
-          | Some sid -> yield Server.Text(sprintf "\nsession_id: %s" sid) // leading newline: the blocks render glued otherwise
+          | Some sid -> yield Server.Text(sprintf "\nsession_id: %s" sid) // leading newline: the parts render glued otherwise
           | None -> () ]
 
 let private argStr (args: JsonElement) (name: string) : string option =
@@ -159,7 +159,7 @@ let private claudeTool: Server.Tool =
                 | Some "" -> return failwith "missing required arg: prompt"
                 | Some prompt ->
                     let! r = runClaude [] prompt (argStr args "cwd")
-                    return toBlocks r
+                    return toParts r
             } }
 
 let private replyTool: Server.Tool =
@@ -182,7 +182,7 @@ let private replyTool: Server.Tool =
                 | _, (None | Some "") -> return failwith "missing required arg: prompt"
                 | Some sid, Some prompt ->
                     let! r = runClaude [ "--resume"; sid ] prompt (argStr args "cwd")
-                    return toBlocks r
+                    return toParts r
             } }
 
 [<EntryPoint>]

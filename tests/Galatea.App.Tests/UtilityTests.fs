@@ -19,7 +19,7 @@ let ``Format.partsText renders text and marks images`` () =
     Expect.equal (Format.partsText [ Text "hello" ]) ("hello") "should be equal"
     Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image h image/png]") "the marker carries the hash so a recalled image remains addressable"
 
-let ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent`` () =
+let ``Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent`` () =
     // an explicit shell + flags win, verbatim
     Expect.equal (Sandbox.resolveShell "/opt/fish" [ "-c" ]) (("/opt/fish", [ "-c" ])) "should be equal"
     // platform default: some shell + a command flag, and resolving the result again is a no-op (idempotent)
@@ -43,7 +43,7 @@ let ``Program.parseArgs splits --key value flags from positionals; a valueless t
     Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
     Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
     Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
-    Expect.equal pos [ "/srv/store" ] "a bare arg is positional (the back-compat store)"
+    Expect.equal pos [ "/srv/store" ] "a bare arg is the positional store"
     let flags2, pos2 = Program.parseArgs [| "/store"; "--store" |] // trailing valueless flag
     Expect.equal pos2 [ "/store" ] "the positional still parses"
     Expect.isFalse (Map.containsKey "store" flags2) "a trailing valueless flag is dropped, not assigned an empty value"
@@ -95,7 +95,7 @@ let tests =
     testList "Galatea.App.UtilityTests" [
         testList "unit" [
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
-            testCase "Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent``
+            testCase "Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent``
             testCase "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces" ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
             testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
             testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``

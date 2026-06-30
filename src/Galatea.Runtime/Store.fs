@@ -5,9 +5,9 @@ open System.IO
 open Galatea.Core
 open Microsoft.Data.Sqlite
 
-// An in-flight effect awaiting dispatch. `Queued` never ran; `Held` is a paced `Think` waiting on the compute
+// An in-flight command awaiting dispatch. `Queued` never ran; `Held` is a paced `CallModel` waiting on the compute
 // budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
-// `Done` is settled. A result-bearing effect's outcome is journaled as its `Replied` / `Answered` / `Faulted` event,
+// `Done` is settled. A result-bearing command's outcome is journaled as its `Reply` / `ToolCompleted` / `ModelError` event,
 // not here.
 type OutboxStatus =
     | Queued
@@ -17,15 +17,15 @@ type OutboxStatus =
 
 type OutboxEntry =
     { id: string // "seq:index" — emission order, and a stable idempotency key passed to a re-driven sink
-      effect: Effect
+      command: Command
       status: OutboxStatus }
 
 type LedgerRecord = { seq: int; ts: int64; event: Event } // ts = epoch-ms the event was committed
 type Snapshot = { watermark: int; state: State }
 
 // The instance store. `state.sqlite` is the authoritative structured store for events, the current snapshot,
-// the effect outbox, and armed wakes. Human-readable memory/status/log projections live beside it, not inside the
-// model of the fold. Writes are idempotent so tail-replay re-applies a fold's outbox without disturbing effects that
+// the command outbox, and armed wakes. Human-readable memory/status/log projections live beside it, not inside the
+// model of the fold. Writes are idempotent so tail-replay re-applies a fold's outbox without disturbing commands that
 // already progressed.
 module Store =
 
@@ -102,7 +102,7 @@ module Store =
         if s.count = 0L then
             0L
         elif s.minSeq <> 1L || s.count <> s.maxSeq then
-            failwithf "event records in %s are not contiguous (count %d, min seq %d, max seq %d) — refusing to skip a missing turn" conn.DataSource s.count s.minSeq s.maxSeq
+            failwithf "ledger events in %s are not contiguous (count %d, min seq %d, max seq %d) — refusing to skip a missing message" conn.DataSource s.count s.minSeq s.maxSeq
         else
             s.maxSeq
 
@@ -119,7 +119,7 @@ module Store =
 
     let private requireNextEventSeq conn tx seq =
         if seq < 1 then
-            failwithf "event seq %d is invalid; event records start at 1" seq
+            failwithf "event seq %d is invalid; ledger events start at 1" seq
         let s = eventStats conn (Some tx)
         let expected = s.maxSeq + 1L
         if int64 seq <> expected then
@@ -235,29 +235,29 @@ module Store =
             expectSuccess
                 conn
                 "outbox.status allowed values"
-                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, effect_json, status) VALUES (@id, 2147483647, @idx, @effect_json, @status);"
+                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, 2147483647, @idx, @command_json, @status);"
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@effect_json" (Json.serialize Think)
+                    parameter cmd "@command_json" (Json.serialize CallModel)
                     parameter cmd "@status" status)
 
         for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done " ] do
             expectCheckConstraint
                 conn
                 "outbox.status allowed values"
-                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, effect_json, status) VALUES (@id, 2147483647, @idx, @effect_json, @status);"
+                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, 2147483647, @idx, @command_json, @status);"
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@effect_json" (Json.serialize Think)
+                    parameter cmd "@command_json" (Json.serialize CallModel)
                     parameter cmd "@status" status)
 
         expectCheckConstraint
             conn
             "outbox.status allowed values"
-            "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, effect_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @effect_json, 'Bogus');"
-            (fun cmd -> parameter cmd "@effect_json" (Json.serialize Think))
+            "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @command_json, 'Bogus');"
+            (fun cmd -> parameter cmd "@command_json" (Json.serialize CallModel))
 
     let private validateSnapshotRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
@@ -280,7 +280,7 @@ module Store =
         let maxSeq = validateEventSequence conn
         let seen = System.Collections.Generic.HashSet<int64 * int64>()
         use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT id, seq, idx, effect_json, status FROM outbox ORDER BY seq, idx;"
+        cmd.CommandText <- "SELECT id, seq, idx, command_json, status FROM outbox ORDER BY seq, idx;"
         use reader = cmd.ExecuteReader()
         while reader.Read() do
             let id = reader.GetString 0
@@ -295,11 +295,11 @@ module Store =
                 failwithf "outbox row %s stores seq/index %d:%d (corruption)" id storedSeq storedIdx
             if not (seen.Add(storedSeq, storedIdx)) then
                 failwithf "duplicate outbox order %d:%d in %s (corruption)" storedSeq storedIdx conn.DataSource
-            let effectJson = reader.GetString 3
+            let commandJson = reader.GetString 3
             let status = reader.GetString 4
             parseStatus status |> ignore
             try
-                Json.deserialize<Effect> effectJson |> ignore
+                Json.deserialize<Command> commandJson |> ignore
             with ex ->
                 failwithf "unreadable outbox payload at id=%s in %s (corruption or unknown schema): %s" id conn.DataSource ex.Message
 
@@ -314,13 +314,13 @@ module Store =
         let required =
             [ "events", [ "seq"; "ts"; "event_json" ]
               "snapshots", [ "id"; "watermark"; "state_json" ]
-              "outbox", [ "id"; "seq"; "idx"; "effect_json"; "status" ]
+              "outbox", [ "id"; "seq"; "idx"; "command_json"; "status" ]
               "wakes", [ "ms" ]
               "metadata", [ "key"; "value" ] ]
 
         for table, columns in required do
             if not (tableExists conn table) then
-                failwithf "state.sqlite is missing required table '%s' (corruption or unsupported legacy store)" table
+                failwithf "state.sqlite is missing required table '%s' (corruption or unsupported store)" table
             let actual = tableColumns conn table
             for column in columns do
                 if not (Set.contains column actual) then
@@ -334,7 +334,7 @@ module Store =
         for table, columns in
             [ "events", [ "ts"; "event_json" ]
               "snapshots", [ "watermark"; "state_json" ]
-              "outbox", [ "id"; "seq"; "idx"; "effect_json"; "status" ]
+              "outbox", [ "id"; "seq"; "idx"; "command_json"; "status" ]
               "metadata", [ "key"; "value" ] ] do
             let actual = tableNotNullColumns conn table
             for column in columns do
@@ -397,7 +397,7 @@ module Store =
                 id TEXT NOT NULL PRIMARY KEY,
                 seq INTEGER NOT NULL,
                 idx INTEGER NOT NULL,
-                effect_json TEXT NOT NULL,
+                command_json TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('Queued', 'Held', 'Started', 'Done'))
             );
             """
@@ -425,7 +425,7 @@ module Store =
         cmd.CommandText <- "INSERT OR IGNORE INTO metadata(key, value) VALUES ('schema_version', '1');"
         cmd.ExecuteNonQuery() |> ignore
 
-    let private legacyAuthorityArtifacts (dir: string) =
+    let private fileBackedAuthorityArtifacts (dir: string) =
         [ Path.Combine(dir, "ledger.jsonl")
           Path.Combine(dir, "snapshot.json")
           Path.Combine(dir, "outbox")
@@ -441,10 +441,10 @@ module Store =
 
         let dbPath = statePath dir
         let creating = not (File.Exists dbPath)
-        match legacyAuthorityArtifacts dir with
+        match fileBackedAuthorityArtifacts dir with
         | [] -> ()
         | found ->
-            failwithf "legacy file-backed store authority found beside SQLite store path: %s — migrate it explicitly or choose a new store" (String.concat ", " found)
+            failwithf "file-backed store authority found beside SQLite store path: %s — migrate it explicitly or choose a new store" (String.concat ", " found)
 
         match sqliteWalSidecars dir with
         | [] -> ()
@@ -475,7 +475,7 @@ module Store =
         with _ ->
             None
 
-    // ---- event log (append-only commit records) ----
+    // ---- event log (append-only commits) ----
 
     let private insertEvent (conn: SqliteConnection) (tx: SqliteTransaction) seq ts event =
         requireNextEventSeq conn tx seq
@@ -511,7 +511,7 @@ module Store =
                 let ts = reader.GetInt64 1
                 let eventJson = reader.GetString 2
                 if seq <> expected then
-                    failwithf "event record gap after watermark %d: expected seq %d, found seq %d (corruption)" watermark expected seq
+                    failwithf "ledger event gap after watermark %d: expected seq %d, found seq %d (corruption)" watermark expected seq
 
                 try
                     records.Add
@@ -519,7 +519,7 @@ module Store =
                           ts = ts
                           event = Json.deserialize<Event> eventJson }
                 with ex ->
-                    failwithf "unreadable event record at seq %d (corruption or unknown schema): %s" seq ex.Message
+                    failwithf "unreadable ledger event at seq %d (corruption or unknown schema): %s" seq ex.Message
 
                 expected <- seq + 1
 
@@ -570,10 +570,10 @@ module Store =
                         { watermark = watermark
                           state = Json.deserialize<State> stateJson }
                 with ex ->
-                    failwithf "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned effects: %s" (statePath dir) ex.Message
+                    failwithf "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned commands: %s" (statePath dir) ex.Message
             | None -> None
 
-    // ---- outbox (idempotent durable effect staging) ----
+    // ---- outbox (idempotent durable command staging) ----
 
     let private putOutboxIfAbsentTx (conn: SqliteConnection) (tx: SqliteTransaction) (e: OutboxEntry) =
         let seq, idx = validateOutboxTarget conn tx e.id
@@ -581,13 +581,13 @@ module Store =
         cmd.Transaction <- tx
         cmd.CommandText <-
             """
-            INSERT OR IGNORE INTO outbox(id, seq, idx, effect_json, status)
-            VALUES (@id, @seq, @idx, @effect_json, @status);
+            INSERT OR IGNORE INTO outbox(id, seq, idx, command_json, status)
+            VALUES (@id, @seq, @idx, @command_json, @status);
             """
         parameter cmd "@id" e.id
         parameter cmd "@seq" (int64 seq)
         parameter cmd "@idx" (int64 idx)
-        parameter cmd "@effect_json" (Json.serialize e.effect)
+        parameter cmd "@command_json" (Json.serialize e.command)
         parameter cmd "@status" (statusText e.status)
         cmd.ExecuteNonQuery() |> ignore
 
@@ -605,23 +605,23 @@ module Store =
         cmd.Transaction <- tx
         cmd.CommandText <-
             """
-            INSERT INTO outbox(id, seq, idx, effect_json, status)
-            VALUES (@id, @seq, @idx, @effect_json, @status)
+            INSERT INTO outbox(id, seq, idx, command_json, status)
+            VALUES (@id, @seq, @idx, @command_json, @status)
             ON CONFLICT(id) DO UPDATE SET
                 seq = excluded.seq,
                 idx = excluded.idx,
-                effect_json = excluded.effect_json,
+                command_json = excluded.command_json,
                 status = excluded.status;
             """
         parameter cmd "@id" e.id
         parameter cmd "@seq" (int64 seq)
         parameter cmd "@idx" (int64 idx)
-        parameter cmd "@effect_json" (Json.serialize e.effect)
+        parameter cmd "@command_json" (Json.serialize e.command)
         parameter cmd "@status" (statusText e.status)
         cmd.ExecuteNonQuery() |> ignore
         tx.Commit()
 
-    // Mark an entry Done once its result-bearing event (Replied / Answered / Faulted) is journaled — so a crash before
+    // Mark an entry Done once its result-bearing event (Reply / ToolCompleted / ModelError) is journaled — so a crash before
     // this leaves the entry redrivable, never lost. No-op if absent.
     let markDone (dir: string) (id: string) =
         use conn = openConnection dir
@@ -639,19 +639,19 @@ module Store =
         else
             use conn = openConnection dir
             use cmd = conn.CreateCommand()
-            cmd.CommandText <- "SELECT id, effect_json, status FROM outbox ORDER BY seq, idx;"
+            cmd.CommandText <- "SELECT id, command_json, status FROM outbox ORDER BY seq, idx;"
             use reader = cmd.ExecuteReader()
             let entries = ResizeArray<OutboxEntry>()
 
             while reader.Read() do
                 let id = reader.GetString 0
-                let effectJson = reader.GetString 1
+                let commandJson = reader.GetString 1
                 let status = reader.GetString 2 |> parseStatus
 
                 try
                     entries.Add
                         { id = id
-                          effect = Json.deserialize<Effect> effectJson
+                          command = Json.deserialize<Command> commandJson
                           status = status }
                 with ex ->
                     failwithf "unreadable outbox entry %s (corruption or unknown schema): %s" id ex.Message
@@ -660,7 +660,7 @@ module Store =
 
     // Drop only `Done` entries whose fold is at-or-below the snapshot watermark: such a fold is never re-folded
     // (recovery is strictly `seq > watermark`), so deletion can't be undone by a replay re-creating the entry.
-    // An unconditional delete would let recovery resurrect a done effect for redrive (double-dispatch).
+    // An unconditional delete would let recovery resurrect a done command for redrive (double-dispatch).
     let pruneCompleted (dir: string) (watermark: int) =
         use conn = openConnection dir
         use tx = conn.BeginTransaction()
@@ -673,18 +673,18 @@ module Store =
 
     // ---- atomic commit path ----
 
-    let commitFold (dir: string) (seq: int) (ts: int64) (event: Event) (state: State) (effects: Effect list) =
+    let commitFold (dir: string) (seq: int) (ts: int64) (event: Event) (state: State) (commands: Command list) =
         use conn = openConnection dir
         use tx = conn.BeginTransaction()
         insertEvent conn tx seq ts event
 
-        effects
-        |> List.iteri (fun idx effect ->
+        commands
+        |> List.iteri (fun idx command ->
             putOutboxIfAbsentTx
                 conn
                 tx
                 { id = sprintf "%d:%d" seq idx
-                  effect = effect
+                  command = command
                   status = Queued })
 
         writeSnapshotTx conn tx seq state

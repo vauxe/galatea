@@ -18,7 +18,7 @@
     <Compile Include="PersistenceTests.fs" />
     <Compile Include="BuiltInToolTests.fs" />
     <Compile Include="BoundaryTests.fs" />
-    <Compile Include="WorldToolTests.fs" />
+    <Compile Include="ExternalToolTests.fs" />
     <Compile Include="SpawnTests.fs" />
     <Compile Include="McpTests.fs" />
     <Compile Include="TestSuites.fs" />

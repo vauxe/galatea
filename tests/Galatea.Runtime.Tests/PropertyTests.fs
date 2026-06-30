@@ -1,7 +1,7 @@
 module Galatea.Runtime.PropertyTests
 
 // Property-based tests for the durable boundary. The serialization round-trips earn their keep: they exercise the
-// generic FSharp.SystemTextJson converter across every generated shape (the Block↔Outcome recursion, the awaiting set,
+// generic FSharp.SystemTextJson converter across every generated shape (the Part↔ToolOutcome recursion, the pendingToolCalls set,
 // deep fixed points) — far past the few hand-written examples.
 
 open Expecto
@@ -16,10 +16,10 @@ let tests =
             testPropertyWithConfig fsConfig "an Event round-trips through the ledger JSON" (fun (e: Event) ->
                 Json.deserialize<Event> (Json.serialize e) = e)
 
-            testPropertyWithConfig fsConfig "the kernel State round-trips through the snapshot JSON" (fun (s: State) ->
+            testPropertyWithConfig fsConfig "the core State round-trips through the snapshot JSON" (fun (s: State) ->
                 Json.deserialize<State> (Json.serialize s) = s)
 
-            testPropertyWithConfig fsConfig "an Effect round-trips through the outbox JSON" (fun (eff: Effect) ->
-                Json.deserialize<Effect> (Json.serialize eff) = eff)
+            testPropertyWithConfig fsConfig "a Command round-trips through the outbox JSON" (fun (command: Command) ->
+                Json.deserialize<Command> (Json.serialize command) = command)
         ]
     ]

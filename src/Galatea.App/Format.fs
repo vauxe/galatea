@@ -1,0 +1,78 @@
+namespace Galatea.App
+
+open System
+open Galatea.Core
+
+// Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
+// multimodal content to a string, for logs and inward reads.
+module Format =
+    // Lowercase-hex of a SHA-256 digest — the one content-address encoding, shared by the blob store + memory ids.
+    let hex (bytes: byte[]) : string =
+        System.Security.Cryptography.SHA256.HashData bytes |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
+
+    let isBlobHash (hash: string) =
+        hash.Length = 64 && hash |> Seq.forall (fun c -> ('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))
+
+    let isImageMediaType (mediaType: string) =
+        match mediaType with
+        | "image/png"
+        | "image/jpeg"
+        | "image/gif"
+        | "image/webp" -> true
+        | _ -> false
+
+    let partsText (parts: Part list) : string =
+        parts
+        |> List.map (function
+            | Text t -> t
+            | Image b -> "[image " + b.hash + " " + b.mediaType + "]"
+            | ToolCall(_, ToolName t, _) -> "[call " + t + "]"
+            | ToolResult(_, ToolName t, _) -> "[result " + t + "]")
+        |> String.concat ""
+
+    // Extract a tool's single string argument: either a bare keyword, or the named string field of a {field: "..."}
+    // JSON object. "" on absence / wrong shape / parse failure (the call site messages that into an honest-empty result).
+    // The one definition of this arg convention, shared by find_tool ("query") and skill ("name") so they can't drift.
+    let jsonFieldOrBare (field: string) (raw: string) : string =
+        let r = if isNull raw then "" else raw.Trim()
+        if r.StartsWith "{" then
+            try
+                use d = System.Text.Json.JsonDocument.Parse r
+                match d.RootElement.TryGetProperty field with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
+                | _ -> ""
+            with _ -> ""
+        else
+            r
+
+    // The image file types the runtime recognizes (an image is ingested as a native Image part, anything else as text).
+    // The one definition, shared by fs_read (ExternalTools) and the console `@image` ingest (Program), so they can't drift.
+    let imageMediaTypeOf (path: string) : string option =
+        match (System.IO.Path.GetExtension path).ToLowerInvariant() with
+        | ".png" -> Some "image/png"
+        | ".jpg"
+        | ".jpeg" -> Some "image/jpeg"
+        | ".gif" -> Some "image/gif"
+        | ".webp" -> Some "image/webp"
+        | _ -> None
+
+    // Parse a remember call's optional "images" field: a JSON array of the self-describing handles the adapter showed
+    // the model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes
+    // are already in the store). The ONE definition, shared by the live remember handler and the ledger-replay rebuild
+    // (FileMemory.editOf), so multimodal memory authoring reconstructs identically on replay.
+    let imagesField (raw: string) : Part list =
+        if System.String.IsNullOrWhiteSpace raw then []
+        else
+            try
+                use d = System.Text.Json.JsonDocument.Parse raw
+                match d.RootElement.TryGetProperty "images" with
+                | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                    [ for e in arr.EnumerateArray() do
+                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
+                            let s = e.GetString().Trim().TrimStart('[').Trim()
+                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+                            match s.Split(' ') with
+                            | [| h; mt |] when isBlobHash h && isImageMediaType mt -> yield Image { hash = h; mediaType = mt }
+                            | _ -> () ]
+                | _ -> []
+            with _ -> []
