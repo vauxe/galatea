@@ -9,4 +9,4 @@ let main argv =
     runTestsWithCLIArgs
         [ Sequenced ]
         argv
-        (testList "Galatea.App" [ Galatea.App.Tests.tests; Galatea.App.Properties.tests; Galatea.App.E2ETests.tests ])
+        (testList "Galatea.App" [ Galatea.App.UnitTests.tests; Galatea.App.PropertyTests.tests; Galatea.App.RuntimeEndToEndTests.tests ])
