@@ -8,41 +8,42 @@ open System.Text.Json.Nodes
 // One model provider's settings. The key is NEVER stored here — only the name of the env var to read it
 // from at runtime (keyEnv), so no secret lives in any tracked file.
 type ProviderConfig =
-    { kind: string option // Optional native wire dialect. When absent, the legacy profile name selects the dialect.
+    { kind: string // Required native wire dialect. Profile names are only names; they never select the provider protocol.
       model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
       maxTokens: int option // owner-provisioned output cap. The runtime never GUESSES a limit: OpenAI omits the field when
                             // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
                             // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
-                            // provider fall to the stub mind (like a missing key).
+                            // provider fall to the stub model (like a missing key).
       reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
                                      // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
                                      // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
                                      // which the API requires). None → reasoning is not requested (the runtime never guesses a model's
-                                     // capability). A resource knob, never a disposition; needs a model that supports the chosen effort.
-      contextWindow: int option } // owner-provisioned TARGET for input tokens per think. When None it is DISCOVERED from the
+                                     // support). A resource knob, never a disposition; needs a model that supports the chosen effort.
+      contextWindow: int option } // owner-provisioned TARGET for input tokens per model call. When None it is DISCOVERED from the
                                   // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
                                   // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
                                   // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
                                   // the runtime fills toward it and compacts near it. The runtime never guesses, it reads or asks.
 
-// The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
-type MindConfig =
+// The model configuration: a set of named provider profiles, with exactly one `active` at a time.
+type ModelConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
 
-// One owner-provisioned world tool, as plain config data. The Capability boundary is built from this in WorldTools
-// (which is compiled after Sandbox, where Capability lives). The store is never grantable (validated where the
-// Capability is built). Default: no tools — the runtime instance reaches nothing until provisioned.
-type ToolGrant =
+// One owner-provisioned external tool access entry, as plain config data. The ToolAccess value is built from this in ExternalTools
+// (which is compiled after Sandbox, where ToolAccess lives). The store is never exposed through this path
+// (validated where the ToolAccess is built). Default: no tools — the runtime instance reaches nothing until provisioned.
+type ToolAccessConfig =
     { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
-      egress: string list     // reserved allowlist for the future sandbox backend; not enforced for current run/MCP reach
+      allowedHosts: string list     // reserved allowlist for the future sandbox backend; not enforced for current run/MCP reach
       timeoutSec: float
-      command: string         // mcp: the server command to spawn
-      commandArgs: string list // mcp: its arguments
+      command: string         // mcp stdio only: the server command to spawn
+      commandArgs: string list // mcp stdio only: its arguments
+      url: string             // MCP Streamable HTTP only: trusted endpoint to mount
       prefix: string          // mcp: the namespace for its tools ("<prefix>.<tool>")
       shell: string           // run only: the shell to execute the command with ("" = platform default — $SHELL/bash on Unix, COMSPEC/cmd on Windows)
       shellArgs: string list   // run only: the shell's flags before the command ([] = platform default — ["-lc"] on Unix, ["/c"] on Windows)
@@ -56,21 +57,21 @@ module Config =
     let private jsoncOptions = JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
     let private parseConfig (json: string) : JsonDocument = JsonDocument.Parse(json, jsoncOptions)
 
-    // Parse a mind config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
-    // missing mind/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
-    // config costs the mind CONFIG, never the loop's startup.
-    let parse (json: string) : MindConfig =
+    // Parse a model config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
+    // missing model/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
+    // config costs the model CONFIG, never the loop's startup.
+    let parse (json: string) : ModelConfig =
         let empty = { active = ""; providers = Map.empty }
         try
             use doc = parseConfig json
-            match doc.RootElement.TryGetProperty "mind" with
-            | true, mind ->
+            match doc.RootElement.TryGetProperty "model" with
+            | true, model ->
                 let active =
-                    match mind.TryGetProperty "active" with
+                    match model.TryGetProperty "active" with
                     | true, a when a.ValueKind = JsonValueKind.String -> a.GetString()
                     | _ -> ""
                 let mutable providers = Map.empty
-                match mind.TryGetProperty "providers" with
+                match model.TryGetProperty "providers" with
                 | true, ps when ps.ValueKind = JsonValueKind.Object ->
                     for p in ps.EnumerateObject() do
                       if p.Value.ValueKind = JsonValueKind.Object then // a non-object entry is skipped, not fatal (else TryGetProperty throws and loses the WHOLE config) — mirrors parseTools
@@ -96,19 +97,19 @@ module Config =
                                     | true, d when System.Double.IsFinite d && d >= 0.0 && d <= float System.Int32.MaxValue -> Some(int d)
                                     | _ -> None
                             | _ -> None
-                        match str "model", str "keyEnv" with
-                        | Some model, Some keyEnv -> providers <- Map.add p.Name { kind = str "kind"; model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
-                        | _ -> () // a provider missing model/keyEnv is skipped, never fatal
+                        match str "kind", str "model", str "keyEnv" with
+                        | Some kind, Some model, Some keyEnv -> providers <- Map.add p.Name { kind = kind; model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
+                        | _ -> () // a provider missing kind/model/keyEnv is skipped, never fatal
                 | _ -> ()
                 { active = active; providers = providers }
             | _ -> empty
         with _ -> empty
 
     // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' defaults),
-    // so a read fault (past Program's File.Exists guard) costs the mind CONFIG, never the loop's startup.
+    // so a read error (past Program's File.Exists guard) costs the model CONFIG, never the loop's startup.
     let private readOrEmpty (path: string) = try File.ReadAllText path with _ -> ""
 
-    let load (path: string) : MindConfig = parse (readOrEmpty path)
+    let load (path: string) : ModelConfig = parse (readOrEmpty path)
 
     // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parsers above
     // consume. cc's mergeWith shape (verified in cc-src): objects DEEP-MERGE, arrays CONCAT then dedup-by-value,
@@ -119,7 +120,7 @@ module Config =
 
     // dedup key for an array element: its JSON text (so duplicate scalars AND TEXTUALLY-identical objects collapse —
     // two objects with the same keys in a DIFFERENT order are kept as distinct, which is fine for the field-ordered
-    // grants here). A JSON null element is its own stable key.
+    // tool access entries here). A JSON null element is its own stable key.
     let private elemKey (n: JsonNode) = if isNull n then "null" else n.ToJsonString()
 
     // a detached copy (DeepClone leaves the source parented in its own layer); null (JSON null) stays null.
@@ -165,7 +166,7 @@ module Config =
                 try
                     match JsonNode.Parse(layer, documentOptions = nodeDocOptions) with
                     | :? JsonObject as obj ->
-                        realize obj // surface any duplicate-key fault HERE — before root is touched, so the merge stays atomic per layer
+                        realize obj // surface any duplicate-key error HERE — before root is touched, so the merge stays atomic per layer
                         mergeInto root obj
                     | _ -> () // a top-level array / scalar can't contribute named keys to the config object
                 with _ -> () // an unparseable / duplicate-key layer is skipped whole, never fatal — symmetric with every parser here
@@ -178,7 +179,7 @@ module Config =
     // now an exact-match (keyword / id / time) reader over the memory and the ledger, never a relevance ranking.
 
     // The active provider profile (None if `active` names no configured provider).
-    let activeProvider (cfg: MindConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
+    let activeProvider (cfg: ModelConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
 
     // Resolve a provider's key from its env var (None if unset/blank) — the only place the secret is read.
     let resolveKey (p: ProviderConfig) : string option =
@@ -187,7 +188,7 @@ module Config =
         | "" -> None
         | k -> Some k
 
-    // The compute-pacing interval (ms between Think dispatches): slows scheduled wake model calls, never forbids them.
+    // The compute-pacing interval (ms between CallModel dispatches): slows scheduled wake model calls, never forbids them.
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try
@@ -201,7 +202,7 @@ module Config =
 
     // The MCP per-call eviction deadline (seconds): how long the client waits for a mounted server's tool result before
     // evicting the call (transport hygiene — an unresponsive server must not orphan a pending entry forever). DISTINCT
-    // from the Mind think timeout: a mounted tool may be a sub-agent (claude / codex) that legitimately runs for
+    // from the model-call timeout: a mounted tool may be a sub-agent (claude / codex) that legitimately runs for
     // minutes. Optional top-level `mcpTimeoutSec`; default 600. A non-positive value falls back to the default.
     let parseMcpTimeoutSec (json: string) : float =
         try
@@ -229,10 +230,10 @@ module Config =
 
     let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
-    // The owner-provisioned world tools (top-level `tools` array). Each entry: { kind, reads?, writes?, egress?,
-    // timeout? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes the loop's
+    // The owner-provisioned external tool access entries (top-level `tools` array). Each entry: { kind, reads?, writes?, allowedHosts?,
+    // timeout?, command?, args?, url? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes the loop's
     // startup, so a bad config line costs one tool, not the whole run.
-    let parseTools (json: string) : ToolGrant list =
+    let parseTools (json: string) : ToolAccessConfig list =
         try
             use doc = parseConfig json
             match doc.RootElement.TryGetProperty "tools" with
@@ -262,13 +263,14 @@ module Config =
                             { kind = str "kind" ""
                               reads = strList "reads"
                               writes = strList "writes"
-                              egress = strList "egress"
+                              allowedHosts = strList "allowedHosts"
                               // a non-positive timeout would make CancellationTokenSource throw / cancel instantly; a
                               // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
                               // anything outside (0, 24h] as invalid and fall back to the default.
                               timeoutSec = (let t = num "timeout" 30.0 in if System.Double.IsFinite t && t > 0.0 then min t 86400.0 else 30.0)
                               command = str "command" ""
                               commandArgs = strList "args"
+                              url = str "url" ""
                               prefix = str "prefix" ""
                               shell = str "shell" ""
                               shellArgs = strList "shellArgs"
@@ -277,7 +279,7 @@ module Config =
             | _ -> []
         with _ -> []
 
-    let loadTools (path: string) : ToolGrant list = parseTools (readOrEmpty path)
+    let loadTools (path: string) : ToolAccessConfig list = parseTools (readOrEmpty path)
 
 // The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the

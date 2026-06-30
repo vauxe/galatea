@@ -2,12 +2,12 @@
 
 Galatea is a self-hosted agent runtime for stateless large language models. It
 keeps durable state, builds each model prompt, dispatches tools, records tool and
-model outcomes, and surfaces replies through an interface such as the CLI.
+model outcomes, and surfaces replies through a UI such as the CLI.
 
 In the default runtime, the model remains the only component that chooses what to
 say or which tools to call. The runtime supplies continuity, persistence, tool
 execution, and honest failure reporting. Prefer precise terms such as
-**runtime**, **loop**, **record**, **store**, **tool boundary**, or
+**runtime**, **loop**, **ledger**, **store**, **tool reach**, **tool access**, or
 **provider adapter**.
 
 ## Read First
@@ -15,7 +15,7 @@ execution, and honest failure reporting. Prefer precise terms such as
 - [ARCHITECTURE.md](ARCHITECTURE.md) - design contract, terminology, and
   invariants.
 - [docs/README.md](docs/README.md) - focused design notes for memory, layout,
-  config, and tool grants.
+  config, and tool access.
 - [AGENTS.md](AGENTS.md) - contributor and coding-agent workflow rules.
 
 ## Quick Start
@@ -26,7 +26,7 @@ dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list u
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
+dotnet run --project src/Galatea.App -- <store-dir>  # positional explicit store path
 ```
 
 Without provider config, the app uses the honest stub model adapter. To use a real
@@ -48,41 +48,41 @@ Runtime input:
 person / peer / clock
         |
         v
-append-only event record -> assemble prompt -> model
+append-only event ledger -> assemble prompt -> model
         ^                         |
         |                         v
-tool results <- Invoke tools <- model reply
+tool results <- CallTool tools <- model reply
 ```
 
 Core rules:
 
-- **Durable record:** every committed event is kept in an append-only event
-  store.
+- **Durable ledger:** every committed event is kept in an append-only event
+  ledger.
 - **Pure core:** `decide` and `assemble` are pure and total; IO stays in the
   runtime shell.
-- **Two effects:** `Think` calls the model; `Invoke` runs every tool.
+- **Two commands:** `CallModel` calls the model; `CallTool` runs every tool.
 - **Model-owned cadence:** a reply with tool calls continues after the tools
   join; a reply with no tool calls rests.
 - **Single writer:** one loop owns one store. Parallel work goes through
   `spawn`, which creates a child instance with its own store.
 - **Honest boundary:** missing, refused, timed-out, or throwing tools report
   refusal. The runtime never fabricates success.
-- **Deployment policy outside core:** the default build follows the model's stop,
-  refusal, and tool decisions. Approval or override policy belongs outside the
-  pure core.
+- **Deployment policy outside core:** the default build follows the model's
+  rest/no-tool-call, refusal, and tool decisions. Approval or override policy
+  belongs outside the pure core.
 
 ## Current Status
 
 Implemented:
 
 - Core/runtime/app test suites.
-- Append-only event record, snapshots, blobs, outbox, wakes, and
+- Append-only event ledger, snapshots, blobs, outbox, wakes, and
   model-curated memory files.
 - `recall`, `status`, `wake`, `remember`, `revise`, `retire`, and near-overflow
   checkpoint signaling.
-- Tools behind `Invoke`: world reach through `run`, `fs_read`, `fs_write`,
+- Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
   `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
-  `status`, `find_tool`, memory tools, the skill reader, and `spawn`.
+  `status`, `find_tool`, memory tools, configured skill reading, and `spawn`.
 - Native provider adapters for OpenAI Chat Completions, Anthropic Messages, and
   OpenAI Responses.
 
@@ -91,7 +91,7 @@ Deferred:
 - OS sandbox for `run`.
 - Semantic `search` and large-scale recall indexing.
 - Authenticated peer bus.
-- Rich web / 3D interfaces.
+- Rich web / 3D UIs.
 
 ## Configuration
 
@@ -104,7 +104,7 @@ OpenAI provider kinds require `contextWindow` because their models endpoint does
 not report one. Anthropic can discover the input window. `maxTokens` is an
 output cap and can be set manually when discovery is unavailable.
 
-Tool grants are opt-in. See [docs/tool-grants.md](docs/tool-grants.md) before
+Tool access entries are opt-in. See [docs/tool-access.md](docs/tool-access.md) before
 enabling filesystem, shell, or MCP reach.
 
 ## Seed And Role

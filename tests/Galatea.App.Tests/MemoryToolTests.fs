@@ -13,9 +13,9 @@ open Galatea.App
 open Galatea.App.UnitTestSupport
 
 
-// ================= memory/profile + scheduled wake TOOLS (remember / revise / retire / wake handlers) =================
-// Memory/profile and scheduled wake capabilities are plain tool handlers now (BuiltinTools.memoryTools), invoked like any tool — there is no
-// adapter-side "toIntent" mapping. These pin each handler's effect on memory / the wake-arm.
+// ================= memory/profile + scheduled wake tools (remember / revise / retire / wake handlers) =================
+// Memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryTools), called like
+// any tool — there is no adapter-side "toIntent" mapping. These pin each handler's write to memory / the wake-arm.
 
 let ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing`` () =
     let dir = tmpDir ()
@@ -65,11 +65,11 @@ let ``memory tools return Refused when the memory edit fails`` () =
     | Refused why -> Expect.stringContains why "memory edit failed" "a failed edit is a refused tool result, not a fabricated success"
     | Returned parts -> failwithf "failed memory edit must not return success: %s" (Format.partsText parts)
 
-let ``memory tools report success from the edit itself, without rereading the head`` () =
+let ``memory tools report success from the edit itself, without rereading memory`` () =
     let wrote = ref false
     let mem: Memory =
         { remember = fun _ -> wrote.Value <- true; Task.FromResult()
-          readAll = fun () -> Task.FromException<MemoryItem list>(System.IO.IOException "head unavailable") }
+          readAll = fun () -> Task.FromException<MemoryItem list>(System.IO.IOException "memory unavailable") }
     match memoryTool mem ignore "remember" """{"content":"durable enough"}""" with
     | Returned parts ->
         Expect.isTrue wrote.Value "the edit ran"
@@ -99,7 +99,7 @@ let tests =
             testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
             testCase "the retire tool retires a memory by id; an empty id is a no-op" ``the retire tool retires a memory by id; an empty id is a no-op``
             testCase "memory tools return Refused when the memory edit fails" ``memory tools return Refused when the memory edit fails``
-            testCase "memory tools report success from the edit itself, without rereading the head" ``memory tools report success from the edit itself, without rereading the head``
+            testCase "memory tools report success from the edit itself, without rereading memory" ``memory tools report success from the edit itself, without rereading memory``
             testCase "the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now``
         ]
     ]

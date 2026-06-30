@@ -2,27 +2,27 @@ namespace Galatea.Runtime
 
 open Galatea.Core
 
-// Commit + recovery. The normal commit path records the event, stages its effects, and advances the snapshot in one
+// Commit + recovery. The normal commit path records the event, stages its commands, and advances the snapshot in one
 // SQLite transaction. Because `decide` is pure, recovery can still repair an older or externally interrupted store by
 // re-folding the event tail past the watermark and re-applying the outbox idempotently.
 module Persistence =
 
-    // Stage a fold's effects in the durable outbox (idempotent on `id` = "seq:index"). Every effect goes here —
-    // both Think and Invoke, the only two — so dispatch is at-least-once and survives a crash. Does NOT append
+    // Stage a fold's commands in the durable outbox (idempotent on `id` = "seq:index"). Every command goes here —
+    // both CallModel and CallTool, the only two — so dispatch is at-least-once and survives a crash. Does NOT append
     // the ledger or write the snapshot; the caller frames those.
-    let private stage (dir: string) (seq: int) (effs: Effect list) =
-        effs
-        |> List.iteri (fun i eff ->
-            Store.putOutboxIfAbsent dir { id = sprintf "%d:%d" seq i; effect = eff; status = Queued })
+    let private stage (dir: string) (seq: int) (commands: Command list) =
+        commands
+        |> List.iteri (fun i command ->
+            Store.putOutboxIfAbsent dir { id = sprintf "%d:%d" seq i; command = command; status = Queued })
 
     // Commit one fold: event + emitted outbox entries + snapshot watermark move together.
-    let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (effs: Effect list) : int =
+    let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (commands: Command list) : int =
         let seq = watermark + 1
-        Store.commitFold dir seq ts ev state' effs
+        Store.commitFold dir seq ts ev state' commands
         seq
 
     // Recover after a (re)start: load the latest snapshot (or genesis), re-fold the ledger tail strictly past its
-    // watermark (re-staging effects idempotently, so a not-yet-snapshotted commit is repaired), re-anchor the
+    // watermark (re-staging commands idempotently, so a not-yet-snapshotted commit is repaired), re-anchor the
     // snapshot, return `(watermark, state)`. Never a from-zero replay (that would un-forget).
     let recover (dir: string) (genesis: unit -> State) : int * State =
         let watermark0, state0 =
@@ -35,8 +35,8 @@ module Persistence =
         let mutable wm = watermark0
 
         for r in tail do
-            let state', effs = Decide.decide state r.event
-            stage dir r.seq effs
+            let state', commands = Decide.decide state r.event
+            stage dir r.seq commands
             state <- state'
             wm <- r.seq
 

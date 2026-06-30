@@ -5,13 +5,13 @@ quick start, project status, and contributor policy.
 
 Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear. In
 new prose, prefer concrete terms such as runtime, loop, ledger, store, provider
-adapter, tool grant, or deployment policy.
+adapter, tool access, or deployment policy.
 
 ## Notes
 
 - [layout-and-config.md](layout-and-config.md) - role, project, config, seed,
   and store layout.
-- [memory.md](memory.md) - memory head, edit journal, recall, overflow, and
+- [memory.md](memory.md) - memory items, ledger replay, recall, overflow, and
   rebuild design.
-- [tool-grants.md](tool-grants.md) - opt-in world tool grant examples and their
+- [tool-access.md](tool-access.md) - opt-in external tool access examples and their
   safety boundaries.

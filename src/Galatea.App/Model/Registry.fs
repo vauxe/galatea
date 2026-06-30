@@ -6,9 +6,9 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-module MindRegistry =
+module ModelRegistry =
 
-    open MindCommon
+    open ModelCommon
 
     type ProviderKind =
         | OpenAiChatKind
@@ -28,16 +28,16 @@ module MindRegistry =
         | OpenAiResponsesKind -> "openai-responses"
         | AnthropicKind -> "anthropic"
 
-    let providerKind (profileName: string) (p: ProviderConfig) : ProviderKind option =
-        p.kind |> Option.defaultValue profileName |> parseKind
+    let providerKind (p: ProviderConfig) : ProviderKind option =
+        parseKind p.kind
 
-    let activeKind (cfg: MindConfig) : ProviderKind option =
-        Config.activeProvider cfg |> Option.bind (providerKind cfg.active)
+    let activeKind (cfg: ModelConfig) : ProviderKind option =
+        Config.activeProvider cfg |> Option.bind providerKind
 
-    let activeKindName (cfg: MindConfig) : string option =
+    let activeKindName (cfg: ModelConfig) : string option =
         activeKind cfg |> Option.map kindName
 
-    let isRecognized (cfg: MindConfig) : bool =
+    let isRecognized (cfg: ModelConfig) : bool =
         activeKind cfg |> Option.isSome
 
     let defaultBaseUrl =
@@ -85,16 +85,16 @@ module MindRegistry =
             with _ -> return (None, None)
         }
 
-    type MindResolution =
-        { effectiveCfg: MindConfig
+    type ModelResolution =
+        { effectiveCfg: ModelConfig
           contextTarget: int option
           known: bool
           keyed: bool
           activeKindName: string option
           effMaxTokens: int option
-          canThink: bool }
+          canUseProvider: bool }
 
-    let resolve (cfg: MindConfig) : MindResolution =
+    let resolve (cfg: ModelConfig) : ModelResolution =
         let activeProviderKind = activeKind cfg
         let known = Option.isSome activeProviderKind
         let keyed = Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome
@@ -119,32 +119,32 @@ module MindRegistry =
                 (cfg, None)
         let kindName = activeKindName effectiveCfg
         let effMaxTokens = Config.activeProvider effectiveCfg |> Option.bind (fun p -> p.maxTokens)
-        let canThink = known && keyed && Option.isSome contextTarget && (kindName <> Some "anthropic" || Option.isSome effMaxTokens)
+        let canUseProvider = known && keyed && Option.isSome contextTarget && (kindName <> Some "anthropic" || Option.isSome effMaxTokens)
         { effectiveCfg = effectiveCfg
           contextTarget = contextTarget
           known = known
           keyed = keyed
           activeKindName = kindName
           effMaxTokens = effMaxTokens
-          canThink = canThink }
+          canUseProvider = canUseProvider }
 
-    let stub: Mind =
-        { think =
+    let stub: Model =
+        { respond =
             fun prompt _ct ->
                 let last =
                     prompt.recent
                     |> List.tryFindBack (fun t -> match t.role with User _ -> true | _ -> false)
                     |> Option.map (fun t -> textOf t.content)
                     |> Option.defaultValue ""
-                let say =
-                    if last = "" then "(no mind configured — I'm the stub; set a provider key to let me think)"
-                    else "(stub mind, not really thinking) I heard: " + last
-                Task.FromResult { say = say; calls = []; reasoning = None } }
+                let text =
+                    if last = "" then "(no model configured — stub model active; configure a provider key for real model calls)"
+                    else "(stub model) last input: " + last
+                Task.FromResult { text = text; toolCalls = []; reasoning = None } }
 
-    let internal fromResolvedConfig (blobs: Blobs) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
+    let internal fromResolvedConfig (blobs: BlobStore) (stream: string -> unit) (reportUsage: string -> unit) (cfg: ModelConfig) : Model =
         match Config.activeProvider cfg with
         | Some p when Option.isSome (Config.resolveKey p) ->
-            match providerKind cfg.active p with
+            match providerKind p with
             | Some kind ->
                 let key () = Config.resolveKey p |> Option.defaultValue ""
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrlForKind kind)
@@ -158,9 +158,9 @@ module MindRegistry =
             | None -> stub
         | _ -> stub
 
-    let fromConfig (blobs: Blobs) (stream: string -> unit) (reportUsage: string -> unit) (cfg: MindConfig) : Mind =
+    let fromConfig (blobs: BlobStore) (stream: string -> unit) (reportUsage: string -> unit) (cfg: ModelConfig) : Model =
         let resolved = resolve cfg
-        if resolved.canThink then
+        if resolved.canUseProvider then
             fromResolvedConfig blobs stream reportUsage resolved.effectiveCfg
         else
             stub

@@ -1,86 +1,84 @@
 namespace Galatea.Core
 
-// The kernel algebra. The design and its rationale live in ARCHITECTURE.md § The algebra;
+// The core algebra. The design and its rationale live in ARCHITECTURE.md § The algebra;
 // this file is the types it specifies, nothing more.
 
 type Instant = Instant of int64          // epoch ms; the shell stamps it, the core only carries it
 type Sender = Sender of string           // who reached the loop: a person, a peer instance, or the clock (Sender "clock") — opaque; the core never branches on which
-type ToolRef = ToolRef of string
+type ToolName = ToolName of string
 type Args = Args of string               // opaque, schema-checked at the boundary
 
 // The loop's handle for a TOOL call. The shell mints it (monotonic) when it forms the reply event; the core only reads
-// it. Stored in the events and the projected record, so recovery just reads it back (the counter resumes past the max).
-// Pairs an Invoke with its Answered, and a Call block with its Result. Never a provider id; never carried for a Think
+// it. Stored in the events and the projected model view, so recovery just reads it back (the counter resumes past the max).
+// Pairs a CallTool with its ToolCompleted, and a ToolCall part with its ToolResult. Never a provider id; never carried for a CallModel
 // (one model call is in flight at a time, so it needs no handle).
-type CallId = CallId of int
+type ToolCallId = ToolCallId of int
 
-type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the Blobs port
+type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the BlobStore port
 
-type ToolCall = { tool: ToolRef; args: Args }
-type ToolSchema = { tool: ToolRef; description: string; schema: string option } // schema = the tool's parameter JSON Schema (raw JSON), rendered to the provider's native tool-parameter field; None → accept-any (the model leans on the description). The catalog is the world's, fetched live, never folded into the record.
-type ToolCatalog = { tools: ToolSchema list }
+type ToolRequest = { tool: ToolName; args: Args }
+type ToolDefinition = { tool: ToolName; description: string; schema: string option } // schema = the tool's parameter JSON Schema (raw JSON), rendered to the provider's native tool-parameter field; None → accept-any (the model leans on the description). The catalog is the current tool set, fetched live, never folded into the ledger.
+type ToolCatalog = { tools: ToolDefinition list }
 
-// The content atom — the mainstream API's own typed blocks; shared by events (what was said) and the projected record
-// (a Call and its Result co-located by the shared CallId). Text/Image are the modalities; Call/Result are the tool
-// round-trip. Inbound content uses Text/Image; a reply may add Call; the projected Tool turn adds Result.
-type Block =
+// The content atom: text, media, and tool round-trips as model-native message parts.
+type Part =
     | Text of string
-    | Image of BlobRef                                 // bytes behind the Blobs port
-    | Call of CallId * ToolRef * Args                  // a tool the model invoked (CallId = the shell's mint)
-    | Result of CallId * ToolRef * Outcome             // its answer, co-located with the Call by the shared CallId
-and Outcome =
-    | Returned of Block list                           // a tool ran (opaque, untrusted, possibly multimodal Text/Image)
-    | Refused of string                                // the boundary refused, or the tool gave no usable answer — never fabricated
+    | Image of BlobRef                                 // bytes behind the BlobStore port
+    | ToolCall of ToolCallId * ToolName * Args          // a tool the model requested (ToolCallId = the shell's mint)
+    | ToolResult of ToolCallId * ToolName * ToolOutcome // its result, correlated by the shared ToolCallId
+and ToolOutcome =
+    | Returned of Part list                           // a tool ran (opaque, untrusted, possibly multimodal Text/Image)
+    | Refused of string                                // the tool outcome boundary refused, or the tool gave no usable answer — never fabricated
 
-// The model's reply, as the Mind port returns it — before the shell mints CallIds and forms the Replied event.
-type Reply =
-    { say: string                         // the assistant's text (the words the shell surfaces)
-      calls: ToolCall list                // tool calls, in order; the shell mints a CallId for each
+// The model call result before the shell mints ToolCallIds and forms the Reply event.
+type ModelResponse =
+    { text: string
+      toolCalls: ToolRequest list
       reasoning: string option }          // the model's verbatim reasoning (opaque; None where the provider returns none)
 
-// The kernel — the events decide folds. Each result-bearing return is its own case; only a tool call carries a CallId
-// (parallel correlation). The serial Think's reply and fault carry none.
+// The core events decide folds. Each result-bearing return is its own case; only a tool call carries a ToolCallId
+// (parallel correlation). The serial CallModel's Reply and ModelError carry none.
 type Event =
-    | Perceived of Sender * Block list    // the world reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
-    | Replied of Block list * string option   // the in-flight Think replied: content blocks (Text / Image / Call) + the model's verbatim reasoning string
-    | Answered of CallId * Outcome        // a tool call (that CallId) resolved — discharges the join
-    | Faulted of string                   // the Think gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
+    | Input of Sender * Part list    // an external input reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
+    | Reply of Part list * string option   // the in-flight CallModel returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
+    | ToolCompleted of ToolCallId * ToolOutcome        // a tool call (that ToolCallId) resolved — discharges the join
+    | ModelError of string                   // the CallModel gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
 
-type Effect =
-    | Think                               // call the model (serial — no id)
-    | Invoke of CallId * ToolRef * Args   // run ONE tool behind the tool boundary, correlated by CallId
-// An Effect is a dispatch decide must correlate (Think → Replied/Faulted, Invoke → Answered). Speaking has no result to
-// fold, so it is NOT an effect — the shell surfaces the reply's text. There is no Cease — stopping is resting.
+type Command =
+    | CallModel                               // call the model (serial — no id)
+    | CallTool of ToolCallId * ToolName * Args   // run ONE tool through the tool outcome boundary, correlated by ToolCallId
+// A Command is a dispatch decide must correlate (CallModel -> Reply/ModelError, CallTool -> ToolCompleted). Speaking has no result to
+// fold, so it is NOT a command — the shell surfaces the reply's text. Rest is the absence of another command.
 
-// The record — the model-facing VIEW assemble projects from the Event ledger (Role/Turn group Blocks into native
-// messages); never folded by decide.
+// The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
+// never folded by decide.
 type Role = User of Sender | Assistant | Tool   // the mainstream API's own roles — User carries the sender the API lacks
-type Turn =
+type Message =
     { role: Role
-      content: Block list
-      reasoning: string option }          // assistant turns only: the model's verbatim reasoning STRING — opaque to the kernel, replayed to the same model where required, dropped on any model/credential change
+      content: Part list
+      reasoning: string option }          // assistant messages only: the model's verbatim reasoning STRING — opaque to the core, replayed to the same model where required, dropped on any model/credential change
 
 type Budget = { chars: int }
 // The view assemble furnishes for one model call. Structured, not a flattened text blob: the adapter renders `system`
-// verbatim into the provider's system field, `recent` into native multi-turn messages (each Call block to a native
-// tool-call, each Result to its native tool-result, paired by the shared CallId), and `catalog` into native tool
+// verbatim into the provider's system field, `recent` into native multi-message requests (each ToolCall part to a native
+// tool-call, each ToolResult to its native tool-result, paired by the shared ToolCallId), and `catalog` into native tool
 // definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
 // is the derivation's "one interpreter table" (ARCHITECTURE § The standing frame) made faithful.
 type Prompt =
-    { system: Block list     // the complete, already-framed standing frame (constitution + profile) — rendered verbatim into the system field
-      recent: Turn list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native turns
-      catalog: ToolCatalog } // the tools offerable this turn → native tool definitions; empty when no tools are offerable
+    { system: Part list     // the complete, already-framed standing frame (constitution + profile) — rendered verbatim into the system field
+      recent: Message list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native messages
+      catalog: ToolCatalog } // the tools offerable for this model call -> native tool definitions; empty when no tools are offerable
 
 type State =
-    { thinking: bool                          // a Think is in flight (serial — at most one); set when decide emits Think, cleared on its Replied/Faulted
-      awaiting: Set<CallId>                    // tool calls in flight; the join is complete when this empties
-      rouse: bool }                            // schedule one more Think after current work settles
-    // wall-clock is the shell's; decide never reads it, so it is not stored. The CallId counter is the shell's (it mints
+    { modelCallInFlight: bool                 // a CallModel is in flight (serial — at most one)
+      pendingToolCalls: Set<ToolCallId>       // tool calls in flight; the join is complete when this empties
+      continueRequested: bool }               // schedule one more CallModel after current work settles
+    // wall-clock is the shell's; decide never reads it, so it is not stored. The ToolCallId counter is the shell's (it mints
     // when forming events), so it is not stored either. at-rest ⟺ nothing in flight — derived, never stored.
-    member this.active = this.thinking || not (Set.isEmpty this.awaiting)
+    member this.active = this.modelCallInFlight || not (Set.isEmpty this.pendingToolCalls)
 
 module State =
     let initial =
-        { thinking = false
-          awaiting = Set.empty
-          rouse = false }
+        { modelCallInFlight = false
+          pendingToolCalls = Set.empty
+          continueRequested = false }

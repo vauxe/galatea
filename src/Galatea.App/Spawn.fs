@@ -11,17 +11,17 @@ open Galatea.Runtime
 // spawn: delegate a bounded task to a fresh, ephemeral child runtime instance, given only the
 // brief the model writes (+ any context; none by default → isolated, separate scratch, BLIND to the parent's memory).
 // The child runs on a temporary store until completion, and its expressed result returns to the parent. It is a tool
-// behind Invoke; the kernel is unchanged (a child is just another runtime instance run to completion).
+// behind CallTool; the core is unchanged (a child is just another runtime instance run to completion).
 //
 //   joined   {task [, context]}                 → block until the child completes; return its result.
-//   session  {task [, context], session:true}   → return a handle now; the result arrives later as a Perceived (the
+//   session  {task [, context], session:true}   → return a handle now; the result arrives later as an Input (the
 //                                                  same inbound path a run session uses).
 //
 // Recursive (a child has spawn too), depth-bounded as a RESOURCE guard (a fork-bomb bound on instant resource, never
-// a cap on the parent's reach). model override is deferred (the child rents the same model as the parent).
+// a limit on the parent's reach). model override is deferred (the child rents the same model as the parent).
 module Spawn =
 
-    let spawnRef = ToolRef "spawn"
+    let spawnRef = ToolName "spawn"
 
     [<Literal>]
     let private maxDepth = 3
@@ -31,19 +31,19 @@ module Spawn =
     let mutable private emitter: string -> string -> unit = fun _ _ -> ()
     let setEmitter (f: string -> string -> unit) = emitter <- f
 
-    // The shell-supplied deps the child needs. `world` is a REF to break the registry cycle: spawn lives in the world
-    // tool map, and needs that same map (incl. spawn) to build the child's registry — so a child can act and spawn.
+    // The shell-supplied deps the child needs. `sharedTools` is a REF to break the registry cycle: spawn lives in the
+    // shared tool map, and needs that same map (incl. spawn) to build the child's registry — so a child can act and spawn.
     type Deps =
-        { mind: Mind
-          blobs: Blobs
+        { model: Model
+          blobs: BlobStore
           clock: Clock
-          grants: ToolGrant list
+          toolAccess: ToolAccessConfig list
           parentStore: string
           budget: unit -> Budget
           recentBound: int
           timeout: TimeSpan
           toolTimeout: TimeSpan
-          world: Map<string, ToolSchema * ToolRegistry.Handler> ref }
+          sharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref }
 
     let private str (name: string) (Args a) : string =
         let a = if isNull a then "" else a.Trim()
@@ -66,9 +66,9 @@ module Spawn =
             with _ -> false
         else false
 
-    // Run a child to completion on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
-    // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). Capability-
-    // enforced world tools are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
+    // Run a child to completion on a fresh ephemeral store, seeded with the brief as its first Input; collect its
+    // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). ToolAccess
+    // entries are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
     // Its store is deleted when it completes.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir = Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
@@ -81,31 +81,31 @@ module Spawn =
             try
                 Store.init childDir
                 // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
-                // is never fs-grantable (Capability.validate), so the child cannot access its scratch by inheriting
-                // a parent-validated fs handler whose grant happens to cover /tmp. No status (the child is ephemeral);
-                // shared world adapters (incl. spawn → recursion and mounted MCP) come from `world`. Tool-output blobs
-                // use the parent's blob store: the child rents the parent mind adapter, and its final result is joined
-                // back into the parent's record after the ephemeral child store is deleted.
-                let childGrants = d.grants |> List.filter (WorldTools.validForStore d.parentStore)
-                let childProvisioned, _ = WorldTools.provision childDir d.blobs childGrants
-                let childWorld =
-                    (childProvisioned, d.world.Value)
+                // is never exposed through fs tools (ToolAccess.validate), so the child cannot access its scratch by inheriting
+                // a parent-validated fs handler whose allowed path happens to cover /tmp. No status (the child is ephemeral);
+                // shared external adapters (incl. spawn -> recursion and mounted MCP) come from `sharedTools`. Tool-output blobs
+                // use the parent's blob store: the child uses the parent model adapter, and its final result is joined
+                // back into the parent's ledger after the ephemeral child store is deleted.
+                let childAccess = d.toolAccess |> List.filter (ExternalTools.validForStore d.parentStore)
+                let childProvisioned, _ = ExternalTools.provision childDir d.blobs childAccess
+                let childExternalTools =
+                    (childProvisioned, d.sharedTools.Value)
                     ||> Map.fold (fun acc k v -> if Map.containsKey k acc then acc else Map.add k v acc)
                 let childMem = FileMemory.create childDir d.clock
-                let childFaces: Faces =
-                    { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
+                let childUi: Ui =
+                    { display = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
                       stream = ignore // child output is collected whole on completion, not streamed live
                       notify = (fun _ -> Task.FromResult()) }
                 let childTools =
-                    BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childWorld
+                    BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childExternalTools
                     |> Map.map (fun _ (s, h) -> s, Oversized.wrap d.blobs h)
                     |> ToolRegistry.create // child: isolated recall plus memory/profile tools over its empty scratch memory; no status / no history
                 let childEnv: Env =
-                    { dir = childDir; mind = d.mind; tools = childTools; faces = childFaces
+                    { dir = childDir; model = d.model; tools = childTools; ui = childUi
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore } // a child is ephemeral — no budget calibration
-                let! _ = Loop.drive childEnv State.initial 0 [ Perceived(Sender "spawn", [ Text brief ]) ]
+                let! _ = Loop.drive childEnv State.initial 0 [ Input(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
                 return (if out = "" then "(the spawned task produced no output)" else out)
             finally
@@ -126,13 +126,13 @@ module Spawn =
                         let context = str "context" args
                         let brief = brief0 + (if context = "" then "" else "\n\nContext supplied:\n" + context)
                         if isTrue "session" args then
-                            // async: a fresh flow at depth+1; its result is emitted to the parent as a Perceived when it finishes
+                            // async: a fresh flow at depth+1; its result is emitted to the parent as an Input when it finishes
                             let id = Guid.NewGuid().ToString("N").Substring(0, 8)
                             let work () : Task =
                                 task {
                                     depth.Value <- lvl + 1
                                     // Honest at the (async) boundary: if child genesis/drive throws, surface the failure
-                                    // down the SAME Perceived path as the success — never let an unobserved Task fault drop the promised delivery.
+                                    // down the SAME Input path as the success — never let an unobserved Task error drop the promised delivery.
                                     try
                                         let! result = runChild d brief
                                         emitter ("spawn " + id) result

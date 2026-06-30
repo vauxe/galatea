@@ -8,18 +8,18 @@ open Galatea.Runtime
 
 module OpenAiResponses =
 
-    open MindCommon
+    open ModelCommon
 
-    let responsesInput (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+    let responsesInput (blobs: BlobStore) (model: string) (recent: Message list) : Task<obj list> =
         task {
-            let userPart = blockPart inputTextBlock (responsesImg blobs)
+            let userPart = partContent nativeInputText (responsesImg blobs)
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
                     for r in replayReasoning model t do out.Add r
-                    let say = textOf t.content
-                    if say <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = say |} |] |})
+                    let text = textOf t.content
+                    if text <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = text |} |] |})
                     for (id, name, a) in callsOf t.content do
                         out.Add(box {| ``type`` = "function_call"; call_id = wireId id; name = name; arguments = a |})
                 | Tool ->
@@ -33,7 +33,7 @@ module OpenAiResponses =
 
     let responsesTools (catalog: ToolCatalog) : obj[] =
         catalog.tools
-        |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = schemaObj s; strict = false |})
+        |> List.map (fun s -> let (ToolName n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = schemaObj s; strict = false |})
         |> List.toArray
 
     let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
@@ -44,22 +44,22 @@ module OpenAiResponses =
           "prompt_cache_key", box (cacheKeyOf instructions) ]
         @ (if instructions <> "" then [ "instructions", box instructions ] else [])
         @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
-        @ (match reasoningEffort with Some eff -> [ "reasoning", box {| effort = eff; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
+        @ (match reasoningEffort with Some effort -> [ "reasoning", box {| effort = effort; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
         |> Map.ofList
         |> Json.serialize
 
-    let extractResponses (txt: string) : Reply =
+    let extractResponses (txt: string) : ModelResponse =
         use doc = JsonDocument.Parse txt
         let output = arrProp doc.RootElement "output"
-        let say =
+        let text =
             output
             |> List.filter (fun it -> strProp it "type" "" = "message")
             |> List.collect (fun it -> arrProp it "content")
             |> List.filter (fun c -> strProp c "type" "" = "output_text")
             |> List.map (fun c -> strProp c "text" "")
             |> String.concat ""
-        let calls =
+        let toolCalls =
             let requiredCallString field (it: JsonElement) =
                 match tryProp it field with
                 | Some v when v.ValueKind = JsonValueKind.String ->
@@ -69,7 +69,7 @@ module OpenAiResponses =
                 | _ -> failwithf "responses function_call missing %s" field
             output
             |> List.filter (fun it -> strProp it "type" "" = "function_call")
-            |> List.map (fun it -> { tool = ToolRef(requiredCallString "name" it); args = Args(requiredCallString "arguments" it) })
+            |> List.map (fun it -> { tool = ToolName(requiredCallString "name" it); args = Args(requiredCallString "arguments" it) })
         let reasoning =
             output
             |> List.filter (fun it -> strProp it "type" "" = "reasoning")
@@ -80,9 +80,9 @@ module OpenAiResponses =
                     Some(sprintf "{\"type\":\"reasoning\",\"summary\":%s,\"encrypted_content\":%s}" summary (ec.GetRawText()))
                 | _ -> None)
             |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]")
-        { say = say; calls = calls; reasoning = reasoning }
+        { text = text; toolCalls = toolCalls; reasoning = reasoning }
 
-    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
+    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
         task {
             let items = System.Collections.Generic.List<string>()
             let outputText = StringBuilder()
@@ -188,8 +188,8 @@ module OpenAiResponses =
                 return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," finalItems))
         }
 
-    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
-        { think =
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+        { respond =
             fun prompt ct ->
                 task {
                     let! input = responsesInput blobs model prompt.recent

@@ -15,11 +15,11 @@ Keep the architecture in one place: if a rule needs a full explanation, put it i
 Before changing design-sensitive code, preserve these guardrails:
 
 - `decide` and `assemble` stay pure and total.
-- Effects stay `Think` and `Invoke`; add capabilities as tools behind `Invoke`, not as new effects.
+- Commands stay `CallModel` and `CallTool`; add external reach as tools behind `CallTool`, not as new commands.
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
-- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
-- `Capability` gates world reach only. The store, including `memory/`, is not raw fs-grantable.
+- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, configured skill reading, and `spawn`.
+- `ToolAccess` gates explicit external reach only. The store, including `memory/`, is not raw filesystem-accessible through external tools.
 - Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
 - The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.
 - Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
@@ -28,8 +28,8 @@ Before changing design-sensitive code, preserve these guardrails:
 
 - `src/Galatea.Core`: algebra, ports, `assemble`, `decide`.
 - `src/Galatea.Runtime`: loop, store, persistence, serialization.
-- `src/Galatea.App`: config, provider adapters, built-in/world tools, MCP mounting, spawn, and process wiring.
-- `mcp/`: project-owned MCP servers. They are world adapters, not runtime core.
+- `src/Galatea.App`: config, provider adapters, built-in and external tools, MCP mounting, spawn, and process wiring.
+- `mcp/`: project-owned MCP servers. They are external adapters, not runtime core.
 - `seed/`: runtime seed material, not developer documentation.
 - `docs/`: detailed design notes that are not first-read entry points.
 
@@ -38,7 +38,7 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Documentation
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
-- Say model, loop, record, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
+- Say model, loop, ledger, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
 - `seed/constitution.md` is the exception: it is first-person seed text for the agent.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
 
@@ -53,7 +53,7 @@ dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list u
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
+dotnet run --project src/Galatea.App -- <store-dir>  # positional explicit store path
 ```
 
 Test kinds:

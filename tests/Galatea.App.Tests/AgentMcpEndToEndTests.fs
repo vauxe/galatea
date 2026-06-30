@@ -19,8 +19,8 @@ let ``MCP: the real client mounts the Claude Code server subprocess and round-tr
     | Some (entries, client) ->
         try
             let names = toolNames entries
-            Expect.contains names (ToolRef "cc.claude") "the claude tool should be listed (namespaced under the mount prefix)"
-            Expect.contains names (ToolRef "cc.claude_reply") "the claude_reply tool should be listed"
+            Expect.contains names (ToolName "cc.claude") "the claude tool should be listed (namespaced under the mount prefix)"
+            Expect.contains names (ToolName "cc.claude_reply") "the claude_reply tool should be listed"
             // the server-advertised inputSchema flows through the real client into the catalog (not discarded → not accept-any)
             let claudeSchema = entries |> List.pick (fun (n, (s, _)) -> if n = "cc.claude" then Some s.schema else None)
             Expect.isSome claudeSchema "the MCP server's advertised inputSchema is captured onto the tool"
@@ -42,7 +42,7 @@ let ``MCP: the real client mounts the Claude Code server subprocess and round-tr
             client.dispose ()
             clearClaudeEnv ()
 
-let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly`` () =
+let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-message), and fails honestly`` () =
     if not (agentsOptIn ()) then
         skiptest "LIVE agents e2e — set GALATEA_E2E_AGENTS=1 (claude on PATH + logged in)"
     else
@@ -55,7 +55,7 @@ let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (mult
                 Expect.isFalse (first.Contains "claude failed") "claude should answer, not fail"
                 let sid = rx "session_id:\\s*([0-9a-fA-F-]+)" first
                 Expect.isSome sid "a session id should come back from the first call"
-                // multi-turn: resume the SAME session — it must remember BANANA
+                // multi-message: resume the SAME session — it must remember BANANA
                 let second =
                     callText entries "cc.claude_reply" (sprintf "{\"session_id\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" sid.Value)
                 Expect.stringContains second "BANANA" "claude_reply must continue the SAME conversation (remember BANANA)"
@@ -66,7 +66,7 @@ let ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (mult
                 client.dispose ()
                 clearClaudeEnv ()
 
-let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)`` () =
+let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-message)`` () =
     if not (agentsOptIn ()) then
         skiptest "LIVE agents e2e — set GALATEA_E2E_AGENTS=1 (codex on PATH + logged in)"
     else
@@ -74,7 +74,7 @@ let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-
         | None -> skiptest "codex not installed / mcp-server handshake failed"
         | Some (entries, client) ->
             try
-                let names = toolNames entries |> List.map (fun (ToolRef n) -> n)
+                let names = toolNames entries |> List.map (fun (ToolName n) -> n)
                 Expect.contains names "cx.codex" "the codex tool should be listed"
                 // derive the continuation tool name (codex-reply vs codex_reply varies by codex version) rather than hardcoding
                 let replyTool = names |> List.tryFind (fun n -> n <> "cx.codex" && n.Contains "reply")
@@ -82,8 +82,8 @@ let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-
                 // one-shot: start a session; the threadId comes back in structuredContent (surfaced by the client)
                 let first = callText entries "cx.codex" "{\"prompt\":\"Remember the word BANANA for later. Reply with exactly: OK\",\"approval-policy\":\"never\",\"cwd\":\"/tmp\"}"
                 let tid = rx "\"threadId\"\\s*:\\s*\"([^\"]+)\"" first
-                Expect.isSome tid "codex's threadId must reach the client via structuredContent (else multi-turn is impossible)"
-                // multi-turn: continue the SAME thread — it must remember BANANA
+                Expect.isSome tid "codex's threadId must reach the client via structuredContent (else multi-message is impossible)"
+                // multi-message: continue the SAME thread — it must remember BANANA
                 let second =
                     callText entries replyTool.Value (sprintf "{\"threadId\":\"%s\",\"prompt\":\"What word did I ask you to remember? Reply with exactly that word, nothing else.\"}" tid.Value)
                 Expect.stringContains second "BANANA" "codex-reply must continue the SAME thread (remember BANANA)"
@@ -97,7 +97,7 @@ let tests =
             testSequencedGroup "claude-mcp" (unixCase "MCP: the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``MCP: the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
         testList "live" [
-            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly" ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly``)
-            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)" ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-turn)``)
+            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-message), and fails honestly" ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-message), and fails honestly``)
+            testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Codex agent answers and continues a thread (multi-message)" ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-message)``)
         ]
     ]

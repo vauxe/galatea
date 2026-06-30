@@ -10,9 +10,9 @@ open Galatea.Core
 open Galatea.App
 open System.Threading.Tasks
 
-// An in-memory Blobs so the property stays pure (no filesystem). Content-addressing is irrelevant to the law under
+// An in-memory BlobStore so the property stays pure (no filesystem). Content-addressing is irrelevant to the law under
 // test — bound only needs a working put/get — so a monotonic counter suffices as the ref hash.
-let private memBlobs () : Blobs =
+let private memBlobs () : BlobStore =
     let store = System.Collections.Generic.Dictionary<string, byte[]>()
     { put =
         fun mediaType bytes ->

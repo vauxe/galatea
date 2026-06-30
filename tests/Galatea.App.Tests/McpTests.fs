@@ -78,41 +78,41 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
-    Expect.contains (names) (ToolRef "test.echo") "should contain" // namespaced "<prefix>.<tool>"
-    Expect.contains (names) (ToolRef "test.pic") "should contain"
-    match (reg.invoke { tool = ToolRef "test.echo"; args = Args "{\"msg\":\"hi\"}" }).Result with
+    Expect.contains (names) (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
+    Expect.contains (names) (ToolName "test.pic") "should contain"
+    match (reg.call { tool = ToolName "test.echo"; args = Args "{\"msg\":\"hi\"}" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("echoed") "should contain" // the result is quarantined as a Returned
     | Refused e -> failwith ("echo should return: " + e)
-    match (reg.invoke { tool = ToolRef "test.pic"; args = Args "{}" }).Result with
+    match (reg.call { tool = ToolName "test.pic"; args = Args "{}" }).Result with
     | Returned [ Image _ ] -> () // an image block becomes a native Image part
     | _ -> failwith "an image result must map to an Image part"
     client.dispose ()
 
-let ``Mcp client matches concurrent calls to their own responses by id`` () =
+let ``MCP client matches concurrent calls to their own responses by id`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
-    let a = reg.invoke { tool = ToolRef "t.echo"; args = Args "{\"n\":1}" }
-    let b = reg.invoke { tool = ToolRef "t.echo"; args = Args "{\"n\":2}" }
+    let a = reg.call { tool = ToolName "t.echo"; args = Args "{\"n\":1}" }
+    let b = reg.call { tool = ToolName "t.echo"; args = Args "{\"n\":2}" }
     Task.WhenAll(a, b).Wait()
     let txt = function Returned ps -> Format.partsText ps | Refused r -> r
     Expect.stringContains (txt a.Result) ("\"n\":1") "should contain" // each call got ITS OWN args back — responses matched by id, not crossed
     Expect.stringContains (txt b.Result) ("\"n\":2") "should contain"
     client.dispose ()
 
-let ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused`` () =
+let ``MCP maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
-    match (reg.invoke { tool = ToolRef "t.boom"; args = Args "{}" }).Result with
+    match (reg.call { tool = ToolName "t.boom"; args = Args "{}" }).Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
     client.dispose ()
 
-let ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content`` () =
+let ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just content`` () =
     // a codex-style result puts the answer in `content` but the machine-readable thread id ONLY in
-    // `structuredContent`; the client must surface the latter or multi-turn continuation is impossible.
+    // `structuredContent`; the client must surface the latter or multi-message continuation is impossible.
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
-    match (reg.invoke { tool = ToolRef "t.thread"; args = Args "{}" }).Result with
+    match (reg.call { tool = ToolName "t.thread"; args = Args "{}" }).Result with
     | Returned parts ->
         let txt = Format.partsText parts
         Expect.stringContains txt "OK" "the content answer is surfaced"
@@ -121,17 +121,17 @@ let ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just 
     | Refused e -> failwith ("thread should return: " + e)
     client.dispose ()
 
-let ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)`` () =
+let ``MCP bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
     // a > 256 KiB text result is truncated to the cap before it can land whole in State / ledger / a blob
-    match (reg.invoke { tool = ToolRef "t.huge"; args = Args "{}" }).Result with
+    match (reg.call { tool = ToolName "t.huge"; args = Args "{}" }).Result with
     | Returned parts ->
         let len = parts |> List.sumBy (function Text t -> t.Length | _ -> 0)
         Expect.isTrue (len <= 262144) (sprintf "text must be capped at 256 KiB, got %d chars" len)
     | Refused e -> failwith ("huge should return bounded text: " + e)
     // a > 8 MiB image is dropped (never decoded-and-stored, never fabricated) → the result degrades to no-content
-    match (reg.invoke { tool = ToolRef "t.bigimg"; args = Args "{}" }).Result with
+    match (reg.call { tool = ToolName "t.bigimg"; args = Args "{}" }).Result with
     | Returned parts -> Expect.isFalse (parts |> List.exists (function Image _ -> true | _ -> false)) "an oversized image must be dropped, never ingested"
     | Refused e -> failwith ("bigimg should return with the image dropped: " + e)
     client.dispose ()
@@ -139,7 +139,7 @@ let ``Mcp bounds an oversized result — text capped, an oversized image dropped
 let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
-    let echoed (a: string) = match (reg.invoke { tool = ToolRef "t.echo"; args = Args a }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    let echoed (a: string) = match (reg.call { tool = ToolName "t.echo"; args = Args a }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
     Expect.stringContains (echoed "{\"a\":1}") ("\"a\":1") "a JSON object passes through to the server verbatim"
     for bad in [ ""; "not json"; "\"bare string\""; "[1,2]"; "{not valid" ] do
         Expect.stringContains (echoed bad) ("echoed: {}") (sprintf "non-object args (%s) must coerce to {} — the server validates, never a crash" bad)
@@ -159,25 +159,25 @@ let ``Mcp.mount returns None (no hang) when the server never answers within the 
     let r = (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent).Result
     Expect.isTrue (Option.isNone r) ("a silent server must time out to None, never hang or mount")
 
-let ``Mcp call fails fast (does not hang) once the transport is closed`` () =
+let ``MCP call fails fast (does not hang) once the transport is closed`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
     client.dispose () // close the transport
     System.Threading.Thread.Sleep 50 // let the reader observe the close and flip `closed`
-    let faulted =
+    let failed =
         try
-            (reg.invoke { tool = ToolRef "t.echo"; args = Args "{}" }).Result |> ignore
+            (reg.call { tool = ToolName "t.echo"; args = Args "{}" }).Result |> ignore
             false
         with _ -> true
-    Expect.isTrue (faulted) ("a call after the transport closed must fault, never hang")
+    Expect.isTrue (failed) ("a call after the transport closed must fail, never hang")
 
-let ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them`` () =
+let ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
-    Expect.contains (names) (ToolRef "test.resource") "should contain"
-    Expect.contains (names) (ToolRef "test.prompt") "should contain"
-    let txt name args = match (reg.invoke { tool = ToolRef name; args = Args args }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    Expect.contains (names) (ToolName "test.resource") "should contain"
+    Expect.contains (names) (ToolName "test.prompt") "should contain"
+    let txt name args = match (reg.call { tool = ToolName name; args = Args args }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
     Expect.stringContains (txt "test.resource" "") ("file:///a") "should contain"                  // no arg → list
     Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") ("resource body") "should contain" // uri → read
     Expect.stringContains (txt "test.prompt" "") ("greet") "should contain"                        // no arg → list
@@ -240,8 +240,8 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
             match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
-                Expect.contains ((reg.catalog ()).tools |> List.map (fun s -> s.tool)) (ToolRef "h.ping") "should contain" // listed over HTTP
-                match (reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }).Result with
+                Expect.contains ((reg.catalog ()).tools |> List.map (fun s -> s.tool)) (ToolName "h.ping") "should contain" // listed over HTTP
+                match (reg.call { tool = ToolName "h.ping"; args = Args "{}" }).Result with
                 | Returned p -> Expect.stringContains (Format.partsText p) ("pong-via-http") "should contain" // the SSE-carried result reached the model
                 | Refused e -> failwith e
                 client.dispose ()
@@ -257,13 +257,13 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
-                let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
+                let call = reg.call { tool = ToolName "h.ping"; args = Args "{}" }
                 Expect.isTrue (call.Wait(TimeSpan.FromSeconds 8.0)) ("the call must return on the SSE result, not block until the stream closes")
                 match call.Result with Returned p -> Expect.stringContains (Format.partsText p) ("held-open-ok") "should contain" | Refused e -> failwith e
                 client.dispose () // cancels the still-open read — no leaked connection
             | None -> failwith "http mount should succeed")
 
-let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stall`` () =
+let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall`` () =
     withHttpMcp
         (fun resp _ ->
             resp.StatusCode <- 500
@@ -275,15 +275,15 @@ let ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stal
             match (Mcp.mount (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (Mcp.httpTransport url)).Result with
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
-                let call = reg.invoke { tool = ToolRef "h.ping"; args = Args "{}" }
-                let settled = try call.Wait(TimeSpan.FromSeconds 8.0) with _ -> true // Wait throws on fault → settled
+                let call = reg.call { tool = ToolName "h.ping"; args = Args "{}" }
+                let settled = try call.Wait(TimeSpan.FromSeconds 8.0) with _ -> true // Wait throws on exception → settled
                 Expect.isTrue (settled) ("a non-2xx must settle the call within bound, never stall")
                 Expect.isTrue (call.IsFaulted) ("...and it must FAULT (an honest transport error), never fabricate a success")
                 client.dispose ()
             | None -> failwith "http mount should succeed")
 
-let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design`` () =
-    // the runtime overlaps a thought's several Invokes, so two calls to one stdio server hit `send` at once. The
+let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-call design`` () =
+    // the runtime overlaps one reply's several CallTools, so two calls to one stdio server hit `send` at once. The
     // non-thread-safe StandardInput StreamWriter must be serialized; without the gate, concurrent WriteLineAsync
     // throws "stream is currently in use". `cat` is a stdin→stdout echo, enough to drive the write side concurrently.
     let t = Mcp.stdioTransport "cat" []
@@ -295,55 +295,55 @@ let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under t
 
 // ================= find_tool (the inward catalog search) =================
 
-let ``find_tool searches the world tools by keyword — exact substring, honest-empty`` () =
+let ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty`` () =
     let mem = FileMemory.create (tmpDir ()) clock
     let h: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "x" ])
-    let world =
+    let externalTools =
         Map.ofList
-            [ "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the server"; schema = None }, h)
-              "weather.now", ({ tool = ToolRef "weather.now"; description = "the current weather"; schema = None }, h) ]
-    let tools = BuiltinTools.registry mem clock ignore None None world
+            [ "files.read", ({ tool = ToolName "files.read"; description = "read a file from the server"; schema = None }, h)
+              "weather.now", ({ tool = ToolName "weather.now"; description = "the current weather"; schema = None }, h) ]
+    let tools = BuiltinTools.registry mem clock ignore None None externalTools
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.findToolRef) "should contain" // always present
-    let find q = match (tools.invoke { tool = BuiltinTools.findToolRef; args = Args q }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
+    let find q = match (tools.call { tool = BuiltinTools.findToolRef; args = Args q }).Result with Returned p -> Format.partsText p | Refused e -> failwith e
     Expect.stringContains (find "{\"query\":\"weather\"}") ("weather.now") "should contain" // by name
     Expect.stringContains (find "{\"query\":\"WEATHER\"}") ("weather.now") "should contain" // case-insensitive substring (the documented behavior)
     Expect.stringContains (find "{\"query\":\"file\"}") ("files.read") "should contain"     // by description
     Expect.isFalse ((find "{\"query\":\"file\"}").Contains("weather")) "should not contain"  // only the match
     Expect.stringContains (find "{\"query\":\"zzzznope\"}") ("no tool matches") "should contain" // honest-empty
 
-let ``deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)`` () =
+let ``deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)`` () =
     let h (tag: string) : ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text tag ])
     let handlers =
         Map.ofList
-            [ "run", ({ tool = ToolRef "run"; description = "the shell"; schema = None }, h "RAN")
-              "files.read", ({ tool = ToolRef "files.read"; description = "read a file from the mcp server"; schema = None }, h "MCP-READ") ]
+            [ "run", ({ tool = ToolName "run"; description = "the shell"; schema = None }, h "RAN")
+              "files.read", ({ tool = ToolName "files.read"; description = "read a file from the MCP server"; schema = None }, h "MCP-READ") ]
     let deferred = Set.ofList [ "files.read" ] // the mounted MCP tool — held out of every frame
     let tools = ToolRegistry.createDeferring deferred handlers
-    let inFrame = (tools.catalog ()).tools |> List.map (fun s -> let (ToolRef t) = s.tool in t)
+    let inFrame = (tools.catalog ()).tools |> List.map (fun s -> let (ToolName t) = s.tool in t)
     Expect.contains (inFrame) ("run") "should contain"            // resident — in every frame
     Expect.isFalse (Seq.contains "files.read" inFrame) "should not contain" // deferred — NOT taxing the frame catalog
-    // …but still invokable by exact name (the deferral is a frame economy, never a gate)
-    match (tools.invoke { tool = ToolRef "files.read"; args = Args "" }).Result with
+    // ...but still callable by exact name (the deferral is a frame economy, never a gate)
+    match (tools.call { tool = ToolName "files.read"; args = Args "" }).Result with
     | Returned p -> Expect.stringContains (Format.partsText p) ("MCP-READ") "should contain"
     | Refused e -> failwith e
-    // …and discoverable via find_tool over the full world (so the long tail stays reachable)
+    // …and discoverable via find_tool through the same catalog (so the long tail stays reachable)
     let mem = FileMemory.create (tmpDir ()) clock
     let found =
         let reg = BuiltinTools.registry mem clock ignore None None handlers
-        match (reg.invoke { tool = BuiltinTools.findToolRef; args = Args "{\"query\":\"mcp\"}" }).Result with
+        match (reg.call { tool = BuiltinTools.findToolRef; args = Args "{\"query\":\"mcp\"}" }).Result with
         | Returned p -> Format.partsText p
         | Refused e -> failwith e
     Expect.stringContains (found) ("files.read") "should contain"
 
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
-let ``Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal`` () =
+let ``Oversized.bound preserves a too-large output in a blob, returning preview + ref + an honest signal`` () =
     let blobs = blobsIn ()
     let big = String.replicate 40000 "x" // > the 16384 threshold
     match (Oversized.bound blobs (Returned [ Text big ])).Result with
     | Returned [ Text t ] ->
         Expect.stringContains (t) ("too large") "should contain"
-        Expect.isTrue (t.Length < big.Length) ("the folded view must be a head, not the whole")
+        Expect.isTrue (t.Length < big.Length) ("the folded view must be a preview, not the whole")
         // the full output is recoverable from the blob the signal names (lossless, never silently truncated)
         let hash = t.Substring(t.IndexOf "preserved at blob " + 18, 64) // SHA-256 = 64 hex chars; anchored on the unique phrase
         match (blobs.get hash).Result with
@@ -357,7 +357,7 @@ let ``Oversized.bound preserves a too-large output in a blob, returning head + r
 
 let ``Oversized.bound is idempotent — bounding an already-bounded output changes nothing`` () =
     // a bounded result is itself <= threshold, so wrapping twice is a true no-op: the model is never handed a ref to a
-    // truncated head (the double-wrap regression class is impossible by construction).
+    // truncated preview (the double-wrap regression class is impossible by construction).
     let blobs = blobsIn ()
     let big = String.replicate 40000 "x"
     let once = (Oversized.bound blobs (Returned [ Text big ])).Result
@@ -368,24 +368,24 @@ let ``Oversized.bound is idempotent — bounding an already-bounded output chang
 let tests =
     testList "Galatea.App.McpTests" [
         testList "unit" [
-            testCase "Mcp client matches concurrent calls to their own responses by id" ``Mcp client matches concurrent calls to their own responses by id``
-            testCase "Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused" ``Mcp maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused``
-            testCase "Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content" ``Mcp surfaces a tool's structuredContent (e.g. a codex threadId), not just content``
-            testCase "Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)" ``Mcp bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)``
+            testCase "MCP client matches concurrent calls to their own responses by id" ``MCP client matches concurrent calls to their own responses by id``
+            testCase "MCP maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused" ``MCP maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused``
+            testCase "MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just content" ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just content``
+            testCase "MCP bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)" ``MCP bounds an oversized result — text capped, an oversized image dropped (a compromised server can't OOM/fill disk)``
             testCase "Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}" ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}``
-            testCase "Mcp call fails fast (does not hang) once the transport is closed" ``Mcp call fails fast (does not hang) once the transport is closed``
-            testCase "Mcp mounts resources and prompts as dual-mode tools when the server advertises them" ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them``
+            testCase "MCP call fails fast (does not hang) once the transport is closed" ``MCP call fails fast (does not hang) once the transport is closed``
+            testCase "MCP mounts resources and prompts as dual-mode tools when the server advertises them" ``MCP mounts resources and prompts as dual-mode tools when the server advertises them``
         ]
         testList "integration" [
             testCase "Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)" ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)``
             testCase "Mcp.mount returns None (no hang) when the server never answers within the timeout" ``Mcp.mount returns None (no hang) when the server never answers within the timeout``
             testCase "Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call" ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call``
             testCase "Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)" ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)``
-            testCase "Mcp.httpTransport faults a call on a non-2xx response, never a silent stall" ``Mcp.httpTransport faults a call on a non-2xx response, never a silent stall``
-            unixCase "Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design" ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-invoke design``
-            testCase "find_tool searches the world tools by keyword — exact substring, honest-empty" ``find_tool searches the world tools by keyword — exact substring, honest-empty``
-            testCase "deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)" ``deferred tools stay out of the frame catalog yet remain invokable and findable (the MCP long tail)``
-            testCase "Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal" ``Oversized.bound preserves a too-large output in a blob, returning head + ref + an honest signal``
+            testCase "Mcp.httpTransport fails a call on a non-2xx response, never a silent stall" ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall``
+            unixCase "Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-call design" ``Mcp.stdioTransport serializes concurrent sends — no torn framing under the parallel-call design``
+            testCase "find_tool searches the external tool catalog by keyword — exact substring, honest-empty" ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty``
+            testCase "deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)" ``deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)``
+            testCase "Oversized.bound preserves a too-large output in a blob, returning preview + ref + an honest signal" ``Oversized.bound preserves a too-large output in a blob, returning preview + ref + an honest signal``
             testCase "Oversized.bound is idempotent — bounding an already-bounded output changes nothing" ``Oversized.bound is idempotent — bounding an already-bounded output changes nothing``
         ]
     ]
