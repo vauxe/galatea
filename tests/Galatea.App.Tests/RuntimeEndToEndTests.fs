@@ -1,4 +1,4 @@
-module Galatea.App.E2ETests
+module Galatea.App.RuntimeEndToEndTests
 
 open Expecto
 open Galatea.TestSupport
@@ -154,7 +154,7 @@ let private saidContains (live: Live) (text: string) =
 
 // ---------------- scenarios ----------------
 
-let ``E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
+let ``the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
     let b = mkHarness (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
     Expect.contains (b.said) ("hello, Kai") "should contain"
@@ -163,7 +163,7 @@ let ``E2E: the loop lives — a greeting drives a full turn to a reply, then res
     Expect.isTrue (saidContains live "hello, Kai") "should hold"
     Expect.isNonEmpty (Store.readLedgerAfter b.dir 0) "should be non-empty" // the turn is durably journaled
 
-let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
+let ``a multi-turn conversation keeps its thread across turns`` () =
     let b = mkHarness (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
     hears b "my name is Kai" |> ignore
     let live = hears b "what's my name?"
@@ -171,7 +171,7 @@ let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
     Expect.isTrue (heardExactly live "my name is Kai") "should hold"
     Expect.contains (b.said) ("your name is Kai") "should contain"
 
-let ``E2E: the model remembers, then recalls it by keyword`` () =
+let ``the model remembers, then recalls it by keyword`` () =
     // memory is a tool now: a remember CALL (sustains → the re-think rests), then on a later turn a recall CALL.
     let b = mkHarness (mindScript [ callC "remember" """{"content":"Kai loves the quiet of dawn"}""";
                                   rest [ "I'll remember that" ];
@@ -182,7 +182,7 @@ let ``E2E: the model remembers, then recalls it by keyword`` () =
     Expect.stringContains (notedText live) ("Kai loves the quiet of dawn") "should contain" // recall surfaced the written memory
     Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in the memory
 
-let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
+let ``recall is honestly empty when nothing matches — never fabricated`` () =
     let b = mkHarness (mindScript [ callC "remember" """{"content":"a note about tea"}""";
                                   rest [ "noted" ];
                                   callC "recall" """{"query":"snow"}""";
@@ -191,7 +191,7 @@ let ``E2E: recall is honestly empty when nothing matches — never fabricated`` 
     let live = hears b "anything about snow?"
     Expect.stringContains (notedText live) ("(no matching memory)") "should contain"
 
-let ``E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back`` () =
+let ``fs round-trip — the model writes a file in the granted workspace, then reads it back`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "note.txt")
     let b = mkHarness (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from the model"}""" (System.Text.Json.JsonSerializer.Serialize path));
@@ -202,13 +202,13 @@ let ``E2E: fs round-trip — the model writes a file in the granted workspace, t
     Expect.equal (File.ReadAllText path) ("hello from the model") "should be equal"
     Expect.stringContains (notedText live) ("hello from the model") "should contain" // and the read result reached the model
 
-let ``E2E: the model runs a shell command and sees its output`` () =
+let ``the model runs a shell command and sees its output`` () =
     let ws = tmp ()
     let b = mkHarness (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run echo for me"
     Expect.stringContains (notedText live) ("hello-from-shell") "should contain"
 
-let ``E2E: recall scope history returns the transcript (heard / said / tool results)`` () =
+let ``recall scope history returns the transcript (heard / said / tool results)`` () =
     let b = mkHarness (mindScript [ rest [ "hi there" ];
                                   callC "recall" """{"scope":"history"}""";
                                   rest [ "that's our chat so far" ] ]) [] ""
@@ -221,14 +221,14 @@ let ``E2E: recall scope history returns the transcript (heard / said / tool resu
     Expect.stringContains (h) ("heard") "should contain"
     Expect.stringContains (h) ("said") "should contain"
 
-let ``E2E: status reports the live situation (the present)`` () =
+let ``status reports the live situation (the present)`` () =
     let b = mkHarness (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
     let live = hears b "how are you?"
     let s = notedText live
     Expect.stringContains (s) ("cadence:") "should contain"
     Expect.stringContains (s) ("watermark:") "should contain"
 
-let ``E2E: skill — the model lists the procedure-documents and reads one in`` () =
+let ``skill — the model lists the procedure-documents and reads one in`` () =
     let skills = tmp ()
     File.WriteAllText(Path.Combine(skills, "deploy.md"), "Use when shipping a release.\nStep 1: tag it.")
     let b = mkHarness (mindScript [ callC "skill" "";
@@ -239,7 +239,7 @@ let ``E2E: skill — the model lists the procedure-documents and reads one in`` 
     Expect.stringContains (s) ("deploy.md") "should contain" // listed (with its when-to-use hint)
     Expect.stringContains (s) ("Step 1: tag it.") "should contain" // and read in
 
-let ``E2E: spawn — the model delegates a subtask to a child instance and uses its result`` () =
+let ``spawn — the model delegates a subtask to a child instance and uses its result`` () =
     // a prompt-driven mind: parent emits a spawn; the child (seeded with the brief) replies; the parent reacts to it.
     let mind =
         mindFn (fun p ->
@@ -252,7 +252,7 @@ let ``E2E: spawn — the model delegates a subtask to a child instance and uses 
     Expect.stringContains (notedText live) ("child finished the subtask") "should contain" // the child's expressed result returned as a tool result
     Expect.contains (b.said) ("the helper reported back") "should contain" // and the model acted on it
 
-let ``E2E: persistence — a memory and the conversation survive a restart`` () =
+let ``persistence — a memory and the conversation survive a restart`` () =
     let b = mkHarness (mindScript [ callC "remember" """{"content":"Kai's project is called Galatea"}"""; rest [ "got it" ] ]) [] ""
     hears b "remember my project is called Galatea" |> ignore
     restart b // simulate stopping and starting the loop again from the same store
@@ -266,7 +266,7 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
     Expect.stringContains (notedText live) ("Kai's project is called Galatea") "should contain" // the memory survived the restart
     Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and the earlier words remain in the lossless transcript
 
-let ``E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception`` () =
+let ``scheduled wake — the loop arms a wake and later thinks on a clock perception`` () =
     // arming is a wake TOOL call (seconds from now): now0 = 1000ms, 4s → an absolute Instant 5000ms.
     let b = mkHarness (mindScript [ callC "wake" """{"seconds":4}""";
                                   rest [ "scheduled" ];
@@ -279,40 +279,40 @@ let ``E2E: scheduled wake — the loop arms a wake and later thinks on a clock p
     Expect.isFalse (live.state.active) "should not hold"
     Expect.isEmpty (Store.readWakes b.dir) "should be empty" // the wake is disarmed once the clock perception commits
 
-let ``E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice`` () =
+let ``an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice`` () =
     let b = mkHarness mindFault [] ""
     let live = hears b "are you there?"
     Expect.isEmpty (b.said) "should be empty" // no words fabricated as the expressed output
     Expect.contains (b.notices) (MindUnreachable) "should contain"
     Expect.isFalse (live.state.active) "should not hold" // the loop comes to rest honestly, not frozen
 
-let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
+let ``a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
     let b = mkHarness (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
     let live = hears b "run the slow thing"
     Expect.stringContains (notedText live) ("no answer") "should contain" // honest: a tool that timed out gave no answer
     Expect.isTrue (toolRefused live "run") "should hold" // attributed to the tool, as a Refused
 
-let ``E2E: a path outside the granted workspace is honestly refused`` () =
+let ``a path outside the granted workspace is honestly refused`` () =
     let ws = tmp ()
     let b = mkHarness (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
     let live = hears b "read /etc/hosts"
     Expect.stringContains (notedText live) ("not permitted") "should contain" // the Capability boundary refused it
     Expect.isTrue (toolRefused live "fs_read") "should hold"
 
-let ``E2E: an unregistered tool is refused, never fabricated`` () =
+let ``an unregistered tool is refused, never fabricated`` () =
     let b = mkHarness (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
     let live = hears b "teleport to mars"
     Expect.isTrue (toolRefused live "teleport") "should hold" // honest boundary: no such tool
 
-let ``E2E: a multimodal perception (an image) reaches the recent tail intact`` () =
+let ``a multimodal perception (an image) reaches the recent tail intact`` () =
     let b = mkHarness (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
     let img = Image { hash = "abc123"; mediaType = "image/png" }
     let live = drive b [ Perceived(Sender "kai", [ img; Text "what is this?" ]) ]
     Expect.isTrue (live.recent |> List.exists (fun t -> (match t.role with User _ -> true | _ -> false) && List.contains img t.content)) "should hold" // the image flows through, not flattened away
     Expect.contains (b.said) ("I see the image you shared") "should contain"
 
-let ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
+let ``oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
     let ws = tmp ()
     let b = mkHarness (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "produce a huge output"
@@ -321,7 +321,7 @@ let ``E2E: oversized tool output is preserved losslessly — a head + blob ref f
     Expect.stringContains (n) ("blob") "should contain" // ...with a ref to the full, preserved output
     Expect.isTrue (n.Length < 40000) "should hold" // the folded view is a head, not the whole
 
-let ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen`` () =
+let ``several tool calls in one thought are dispatched as a joined set — all results are seen`` () =
     let ws = tmp ()
     let b = mkHarness (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" };
                                            { tool = ToolRef "run"; args = Args """{"command":"echo SECOND"}""" } ];
@@ -331,7 +331,7 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
     Expect.stringContains (n) ("FIRST") "should contain"
     Expect.stringContains (n) ("SECOND") "should contain" // the parallel join discharged and both results reached the model
 
-let ``E2E (production loop): the loop answers over the real inbox and rests at EOF`` () =
+let ``production loop: the loop answers over the real inbox and rests at EOF`` () =
     // exercises the actual Loop.run lifecycle: a message arrives on the channel, the loop cascades to a reply, and the
     // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
     let b = mkHarness (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
@@ -538,14 +538,14 @@ let private responsesMind baseUrl : Blobs -> (string -> unit) -> (string -> unit
 let private responsesReasoningMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.responses "test-model" baseUrl (fun () -> "test-key") blobs None (Some "high") stream usage
 let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit) -> Mind = fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl (fun () -> "test-key") blobs 1024 None stream usage
 
-let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
+let ``real adapter, fake provider: the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
         let b = mkHarnessF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello, Kai") "should contain"
         Expect.contains (b.usage) ("in=11 out=7") "the server's token usage was reported for status (observability)")
 
-let ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result`` () =
+let ``real adapter, fake provider: the model calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "wire-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
@@ -556,7 +556,7 @@ let ``E2E (real adapter, fake provider): the model calls a tool natively, then r
         Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the tool result) replied
 
-let ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds`` () =
+let ``real adapter: a transient 503 is retried with backoff, then succeeds`` () =
     // a flaky provider: the first request gets a 503 (overloaded), the next succeeds. The adapter must retry (a transient
     // failure is not "the mind is unreachable") and surface the eventual reply, not fault on the first blip.
     let port = freePort ()
@@ -591,14 +591,14 @@ let ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds
     finally
         listener.Stop()
 
-let ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech`` () =
+let ``real adapter, fake provider: a reply with only text (no tool call) becomes plain speech`` () =
     withFakeOpenAi [ openAiSay "just talking, no tool" ] (fun baseUrl ->
         let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
         Expect.isFalse (live.state.active) "should not hold")
 
-let ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks`` () =
+let ``real adapter, fake provider: Chat SSE accumulates content + tool-call args split across multiple chunks`` () =
     // the central streaming risk: per-index fragment accumulation must NOT reset each chunk. Split the spoken text across
     // two content deltas, and a tool_call's arguments across two chunks (name only in the first) — the assembler must
     // concatenate both correctly.
@@ -620,12 +620,12 @@ let ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-cal
         Expect.isTrue (File.Exists path) "the tool ran — its arguments accumulated across chunks into valid JSON"
         Expect.equal (File.ReadAllText path) ("SPLIT") "the split arguments assembled correctly")
 
-let ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path`` () =
+let ``real adapter, fake provider: the Responses API path greets back through the actual request/response path`` () =
     withFakeResponses [ responsesSay "hello from Responses" ] (fun baseUrl ->
         let b = mkHarnessF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello from Responses") "should contain") // the real responsesInput/responsesBody/extractResponses path ran
-let ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face`` () =
+let ``real adapter, fake provider: the Responses SSE stream surfaces text deltas live to the face`` () =
     withFakeResponses [ responsesSay "live tokens" ] (fun baseUrl ->
         let b = mkHarnessF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
@@ -633,7 +633,7 @@ let ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text 
         Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens")) "the output_text.delta surfaced live through faces.stream"
         Expect.contains (b.usage) ("in=11 out=7") "response.completed usage was reported for status")
 
-let ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result`` () =
+let ``real adapter, fake provider: the Responses API path calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "resp-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"RESP-WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
@@ -644,7 +644,7 @@ let ``E2E (real adapter, fake provider): the Responses API path calls a tool nat
         Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
         Expect.contains (b.said) ("wrote it") "should contain") // and the next think (over the function_call_output) replied
 
-let ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply`` () =
+let ``real adapter, fake provider: a mid-stream response.failed faults honestly, never a fabricated reply`` () =
     // the SSE opens 200 then carries an in-band failure (no usable output) — must surface as a Faulted + MindUnreachable
     // notice, never an empty/partial fabricated success (honest at the boundary).
     let failed = sse """{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"""
@@ -655,7 +655,7 @@ let ``E2E (real adapter, fake provider): a mid-stream response.failed faults hon
         Expect.contains (b.notices) (MindUnreachable) "the in-band failure surfaces as the honest unreachable notice"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
 
-let ``E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault`` () =
+let ``real adapter, fake provider: terminal response.incomplete commits the partial turn, not a fault`` () =
     let partial =
         sse """{"type":"response.output_text.delta","delta":"partial"}"""
         + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"max_output_tokens"}}}"""
@@ -666,7 +666,7 @@ let ``E2E (real adapter, fake provider): terminal response.incomplete commits th
         Expect.isEmpty (b.notices) "response.incomplete is a terminal truncation, not provider unreachable"
         Expect.isFalse (live.state.active) "and cadence derives from the partial reply")
 
-let ``E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly`` () =
+let ``real adapter, fake provider: response.incomplete with filtered content faults honestly`` () =
     let filtered =
         sse """{"type":"response.output_text.delta","delta":"partial"}"""
         + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"content_filter"}}}"""
@@ -677,7 +677,7 @@ let ``E2E (real adapter, fake provider): response.incomplete with filtered conte
         Expect.contains (b.notices) (MindUnreachable) "content-filtered incomplete output faults at the boundary"
         Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary fault")
 
-let ``E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly`` () =
+let ``real adapter, fake provider: incomplete Responses tool-call stream faults honestly`` () =
     let partialTool =
         sse """{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"fs_write"}}"""
         + sse """{"type":"response.function_call_arguments.delta","delta":"{\"path\""}"""
@@ -689,7 +689,7 @@ let ``E2E (real adapter, fake provider): incomplete Responses tool-call stream f
         Expect.contains (b.notices) (MindUnreachable) "the incomplete tool-call stream faults at the boundary"
         Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary fault")
 
-let ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call`` () =
+let ``real adapter, fake provider: the Responses reasoning path replays the encrypted reasoning item across a tool call`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "reason-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"REASONED"}""" (System.Text.Json.JsonSerializer.Serialize path)
@@ -709,7 +709,7 @@ let ``E2E (real adapter, fake provider): the Responses reasoning path replays th
         Expect.stringContains (captured.[captured.Count - 1]) ("ENCRT-XYZ") "the continuation replays the encrypted reasoning item"
         Expect.stringContains (captured.[captured.Count - 1]) ("reasoning.encrypted_content") "...and still requests encrypted reasoning on the continuation")
 
-let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path`` () =
+let ``real adapter, fake provider: fromConfig routes openai-responses to the Responses API path`` () =
     withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
         withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
             // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
@@ -718,7 +718,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
             hears b "hi" |> ignore
             Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran"))
 
-let ``E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name`` () =
+let ``real adapter, fake provider: fromConfig routes by explicit provider kind, not profile name`` () =
     withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
         withFakeResponses [ responsesSay "routed by kind" ] (fun baseUrl ->
             let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","contextWindow":200000}}}}""" (jstr baseUrl))
@@ -726,7 +726,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes by explicit provider 
             hears b "hi" |> ignore
             Expect.contains (b.said) ("routed by kind") "fromConfig selected the Responses provider from kind while active remained a profile name"))
 
-let ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window`` () =
+let ``real adapter, fake provider: fromConfig refuses OpenAI-compatible profiles without a context window`` () =
     withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
         withFakeProvider """{"id":"m"}""" [] (fun baseUrl ->
             let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","maxTokens":1024}}}}""" (jstr baseUrl))
@@ -736,7 +736,7 @@ let ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible pr
             Expect.isEmpty (b.streamed) "the stub does not stream provider deltas"
             Expect.isEmpty (b.usage) "the stub does not report provider usage"))
 
-let ``E2E (real adapter, fake provider): resolve applies production discovery and gating`` () =
+let ``real adapter, fake provider: resolve applies production discovery and gating`` () =
     withEnv "GALATEA_E2E_RESOLVE_KEY" "sk-test" (fun () ->
         withFakeProvider """{"id":"m"}""" [] (fun baseUrl ->
             let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESOLVE_KEY","maxTokens":1024}}}}""" (jstr baseUrl))
@@ -755,7 +755,7 @@ let ``E2E (real adapter, fake provider): resolve applies production discovery an
             Expect.equal provider.maxTokens (Some 4096) "the effective config carries the discovered Anthropic output cap"
             Expect.isTrue resolved.canThink "the discovered Anthropic config can think"))
 
-let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live`` () =
+let ``real adapter, fake provider: the Anthropic SSE stream greets back and surfaces text deltas live`` () =
     withFakeAnthropic [ anthropicSay "hello from Anthropic" ] (fun baseUrl ->
         let b = mkHarnessF (anthropicMind baseUrl) [] ""
         hears b "hi" |> ignore
@@ -763,7 +763,7 @@ let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back an
         Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic")) "the text_delta surfaced live through faces.stream"
         Expect.contains (b.usage) ("in=11 out=7") "message_start + message_delta usage was reported for status")
 
-let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies`` () =
+let ``real adapter, fake provider: the Anthropic SSE stream assembles a native tool_use, then replies`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "anthro-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"ANTHRO"}""" (System.Text.Json.JsonSerializer.Serialize path)
@@ -774,7 +774,7 @@ let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a na
         Expect.equal (File.ReadAllText path) ("ANTHRO") "should be equal"
         Expect.contains (b.said) ("wrote it") "and the next think (over the tool result) replied")
 
-let ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest`` () =
+let ``real adapter, fake provider: an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest`` () =
     // HTTP 200, a partial may stream, then delta.stop_reason="refusal": the streamed partial is DISCARDED and the turn
     // surfaces as a Faulted + MindUnreachable notice — never a silent empty rest that would hide the decline.
     let refusal =
@@ -791,7 +791,7 @@ let ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_r
         Expect.contains (b.notices) (MindUnreachable) "a refusal surfaces as the honest unreachable notice, not an empty rest"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
 
-let ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply`` () =
+let ``real adapter, fake provider: a mid-stream Anthropic error event faults honestly, never a fabricated reply`` () =
     // the SSE opens 200 then carries an in-band `error` event (e.g. overloaded) — must surface as a Faulted, never a
     // silently-swallowed empty/partial reply (the Anthropic path now follows the boundary the Responses path already did).
     let errored =
@@ -804,7 +804,7 @@ let ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faul
         Expect.contains (b.notices) (MindUnreachable) "the in-band error surfaces as the honest unreachable notice"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
 
-let ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds`` () =
+let ``real adapter, fake provider: a momentary 503 is retried within the budget, then succeeds`` () =
     // the provider 503s once (a brief overload), then returns the real reply: sendWithRetry must ABSORB the blip and
     // recover — the reply is produced, no fabricated fault. Proves in-think retry rides out a momentary transient.
     withFlakyProvider 1 (anthropicSay "recovered after a blip") (fun baseUrl ->
@@ -812,7 +812,7 @@ let ``E2E (real adapter, fake provider): a momentary 503 is retried within the b
         hears b "hi" |> ignore
         Expect.contains (b.said) ("recovered after a blip") "the transient 503 was retried within budget and the reply came through")
 
-let ``E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once`` () =
+let ``real adapter, fake provider: the API key is re-resolved per request (uses rotation), not captured once`` () =
     // the key thunk returns a fresh value each call; two turns must carry DIFFERENT keys on the wire — proving the adapter
     // re-reads the key per request (a key rotated in the env takes effect without a restart), never captures it once.
     let auths = ResizeArray<string>()
@@ -828,7 +828,7 @@ let ``E2E (real adapter, fake provider): the API key is re-resolved per request 
 
 let private ctxOverflow = """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"""
 
-let ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks`` () =
+let ``real adapter, fake provider: a context-overflow 400 drops the oldest turns and re-thinks`` () =
     // think 1 (200) grows the tail; think 2 hits a context-overflow 400 → the loop drops the oldest turns and re-thinks
     // (request 3) on a smaller tail, which succeeds. Proves the runtime recovers from an overflow (the char budget can't
     // predict token cost) instead of faulting forever.
@@ -839,7 +839,7 @@ let ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest
         Expect.contains (b.said) ("fits now") "the runtime recovered from the context overflow by re-thinking on a smaller tail"
         Expect.isFalse (live.state.active) "and came to rest, not stuck faulting")
 
-let ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)`` () =
+let ``real adapter, fake provider: a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)`` () =
     // a single-turn tail that overflows can't be shrunk below the newest turn → the loop stops shrinking and faults
     // honestly (never an infinite drop-and-retry), surfaced as the unreachable notice, never a fabricated reply.
     withScriptedProvider [ (400, ctxOverflow) ] ctxOverflow (fun baseUrl ->
@@ -849,7 +849,7 @@ let ``E2E (real adapter, fake provider): a context overflow the newest turn can'
         Expect.contains (b.notices) (MindUnreachable) "an unshrinkable overflow surfaces honestly"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not looping forever")
 
-let ``E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault`` () =
+let ``real adapter, fake provider: a content-less completed stream is a silent rest, not a fault`` () =
     // A complete provider turn with no text and no tool call is the native expression of rest: the model chose no act and
     // no words. In-band provider errors/refusals still fault elsewhere; a clean message_stop is not one.
     let empty =
@@ -863,7 +863,7 @@ let ``E2E (real adapter, fake provider): a content-less completed stream is a si
         Expect.isEmpty (b.notices) "a clean silent rest is not a provider fault"
         Expect.isFalse (live.state.active) "and the loop comes to rest, not stuck")
 
-let ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest`` () =
+let ``real adapter, fake provider: content-less completed Chat and Responses streams are silent rest`` () =
     withFakeOpenAi [ chatDone ] (fun baseUrl ->
         let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
@@ -877,7 +877,7 @@ let ``E2E (real adapter, fake provider): content-less completed Chat and Respons
         Expect.isEmpty (b.notices) "Responses: a clean response.completed rest is not a provider fault"
         Expect.isFalse (live.state.active) "Responses: the loop comes to rest")
 
-let ``E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest`` () =
+let ``real adapter, fake provider: streams without terminal completion fault honestly, never silent-rest`` () =
     let chatPartial = sse """{"choices":[{"delta":{"content":"partial"}}]}"""
     withFakeOpenAi [ chatPartial ] (fun baseUrl ->
         let b = mkHarnessF (openAiMind baseUrl) [] ""
@@ -901,7 +901,7 @@ let ``E2E (real adapter, fake provider): streams without terminal completion fau
         Expect.contains (b.notices) (MindUnreachable) "Anthropic: missing message_stop faults at the boundary"
         Expect.isFalse (live.state.active) "Anthropic: the loop stops instead of treating EOF as rest")
 
-let ``E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults`` () =
+let ``real adapter, fake provider: Anthropic message_start then message_stop without message_delta faults`` () =
     let terminalOnly =
         sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
         + sse """{"type":"message_stop"}"""
@@ -912,7 +912,7 @@ let ``E2E (real adapter, fake provider): Anthropic message_start then message_st
         Expect.contains (b.notices) (MindUnreachable) "the incomplete Anthropic stream faults at the boundary"
         Expect.isFalse (live.state.active) "the loop stops after the boundary fault")
 
-let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly`` () =
+let ``real adapter, fake provider: malformed terminal tool-call streams fault honestly`` () =
     let chatToolWithoutName =
         sse """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"""
         + chatDone
@@ -943,7 +943,7 @@ let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fa
         Expect.contains (b.notices) (MindUnreachable) "Anthropic: malformed terminal tool-call stream faults"
         Expect.isFalse (live.state.active) "Anthropic: the loop stops after the boundary fault")
 
-let ``E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows`` () =
+let ``real adapter, fake provider: malformed SSE data faults honestly even if a terminal event follows`` () =
     let garbledThenStop = sse "{not-json}" + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ garbledThenStop ] (fun baseUrl ->
         let b = mkHarnessF (anthropicMind baseUrl) [] ""
@@ -952,7 +952,7 @@ let ``E2E (real adapter, fake provider): malformed SSE data faults honestly even
         Expect.contains (b.notices) (MindUnreachable) "malformed data faults honestly"
         Expect.isFalse (live.state.active) "the loop stops after the boundary fault")
 
-let ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults`` () =
+let ``real adapter, fake provider: OpenAI Chat refusal is speech; content-filter still faults`` () =
     let refusal = sse """{"choices":[{"delta":{"refusal":"I cannot comply."}}]}""" + chatDone
     withFakeOpenAi [ refusal ] (fun baseUrl ->
         let b = mkHarnessF (openAiMind baseUrl) [] ""
@@ -968,7 +968,7 @@ let ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-
         Expect.contains (b.notices) (MindUnreachable) "content_filter faults honestly at the boundary"
         Expect.isFalse (live.state.active) "the loop stops after the content-filter fault")
 
-let ``E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech`` () =
+let ``real adapter, fake provider: Responses refusal streams are surfaced as model speech`` () =
     let refusal =
         sse """{"type":"response.refusal.delta","delta":"I cannot"}"""
         + sse """{"type":"response.refusal.done","refusal":"I cannot comply."}"""
@@ -1173,7 +1173,7 @@ let private callText (entries: Mcp.Entry list) (tool: string) (argsJson: string)
     | Returned ps -> Format.partsText ps
     | Refused e -> "REFUSED: " + e
 
-let ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply`` () =
+let ``MCP: the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply`` () =
     match mountClaude (Some(fakeClaude.Force())) 120.0 with
     | None -> skiptest "mcp/Galatea.Mcp.ClaudeCode not built — build the full slnx"
     | Some (entries, client) ->
@@ -1252,7 +1252,7 @@ let ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-
 
 // Guard the SHIPPED example config: it is JSONC (// comments + trailing commas), so it must parse through the real
 // Config parsers. Catches any future syntax slip in the example that a build wouldn't (the file isn't compiled).
-let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
+let ``the shipped galatea.config.example.json parses as JSONC`` () =
     match findUp (AppContext.BaseDirectory) "galatea.slnx" with
     | None -> skiptest "repo root not found"
     | Some root ->
@@ -1270,63 +1270,63 @@ let ``E2E: the shipped galatea.config.example.json parses as JSONC`` () =
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
 
 let tests =
-    testList "Galatea.App.E2ETests" [
+    testList "Galatea.App.RuntimeEndToEndTests" [
         testList "e2e" [
-            testCase "E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)" ``E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)``
-            testCase "E2E: a multi-turn conversation keeps its thread across turns" ``E2E: a multi-turn conversation keeps its thread across turns``
-            testCase "E2E: the model remembers, then recalls it by keyword" ``E2E: the model remembers, then recalls it by keyword``
-            testCase "E2E: recall is honestly empty when nothing matches — never fabricated" ``E2E: recall is honestly empty when nothing matches — never fabricated``
-            testCase "E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back" ``E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back``
-            unixCase "E2E: the model runs a shell command and sees its output" ``E2E: the model runs a shell command and sees its output``
-            testCase "E2E: recall scope history returns the transcript (heard / said / tool results)" ``E2E: recall scope history returns the transcript (heard / said / tool results)``
-            testCase "E2E: status reports the live situation (the present)" ``E2E: status reports the live situation (the present)``
-            testCase "E2E: skill — the model lists the procedure-documents and reads one in" ``E2E: skill — the model lists the procedure-documents and reads one in``
-            testCase "E2E: spawn — the model delegates a subtask to a child instance and uses its result" ``E2E: spawn — the model delegates a subtask to a child instance and uses its result``
-            testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
-            testCase "E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception" ``E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception``
-            testCase "E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice" ``E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice``
-            unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
-            testCase "E2E: a path outside the granted workspace is honestly refused" ``E2E: a path outside the granted workspace is honestly refused``
-            testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``
-            testCase "E2E: a multimodal perception (an image) reaches the recent tail intact" ``E2E: a multimodal perception (an image) reaches the recent tail intact``
-            unixCase "E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation" ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation``
-            unixCase "E2E: several tool calls in one thought are dispatched as a joined set — all results are seen" ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen``
-            testCase "E2E (production loop): the loop answers over the real inbox and rests at EOF" ``E2E (production loop): the loop answers over the real inbox and rests at EOF``
-            testCase "E2E (real adapter, fake provider): the model greets back through the actual request/response path" ``E2E (real adapter, fake provider): the model greets back through the actual request/response path``
-            testCase "E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the model calls a tool natively, then replies with its result``
-            testCase "E2E (real adapter): a transient 503 is retried with backoff, then succeeds" ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds``
-            testCase "E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech" ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech``
-            testCase "E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks" ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-call args split across multiple chunks``
-            testCase "E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path" ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path``
-            testCase "E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face" ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face``
-            testCase "E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result" ``E2E (real adapter, fake provider): the Responses API path calls a tool natively, then replies with its result``
-            testCase "E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream response.failed faults honestly, never a fabricated reply``
-            testCase "E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault" ``E2E (real adapter, fake provider): terminal response.incomplete commits the partial turn, not a fault``
-            testCase "E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly" ``E2E (real adapter, fake provider): response.incomplete with filtered content faults honestly``
-            testCase "E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly" ``E2E (real adapter, fake provider): incomplete Responses tool-call stream faults honestly``
-            testCase "E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call" ``E2E (real adapter, fake provider): the Responses reasoning path replays the encrypted reasoning item across a tool call``
-            testCase "E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path" ``E2E (real adapter, fake provider): fromConfig routes openai-responses to the Responses API path``
-            testCase "E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name" ``E2E (real adapter, fake provider): fromConfig routes by explicit provider kind, not profile name``
-            testCase "E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window" ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible profiles without a context window``
-            testCase "E2E (real adapter, fake provider): resolve applies production discovery and gating" ``E2E (real adapter, fake provider): resolve applies production discovery and gating``
-            testCase "E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live" ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live``
-            testCase "E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies" ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a native tool_use, then replies``
-            testCase "E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest" ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest``
-            testCase "E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply``
-            testCase "E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds" ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds``
-            testCase "E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once" ``E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once``
-            testCase "E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks" ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks``
-            testCase "E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)" ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)``
-            testCase "E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault" ``E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault``
-            testCase "E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest" ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest``
-            testCase "E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest" ``E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest``
-            testCase "E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults" ``E2E (real adapter, fake provider): Anthropic message_start then message_stop without message_delta faults``
-            testCase "E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly" ``E2E (real adapter, fake provider): malformed terminal tool-call streams fault honestly``
-            testCase "E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows" ``E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows``
-            testCase "E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults" ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults``
-            testCase "E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech" ``E2E (real adapter, fake provider): Responses refusal streams are surfaced as model speech``
-            testCase "E2E: the shipped galatea.config.example.json parses as JSONC" ``E2E: the shipped galatea.config.example.json parses as JSONC``
-            testSequencedGroup "claude-mcp" (unixCase "E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``E2E (MCP): the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
+            testCase "the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)" ``the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)``
+            testCase "a multi-turn conversation keeps its thread across turns" ``a multi-turn conversation keeps its thread across turns``
+            testCase "the model remembers, then recalls it by keyword" ``the model remembers, then recalls it by keyword``
+            testCase "recall is honestly empty when nothing matches — never fabricated" ``recall is honestly empty when nothing matches — never fabricated``
+            testCase "fs round-trip — the model writes a file in the granted workspace, then reads it back" ``fs round-trip — the model writes a file in the granted workspace, then reads it back``
+            unixCase "the model runs a shell command and sees its output" ``the model runs a shell command and sees its output``
+            testCase "recall scope history returns the transcript (heard / said / tool results)" ``recall scope history returns the transcript (heard / said / tool results)``
+            testCase "status reports the live situation (the present)" ``status reports the live situation (the present)``
+            testCase "skill — the model lists the procedure-documents and reads one in" ``skill — the model lists the procedure-documents and reads one in``
+            testCase "spawn — the model delegates a subtask to a child instance and uses its result" ``spawn — the model delegates a subtask to a child instance and uses its result``
+            testCase "persistence — a memory and the conversation survive a restart" ``persistence — a memory and the conversation survive a restart``
+            testCase "scheduled wake — the loop arms a wake and later thinks on a clock perception" ``scheduled wake — the loop arms a wake and later thinks on a clock perception``
+            testCase "an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice" ``an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice``
+            unixCase "a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
+            testCase "a path outside the granted workspace is honestly refused" ``a path outside the granted workspace is honestly refused``
+            testCase "an unregistered tool is refused, never fabricated" ``an unregistered tool is refused, never fabricated``
+            testCase "a multimodal perception (an image) reaches the recent tail intact" ``a multimodal perception (an image) reaches the recent tail intact``
+            unixCase "oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation" ``oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation``
+            unixCase "several tool calls in one thought are dispatched as a joined set — all results are seen" ``several tool calls in one thought are dispatched as a joined set — all results are seen``
+            testCase "production loop: the loop answers over the real inbox and rests at EOF" ``production loop: the loop answers over the real inbox and rests at EOF``
+            testCase "real adapter, fake provider: the model greets back through the actual request/response path" ``real adapter, fake provider: the model greets back through the actual request/response path``
+            testCase "real adapter, fake provider: the model calls a tool natively, then replies with its result" ``real adapter, fake provider: the model calls a tool natively, then replies with its result``
+            testCase "real adapter: a transient 503 is retried with backoff, then succeeds" ``real adapter: a transient 503 is retried with backoff, then succeeds``
+            testCase "real adapter, fake provider: a reply with only text (no tool call) becomes plain speech" ``real adapter, fake provider: a reply with only text (no tool call) becomes plain speech``
+            testCase "real adapter, fake provider: Chat SSE accumulates content + tool-call args split across multiple chunks" ``real adapter, fake provider: Chat SSE accumulates content + tool-call args split across multiple chunks``
+            testCase "real adapter, fake provider: the Responses API path greets back through the actual request/response path" ``real adapter, fake provider: the Responses API path greets back through the actual request/response path``
+            testCase "real adapter, fake provider: the Responses SSE stream surfaces text deltas live to the face" ``real adapter, fake provider: the Responses SSE stream surfaces text deltas live to the face``
+            testCase "real adapter, fake provider: the Responses API path calls a tool natively, then replies with its result" ``real adapter, fake provider: the Responses API path calls a tool natively, then replies with its result``
+            testCase "real adapter, fake provider: a mid-stream response.failed faults honestly, never a fabricated reply" ``real adapter, fake provider: a mid-stream response.failed faults honestly, never a fabricated reply``
+            testCase "real adapter, fake provider: terminal response.incomplete commits the partial turn, not a fault" ``real adapter, fake provider: terminal response.incomplete commits the partial turn, not a fault``
+            testCase "real adapter, fake provider: response.incomplete with filtered content faults honestly" ``real adapter, fake provider: response.incomplete with filtered content faults honestly``
+            testCase "real adapter, fake provider: incomplete Responses tool-call stream faults honestly" ``real adapter, fake provider: incomplete Responses tool-call stream faults honestly``
+            testCase "real adapter, fake provider: the Responses reasoning path replays the encrypted reasoning item across a tool call" ``real adapter, fake provider: the Responses reasoning path replays the encrypted reasoning item across a tool call``
+            testCase "real adapter, fake provider: fromConfig routes openai-responses to the Responses API path" ``real adapter, fake provider: fromConfig routes openai-responses to the Responses API path``
+            testCase "real adapter, fake provider: fromConfig routes by explicit provider kind, not profile name" ``real adapter, fake provider: fromConfig routes by explicit provider kind, not profile name``
+            testCase "real adapter, fake provider: fromConfig refuses OpenAI-compatible profiles without a context window" ``real adapter, fake provider: fromConfig refuses OpenAI-compatible profiles without a context window``
+            testCase "real adapter, fake provider: resolve applies production discovery and gating" ``real adapter, fake provider: resolve applies production discovery and gating``
+            testCase "real adapter, fake provider: the Anthropic SSE stream greets back and surfaces text deltas live" ``real adapter, fake provider: the Anthropic SSE stream greets back and surfaces text deltas live``
+            testCase "real adapter, fake provider: the Anthropic SSE stream assembles a native tool_use, then replies" ``real adapter, fake provider: the Anthropic SSE stream assembles a native tool_use, then replies``
+            testCase "real adapter, fake provider: an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest" ``real adapter, fake provider: an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest``
+            testCase "real adapter, fake provider: a mid-stream Anthropic error event faults honestly, never a fabricated reply" ``real adapter, fake provider: a mid-stream Anthropic error event faults honestly, never a fabricated reply``
+            testCase "real adapter, fake provider: a momentary 503 is retried within the budget, then succeeds" ``real adapter, fake provider: a momentary 503 is retried within the budget, then succeeds``
+            testCase "real adapter, fake provider: the API key is re-resolved per request (uses rotation), not captured once" ``real adapter, fake provider: the API key is re-resolved per request (uses rotation), not captured once``
+            testCase "real adapter, fake provider: a context-overflow 400 drops the oldest turns and re-thinks" ``real adapter, fake provider: a context-overflow 400 drops the oldest turns and re-thinks``
+            testCase "real adapter, fake provider: a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)" ``real adapter, fake provider: a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)``
+            testCase "real adapter, fake provider: a content-less completed stream is a silent rest, not a fault" ``real adapter, fake provider: a content-less completed stream is a silent rest, not a fault``
+            testCase "real adapter, fake provider: content-less completed Chat and Responses streams are silent rest" ``real adapter, fake provider: content-less completed Chat and Responses streams are silent rest``
+            testCase "real adapter, fake provider: streams without terminal completion fault honestly, never silent-rest" ``real adapter, fake provider: streams without terminal completion fault honestly, never silent-rest``
+            testCase "real adapter, fake provider: Anthropic message_start then message_stop without message_delta faults" ``real adapter, fake provider: Anthropic message_start then message_stop without message_delta faults``
+            testCase "real adapter, fake provider: malformed terminal tool-call streams fault honestly" ``real adapter, fake provider: malformed terminal tool-call streams fault honestly``
+            testCase "real adapter, fake provider: malformed SSE data faults honestly even if a terminal event follows" ``real adapter, fake provider: malformed SSE data faults honestly even if a terminal event follows``
+            testCase "real adapter, fake provider: OpenAI Chat refusal is speech; content-filter still faults" ``real adapter, fake provider: OpenAI Chat refusal is speech; content-filter still faults``
+            testCase "real adapter, fake provider: Responses refusal streams are surfaced as model speech" ``real adapter, fake provider: Responses refusal streams are surfaced as model speech``
+            testCase "the shipped galatea.config.example.json parses as JSONC" ``the shipped galatea.config.example.json parses as JSONC``
+            testSequencedGroup "claude-mcp" (unixCase "MCP: the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply" ``MCP: the real client mounts the Claude Code server subprocess and round-trips claude / failure / claude_reply``)
         ]
         testList "live" [
             testSequencedGroup "claude-mcp" (testCase "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly" ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-turn), and fails honestly``)

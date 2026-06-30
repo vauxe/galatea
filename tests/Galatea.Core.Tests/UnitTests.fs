@@ -1,4 +1,4 @@
-module Galatea.Core.Tests
+module Galatea.Core.UnitTests
 
 open Expecto
 open Galatea.TestSupport
@@ -175,7 +175,7 @@ let ``adaptChars estimates the char budget from the returned usage (chars-per-to
     Expect.equal (Assemble.adaptChars 24000 0 200000 200000) (24000) "no token target → budget unchanged"
 
 let tests =
-    testList "Galatea.Core.Tests" [
+    testList "Galatea.Core.UnitTests" [
         testList "unit" [
             testCase "perceived when idle emits one Think and goes active" ``perceived when idle emits one Think and goes active``
             testCase "perceived while busy schedules the next Think but emits nothing" ``perceived while busy schedules the next Think but emits nothing``

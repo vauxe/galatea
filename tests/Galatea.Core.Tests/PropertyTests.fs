@@ -1,7 +1,7 @@
-module Galatea.Core.Properties
+module Galatea.Core.PropertyTests
 
 // Property-based tests for the pure kernel — the laws the algebra must hold for ALL inputs, not just the
-// hand-picked examples in Tests.fs. FsCheck generates States/Events/Turns and shrinks any counterexample to
+// hand-picked examples in UnitTests.fs. FsCheck generates States/Events/Turns and shrinks any counterexample to
 // its minimal form. These pin the derivation's load-bearing guarantees: decide is total and routes (never both
 // thinks and invokes at once), an absorbed answer is inert, and assemble respects the budget.
 
@@ -13,7 +13,7 @@ let private isThink = function Think -> true | _ -> false
 let private isInvoke = function Invoke _ -> true | _ -> false
 
 let tests =
-    testList "Galatea.Core.Properties" [
+    testList "Galatea.Core.PropertyTests" [
         testList "unit" [
             testPropertyWithConfig fsConfig "decide is total — it never throws for any State and Event" (fun (s: State) (e: Event) ->
                 Decide.decide s e |> ignore

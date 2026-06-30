@@ -1,4 +1,4 @@
-module Galatea.App.Properties
+module Galatea.App.PropertyTests
 
 // Property-based tests for the adapters' boundary helpers. takeRecent is the recency window recall leans on;
 // Oversized.bound is the idempotent guard that keeps any one tool result inside the working frame. Both have laws
@@ -27,7 +27,7 @@ let private textLen =
     | Refused _ -> 0
 
 let tests =
-    testList "Galatea.App.Properties" [
+    testList "Galatea.App.PropertyTests" [
         testList "unit" [
             testPropertyWithConfig fsConfig "takeRecent keeps the most-recent min(n, len) items, oldest-first; None keeps all" (fun (n: int) (xs: int list) ->
                 let r = BuiltinTools.takeRecent (Some n) xs

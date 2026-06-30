@@ -1,4 +1,4 @@
-module Galatea.App.Tests
+module Galatea.App.UnitTests
 
 open Expecto
 open Galatea.TestSupport
@@ -2266,7 +2266,7 @@ let ``Pace.minInterval throttles only with ms>0 within the interval; off and ela
     within.Wait()
 
 let tests =
-    testList "Galatea.App.Tests" [
+    testList "Galatea.App.UnitTests" [
         testList "unit" [
             testCase "Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent``
             testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
