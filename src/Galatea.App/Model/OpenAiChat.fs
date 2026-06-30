@@ -8,31 +8,31 @@ open Galatea.Runtime
 
 module OpenAiChat =
 
-    open MindCommon
+    open ModelCommon
 
-    let openAiMessages (blobs: Blobs) (recent: Turn list) : Task<obj list> =
+    let openAiMessages (blobs: BlobStore) (recent: Message list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
-                    let calls = callsOf t.content
+                    let toolCalls = callsOf t.content
                     let tc =
-                        calls |> List.map (fun (id, name, a) -> box {| id = wireId id; ``type`` = "function"; ``function`` = {| name = name; arguments = a |} |})
+                        toolCalls |> List.map (fun (id, name, a) -> box {| id = wireId id; ``type`` = "function"; ``function`` = {| name = name; arguments = a |} |})
                     if List.isEmpty tc then out.Add(box {| role = "assistant"; content = textOf t.content |})
                     else out.Add(box {| role = "assistant"; content = textOf t.content; tool_calls = List.toArray tc |})
                 | Tool ->
                     for (id, _, o) in resultsOf t.content do
                         out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
                 | User _ ->
-                    let! parts = t.content |> List.map (blockPart textBlock (openAiImg blobs)) |> List.toArray |> Task.WhenAll
+                    let! parts = t.content |> List.map (partContent nativeText (openAiImg blobs)) |> List.toArray |> Task.WhenAll
                     out.Add(box {| role = "user"; content = Array.concat parts |})
             return List.ofSeq out
         }
 
     let openAiTools (catalog: ToolCatalog) : obj[] =
         catalog.tools
-        |> List.map (fun s -> let (ToolRef n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = schemaObj s |} |})
+        |> List.map (fun s -> let (ToolName n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = schemaObj s |} |})
         |> List.toArray
 
     let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int option) : string =
@@ -47,11 +47,11 @@ module OpenAiChat =
         |> Map.ofList
         |> Json.serialize
 
-    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
+    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
         task {
-            let say = StringBuilder()
+            let text = StringBuilder()
             let reasoning = StringBuilder()
-            let calls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>()
+            let toolCalls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>()
             let mutable completed = false
             let mutable finishReasonToolCalls = false
             let mutable failure = None
@@ -76,12 +76,12 @@ module OpenAiChat =
                         | _ -> ()
                         match tryProp first "delta" with
                         | Some delta ->
-                            (match strProp delta "content" "" with "" -> () | c -> say.Append c |> ignore; stream c)
-                            (match strProp delta "refusal" "" with "" -> () | r -> say.Append r |> ignore; stream r)
+                            (match strProp delta "content" "" with "" -> () | c -> text.Append c |> ignore; stream c)
+                            (match strProp delta "refusal" "" with "" -> () | r -> text.Append r |> ignore; stream r)
                             reasoning.Append(strProp delta "reasoning_content" "") |> ignore
                             for tc in arrProp delta "tool_calls" do
                                 let idx = match tryProp tc "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
-                                let nameB, argsB = match calls.TryGetValue idx with | true, e -> e | _ -> (let e = StringBuilder(), StringBuilder() in calls.[idx] <- e; e)
+                                let nameB, argsB = match toolCalls.TryGetValue idx with | true, e -> e | _ -> (let e = StringBuilder(), StringBuilder() in toolCalls.[idx] <- e; e)
                                 match tryProp tc "function" with
                                 | Some fn -> nameB.Append(strProp fn "name" "") |> ignore; argsB.Append(strProp fn "arguments" "") |> ignore
                                 | None -> ()
@@ -91,17 +91,17 @@ module OpenAiChat =
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why
             | None when not completed -> return failwith "openai stream ended before [DONE]"
-            | None when calls |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0) ->
+            | None when toolCalls |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0) ->
                 return failwith "openai stream ended with an incomplete tool_call"
-            | None when finishReasonToolCalls && calls.Count = 0 ->
+            | None when finishReasonToolCalls && toolCalls.Count = 0 ->
                 return failwith "openai stream ended with tool_calls finish_reason but no tool call"
             | None ->
-                let toolCalls = [ for kv in calls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolRef(n.ToString()); args = Args(a.ToString()) } ]
-                return { say = say.ToString(); calls = toolCalls; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
+                let requests = [ for kv in toolCalls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolName(n.ToString()); args = Args(a.ToString()) } ]
+                return { text = text.ToString(); toolCalls = requests; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
         }
 
-    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
-        { think =
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+        { respond =
             fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent

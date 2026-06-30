@@ -3,14 +3,13 @@
 // This file is JSONC: // and /* */ comments and trailing commas are allowed (parsed with System.Text.Json's lenient
 // options). Config files hold only the NAMES of env vars to read keys from (keyEnv) - never a secret.
 {
-  "mind": {
+  "model": {
     // The active provider NAME selects a profile below. Each profile's `kind` selects the native wire dialect:
     //   "openai"           = OpenAI Chat Completions
     //   "openai-responses" = the OpenAI Responses API (/v1/responses; stateless, store:false)
     //   "anthropic"        = Anthropic Messages
-    // For backward compatibility, profiles named exactly "openai", "openai-responses", or "anthropic" may omit `kind`,
-    // but new profiles should set it explicitly so profile names can describe deployment purpose (work, local gateway,
-    // fast, reasoning, etc.) instead of doubling as protocol names.
+    // `kind` is required so profile names can describe deployment purpose (work, local gateway, fast, reasoning, etc.)
+    // instead of doubling as protocol names.
     // Each speaks any compatible baseUrl (incl. self-hosted / gateways). Define as many profiles as you like; exactly
     // one is active.
     "active": "anthropic",
@@ -29,7 +28,7 @@
         // reasoning at that effort, and any replay material the provider returns is replayed across a tool-use
         // continuation. Omit -> reasoning is not requested. A resource knob, never a disposition.
         "reasoningEffort": "low",
-        // OPTIONAL: the input-token TARGET per think — the attention budget calibrates toward it from the provider's
+        // OPTIONAL: the input-token TARGET per model call — the attention budget calibrates toward it from the provider's
         // RETURNED token usage (cc-style proactive compaction; the runtime never tokenizes locally). OMIT it and the provider
         // adapter DISCOVERS the model's window (Anthropic GET /v1/models/{id} -> max_input_tokens, minus a small margin), so a
         // compatible Anthropic model can use its reported window without hand-tuning. Your value always wins over
@@ -62,20 +61,20 @@
     }
   },
 
-  // OPTIONAL: set to expose a directory of procedure-documents through the `skill` reader. This is not a world tool
-  // grant, but it does let the built-in skill reader list/read files in that directory. If unset, the selected role's
+  // OPTIONAL: set to expose a directory of procedure-documents through the `skill` reader. This is not a tool access,
+  // but it does let configured skill reading list/read files in that directory. If unset, the selected role's
   // own skills/ directory is used when it exists; otherwise no skill docs are exposed.
   // "skills": "/srv/galatea-workspace/skills",
 
   // OPTIONAL: seconds the MCP client waits for a mounted server's tool result before evicting the call (transport
-  // hygiene, so an unresponsive server can't orphan a call forever). DISTINCT from a single Mind call — a mounted
+  // hygiene, so an unresponsive server can't orphan a call forever). DISTINCT from a single Model call — a mounted
   // sub-agent (the claude shim, codex mcp-server) legitimately runs for minutes, so the default is generous (600). Raise
   // it if you delegate long tasks. Clamped to (0, 86400]; an out-of-range value falls back to 600.
   "mcpTimeoutSec": 600,
 
-  // OPTIONAL: world reach added by this config layer. With no earlier config layer, omitting `tools` or leaving it
-  // empty means no world tools. Config layers merge arrays, so tools from earlier user/project layers still apply.
-  // Add only grants you accept; examples live in docs/tool-grants.md. `fs` grants are capability-bounded and cannot
-  // grant the store. `run` and stdio MCP are unconfined when enabled; HTTP/SSE MCP is a trusted endpoint.
+  // OPTIONAL: external reach added by this config layer. With no earlier config layer, omitting `tools` or leaving it
+  // empty means no external tools. Config layers merge arrays, so tools from earlier user/project layers still apply.
+  // Add only entries whose reach you accept; examples live in docs/tool-access.md. `fs` entries are ToolAccess-bounded and cannot
+  // expose the store. `run` and stdio MCP are unconfined when enabled; MCP Streamable HTTP uses `url` and is a trusted endpoint.
   "tools": []
 }

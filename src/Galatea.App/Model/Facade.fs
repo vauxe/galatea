@@ -1,14 +1,14 @@
 namespace Galatea.App
 
-module MindAdapter =
+module ModelAdapter =
 
-    let wireId = MindCommon.wireId
+    let wireId = ModelCommon.wireId
 
-    let openAiImg = MindCommon.openAiImg
-    let anthropicImg = MindCommon.anthropicImg
-    let responsesImg = MindCommon.responsesImg
+    let openAiImg = ModelCommon.openAiImg
+    let anthropicImg = ModelCommon.anthropicImg
+    let responsesImg = ModelCommon.responsesImg
 
-    let renderSystem = MindCommon.renderSystem
+    let renderSystem = ModelCommon.renderSystem
 
     let openAiMessages = OpenAiChat.openAiMessages
     let openAiTools = OpenAiChat.openAiTools
@@ -31,11 +31,11 @@ module MindAdapter =
     let anthropicAuth = Anthropic.anthropicAuth
     let anthropic = Anthropic.create
 
-    let activeKindName = MindRegistry.activeKindName
-    let isRecognized = MindRegistry.isRecognized
-    let defaultBaseUrl = MindRegistry.defaultBaseUrl
-    let discoverModel = MindRegistry.discoverModel
-    let resolve = MindRegistry.resolve
-    let internal fromResolvedConfig = MindRegistry.fromResolvedConfig
-    let fromConfig = MindRegistry.fromConfig
-    let stub = MindRegistry.stub
+    let activeKindName = ModelRegistry.activeKindName
+    let isRecognized = ModelRegistry.isRecognized
+    let defaultBaseUrl = ModelRegistry.defaultBaseUrl
+    let discoverModel = ModelRegistry.discoverModel
+    let resolve = ModelRegistry.resolve
+    let internal fromResolvedConfig = ModelRegistry.fromResolvedConfig
+    let fromConfig = ModelRegistry.fromConfig
+    let stub = ModelRegistry.stub

@@ -27,9 +27,9 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
         Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
         for name in [ "anthropic"; "openai"; "openai-responses" ] do
             let provider = Map.find name cfg.providers
-            Expect.equal provider.kind (Some name) "the example uses explicit provider kind even when profile names are legacy-compatible"
+            Expect.equal provider.kind name "the example uses explicit provider kind"
             Expect.isTrue (provider.keyEnv.StartsWith "REPLACE_WITH_") "the example uses placeholder key env names until filled in"
-        Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no world tools"
+        Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no external tools"
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
 
 

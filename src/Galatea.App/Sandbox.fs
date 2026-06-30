@@ -10,28 +10,28 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-// The boundary between the runtime instance and the world: one capability = the world-effects a tool may reach. Not a judge of
-// intent — a bound on effects, enforced by mechanism. The substrate is never grantable; egress default-deny.
-type Egress =
+// The boundary between the runtime instance and external systems: one ToolAccess value bounds what a tool may reach.
+// It is not a judge of intent; it is a mechanism-enforced bound. The substrate is never exposed through fs tools; allowedHosts default-deny.
+type NetworkAccess =
     | NoNetwork
-    | Domains of string list // exact host or "*.suffix"
+    | AllowedHosts of string list // exact host or "*.suffix"
 
-type Capability =
+type ToolAccess =
     { reads: string list     // directories the tool may read
       writes: string list     // directories the tool may write (default: a fresh scratch dir)
-      egress: Egress
+      allowedHosts: NetworkAccess
       timeout: TimeSpan }
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
-module Capability =
+module ToolAccess =
 
-    let scratchOnly (scratch: string) : Capability =
-        { reads = [ scratch ]; writes = [ scratch ]; egress = NoNetwork; timeout = TimeSpan.FromSeconds 30.0 }
+    let scratchOnly (scratch: string) : ToolAccess =
+        { reads = [ scratch ]; writes = [ scratch ]; allowedHosts = NoNetwork; timeout = TimeSpan.FromSeconds 30.0 }
 
     // A real path: resolve EVERY component's symlinks (not just the leaf), so a path through a symlinked
     // intermediate directory (e.g. work/peek → store) canonicalizes to its true target. Path.GetFullPath resolves
     // `..` but no symlinks; resolving only the leaf (the old bug) misses an intermediate-dir link that escapes a
-    // grant into the store. Resolve the parent first (recursively), then the leaf's own link chain. A path that
+    // access path into the store. Resolve the parent first (recursively), then the leaf's own link chain. A path that
     // doesn't exist yet (a file about to be written) keeps its real, resolved parent.
     let rec private canon (p: string) : string =
         let full = Path.GetFullPath p
@@ -55,7 +55,7 @@ module Capability =
             | None -> combined
 
     // Path comparison: case-insensitive on macOS/Windows (whose default filesystems are), case-sensitive on Linux.
-    // So the store guard never misses a case-variant of the store on a case-insensitive FS, and a grant never
+    // So the store guard never misses a case-variant of the store on a case-insensitive FS, and an access entry never
     // widens to a differently-cased sibling on a case-sensitive one. Both directions stay fail-closed.
     let private pathCmp =
         if RuntimeInformation.IsOSPlatform OSPlatform.Linux then StringComparison.Ordinal else StringComparison.OrdinalIgnoreCase
@@ -63,15 +63,15 @@ module Capability =
     let private eq (a: string) (b: string) = String.Equals(a, b, pathCmp)
 
     // `p` is strictly under `root` (root's subtree, not root itself). Don't double the separator when root is the
-    // filesystem root "/" (else the prefix "//" matches nothing and a "/" grant would be silently accepted-but-inert).
+    // filesystem root "/" (else the prefix "//" matches nothing and a "/" access entry would be silently accepted-but-inert).
     let private under (root: string) (p: string) =
         let sep = string Path.DirectorySeparatorChar
         let prefix = if root.EndsWith sep then root else root + sep
         p.StartsWith(prefix, pathCmp)
 
     // True if `path` canonicalizes to one of `roots` or somewhere under it (symlinks fully resolved). The fs
-    // primitives use this to keep a tool inside its granted reads/writes — the same canonicalization `validate`
-    // uses, so the store (already excluded from any grant) stays unreachable even through an intermediate link.
+    // primitives use this to keep a tool inside its allowed reads/writes — the same canonicalization `validate`
+    // uses, so the store (already excluded from fs ToolAccess) stays unreachable even through an intermediate link.
     let within (roots: string list) (path: string) : bool =
         let p = canon path
         roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
@@ -81,24 +81,24 @@ module Capability =
     // between check and use. (The residual leaf-symlink race awaits the OS-sandbox backend's O_NOFOLLOW-equivalent.)
     let canonical (p: string) : string = canon p
 
-    // Reject a capability that would let a tool reach the runtime instance's own store — event record / seed / memory are never
-    // grantable (the irreversible identity boundary that does not move). Rejects the store, anything under it, and
+    // Reject a ToolAccess that would let a tool reach the runtime instance's own store — event ledger / seed / memory are never
+    // exposed through fs tools (the irreversible identity boundary that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
-    let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
+    let validate (storeDir: string) (access: ToolAccess) : Result<ToolAccess, string> =
         let store = canon storeDir
         let touchesStore (p: string) =
             let q = canon p
             eq q store || under store q || under q store
-        if (cap.reads @ cap.writes) |> List.exists touchesStore then
-            Error "capability must not name the runtime instance's store"
+        if (access.reads @ access.writes) |> List.exists touchesStore then
+            Error "ToolAccess must not name the runtime instance's store"
         else
-            Ok cap
+            Ok access
 
-// Egress policy: a default-deny allowlist + a pure IP classifier (ported from openclaw net-policy/ip.ts) so a
+// NetworkAccess policy: a default-deny allowlist + a pure IP classifier (ported from openclaw net-policy/ip.ts) so a
 // host that resolves into a private/loopback/metadata range can't be reached. Fail-closed on anything unparsed.
 // NOTE: no live caller today — `net.fetch` was folded into `run`, and the `mcp` HTTP transport connects to an
 // owner-configured (often localhost) endpoint, so it is trusted, not allowlist-vetted. Retained (and unit-tested)
-// for the egress backend that will confine `run`'s network once the OS sandbox lands; `cap.egress` is likewise
+// for the allowedHosts backend that will confine `run`'s network once the OS sandbox lands; the `allowedHosts` field is likewise
 // carried but not yet consumed. Not dead-by-accident — kept on purpose for that seam.
 module NetPolicy =
 
@@ -168,13 +168,13 @@ module NetPolicy =
 
     // The post-DNS rebind defense — re-resolving the host and connecting ONLY to a vetted global IP via `isBlockedIp`,
     // pinning the connection so a host can't resolve public at check time and private at connect time — belongs in the
-    // egress backend (the `mcp` HTTP transport / OS sandbox) when it lands. There is no live HTTP caller today.
+    // allowedHosts backend (the `mcp` HTTP transport / OS sandbox) when it lands. There is no live HTTP caller today.
 
 // Runs an external program for the `run` tool. The OS sandbox (Seatbelt/bwrap) that would confine it to the
-// Capability's reads/writes/egress is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
-// the program has this process's full privileges; the Capability's fs/egress are advisory here, not enforced
+// ToolAccess's reads/writes/allowedHosts is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
+// the program has this process's full privileges; the ToolAccess's fs/allowedHosts are advisory here, not enforced
 // (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
-// `backend wraps argv`, enforcing the Capability — the seam is this module and the unchanged `Capability` type.
+// `backend wraps argv`, enforcing the ToolAccess — the seam is this module and the unchanged `ToolAccess` type.
 module Sandbox =
 
     [<Literal>]
@@ -204,10 +204,10 @@ module Sandbox =
 
     // Resolve which shell `run` / a session executes a command line with. `run`'s contract is "interpret a shell
     // command" (pipes, &&, redirection, globs), so it needs a shell — but WHICH one is the owner's environment, not
-    // a derived constant. An explicit grant value wins; otherwise the platform default: the user's $SHELL (else bash,
+    // a derived constant. An explicit config value wins; otherwise the platform default: the user's $SHELL (else bash,
     // found on PATH) with -lc on Unix; COMSPEC (else cmd.exe) with /c on Windows. Idempotent on an already-resolved
-    // (non-empty) shell. The command strings the mind writes are POSIX/bash-shaped, so a non-POSIX $SHELL (e.g. fish) or
-    // Windows cmd has different semantics — the owner overrides `shell`/`shellArgs` on the grant when their host needs it.
+    // (non-empty) shell. The command strings the model writes are POSIX/bash-shaped, so a non-POSIX $SHELL (e.g. fish) or
+    // Windows cmd has different semantics — the owner overrides `shell`/`shellArgs` on the tool access entry when their host needs it.
     let resolveShell (shell: string) (shellArgs: string list) : string * string list =
         let isWindows = RuntimeInformation.IsOSPlatform OSPlatform.Windows
         let envOr name dflt =
@@ -224,10 +224,10 @@ module Sandbox =
             else [ "-lc" ]
         prog, argv
 
-    // Run a program to completion, mapping its result to an honest Outcome. A timeout is no honest answer (raises →
-    // the shell folds it to an attributed Invoked Refused); a launch failure is a Refused; a nonzero exit is the tool's
+    // Run a program to completion, mapping its result to an honest ToolOutcome. A timeout is no honest answer (raises →
+    // the shell folds it to an attributed ToolCompleted Refused); a launch failure is a Refused; a nonzero exit is the tool's
     // own opaque failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
-    let run (cap: Capability) (program: string) (argv: string list) (cwd: string) : Task<Outcome> =
+    let run (access: ToolAccess) (program: string) (argv: string list) (cwd: string) : Task<ToolOutcome> =
         task {
             try
                 let psi = ProcessStartInfo(program, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
@@ -237,7 +237,7 @@ module Sandbox =
                 proc.Start() |> ignore
                 let outT = proc.StandardOutput.ReadToEndAsync()
                 let errT = proc.StandardError.ReadToEndAsync()
-                use cts = new CancellationTokenSource(cap.timeout)
+                use cts = new CancellationTokenSource(access.timeout)
                 let! timedOut =
                     task {
                         try
@@ -252,8 +252,8 @@ module Sandbox =
                     try
                         do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ -> ()
-                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to an Invoked Refused.
-                    return raise (TimeoutException(sprintf "timed out after %gs" cap.timeout.TotalSeconds))
+                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to a ToolCompleted Refused.
+                    return raise (TimeoutException(sprintf "timed out after %gs" access.timeout.TotalSeconds))
                 else
                     let! out = outT
                     let! err = errT
@@ -261,21 +261,21 @@ module Sandbox =
                     elif looksDenied err then return Refused("not permitted: " + firstLine err)
                     else return Returned [ Text(bound (sprintf "exit %d: %s%s" proc.ExitCode out err)) ] // the tool's own failure, opaque
             with
-            | :? TimeoutException as ex -> return raise ex // no answer → an attributed Invoked Refused, never a fabricated Refused/Returned
+            | :? TimeoutException as ex -> return raise ex // no answer -> an attributed ToolCompleted Refused, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
 
 // ---- run SESSIONS: the non-blocking / interactive mode of `run` ----
 //
 // A long or interactive process should not block model calls. A session opens a command, returns its id at once,
-// and the process's output streams back as a `Perceived` (coalesced per burst, tagged with the session) — the same
-// inbound path a person uses, so the kernel needs no new shape (a session is just another producer of Perceived).
-// The mind writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
-// § Beyond: reaching another instance IS a session — input in, its Perceived out.
+// and the process's output streams back as a `Input` (coalesced per burst, tagged with the session) — the same
+// inbound path a person uses, so the core needs no new shape (a session is just another producer of Input).
+// The model writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
+// § Beyond: reaching another instance IS a session — input in, its Input out.
 //
 // The channel is PIPES, not a PTY. PTY-backed TTY semantics (so readline / prompts / full-screen TUIs behave, and a
 // literal \x03 becomes SIGINT) are a DEFERRED substrate refinement — symmetric with the OS-sandbox `run` defers: the
-// capability (long tasks, line-based interaction, the peer channel, output→Perceived) is delivered now; the TTY is
+// ToolAccess (long tasks, line-based interaction, the peer channel, output→Input) is delivered now; the TTY is
 // built when load-bearing. Over a pipe, control bytes are just bytes (no signal); to stop a session, close it.
 module Sessions =
 
@@ -287,14 +287,14 @@ module Sessions =
     type private Session =
         { proc: Process
           timer: Timer            // one-shot debounce, reset on each line
-          closed: bool ref        // closed deliberately by the mind → suppress the exit notice it didn't ask for
+          closed: bool ref        // closed deliberately by the model → suppress the exit notice it didn't ask for
           disposing: int ref }    // dispose-once guard: Exited / close / shutdown may all race to clean up
 
     // Process-global: there is one runtime instance per process, so the registry is the process's (symmetric with the old
     // background-run registry it replaces, and with the MCP clients).
     let private sessions = System.Collections.Concurrent.ConcurrentDictionary<string, Session>()
 
-    // How a session's output reaches the mind: injected as a Perceived (the runtime never fabricates it). The shell wires
+    // How a session's output reaches the model: injected as an Input (the runtime never fabricates it). The shell wires
     // this once at startup (`setEmitter`) to the inbox. Until it is wired there is no honest output channel, so
     // openSession REFUSES rather than promise a stream it would silently drop. Process-global, like the registry.
     let mutable private emitter: string -> string -> unit = fun _ _ -> ()
@@ -308,10 +308,10 @@ module Sessions =
             (try proc.Dispose() with _ -> ())
 
     // Open a session: spawn `command` via the resolved shell (Sandbox.resolveShell — "" / [] = platform default),
-    // stream coalesced output to the inbox (as Perceived), return the id. Unconfined, like sync `run` — there is no
-    // `Capability` to wrap until the OS-sandbox backend lands (same deferral).
-    let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : Outcome =
-        if not wired then Refused "sessions are not wired in this context (no Perceived channel) — its output would be lost"
+    // stream coalesced output to the inbox (as Input), return the id. Unconfined, like sync `run` — there is no
+    // `ToolAccess` to wrap until the OS-sandbox backend lands (same deferral).
+    let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : ToolOutcome =
+        if not wired then Refused "sessions are not wired in this context (no Input channel) — its output would be lost"
         else
 
         let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs
@@ -368,9 +368,9 @@ module Sessions =
     // Write to a session's stdin, VERBATIM (control chars are just bytes — no signal over a pipe; close to stop).
     // BOUNDED by `timeout`: a child that isn't reading fills the OS pipe buffer; a blocking write would freeze the
     // single-writer loop, so it is async + deadlined and honestly Refused on timeout (never a frozen loop).
-    // (Two concurrent writes to the SAME session — a thought's parallel invokes — are not serialized; the shared
+    // (Two concurrent writes to the SAME session — a reply's parallel tool calls — are not serialized; the shared
     // StreamWriter may throw, which surfaces as an honest `write failed` Refused, never a fabricated success.)
-    let writeSession (timeout: TimeSpan) (id: string) (input: string) : Task<Outcome> =
+    let writeSession (timeout: TimeSpan) (id: string) (input: string) : Task<ToolOutcome> =
         task {
             match sessions.TryGetValue id with
             | false, _ -> return Refused(sprintf "no such session: %s (it may have closed)" id)
@@ -389,7 +389,7 @@ module Sessions =
 
     // Close (cancel) a session: mark it closed (so its imminent exit isn't echoed back as an unbidden notice) and
     // kill it; the Exited handler does the cleanup. An absent id is an honest no-op, never a fabricated success.
-    let closeSession (id: string) : Outcome =
+    let closeSession (id: string) : ToolOutcome =
         match sessions.TryGetValue id with
         | false, _ -> Returned [ Text(sprintf "(no such session %s — it may have already closed)" id) ]
         | true, s ->

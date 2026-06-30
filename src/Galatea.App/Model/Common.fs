@@ -7,14 +7,14 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 
-module MindCommon =
+module ModelCommon =
 
     let http =
         new HttpClient(
             new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0),
             Timeout = TimeSpan.FromSeconds 30.0)
 
-    let wireId (CallId i) = "call_" + string i
+    let wireId (ToolCallId i) = "call_" + string i
 
     let tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then None
@@ -41,7 +41,7 @@ module MindCommon =
         | Tool, Tool -> true
         | _ -> false
 
-    let private mergeTurns (recent: Turn list) : Turn list =
+    let private mergeAdjacentMessages (recent: Message list) : Message list =
         ([], recent)
         ||> List.fold (fun acc t ->
             match acc with
@@ -52,10 +52,10 @@ module MindCommon =
             | _ -> t :: acc)
         |> List.rev
 
-    let private repairPairs (recent: Turn list) : Turn list =
-        let allBlocks = recent |> List.collect (fun t -> t.content)
-        let callIds = allBlocks |> List.choose (function Call (c, _, _) -> Some c | _ -> None) |> Set.ofList
-        let resultIds = allBlocks |> List.choose (function Result (c, _, _) -> Some c | _ -> None) |> Set.ofList
+    let private repairPairs (recent: Message list) : Message list =
+        let allParts = recent |> List.collect (fun t -> t.content)
+        let callIds = allParts |> List.choose (function ToolCall(c, _, _) -> Some c | _ -> None) |> Set.ofList
+        let resultIds = allParts |> List.choose (function ToolResult(c, _, _) -> Some c | _ -> None) |> Set.ofList
         recent
         |> List.collect (fun t ->
             match t.role with
@@ -65,18 +65,18 @@ module MindCommon =
                     let synth =
                         t.content
                         |> List.choose (function
-                            | Call (c, tr, _) when not (Set.contains c resultIds) ->
-                                Some { role = Tool; content = [ Result(c, tr, Refused "no result — the tool call's result is outside the current view") ]; reasoning = None }
+                            | ToolCall(c, tr, _) when not (Set.contains c resultIds) ->
+                                Some { role = Tool; content = [ ToolResult(c, tr, Refused "no result — the tool call's result is outside the current view") ]; reasoning = None }
                             | _ -> None)
                     t :: synth
             | Tool ->
-                let paired = t.content |> List.filter (function Result (c, _, _) -> Set.contains c callIds | _ -> true)
+                let paired = t.content |> List.filter (function ToolResult(c, _, _) -> Set.contains c callIds | _ -> true)
                 if List.isEmpty paired then [] else [ { t with content = paired } ]
             | User _ -> [ t ])
 
     let imageMarker (b: BlobRef) = sprintf "[image %s %s]" b.hash b.mediaType
 
-    let private prefixSenders (recent: Turn list) : Turn list =
+    let private prefixSenders (recent: Message list) : Message list =
         recent
         |> List.map (fun t ->
             match t.role with
@@ -86,53 +86,53 @@ module MindCommon =
                 | content -> { t with content = Text(who + ": ") :: content }
             | _ -> t)
 
-    let private ensureNonEmpty (recent: Turn list) : Turn list =
+    let private ensureNonEmpty (recent: Message list) : Message list =
         match recent with
         | [] -> [ { role = User(Sender ""); content = [ Text "(continuing)" ]; reasoning = None } ]
         | _ -> recent
 
-    let prepare (recent: Turn list) : Turn list =
-        recent |> repairPairs |> ensureNonEmpty |> prefixSenders |> mergeTurns
+    let prepare (recent: Message list) : Message list =
+        recent |> repairPairs |> ensureNonEmpty |> prefixSenders |> mergeAdjacentMessages
 
-    let textBlock (x: string) : obj = box {| ``type`` = "text"; text = x |}
-    let inputTextBlock (x: string) : obj = box {| ``type`` = "input_text"; text = x |}
+    let nativeText (x: string) : obj = box {| ``type`` = "text"; text = x |}
+    let nativeInputText (x: string) : obj = box {| ``type`` = "input_text"; text = x |}
 
-    let imageUnavailable: obj = textBlock "[image unavailable]"
+    let imageUnavailable: obj = nativeText "[image unavailable]"
 
-    let openAiImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+    let openAiImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
             | Some bytes -> return box {| ``type`` = "image_url"; image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
             | None -> return imageUnavailable
         }
 
-    let anthropicImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+    let anthropicImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
             | Some bytes -> return box {| ``type`` = "image"; source = {| ``type`` = "base64"; media_type = b.mediaType; data = Convert.ToBase64String bytes |} |}
             | None -> return imageUnavailable
         }
 
-    let responsesImg (blobs: Blobs) (b: BlobRef) : Task<obj> =
+    let responsesImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
             match! blobs.get b.hash with
             | Some bytes -> return box {| ``type`` = "input_image"; image_url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |}
-            | None -> return inputTextBlock "[image unavailable]"
+            | None -> return nativeInputText "[image unavailable]"
         }
 
-    let blockPart (textPart: string -> obj) (img: BlobRef -> Task<obj>) (b: Block) : Task<obj[]> =
+    let partContent (textPart: string -> obj) (img: BlobRef -> Task<obj>) (part: Part) : Task<obj[]> =
         task {
-            match b with
+            match part with
             | Text x -> return [| textPart x |]
             | Image im -> let! native = img im in return [| textPart (imageMarker im); native |]
             | _ -> return [||]
         }
 
-    let textOf (blocks: Block list) = blocks |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
-    let callsOf (blocks: Block list) = blocks |> List.choose (function Call (id, ToolRef t, Args a) -> Some(id, t, a) | _ -> None)
-    let resultsOf (blocks: Block list) = blocks |> List.choose (function Result (id, ToolRef t, o) -> Some(id, t, o) | _ -> None)
+    let textOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
+    let callsOf (parts: Part list) = parts |> List.choose (function ToolCall(id, ToolName t, Args a) -> Some(id, t, a) | _ -> None)
+    let resultsOf (parts: Part list) = parts |> List.choose (function ToolResult(id, ToolName t, o) -> Some(id, t, o) | _ -> None)
 
-    let outcomeWireText (o: Outcome) : string =
+    let outcomeWireText (o: ToolOutcome) : string =
         match o with
         | Refused why -> "refused — " + why
         | Returned ps -> ps |> List.map (function Text t -> t | Image b -> imageMarker b | b -> Format.partsText [ b ]) |> String.concat ""
@@ -146,7 +146,7 @@ module MindCommon =
 
     let private anyObj = box {| ``type`` = "object"; additionalProperties = true |}
 
-    let schemaObj (s: ToolSchema) : obj =
+    let schemaObj (s: ToolDefinition) : obj =
         match s.schema with
         | Some j -> (try (use d = JsonDocument.Parse j in box (d.RootElement.Clone())) with _ -> anyObj)
         | None -> anyObj
@@ -239,8 +239,8 @@ module MindCommon =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
         |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> fun h -> h.Substring(0, 32)
 
-    let replayReasoning (model: string) (t: Turn) : obj[] =
-        let hasTools = t.content |> List.exists (function Call _ -> true | _ -> false)
+    let replayReasoning (model: string) (t: Message) : obj[] =
+        let hasTools = t.content |> List.exists (function ToolCall _ -> true | _ -> false)
         if not hasTools then [||]
         else
             match t.reasoning with
@@ -249,12 +249,12 @@ module MindCommon =
                     use doc = JsonDocument.Parse env
                     let root = doc.RootElement
                     if strProp root "model" "" = model then
-                        match root.TryGetProperty "blocks" with
+                        match root.TryGetProperty "entries" with
                         | true, b when b.ValueKind = JsonValueKind.Array -> [| for e in b.EnumerateArray() -> box (e.Clone()) |]
                         | _ -> [||]
                     else [||]
                 with _ -> [||]
             | None -> [||]
 
-    let envelopeReasoning (model: string) (reply: Reply) : Reply =
-        { reply with reasoning = reply.reasoning |> Option.map (fun blocks -> sprintf "{\"model\":%s,\"blocks\":%s}" (JsonSerializer.Serialize model) blocks) }
+    let envelopeReasoning (model: string) (reply: ModelResponse) : ModelResponse =
+        { reply with reasoning = reply.reasoning |> Option.map (fun entries -> sprintf "{\"model\":%s,\"entries\":%s}" (JsonSerializer.Serialize model) entries) }

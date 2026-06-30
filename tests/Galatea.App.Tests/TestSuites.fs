@@ -11,7 +11,7 @@ let tests =
         Galatea.App.PersistenceTests.tests
         Galatea.App.BuiltInToolTests.tests
         Galatea.App.BoundaryTests.tests
-        Galatea.App.WorldToolTests.tests
+        Galatea.App.ExternalToolTests.tests
         Galatea.App.SpawnTests.tests
         Galatea.App.McpTests.tests
     ]

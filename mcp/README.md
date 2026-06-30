@@ -1,16 +1,18 @@
 # Project MCP Servers
 
-This directory contains MCP servers shipped with Galatea. They are world adapters: mounted through an `mcp` tool grant and outside the core runtime.
+This directory contains MCP servers shipped with Galatea. They are external adapters: mounted through an `mcp` tool access entry and outside the core runtime.
 
-An `mcp` grant mounts either a stdio command or an HTTP/SSE endpoint. A stdio server is a local unconfined process with full process privileges and store reach. An HTTP/SSE server is an owner-trusted endpoint and is not egress-allowlist-vetted. In both cases, tool results are untrusted input. Mount only servers, commands, and endpoints you trust.
+An `mcp` access entry mounts either a stdio command or an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies only to stdio `command`. A stdio server is a local unconfined process with full process privileges and store reach. A Streamable HTTP endpoint is owner-trusted and is not constrained by `allowedHosts`. In both cases, tool results are untrusted input. Mount only servers, commands, and endpoints you trust.
 
 ## Protocol
 
-Servers are standalone stdio JSON-RPC 2.0 processes:
+In-repo servers are standalone stdio JSON-RPC 2.0 processes:
 
 - requests/responses over stdin/stdout,
 - diagnostics on stderr,
 - `initialize`, `tools/list`, and `tools/call` supported by the reusable server module.
+
+Galatea can also mount owner-trusted MCP Streamable HTTP endpoints through `url`; responses may be JSON or `text/event-stream`.
 
 Factor the reusable module into a shared library when a second in-repo server needs it.
 
@@ -28,7 +30,7 @@ Environment:
 - `GALATEA_CLAUDE_BIN`: binary path, default `claude`.
 - `GALATEA_CLAUDE_TIMEOUT_SECONDS`: subprocess timeout, default `600`.
 
-Example grant:
+Example tool access entry:
 
 ```jsonc
 {
@@ -49,5 +51,15 @@ No in-repo server is needed for Codex. The Codex CLI server exposes `codex` to s
   "prefix": "codex",
   "command": "codex",
   "args": ["mcp-server"]
+}
+```
+
+MCP Streamable HTTP endpoint entry:
+
+```jsonc
+{
+  "kind": "mcp",
+  "prefix": "remote",
+  "url": "http://127.0.0.1:8765/mcp"
 }
 ```

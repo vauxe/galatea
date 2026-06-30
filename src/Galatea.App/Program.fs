@@ -7,7 +7,7 @@ open Galatea.Core
 open Galatea.Runtime
 
 // One directory holds the whole durable instance (`state.sqlite`, memory projections, status, logs, blobs, seed) — self-hosted, on hardware
-// the person keeps. main resolves where it lives from --store / a back-compat positional arg / the (role, project)
+// the person keeps. main resolves where it lives from --store / a positional arg / the (role, project)
 // convention / the cwd default; see the resolution block in main.
 //
 // Split argv into (flags, positionals): a `--key value` pair becomes flags.[key]; anything else is positional. A
@@ -63,15 +63,15 @@ let main argv =
     // The ROLE (the model-agnostic seed: constitution + optional profile/skills): --role names one (a bare name under
     // <configHome>/roles/, a path used verbatim). Absent: auto-pick a LONE role under <configHome>/roles/, else
     // 'default' there, else fall back to <cwd>/seed — today's single-instance layout. roleName (when there is one)
-    // keys the store. (No world capability is granted by the role/project convention — reach stays default-none,
-    // granted only by the `tools` config; the auto-grant idea is rejected against that floor — see docs/layout-and-config.md.)
+    // keys the store. (The role/project convention adds no external reach; reach stays default-none,
+    // enabled only by the `tools` config; automatic tool access is ruled out by that floor — see docs/layout-and-config.md.)
     let roleNameOpt, roleDir =
         match flag "role" with
         | Some r when r <> "" -> let (n, d) = Layout.roleNameAndDir r in (Some n, d)
         | _ ->
             let rolesDir = Layout.rolesDir ()
             // a real role is a dir holding constitution.md — so a stray dir (.git, an editor backup, a tmp) under
-            // roles/ can't hijack the lone-pick and turn a no-role run into a genesis crash on a missing constitution.
+            // roles/ can't hijack the lone-pick and make a no-role run crash at genesis on a missing constitution.
             let isRole d = File.Exists(Path.Combine(d, "constitution.md"))
             let entries = try (if Directory.Exists rolesDir then Directory.GetDirectories rolesDir |> Array.filter isRole else [||]) with _ -> [||]
             let defaultRole = Path.Combine(rolesDir, "default")
@@ -79,12 +79,12 @@ let main argv =
             elif isRole defaultRole then (Some "default", defaultRole)
             else (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
 
-    // The STORE (this instance's whole durable state): --store, else a back-compat positional arg, else the
+    // The STORE (this instance's whole durable state): --store, else a positional arg, else the
     // convention-derived per-(role, project) path under <stateHome>, else today's <cwd>/.galatea.
     let dir =
         match flag "store", List.tryHead positionals with
         | Some s, _ when s <> "" -> Path.GetFullPath s
-        | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // back-compat: a bare positional arg is the store
+        | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // a bare positional arg is the store
         | _ -> match roleNameOpt with Some roleName -> Layout.derivedStore roleName project | None -> Path.Combine(cwd, ".galatea")
 
     // The config STACK (docs/layout-and-config.md §4; later overrides earlier): the shared user config, the per-project
@@ -100,13 +100,13 @@ let main argv =
     let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
 
     let clock = SystemClock.create ()
-    let faces = ConsoleFaces.create ()
-    let lastUsage = ref "" // the server's own token usage of the last think (in=/out=) — shown by the `status` tool; display-only, never a budget
+    let ui = ConsoleUi.create ()
+    let lastUsage = ref "" // the server's own token usage of the last model call (in=/out=) — shown by the `status` tool; display-only, never a budget
     let paceMs = Config.parsePaceMs mergedCfg
     let mcpTimeoutSec = Config.parseMcpTimeoutSec mergedCfg
     // The attention window's char budget. When the active provider has a contextWindow (an input-token target), this is
     // CALIBRATED toward it from the provider's RETURNED usage (see the reportUsage callback) — cc-style, no local tokenizer;
-    // otherwise it stays the static default. Read fresh each think via the `budget` thunk (Loop.Env.budget).
+    // otherwise it stays the static default. Read fresh each model call via the `budget` thunk (Loop.Env.budget).
     let effectiveChars = ref 24000
     let lastPromptChars = ref 0 // char size of the last assembled input (set via Loop.Env.notePromptChars); paired with the returned token count to estimate the budget
     let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
@@ -124,58 +124,58 @@ let main argv =
 
     Store.init dir
 
-    let blobs = FileBlobs.create dir
+    let blobs = FileBlobStore.create dir
     let memory = FileMemory.create dir clock
 
-    // Read the mind config ONCE and resolve provider reach, discovery, and stub-vs-provider gating once. The live
+    // Read the model config ONCE and resolve provider config, discovery, and stub-vs-provider gating once. The live
     // provider tests use the same resolver, so they cannot drift from the production startup path.
-    let resolvedMind =
+    let resolvedModel =
         if anyConfig then
-            Some(MindAdapter.resolve (Config.parse mergedCfg))
+            Some(ModelAdapter.resolve (Config.parse mergedCfg))
         else
             None
 
     let effectiveCfg, contextTarget =
-        match resolvedMind with
+        match resolvedModel with
         | Some r -> (r.effectiveCfg, r.contextTarget)
         | None -> ({ active = ""; providers = Map.empty }, None)
 
     // Initialize the attention char budget from the token target (a conservative chars/token estimate; adaptChars then
-    // refines it from the provider's RETURNED usage each think, and the reactive recovery catches any first-turn overshoot).
-    // No target (the stub) → a small default, since the stub does not really think against a window.
+    // refines it from the provider's RETURNED usage each model call, and the reactive recovery catches any first-call overshoot).
+    // No target (the stub) -> a small default, since the stub does not consume a provider context window.
     // int64 then clamp, so a huge (hostile-gateway) window cannot overflow int32 into a negative budget.
     effectiveChars.Value <- match contextTarget with Some t -> int (min (int64 t * 3L) (int64 System.Int32.MaxValue)) | None -> 24000
 
-    // The SINGLE stub-vs-thinking decision, mirroring fromConfig's own (recognized + keyed + a known window, and — for
+    // The SINGLE stub-vs-provider decision, mirroring fromConfig's own (recognized + keyed + a known window, and — for
     // Anthropic, whose API requires it — an output cap). The log line, the `status` model label, and the adapter all
-    // derive from this, so they can never disagree (no "mind — anthropic" while fromConfig in fact ran the stub).
-    let effMaxTokens = resolvedMind |> Option.bind (fun r -> r.effMaxTokens)
-    let activeKindName = resolvedMind |> Option.bind (fun r -> r.activeKindName)
+    // derive from this, so they can never disagree (no "model — anthropic" while fromConfig in fact ran the stub).
+    let effMaxTokens = resolvedModel |> Option.bind (fun r -> r.effMaxTokens)
+    let activeKindName = resolvedModel |> Option.bind (fun r -> r.activeKindName)
     let providerLabel () =
         match activeKindName with
         | Some kind when kind <> effectiveCfg.active -> sprintf "%s (%s)" effectiveCfg.active kind
         | Some kind -> kind
         | None -> effectiveCfg.active
-    let canThink =
-        match resolvedMind with
-        | Some r -> r.canThink
+    let canUseProvider =
+        match resolvedModel with
+        | Some r -> r.canUseProvider
         | None -> false
 
-    let mind =
-        match resolvedMind with
+    let model =
+        match resolvedModel with
         | Some r ->
             let model () = Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?"
-            if not r.keyed then (log (sprintf "mind — stub (provider '%s' is configured but its key env var is unset)" (providerLabel ())); MindAdapter.stub)
-            elif not r.known then (log (sprintf "mind — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); MindAdapter.stub)
+            if not r.keyed then (log (sprintf "model — stub (provider '%s' is configured but its key env var is unset)" (providerLabel ())); ModelAdapter.stub)
+            elif not r.known then (log (sprintf "model — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); ModelAdapter.stub)
             elif Option.isNone contextTarget then
-                log (sprintf "mind — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to let it think)" (model ()) (providerLabel ()))
-                MindAdapter.stub
+                log (sprintf "model — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider)" (model ()) (providerLabel ()))
+                ModelAdapter.stub
             elif activeKindName = Some "anthropic" && Option.isNone effMaxTokens then
-                log (sprintf "mind — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to let it think)" (model ()))
-                MindAdapter.stub
+                log (sprintf "model — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider)" (model ()))
+                ModelAdapter.stub
             else
-                log ("mind — " + providerLabel ())
-                MindAdapter.fromResolvedConfig blobs faces.stream
+                log ("model — " + providerLabel ())
+                ModelAdapter.fromResolvedConfig blobs ui.stream
                     (fun u ->
                         lastUsage.Value <- u
                         // cc-style context management: parse the RETURNED input-token count ("in=N", our own usage format)
@@ -188,34 +188,34 @@ let main argv =
                         | None -> ())
                     effectiveCfg
         | None ->
-            log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
-            MindAdapter.stub
+            log "model — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to use a real provider)"
+            ModelAdapter.stub
 
-    // Inward recall/status tools + any world tools the owner provisioned in galatea.config.json's `tools`
-    // (default none — the model reaches nothing in the world until granted).
-    let grants = Config.parseTools mergedCfg
+    // Inward recall/status tools + any external tools the owner provisioned in galatea.config.json's `tools`
+    // (default none — the model reaches no external system until configured).
+    let toolAccess = Config.parseTools mergedCfg
     // Procedure-documents: the config `skills` key wins; absent, the role's own `skills/` dir if it has one; else none.
     let skillsDir =
         match Config.parseSkillsDir mergedCfg with
         | "" -> let rs = Path.Combine(roleDir, "skills") in if Directory.Exists rs then rs else ""
         | s -> s
-    let provisioned, toolWarnings = WorldTools.provision dir blobs (grants |> List.filter (fun g -> g.kind <> "mcp"))
+    let provisioned, toolWarnings = ExternalTools.provision dir blobs (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
     for w in toolWarnings do log w
 
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). thinkHardCap is
-    // the OPTIONAL hard wall-clock cap on a single Mind (LLM) call — none by default (ARCHITECTURE: no ceiling; the model
-    // thinks until it rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
-    // stream faults), which never cuts a long-but-active think; a deployment that wants a hard cap for cost/latency sets a
+    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). modelCallHardCap is
+    // the OPTIONAL hard wall-clock cap on a single Model (LLM) call — none by default (ARCHITECTURE: no ceiling; the loop
+    // may continue until the model rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
+    // stream errors), which never cuts a long-but-active model call; a deployment that wants a hard cap for cost/latency sets a
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
-    let recentBound = 64 // near-overflow signal spacing + callId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
-    let thinkHardCap = System.Threading.Timeout.InfiniteTimeSpan
+    let recentBound = 64 // near-overflow signal spacing + ToolCallId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
+    let modelCallHardCap = System.Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
-    // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its grant
+    // The per-tool-call backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its configured
     // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
-    // configured tool timeout (independent of the think cap, which is unbounded by default).
+    // configured tool timeout (independent of the model call cap, which is unbounded by default).
     let toolTimeout =
-        let maxRunSec = grants |> List.filter (fun g -> g.kind = "run") |> List.map (fun g -> g.timeoutSec) |> function [] -> 0.0 | xs -> List.max xs
+        let maxRunSec = toolAccess |> List.filter (fun g -> g.kind = "run") |> List.map (fun g -> g.timeoutSec) |> function [] -> 0.0 | xs -> List.max xs
         TimeSpan.FromSeconds(max mcpTimeoutSec maxRunSec + 60.0)
 
     // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
@@ -236,38 +236,46 @@ let main argv =
     // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
     let mcpClients = ResizeArray<Mcp.Client>()
     let mcpEntries =
-        grants
-        |> List.filter (fun g -> g.kind = "mcp" && g.command <> "")
+        toolAccess
+        |> List.filter (fun g -> g.kind = "mcp" && (g.command <> "" || g.url <> ""))
         |> List.collect (fun g ->
             let prefix = if g.prefix <> "" then g.prefix else "mcp"
-            // `command` doubles as the endpoint: an http(s):// value mounts over the HTTP (Streamable) transport; any
-            // other value is a stdio command to spawn. (Owner-configured and trusted either way.)
-            let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            // Guard transport construction + mount: spawning a stdio server (Process.Start) throws if the command is
-            // missing / not executable, and that happens BEFORE mount's own try — without this guard one bad `mcp`
-            // grant would crash the whole startup instead of logging and skipping it. mount applies its 30s
-            // handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the think timeout) so
-            // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
-            try
-                let transport = if isHttp then Mcp.httpTransport g.command else Mcp.stdioTransport g.command g.commandArgs
-                match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
-                | Some(es, c) ->
-                    mcpClients.Add c
-                    log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) g.command prefix)
-                    // Symmetric honesty with `run`: a mounted server is an external process with this process's full
-                    // privileges and can reach the store; its results are untrusted input. Mount only servers you trust.
-                    log (sprintf "mcp — '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
-                    es
-                | None ->
-                    log (sprintf "mcp — failed to mount '%s' (timed out or errored)" g.command)
-                    []
-            with ex ->
-                log (sprintf "mcp — failed to start '%s' (%s); skipping it" g.command ex.Message)
-                [])
+            let hasCommand = g.command <> ""
+            let hasUrl = g.url <> ""
+            if hasCommand && hasUrl then
+                log (sprintf "mcp — skipped ambiguous tool access entry with both command and url (prefix %s)" prefix)
+                []
+            else
+                // Guard transport construction + mount: spawning a stdio server (Process.Start) throws if the command is
+                // missing / not executable, and that happens BEFORE mount's own try — without this guard one bad `mcp`
+                // entry would crash the whole startup instead of logging and skipping it. mount applies its 30s
+                // handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the model-call timeout) so
+                // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
+                try
+                    let label = if hasUrl then g.url else g.command
+                    let transport = if hasUrl then Mcp.httpTransport g.url else Mcp.stdioTransport g.command g.commandArgs
+                    match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
+                    | Some(es, c) ->
+                        mcpClients.Add c
+                        log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) label prefix)
+                        if hasUrl then
+                            log (sprintf "mcp — endpoint '%s' is owner-trusted and its results are untrusted input; mount only endpoints you trust" g.url)
+                        else
+                            // Symmetric honesty with `run`: a mounted stdio server is an external process with this
+                            // process's full privileges and can reach the store; its results are untrusted input.
+                            log (sprintf "mcp — command '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
+                        es
+                    | None ->
+                        log (sprintf "mcp — failed to mount '%s' (timed out or errored)" label)
+                        []
+                with ex ->
+                    let label = if hasUrl then g.url else g.command
+                    log (sprintf "mcp — failed to mount '%s' (%s); skipping it" label ex.Message)
+                    [])
 
-    // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
-    // inward built-ins are layered on top, so a world tool can never shadow them.
-    let worldEntries =
+    // Merge external tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
+    // inward built-ins are layered on top, so an external tool can never shadow them.
+    let externalEntries =
         (provisioned, mcpEntries)
         ||> List.fold (fun m (k, v) ->
             if Map.containsKey k m then
@@ -275,19 +283,19 @@ let main argv =
                  m)
             else
                 Map.add k v m)
-    // spawn / skill, the bounded child world, and the inward built-ins are assembled by Wiring.buildTools below — the
-    // ONE wiring shared with the test harness, so they can't drift. `worldEntries` stays the unwrapped merged map.
+    // spawn / skill, the bounded child tool set, and the inward built-ins are assembled by Wiring.buildTools below — the
+    // ONE wiring shared with the test harness, so they can't drift. `externalEntries` stays the unwrapped merged map.
 
     // The `status` inward built-in: the loop feeds a live snapshot into this ref each fold; the reader renders it
     // together with the sources the App holds (open sessions, armed wakes, the clock, the model, substrate disk).
     let statusSnapshot = ref RuntimeStatus.empty
-    // Report the model the runtime is ACTUALLY running on — mirror the mind's own fallback (stub unless a recognized
-    // provider has a resolvable key), so status never claims a provider while the mind is in fact thinking through the stub.
+    // Report the model the runtime is ACTUALLY running on — mirror the model's own fallback (stub unless a recognized
+    // provider has a resolvable key), so status never claims a provider while the runtime is in fact using the stub.
     let modelDesc =
-        match resolvedMind with
+        match resolvedModel with
         | None -> "stub (no config)"
-        | Some _ -> if canThink then Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub" else "stub"
-    let renderStatus () : Outcome =
+        | Some _ -> if canUseProvider then Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub" else "stub"
+    let renderStatus () : ToolOutcome =
         let rs = statusSnapshot.Value
         let (Instant nowMs) = clock.now ()
         let wakes = (try Store.readWakes dir |> List.map (fun (Instant w) -> string w) with _ -> [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
@@ -304,48 +312,48 @@ let main argv =
                     [ "store: " + dir
                       "model: " + modelDesc
                       sprintf "now: %d (epoch ms)" nowMs
-                      "cadence: " + (if rs.atRest then "at rest" else "thinking")
-                      sprintf "in-flight effects: %d (awaiting tool results: %d)" rs.inFlight rs.openInvokes
+                      "cadence: " + (if rs.idle then "at rest" else "active")
+                      sprintf "in-flight commands: %d (awaiting tool results: %d)" rs.inFlight rs.openToolCalls
                       "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
                       "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
                       sprintf "watermark: %d" rs.watermark
-                      "tokens (last think): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
+                      "tokens (last model call): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
                       "substrate: disk " + disk ]) ]
 
     // recall scope:history — the event transcript (what was heard / the model said / tool results), by recency + the exact
     // filter the model directs. A linear event scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
-    let recallHistory (f: BuiltinTools.RecallFilter) : Outcome =
+    let recallHistory (f: BuiltinTools.RecallFilter) : ToolOutcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
-    // The full tool surface: spawn / skill on the merged world, every output bounded by Oversized ONCE, the inward
+    // The full tool surface: spawn / skill on the merged external tool set, every output bounded by Oversized ONCE, the inward
     // built-ins (recall / status / find_tool) on top — including `recall`, whose large scope:history dump folds in as
-    // a head + ref like any tool. Mounted MCP tools are the long tail: deferred from the always-rendered catalog,
-    // still invokable + found via `find_tool` (dozens of tools cost one round-trip, not every frame). Resident set:
+    // a preview + ref like any tool. Mounted MCP tools are the long tail: deferred from the always-rendered catalog,
+    // still callable + found via `find_tool` (dozens of tools cost one round-trip, not every frame). Resident set:
     // run / fs / spawn / skill + inward. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
     let tools =
         Wiring.buildTools
-            { blobs = blobs; memory = memory; spawnMind = mind; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = thinkHardCap; toolTimeout = toolTimeout
-              world = worldEntries; grants = (grants |> List.filter (fun g -> g.kind <> "mcp")); parentStore = dir; deferred = mcpDeferred; skillsDir = skillsDir
+            { blobs = blobs; memory = memory; spawnModel = model; clock = clock; armWake = Store.armWake dir; budget = budget
+              recentBound = recentBound; timeout = modelCallHardCap; toolTimeout = toolTimeout
+              externalTools = externalEntries; toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp")); parentStore = dir; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
-    let worldCount = Map.count provisioned + List.length mcpEntries
-    if worldCount > 0 then
-        log (sprintf "tools — %d world tools available" worldCount)
+    let externalToolCount = Map.count provisioned + List.length mcpEntries
+    if externalToolCount > 0 then
+        log (sprintf "tools — %d external tools available" externalToolCount)
 
     let env: Env =
         { dir = dir
-          mind = mind
+          model = model
           tools = tools
-          faces = faces
+          ui = ui
           clock = clock
           budget = budget
-          recentBound = recentBound  // signal spacing + callId-scan window (the tail itself is char-bounded to the budget)
-          timeout = thinkHardCap
+          recentBound = recentBound  // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
+          timeout = modelCallHardCap
           toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
-          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it starts a new instance)
-          profile = fun () -> FileMemory.readProfile dir // the model-authored profile entry, furnished unconditionally by its reserved name, read fresh each think
+          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each model call (the seed is read once, at genesis; editing it starts a new instance)
+          profile = fun () -> FileMemory.readProfile dir // the model-authored profile entry, furnished unconditionally by its reserved name, read fresh each model call
           report = (fun rs -> statusSnapshot.Value <- rs) // the loop's live snapshot for the status built-in
           notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
 
@@ -369,23 +377,23 @@ let main argv =
         let wm, state = Persistence.recover dir genesis
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
-        // Memory integrity (file = head, event history = source): replay memory edit calls, repair any curated file
-        // that is MISSING, unreadable, or drifted, and move extra files out of the current head. Anything the event history can't
+        // Memory integrity (files = current memory set, event history = source): replay memory edit calls, repair any curated file
+        // that is MISSING, unreadable, or drifted, and move extra files out of the current set. Anything the event history can't
         // prove current is surfaced LOUDLY, never silently current. Runs every boot and only WRITES on a discrepancy; it replays from
         // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
         let repaired, unreconciled = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
         if not (List.isEmpty repaired) then
             log (sprintf "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s" (List.length repaired) (String.concat ", " repaired))
         if not (List.isEmpty unreconciled) then
-            eprintfn "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds any edit record" (List.length unreconciled) (String.concat ", " unreconciled)
+            eprintfn "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds the edit ledger" (List.length unreconciled) (String.concat ", " unreconciled)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-        let inbox = Channel.CreateUnbounded<Sender * Block list>()
-        // a run session's output reaches the loop as a Perceived through the SAME inbox a person uses — no new core path.
+        let inbox = Channel.CreateUnbounded<Sender * Part list>()
+        // a run session's output reaches the loop as an Input through the SAME inbox a person uses — no new core path.
         Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite(Sender("session " + id), [ Text burst ]) |> ignore)
-        // a backgrounded spawn's result likewise returns as a Perceived through the same inbox.
+        // a backgrounded spawn's result likewise returns as an Input through the same inbox.
         Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite(Sender id, [ Text result ]) |> ignore)
         let who =
             let u = Environment.UserName
@@ -406,15 +414,15 @@ let main argv =
                             match Format.imageMediaTypeOf path with
                             | None -> log ("unsupported image type (png/jpg/gif/webp): " + path)
                             | Some mt ->
-                                // guard the read/put per-line so a bad image (TOCTOU, unreadable, I/O fault) skips THIS
+                                // guard the read/put per-line so a bad image (TOCTOU, unreadable, I/O error) skips THIS
                                 // line, never escalating to the outer catch that closes the inbox (= EOF, ends the session).
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
                                     inbox.Writer.TryWrite(who, parts) |> ignore
                                 with ex -> log ("could not read image " + path + ": " + ex.Message)
-            with ex -> log ("input fault: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
-            inbox.Writer.Complete() // EOF or a stdin fault always closes the inbox — never an orphaned loop
+            with ex -> log ("input error: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
+            inbox.Writer.Complete() // EOF or a stdin error always closes the inbox — never an orphaned loop
 
         // a background thread, so a blocking read can never keep the process alive after the loop rests.
         System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()

@@ -20,7 +20,7 @@ let tmpDir () =
 let internal sessionCaptures = System.Collections.Concurrent.ConcurrentQueue<string * string>()
 let wireSessions () = Sessions.setEmitter (fun id burst -> sessionCaptures.Enqueue(id, burst))
 let capturedFor (id: string) = sessionCaptures |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> String.concat "\n"
-let sessionIdOf (o: Outcome) =
+let sessionIdOf (o: ToolOutcome) =
     match o with
     | Returned parts ->
         let text = Format.partsText parts
@@ -33,8 +33,8 @@ let waitUntil (pred: unit -> bool) =
         System.Threading.Thread.Sleep 20
         n <- n + 1
 
-let blobsIn () = FileBlobs.create (tmpDir ())
+let blobsIn () = FileBlobStore.create (tmpDir ())
 
-let memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : Outcome =
+let memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : ToolOutcome =
     let (_, handler) = (BuiltinTools.memoryTools memory clock armWake).[name]
     (handler (Args args)).Result

@@ -9,9 +9,9 @@ open Galatea.Runtime
 
 module Anthropic =
 
-    open MindCommon
+    open ModelCommon
 
-    let private anthropicToolResultContent (blobs: Blobs) (o: Outcome) : Task<obj> =
+    let private anthropicToolResultContent (blobs: BlobStore) (o: ToolOutcome) : Task<obj> =
         task {
             match o with
             | Refused why -> return box ("refused — " + why)
@@ -32,14 +32,14 @@ module Anthropic =
             | Returned ps -> return box (Format.partsText ps)
         }
 
-    let anthropicMessages (blobs: Blobs) (model: string) (recent: Turn list) : Task<obj list> =
+    let anthropicMessages (blobs: BlobStore) (model: string) (recent: Message list) : Task<obj list> =
         task {
-            let blockOf = blockPart textBlock (anthropicImg blobs)
+            let partOf = partContent nativeText (anthropicImg blobs)
             let entries = System.Collections.Generic.List<string * bool * obj[]>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
-                    let! textParts = t.content |> List.choose (function Text _ as b -> Some b | _ -> None) |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    let! textParts = t.content |> List.choose (function Text _ as part -> Some part | _ -> None) |> List.map partOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
                     entries.Add("assistant", false, Array.concat [ replayReasoning model t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
@@ -49,7 +49,7 @@ module Anthropic =
                         trs.Add(box {| ``type`` = "tool_result"; tool_use_id = wireId id; content = content |})
                     entries.Add("user", true, trs.ToArray())
                 | User _ ->
-                    let! parts = t.content |> List.map blockOf |> List.toArray |> Task.WhenAll
+                    let! parts = t.content |> List.map partOf |> List.toArray |> Task.WhenAll
                     entries.Add("user", false, Array.concat parts)
             let groups =
                 ([], List.ofSeq entries)
@@ -65,27 +65,27 @@ module Anthropic =
                     let content =
                         if role = "assistant" then items |> List.collect (fun (_, c) -> List.ofArray c) |> List.toArray
                         else
-                            let toolBlocks = items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
-                            let otherBlocks = items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
-                            (toolBlocks @ otherBlocks) |> List.toArray
+                            let toolContent = items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
+                            let otherContent = items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
+                            (toolContent @ otherContent) |> List.toArray
                     box {| role = role; content = content |})
         }
 
     let anthropicTools (catalog: ToolCatalog) : obj[] =
         catalog.tools
-        |> List.map (fun s -> let (ToolRef n) = s.tool in box {| name = n; description = s.description; input_schema = schemaObj s |})
+        |> List.map (fun s -> let (ToolName n) = s.tool in box {| name = n; description = s.description; input_schema = schemaObj s |})
         |> List.toArray
 
-    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<Reply> =
+    let anthropicStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
         task {
-            let say = StringBuilder()
+            let text = StringBuilder()
             let mutable usageIn, usageOut = 0, 0
             let mutable cacheRead, cacheWrite = 0, 0
             let mutable completed = false
             let mutable sawMessageDelta = false
             let mutable failure = None
-            let blocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
-            let ensure idx kind name id = match blocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in blocks.[idx] <- e; e)
+            let contentBlocks = System.Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
+            let ensure idx kind name id = match contentBlocks.TryGetValue idx with | true, e -> e | _ -> (let e = (kind, ref name, ref id, StringBuilder(), ref "") in contentBlocks.[idx] <- e; e)
             let onData (payload: string) =
                 use d = JsonDocument.Parse payload
                 let root = d.RootElement
@@ -115,12 +115,12 @@ module Anthropic =
                 | "content_block_delta" ->
                     match tryProp root "delta" with
                     | Some delta ->
-                        let current = match blocks.TryGetValue idx with | true, e -> Some e | _ -> None
+                        let current = match contentBlocks.TryGetValue idx with | true, e -> Some e | _ -> None
                         let (_, _, _, acc, sg) = ensure idx "" "" ""
                         match strProp delta "type" "" with
                         | "text_delta" ->
                             match current with
-                            | Some(k, _, _, _, _) when k = "text" -> let t = strProp delta "text" "" in say.Append t |> ignore; stream t
+                            | Some(k, _, _, _, _) when k = "text" -> let t = strProp delta "text" "" in text.Append t |> ignore; stream t
                             | _ -> failure <- Some "anthropic text delta without text block"
                         | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
                         | "input_json_delta" ->
@@ -144,18 +144,18 @@ module Anthropic =
                 if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
                     let cache = (if cacheRead > 0 then sprintf " cache_read=%d" cacheRead else "") + (if cacheWrite > 0 then sprintf " cache_write=%d" cacheWrite else "")
                     reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
-                let calls = [ for kv in blocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolRef n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
-                let thinking =
-                    [ for kv in blocks do
+                let toolCalls = [ for kv in contentBlocks do let (k, n, _, acc, _) = kv.Value in if k = "tool_use" && n.Value <> "" then yield { tool = ToolName n.Value; args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+                let thinkingEntries =
+                    [ for kv in contentBlocks do
                         let (k, _, _, acc, sg) = kv.Value
                         match k with
                         | "thinking" -> yield sprintf "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}" (JsonSerializer.Serialize(acc.ToString())) (JsonSerializer.Serialize sg.Value)
                         | "redacted_thinking" -> yield sprintf "{\"type\":\"redacted_thinking\",\"data\":%s}" (JsonSerializer.Serialize(acc.ToString()))
                         | _ -> () ]
-                return { say = say.ToString(); calls = calls; reasoning = (match thinking with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
+                return { text = text.ToString(); toolCalls = toolCalls; reasoning = (match thinkingEntries with [] -> None | xs -> Some("[" + String.concat "," xs + "]")) }
         }
 
-    let private cacheLastBlock (msgs: obj list) : obj list =
+    let private cacheLastContentBlock (msgs: obj list) : obj list =
         match List.rev msgs with
         | last :: rest ->
             let augmented =
@@ -166,7 +166,7 @@ module Anthropic =
                     if content.Length = 0 then last
                     else
                         let i = content.Length - 1
-                        let blocks =
+                        let contentBlocks =
                             content
                             |> Array.mapi (fun j (el: JsonElement) ->
                                 if j <> i then box (el.Clone())
@@ -178,13 +178,13 @@ module Anthropic =
                                         for p in el.EnumerateObject() do m.[p.Name] <- box (p.Value.Clone())
                                         m.["cache_control"] <- box {| ``type`` = "ephemeral" |}
                                         box m)
-                        box {| role = strProp root "role" ""; content = blocks |}
+                        box {| role = strProp root "role" ""; content = contentBlocks |}
                 with _ -> last
             List.rev (augmented :: rest)
         | [] -> msgs
 
     let anthropicBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int) (cacheSystem: bool) (reasoningEffort: string option) : string =
-        let msgs = if cacheSystem then cacheLastBlock msgs else msgs
+        let msgs = if cacheSystem then cacheLastContentBlock msgs else msgs
         let systemVal: obj =
             if cacheSystem then box [| box {| ``type`` = "text"; text = system; cache_control = {| ``type`` = "ephemeral" |} |} |]
             else box system
@@ -194,7 +194,7 @@ module Anthropic =
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
         @ (match reasoningEffort with
-           | Some eff -> [ "thinking", box {| ``type`` = "adaptive"; display = "summarized" |}; "output_config", box {| effort = eff |} ]
+           | Some effort -> [ "thinking", box {| ``type`` = "adaptive"; display = "summarized" |}; "output_config", box {| effort = effort |} ]
            | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools ] else [])
         |> Map.ofList
@@ -208,9 +208,9 @@ module Anthropic =
     let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
         [ (if isOfficialAnthropic baseUrl then ("x-api-key", key) else ("Authorization", "Bearer " + key)); ("anthropic-version", "2023-06-01") ]
 
-    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: Blobs) (maxTokens: int) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Mind =
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
         let cacheSystem = isOfficialAnthropic baseUrl
-        { think =
+        { respond =
             fun prompt ct ->
                 task {
                     let! msgs = anthropicMessages blobs model prompt.recent
