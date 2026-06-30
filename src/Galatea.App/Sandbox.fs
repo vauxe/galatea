@@ -82,7 +82,7 @@ module Capability =
     let canonical (p: string) : string = canon p
 
     // Reject a capability that would let a tool reach the being's own store — event record / seed / memory are never
-    // grantable (the irreversible/identity edge that does not move). Rejects the store, anything under it, and
+    // grantable (the irreversible identity boundary that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
         let store = canon storeDir

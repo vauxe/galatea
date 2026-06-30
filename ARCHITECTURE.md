@@ -36,7 +36,6 @@ compact metaphor, but the concrete parts are below.
 | world reach | External effects such as shell, filesystem, or MCP tools. | `Tools`, `Capability` |
 | inward tool | Built-in self/context/delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, skill reading, and `spawn`. | built-ins |
 | capability | A mechanized bound on world reach. It does not gate inward tools and cannot grant the store. | `Capability` |
-| edge | A boundary outside the pure core. Prefer clearer phrases such as `provider adapter`, `configuration wiring`, `deployment policy`, or `approval layer` when that is what you mean. | `Galatea.App` |
 | honor | The default interpreter follows the model's stop, refusal, and tool decisions. No approver or override path is wired into the core. | runtime wiring |
 
 ## Model Facts
