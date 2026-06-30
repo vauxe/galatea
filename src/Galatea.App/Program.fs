@@ -66,7 +66,7 @@ let main argv =
         | _ ->
             let rolesDir = Layout.rolesDir ()
             // a real role is a dir holding constitution.md — so a stray dir (.git, an editor backup, a tmp) under
-            // roles/ can't hijack the lone-pick and turn a no-role run into a genesis crash on a missing spine.
+            // roles/ can't hijack the lone-pick and turn a no-role run into a genesis crash on a missing constitution.
             let isRole d = File.Exists(Path.Combine(d, "constitution.md"))
             let entries = try (if Directory.Exists rolesDir then Directory.GetDirectories rolesDir |> Array.filter isRole else [||]) with _ -> [||]
             let defaultRole = Path.Combine(rolesDir, "default")
@@ -74,7 +74,7 @@ let main argv =
             elif isRole defaultRole then (Some "default", defaultRole)
             else (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
 
-    // The STORE (this instance's whole durable self): --store, else a back-compat positional arg, else the
+    // The STORE (this instance's whole durable state): --store, else a back-compat positional arg, else the
     // convention-derived per-(role, project) path under <stateHome>, else today's <cwd>/.galatea.
     let dir =
         match flag "store", List.tryHead positionals with
@@ -114,7 +114,7 @@ let main argv =
         match Store.acquireLock dir with
         | Some l -> l
         | None ->
-            log (sprintf "another process already holds the store %s — refusing to run (one being per store)" dir)
+            log (sprintf "another process already holds the store %s — refusing to run (one process per store)" dir)
             exit 1
 
     Store.init dir
@@ -186,7 +186,7 @@ let main argv =
             log "mind — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to let the model think)"
             MindAdapter.stub
 
-    // The self-read tool (constitutional) + any world tools the owner provisioned in galatea.config.json's `tools`
+    // Inward recall/status tools + any world tools the owner provisioned in galatea.config.json's `tools`
     // (default none — the model reaches nothing in the world until granted).
     let grants = Config.parseTools mergedCfg
     // Procedure-documents: the config `skills` key wins; absent, the role's own `skills/` dir if it has one; else none.
@@ -206,7 +206,7 @@ let main argv =
     let recentBound = 64 // near-overflow signal spacing + callId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
     let thinkHardCap = System.Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
-    // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool which self-bounds (run via its grant
+    // The per-invoke backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its grant
     // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
     // configured tool timeout (independent of the think cap, which is unbounded by default).
     let toolTimeout =
@@ -214,7 +214,7 @@ let main argv =
         TimeSpan.FromSeconds(max mcpTimeoutSec maxRunSec + 60.0)
 
     // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
-    // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running being's ACTIVE spawn store is never
+    // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running instance's ACTIVE spawn store is never
     // swept out from under it.
     (try
         let cutoff = DateTime.UtcNow.AddHours(-24.0)
@@ -240,7 +240,7 @@ let main argv =
             let isHttp = g.command.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || g.command.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             // Guard transport construction + mount: spawning a stdio server (Process.Start) throws if the command is
             // missing / not executable, and that happens BEFORE mount's own try — without this guard one bad `mcp`
-            // grant would crash the whole startup instead of being logged and skipped. mount itself owns its 30s
+            // grant would crash the whole startup instead of logging and skipping it. mount applies its 30s
             // handshake deadline + cleanup; per-CALL eviction uses the generous MCP deadline (NOT the think timeout) so
             // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
             try
@@ -261,7 +261,7 @@ let main argv =
                 [])
 
     // Merge world tools, first-wins on a name collision (two MCP servers sharing a prefix can't silently shadow);
-    // the self-read built-in is layered on top, so a world tool can never shadow it.
+    // inward built-ins are layered on top, so a world tool can never shadow them.
     let worldEntries =
         (provisioned, mcpEntries)
         ||> List.fold (fun m (k, v) ->
@@ -339,9 +339,9 @@ let main argv =
           recentBound = recentBound  // signal spacing + callId-scan window (the tail itself is char-bounded to the budget)
           timeout = thinkHardCap
           toolTimeout = toolTimeout
-          pace = Pace.minInterval clock paceMs // compute pacing: slows self-scheduled own-time cognition, never forbids it
-          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it forks a new being)
-          profile = fun () -> FileMemory.readProfile dir // the self-authored who-I-am-now entry, furnished unconditionally by its reserved name, read fresh each think
+          pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
+          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each think (the seed is read once, at genesis; editing it starts a new instance)
+          profile = fun () -> FileMemory.readProfile dir // the model-authored profile entry, furnished unconditionally by its reserved name, read fresh each think
           report = (fun rs -> statusSnapshot.Value <- rs) // the loop's live snapshot for the status built-in
           notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
 
@@ -350,7 +350,7 @@ let main argv =
     (task {
         // Genesis (first startup only = no snapshot yet): copy the constitution from the editable seed file into the
         // store, exactly once (loadConstitution then reads it as the standing frame). The profile is OPTIONALLY
-        // seeded once from seed/profile.md (the owner's starting "who I am now"); the model revises it freely
+        // seeded once from seed/profile.md (the owner's starting profile entry); the model revises it freely
         // thereafter, and editing the seed later cannot rewrite it. Absent → the profile starts empty, grown at
         // runtime. Then anchor a genesis snapshot so later runs hydrate from snapshot + store and the seed is never re-read.
         if Store.readSnapshot dir |> Option.isNone then
@@ -415,8 +415,8 @@ let main argv =
         // a background thread, so a blocking read can never keep the process alive after the loop rests.
         System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()
 
-        // The loop is the lifecycle owner; it ends on a closed inbox (EOF). The model governs its own cognition (rest /
-        // own-time); the process lifecycle is the runner's — there is no self-seal.
+        // The loop is the lifecycle owner; it ends on a closed inbox (EOF). The model governs cadence (rest /
+        // scheduled wake); the process lifecycle is the runner's.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
         for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive the loop

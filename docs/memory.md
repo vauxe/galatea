@@ -73,12 +73,12 @@ Microcompaction of bulky old tool output is deferred and should be cache-gated.
 
 ## Furnishing
 
-The standing frame furnishes the reserved `profile` head so a cold or dormant
-mind can re-inhabit identity without a lucky first recall. The working thread is
-not separately furnished; recent turns and any model-authored checkpoint carry
-it.
+The standing frame furnishes the reserved `profile` head so a new or resumed
+model call receives current profile context without depending on a first recall.
+The working thread is not separately furnished; recent turns and any
+model-authored checkpoint carry it.
 
-`spawn` children have their own log and curated head. Parent memory is not
+`spawn` children have a separate log and curated head. Parent memory is not
 implicitly shared.
 
 ## Implemented

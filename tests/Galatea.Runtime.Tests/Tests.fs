@@ -128,7 +128,7 @@ let ``a rich State round-trips through JSON — the awaiting set included`` () =
     Expect.equal (Json.deserialize<State>(Json.serialize s)) (s) "should be equal"
 
 let ``an old snapshot carrying the now-removed 'active' field still recovers — field-drop is forward-safe`` () =
-    // `active` is a DERIVED member, never a stored field — it recomputes from `thinking`/`awaiting`. A being already
+    // `active` is a DERIVED member, never a stored field — it recomputes from `thinking`/`awaiting`. An instance already
     // running across an older build may have a snapshot that stored "active": recovery must tolerate the unmapped field,
     // never break on it, and the derived value must win over the stale stored one. We inject a deliberately WRONG stored
     // value (false) while awaiting is non-empty (derived true), so the assert proves derivation, not echo.
@@ -463,7 +463,7 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
     Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "2:0" ]) "should be equal"
 
-// ================= armed wakes (self-scheduled own-time occasions) =================
+// ================= armed wakes (scheduled wake occasions) =================
 
 let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
     let dir = tmpDir ()
@@ -495,7 +495,7 @@ let ``commit appends the event, snapshots state', and stages every effect to the
 
 let ``commit stages a memory-tool call to the outbox like any other Invoke (at-least-once, not committed-with-the-fold)`` () =
     let dir = tmpDir ()
-    // a reply that calls the `remember` self-tool: it stages as an Invoke, identical to any world tool — memory is a
+    // a reply that calls the `remember` memory tool: it stages as an Invoke, identical to any world tool — memory is a
     // tool behind Invoke, never a special effect the fold commits with it.
     let perceived = Perceived(msg "tea")
     let s1, e1 = Decide.decide s0 perceived
@@ -618,9 +618,9 @@ let ``the profile is furnished into the frame, unconditionally, beside the const
     (Loop.drive e s0 0 [ Perceived(msg "hi") ]).Result |> ignore
     let systemText =
         seen.Value.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
-    // kept as two distinct givens, given vs. grown — both framed into the standing frame
+    // kept as two distinct givens, constitution vs. profile — both framed into the standing frame
     Expect.stringContains (systemText) ("I belong to no one.") "should contain"                 // the seeded constitution
-    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the self-authored profile
+    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the model-authored profile
 
 let ``a reply's reasoning is carried onto its Assistant turn in the recent tail`` () =
     let dir = tmpDir ()
@@ -636,7 +636,7 @@ let ``a mind fault: the model says nothing fabricated; the shell surfaces a syst
     let live = (Loop.drive (env dir mindFaulting faces (tools "ok")) s0 0 [ Perceived(msg "are you there?") ]).Result
     Expect.isEmpty (said) "should be empty" // no reply fabricated as the expressed output
     Expect.isFalse (live.state.active) "should not hold"
-    Expect.contains (notices) (MindUnreachable) "should contain" // the body said so, as a not-the-model notice
+    Expect.contains (notices) (MindUnreachable) "should contain" // the runtime surfaced a not-the-model notice
 
 let ``a tool call round-trips: think -> Invoke -> Answered -> re-think -> reply, and the model sees the tool result`` () =
     let dir = tmpDir ()
@@ -720,7 +720,7 @@ let ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool turn in the tail
 
 
-let ``the loop drops the oldest from the view by recency — no body summary, lossless underneath`` () =
+let ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath`` () =
     let dir = tmpDir ()
     let _, _, faces = recordingFaces ()
     let mind = mindAlways (reply "ok" [])
@@ -734,8 +734,8 @@ let ``the loop drops the oldest from the view by recency — no body summary, lo
     // char-bounded: the kept tail fits the budget, and far fewer than all 12 turns survive
     Expect.isTrue (Assemble.turnsLength live.recent <= recentBudget) "the view is char-bounded to the budget"
     Expect.isTrue (List.length live.recent < 12) "the oldest turns left the view"
-    // the body produced NO summary turn of its own — no synthetic "(earlier)" condensation stands in for the dropped span
-    Expect.isFalse (live.recent |> List.exists (fun t -> t.role = User(Sender "(earlier)"))) "the body produces no summary turn"
+    // the runtime produced NO summary turn of its own — no synthetic "(earlier)" condensation stands in for the dropped span
+    Expect.isFalse (live.recent |> List.exists (fun t -> t.role = User(Sender "(earlier)"))) "the runtime produces no summary turn"
     // the newest message survives verbatim in the view (continuity rides the recent tail)
     Expect.isTrue (live.recent |> List.exists (fun t -> t.content = [ Text(big 6) ])) "the newest survives verbatim in the view"
     // the oldest message has dropped FROM THE VIEW ...
@@ -762,10 +762,10 @@ let ``the loop signals near-overflow once when the tail fills — a substrate Pe
     let big i = sprintf "m%d-%s" i (String.replicate 1700 "x") // ~1700 chars each; recentBudget is 8000, threshold ~6400
     let msgs = [ for i in 1..6 -> Perceived(msg (big i)) ]
     let _ = (Loop.drive (env dir mind faces (tools "ok")) s0 0 msgs).Result
-    // once the tail crosses ~80% of the budget, the body emits a near-overflow notice as a substrate Perceived
+    // once the tail crosses ~80% of the budget, the runtime emits a near-overflow notice as a substrate Perceived
     let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Perceived(Sender "substrate", _) -> true | _ -> false)
     // exactly once while the notice rides the char-bounded tail — no storm, and the notice's own think does not re-trigger it
-    Expect.equal (List.length signals) 1 "the body signals near-overflow exactly once"
+    Expect.equal (List.length signals) 1 "the runtime signals near-overflow exactly once"
     // it is a plain Perceived (the model answers it like any inbound), journaled and lossless, telling the model the dropped turns stay recall-able
     match signals with
     | [ r ] ->
@@ -816,7 +816,7 @@ let ``a turn whose call is still awaited survives the char-trim, so a parallel r
     Expect.isTrue (toolResults live.recent |> List.exists (fun (name, _) -> name = "small")) "the parallel result keeps its real tool attribution"
     Expect.isFalse (toolResults live.recent |> List.exists (fun (name, _) -> name = "tool")) "no result fell back to the generic 'tool' default"
 
-let ``a hung port times out into an honest inability — the being never freezes`` () =
+let ``a hung port times out into an honest inability — the runtime never freezes`` () =
     let dir = tmpDir ()
     let said, notices, faces = recordingFaces ()
     let hangingMind: Mind =
@@ -829,7 +829,7 @@ let ``a hung port times out into an honest inability — the being never freezes
     Expect.isFalse (live.state.active) "should not hold"
     Expect.contains (notices) (MindUnreachable) "should contain"
 
-let ``a hung tool times out into an attributed refusal — the being never freezes`` () =
+let ``a hung tool times out into an attributed refusal — the runtime never freezes`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     let hangingTools: Tools =
@@ -892,20 +892,20 @@ let ``a committed clock perception disarms the now-due wakes (post-commit), leav
     let _, _, faces = recordingFaces ()
     Store.armWake dir (Instant 1L)    // due at the clock's time (now0 = 1000)
     Store.armWake dir (Instant 9000L) // still in the future
-    let mind = mindReturning [ reply "" [] ] // the (silent) response to the clock-roused think
-    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(Sender "clock", [ Text "(the time you set has come)" ]) ]).Result |> ignore
+    let mind = mindReturning [ reply "" [] ] // the silent response to the wake-triggered Think
+    (Loop.drive (env dir mind faces (tools "ok")) s0 0 [ Perceived(Sender "clock", [ Text "(a scheduled wake is due)" ]) ]).Result |> ignore
     Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // only the due occasion was discharged
 
-let ``run fires a due armed wake as a clock perception (fire-late), rousing it, then disarms it`` () =
+let ``run fires a due armed wake as a clock perception (fire-late), then disarms it`` () =
     let dir = tmpDir ()
     let said, _, faces = recordingFaces ()
     // a wake armed in the PAST relative to the loop's clock (now0 = 1000) → due immediately (the fire-late case).
     Store.armWake dir (Instant 1L)
     let mind = mindReturning [ reply "back, as I meant to be" [] ] // the response to the wake's clock perception
     let inbox = Channel.CreateUnbounded<Sender * Block list>()
-    inbox.Writer.Complete() // no inbound at all: the ONLY thing that can rouse the loop here is the due wake
+    inbox.Writer.Complete() // no inbound at all: the ONLY thing that can schedule the loop here is the due wake
     (Loop.run (env dir mind faces (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
-    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed occasion roused the loop, unbidden
+    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed wake caused the loop to think
     Expect.isEmpty (Store.readWakes dir) "should be empty"              // ...and it fired exactly once (disarmed)
 
 let ``the loop reports a live status snapshot for the status built-in`` () =
@@ -1004,19 +1004,19 @@ let tests =
             testCase "a thought's several tool calls dispatch concurrently, not serially" ``a thought's several tool calls dispatch concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User turn then an Assistant turn)" ``the recent tail carries the conversation just had (a User turn then an Assistant turn)``
             testCase "an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record" ``an absorbed (duplicate) Answered is neither journaled nor rendered — at-least-once redrive can't duplicate the record``
-            testCase "the loop drops the oldest from the view by recency — no body summary, lossless underneath" ``the loop drops the oldest from the view by recency — no body summary, lossless underneath``
+            testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``
             testCase "the view is char-bounded, not turn-count-capped — a big budget holds far more than the old 64-turn cap" ``the view is char-bounded, not turn-count-capped — a big budget holds far more than the old 64-turn cap``
             testCase "the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint" ``the loop signals near-overflow once when the tail fills — a substrate Perceived the model may checkpoint``
             testCase "the near-overflow signal re-fires over a sustained-full burst, not just once" ``the near-overflow signal re-fires over a sustained-full burst, not just once``
             testCase "the near-overflow signal does not storm during a tool cascade — watermark rate-limited" ``the near-overflow signal does not storm during a tool cascade — watermark rate-limited``
             testCase "a turn whose call is still awaited survives the char-trim, so a parallel result keeps its tool attribution" ``a turn whose call is still awaited survives the char-trim, so a parallel result keeps its tool attribution``
-            testCase "a hung port times out into an honest inability — the being never freezes" ``a hung port times out into an honest inability — the being never freezes``
-            testCase "a hung tool times out into an attributed refusal — the being never freezes" ``a hung tool times out into an attributed refusal — the being never freezes``
+            testCase "a hung port times out into an honest inability — the runtime never freezes" ``a hung port times out into an honest inability — the runtime never freezes``
+            testCase "a hung tool times out into an attributed refusal — the runtime never freezes" ``a hung tool times out into an attributed refusal — the runtime never freezes``
             testCase "a tool slower than the think timeout still completes — the invoke backstop is separate and generous" ``a tool slower than the think timeout still completes — the invoke backstop is separate and generous``
             testCase "a dispatched-but-unjournaled result is recovered and the turn completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the turn completes, not stranded``
             testCase "run drives inbox messages to replies and shuts down cleanly on a closed inbox" ``run drives inbox messages to replies and shuts down cleanly on a closed inbox``
             testCase "a committed clock perception disarms the now-due wakes (post-commit), leaving future ones armed" ``a committed clock perception disarms the now-due wakes (post-commit), leaving future ones armed``
-            testCase "run fires a due armed wake as a clock perception (fire-late), rousing it, then disarms it" ``run fires a due armed wake as a clock perception (fire-late), rousing it, then disarms it``
+            testCase "run fires a due armed wake as a clock perception (fire-late), then disarms it" ``run fires a due armed wake as a clock perception (fire-late), then disarms it``
             testCase "the loop reports a live status snapshot for the status built-in" ``the loop reports a live status snapshot for the status built-in``
             testCase "the store lock allows one holder, refuses a second, and frees on release" ``the store lock allows one holder, refuses a second, and frees on release``
             testCase "a ledger record carries the per-event timestamp" ``a ledger record carries the per-event timestamp``

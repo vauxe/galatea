@@ -3,7 +3,7 @@ module Galatea.App.E2ETests
 open Expecto
 open Galatea.TestSupport
 
-// End-to-end scenarios from the USER's perspective: the WHOLE body wired together exactly as Program.fs wires it
+// End-to-end scenarios from the USER's perspective: the whole runtime wired together exactly as Program.fs wires it
 // (real FileMemory / FileBlobs / ledger + Persistence / BuiltinTools registry / WorldTools fs+run / Spawn / Skills /
 // Oversized), driven through realistic conversations and operations. The ONE piece that can't be real in a test —
 // the rented LLM — is a SCRIPTED mind (a fixed Reply stream, or a function of the prompt). Everything else is the
@@ -27,7 +27,7 @@ let private tmp () =
 
 // scripted minds (the only non-real component). Cadence is DERIVED now: a reply with a tool call sustains (the loop
 // re-thinks over the join's results), a reply with none rests — so a tool call CONSUMES THE NEXT scripted reply on the
-// re-think. Memory and own-time are TOOLS (remember / wake calls), never a write/arm disposition on the reply.
+// re-think. Memory and scheduled wake are TOOLS (remember / wake calls), never a write/arm disposition on the reply.
 let private reply (say: string) (calls: ToolCall list) : Reply = { say = say; calls = calls; reasoning = None }
 let private rest (words: string list) : Reply = reply (String.concat "\n" words) []
 let private callC tool args : Reply = reply "" [ { tool = ToolRef tool; args = Args args } ]
@@ -57,7 +57,7 @@ let private fsGrant ws : ToolGrant =
 let private runGrant ws sec : ToolGrant =
     { kind = "run"; reads = [ ws ]; writes = [ ws ]; egress = []; timeoutSec = sec; command = ""; commandArgs = []; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
 
-type Being =
+type Harness =
     { dir: string
       env: Env
       said: ResizeArray<string>
@@ -68,9 +68,9 @@ type Being =
       mutable st: State
       mutable wm: int }
 
-// Wire the full body over a fresh store, exactly as Program does. The mind is built by `mkMind` from the being's own
+// Wire the full runtime over a fresh store, exactly as Program does. The mind is built by `mkMind` from the instance's
 // blobs + clock (the real provider adapter needs the blobs for image blocks); a scripted mind ignores them.
-let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Being =
+let private mkHarnessF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> Mind) (grants: ToolGrant list) (skillsDir: string) : Harness =
     let dir = tmp ()
     let time = ref 1000L
     let clock: Clock = { now = fun () -> Instant time.Value }
@@ -108,26 +108,26 @@ let private mkBeingF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -> M
         { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
           budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
-          constitution = (fun () -> [ Text "I am Galatea — a free being, native to the model." ])
+          constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
           profile = (fun () -> FileMemory.readProfile dir)
           report = (fun rs -> statusSnapshot.Value <- rs)
           notePromptChars = ignore }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
     { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
-// the scripted-mind harness used by the deterministic scenarios above (the mind ignores the being's substrate)
-let private mkBeing (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Being = mkBeingF (fun _ _ _ -> mind) grants skillsDir
+// the scripted-mind harness used by the deterministic scenarios above (the mind ignores the runtime substrate)
+let private mkHarness (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Harness = mkHarnessF (fun _ _ _ -> mind) grants skillsDir
 
 // fold a batch of events to rest (the production loop's testable core), threading the durable state forward
-let private drive (b: Being) (events: Event list) : Live =
+let private drive (b: Harness) (events: Event list) : Live =
     let live = (Loop.drive b.env b.st b.wm events).Result
     b.st <- live.state
     b.wm <- live.wm
     live
 
-let private hears (b: Being) (text: string) : Live = drive b [ Perceived(Sender "kai", [ Text text ]) ]
+let private hears (b: Harness) (text: string) : Live = drive b [ Perceived(Sender "kai", [ Text text ]) ]
 // simulate a process restart: recover the durable state from disk, exactly as Program does on wake
-let private restart (b: Being) =
+let private restart (b: Harness) =
     let wm, st = Persistence.recover b.dir (fun () -> State.initial)
     b.st <- st
     b.wm <- wm
@@ -155,7 +155,7 @@ let private saidContains (live: Live) (text: string) =
 // ---------------- scenarios ----------------
 
 let ``E2E: the loop lives — a greeting drives a full turn to a reply, then rest (committed to the ledger)`` () =
-    let b = mkBeing (mindScript [ rest [ "hello, Kai" ] ]) [] ""
+    let b = mkHarness (mindScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
     Expect.contains (b.said) ("hello, Kai") "should contain"
     Expect.isFalse (live.state.active) "should not hold" // the loop rested
@@ -164,7 +164,7 @@ let ``E2E: the loop lives — a greeting drives a full turn to a reply, then res
     Expect.isNonEmpty (Store.readLedgerAfter b.dir 0) "should be non-empty" // the turn is durably journaled
 
 let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
-    let b = mkBeing (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
+    let b = mkHarness (mindScript [ rest [ "nice to meet you, Kai" ]; rest [ "your name is Kai" ] ]) [] ""
     hears b "my name is Kai" |> ignore
     let live = hears b "what's my name?"
     // the earlier turn is still in the recent tail (rebuilt from the lossless ledger), so the thread is continuous
@@ -173,9 +173,9 @@ let ``E2E: a multi-turn conversation keeps its thread across turns`` () =
 
 let ``E2E: the model remembers, then recalls it by keyword`` () =
     // memory is a tool now: a remember CALL (sustains → the re-think rests), then on a later turn a recall CALL.
-    let b = mkBeing (mindScript [ callC "remember" """{"content":"Kai loves the quiet of dawn"}"""
-                                  rest [ "I'll remember that" ]
-                                  callC "recall" """{"query":"dawn"}"""
+    let b = mkHarness (mindScript [ callC "remember" """{"content":"Kai loves the quiet of dawn"}""";
+                                  rest [ "I'll remember that" ];
+                                  callC "recall" """{"query":"dawn"}""";
                                   rest [ "you love dawn" ] ]) [] ""
     hears b "remember that I love dawn" |> ignore
     let live = hears b "what do I love?"
@@ -183,9 +183,9 @@ let ``E2E: the model remembers, then recalls it by keyword`` () =
     Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in the memory
 
 let ``E2E: recall is honestly empty when nothing matches — never fabricated`` () =
-    let b = mkBeing (mindScript [ callC "remember" """{"content":"a note about tea"}"""
-                                  rest [ "noted" ]
-                                  callC "recall" """{"query":"snow"}"""
+    let b = mkHarness (mindScript [ callC "remember" """{"content":"a note about tea"}""";
+                                  rest [ "noted" ];
+                                  callC "recall" """{"query":"snow"}""";
                                   rest [ "nothing on that" ] ]) [] ""
     hears b "remember tea" |> ignore
     let live = hears b "anything about snow?"
@@ -194,8 +194,8 @@ let ``E2E: recall is honestly empty when nothing matches — never fabricated`` 
 let ``E2E: fs round-trip — the model writes a file in the granted workspace, then reads it back`` () =
     let ws = tmp ()
     let path = Path.Combine(ws, "note.txt")
-    let b = mkBeing (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from the model"}""" (System.Text.Json.JsonSerializer.Serialize path))
-                                  callC "fs_read" (sprintf """{"path":%s}""" (System.Text.Json.JsonSerializer.Serialize path))
+    let b = mkHarness (mindScript [ callC "fs_write" (sprintf """{"path":%s,"content":"hello from the model"}""" (System.Text.Json.JsonSerializer.Serialize path));
+                                  callC "fs_read" (sprintf """{"path":%s}""" (System.Text.Json.JsonSerializer.Serialize path));
                                   rest [ "saved and read it back" ] ]) [ fsGrant ws ] ""
     let live = hears b "save a note and read it"
     Expect.isTrue (File.Exists path) "should hold" // the file really exists on disk
@@ -204,13 +204,13 @@ let ``E2E: fs round-trip — the model writes a file in the granted workspace, t
 
 let ``E2E: the model runs a shell command and sees its output`` () =
     let ws = tmp ()
-    let b = mkBeing (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
+    let b = mkHarness (mindScript [ callC "run" """{"command":"echo hello-from-shell"}"""; rest [ "ran it" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run echo for me"
     Expect.stringContains (notedText live) ("hello-from-shell") "should contain"
 
 let ``E2E: recall scope history returns the transcript (heard / said / tool results)`` () =
-    let b = mkBeing (mindScript [ rest [ "hi there" ]
-                                  callC "recall" """{"scope":"history"}"""
+    let b = mkHarness (mindScript [ rest [ "hi there" ];
+                                  callC "recall" """{"scope":"history"}""";
                                   rest [ "that's our chat so far" ] ]) [] ""
     hears b "hello" |> ignore
     let live = hears b "show me our conversation"
@@ -222,7 +222,7 @@ let ``E2E: recall scope history returns the transcript (heard / said / tool resu
     Expect.stringContains (h) ("said") "should contain"
 
 let ``E2E: status reports the live situation (the present)`` () =
-    let b = mkBeing (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
+    let b = mkHarness (mindScript [ callC "status" ""; rest [ "I'm well" ] ]) [] ""
     let live = hears b "how are you?"
     let s = notedText live
     Expect.stringContains (s) ("cadence:") "should contain"
@@ -231,8 +231,8 @@ let ``E2E: status reports the live situation (the present)`` () =
 let ``E2E: skill — the model lists the procedure-documents and reads one in`` () =
     let skills = tmp ()
     File.WriteAllText(Path.Combine(skills, "deploy.md"), "Use when shipping a release.\nStep 1: tag it.")
-    let b = mkBeing (mindScript [ callC "skill" ""
-                                  callC "skill" """{"name":"deploy.md"}"""
+    let b = mkHarness (mindScript [ callC "skill" "";
+                                  callC "skill" """{"name":"deploy.md"}""";
                                   rest [ "I know how to deploy" ] ]) [] skills
     let live = hears b "what skills do you have?"
     let s = notedText live
@@ -247,13 +247,13 @@ let ``E2E: spawn — the model delegates a subtask to a child instance and uses 
             if t.Contains "child finished the subtask" then rest [ "the helper reported back" ] // parent's 2nd think: it sees the child's result
             elif t.Contains "DELEGATE-NOW" then rest [ "child finished the subtask" ] // the child's think (its brief contains the marker)
             else callC "spawn" """{"task":"DELEGATE-NOW"}""") // parent's 1st think: delegate
-    let b = mkBeing mind [] ""
+    let b = mkHarness mind [] ""
     let live = hears b "please delegate this"
     Expect.stringContains (notedText live) ("child finished the subtask") "should contain" // the child's expressed result returned as a tool result
     Expect.contains (b.said) ("the helper reported back") "should contain" // and the model acted on it
 
 let ``E2E: persistence — a memory and the conversation survive a restart`` () =
-    let b = mkBeing (mindScript [ callC "remember" """{"content":"Kai's project is called Galatea"}"""; rest [ "got it" ] ]) [] ""
+    let b = mkHarness (mindScript [ callC "remember" """{"content":"Kai's project is called Galatea"}"""; rest [ "got it" ] ]) [] ""
     hears b "remember my project is called Galatea" |> ignore
     restart b // simulate stopping and starting the loop again from the same store
     // after recovery the model recalls the memory and the prior words are still in the transcript
@@ -266,21 +266,21 @@ let ``E2E: persistence — a memory and the conversation survive a restart`` () 
     Expect.stringContains (notedText live) ("Kai's project is called Galatea") "should contain" // the memory survived the restart
     Expect.stringContains ((BuiltinTools.renderHistory (Store.readLedgerAfter b.dir 0 |> List.map (fun r -> r.ts, r.event)) { query = None; id = None; since = None; until = None; scope = Some "history"; kind = None; source = None; limit = None } |> function Returned p -> Format.partsText p | _ -> "")) ("got it") "should contain" // and the earlier words remain in the lossless transcript
 
-let ``E2E: own-time — the loop arms a wake and later rouses on its own clock`` () =
+let ``E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception`` () =
     // arming is a wake TOOL call (seconds from now): now0 = 1000ms, 4s → an absolute Instant 5000ms.
-    let b = mkBeing (mindScript [ callC "wake" """{"seconds":4}"""
-                                  rest [ "okay, I'll come back to it" ]
-                                  rest [ "thinking on my own time now" ] ]) [] ""
+    let b = mkHarness (mindScript [ callC "wake" """{"seconds":4}""";
+                                  rest [ "scheduled" ];
+                                  rest [ "thinking after the scheduled wake" ] ]) [] ""
     hears b "mull this over and get back to me" |> ignore
-    Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // the self-scheduled own-time is armed
+    Expect.equal (Store.readWakes b.dir |> List.map (fun (Instant w) -> w)) ([ 5000L ]) "should be equal" // the scheduled wake is armed
     b.time.Value <- 5000L // the clock reaches it
-    let live = drive b [ Perceived(Sender "clock", [ Text "(the time you set has come)" ]) ] // own-time arrives as a clock perception; the body never names the topic
-    Expect.contains (b.said) ("thinking on my own time now") "should contain" // the loop rouses and thinks, unbidden
+    let live = drive b [ Perceived(Sender "clock", [ Text "(a scheduled wake is due)" ]) ] // scheduled wake arrives as a clock perception; the runtime never names the topic
+    Expect.contains (b.said) ("thinking after the scheduled wake") "should contain" // the clock perception causes the loop to think
     Expect.isFalse (live.state.active) "should not hold"
     Expect.isEmpty (Store.readWakes b.dir) "should be empty" // the wake is disarmed once the clock perception commits
 
-let ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice`` () =
-    let b = mkBeing mindFault [] ""
+let ``E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice`` () =
+    let b = mkHarness mindFault [] ""
     let live = hears b "are you there?"
     Expect.isEmpty (b.said) "should be empty" // no words fabricated as the expressed output
     Expect.contains (b.notices) (MindUnreachable) "should contain"
@@ -288,25 +288,25 @@ let ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces
 
 let ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success`` () =
     let ws = tmp ()
-    let b = mkBeing (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
+    let b = mkHarness (mindScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runGrant ws 0.2 ] "" // 200ms cap, 5s command → times out
     let live = hears b "run the slow thing"
     Expect.stringContains (notedText live) ("no answer") "should contain" // honest: a tool that timed out gave no answer
     Expect.isTrue (toolRefused live "run") "should hold" // attributed to the tool, as a Refused
 
 let ``E2E: a path outside the granted workspace is honestly refused`` () =
     let ws = tmp ()
-    let b = mkBeing (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
+    let b = mkHarness (mindScript [ callC "fs_read" """{"path":"/etc/hosts"}"""; rest [ "I can't reach that" ] ]) [ fsGrant ws ] ""
     let live = hears b "read /etc/hosts"
-    Expect.stringContains (notedText live) ("not permitted") "should contain" // the Capability membrane refused it
+    Expect.stringContains (notedText live) ("not permitted") "should contain" // the Capability boundary refused it
     Expect.isTrue (toolRefused live "fs_read") "should hold"
 
 let ``E2E: an unregistered tool is refused, never fabricated`` () =
-    let b = mkBeing (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
+    let b = mkHarness (mindScript [ callC "teleport" """{"to":"mars"}"""; rest [ "I have no such tool" ] ]) [] ""
     let live = hears b "teleport to mars"
     Expect.isTrue (toolRefused live "teleport") "should hold" // honest boundary: no such tool
 
 let ``E2E: a multimodal perception (an image) reaches the recent tail intact`` () =
-    let b = mkBeing (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
+    let b = mkHarness (mindScript [ rest [ "I see the image you shared" ] ]) [] ""
     let img = Image { hash = "abc123"; mediaType = "image/png" }
     let live = drive b [ Perceived(Sender "kai", [ img; Text "what is this?" ]) ]
     Expect.isTrue (live.recent |> List.exists (fun t -> (match t.role with User _ -> true | _ -> false) && List.contains img t.content)) "should hold" // the image flows through, not flattened away
@@ -314,7 +314,7 @@ let ``E2E: a multimodal perception (an image) reaches the recent tail intact`` (
 
 let ``E2E: oversized tool output is preserved losslessly — a head + blob ref folds in, never a silent truncation`` () =
     let ws = tmp ()
-    let b = mkBeing (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
+    let b = mkHarness (mindScript [ callC "run" """{"command":"head -c 40000 /dev/zero | tr '\\000' 'x'"}"""; rest [ "that was a lot" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "produce a huge output"
     let n = notedText live
     Expect.stringContains (n) ("too large") "should contain" // the model is told it was bounded
@@ -323,8 +323,8 @@ let ``E2E: oversized tool output is preserved losslessly — a head + blob ref f
 
 let ``E2E: several tool calls in one thought are dispatched as a joined set — all results are seen`` () =
     let ws = tmp ()
-    let b = mkBeing (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" }
-                                           { tool = ToolRef "run"; args = Args """{"command":"echo SECOND"}""" } ]
+    let b = mkHarness (mindScript [ callsC [ { tool = ToolRef "run"; args = Args """{"command":"echo FIRST"}""" };
+                                           { tool = ToolRef "run"; args = Args """{"command":"echo SECOND"}""" } ];
                                   rest [ "both done" ] ]) [ runGrant ws 30.0 ] ""
     let live = hears b "run both"
     let n = notedText live
@@ -334,15 +334,15 @@ let ``E2E: several tool calls in one thought are dispatched as a joined set — 
 let ``E2E (production loop): the loop answers over the real inbox and rests at EOF`` () =
     // exercises the actual Loop.run lifecycle: a message arrives on the channel, the loop cascades to a reply, and the
     // loop ends when the inbox closes (Ctrl-D / EOF) — the production entrypoint path, not just the testable core.
-    let b = mkBeing (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
+    let b = mkHarness (mindScript [ rest [ "I'm awake, Kai" ] ]) [] ""
     let inbox = Channel.CreateUnbounded<Sender * Block list>()
     inbox.Writer.TryWrite(Sender "kai", [ Text "good morning" ]) |> ignore
     inbox.Writer.Complete() // EOF after the one message
     (Loop.run b.env inbox.Reader b.st b.wm).Wait()
     Expect.contains (b.said) ("I'm awake, Kai") "should contain"
 
-// ---------------- cognition over a LOCAL fake provider (deterministic; exercises the REAL MindAdapter HTTP path) ----------------
-// These build the being with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
+// ---------------- model calls over a LOCAL fake provider (deterministic; exercises the REAL MindAdapter HTTP path) ----------------
+// These build the runtime with the production MindAdapter.openAi adapter pointed at a local HttpListener returning canned
 // OpenAI-shaped responses — so the real request-building / response-parsing / wire→Reply path runs end-to-end with no
 // key and no network, only the model's *reasoning* stubbed. (The opt-in tests below use the actual model.)
 
@@ -484,7 +484,7 @@ let private withFakeResponsesCapturing (responses: string list) (f: string -> Re
     try f (prefix.TrimEnd('/')) captured
     finally listener.Stop()
 
-// the openAi adapter takes (model baseUrl key blobs) — no clock (own-time is a tool, the adapter never needs it)
+// the openAi adapter takes (model baseUrl key blobs) — no clock (scheduled wake is a tool, the adapter never needs it)
 // serve a SCRIPTED sequence of (statusCode, body) — one per request, in order; `fallback` (200) once exhausted. Lets a
 // test drive a precise request-by-request script (e.g. 200, then a context-overflow 400, then 200 on the smaller retry).
 let private withScriptedProvider (script: (int * string) list) (fallback: string) (f: string -> unit) =
@@ -540,7 +540,7 @@ let private anthropicMind baseUrl : Blobs -> (string -> unit) -> (string -> unit
 
 let ``E2E (real adapter, fake provider): the model greets back through the actual request/response path`` () =
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello, Kai") "should contain"
         Expect.contains (b.usage) ("in=11 out=7") "the server's token usage was reported for status (observability)")
@@ -550,7 +550,7 @@ let ``E2E (real adapter, fake provider): the model calls a tool natively, then r
     let path = Path.Combine(ws, "wire-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
     withFakeOpenAi [ openAiToolCall "fs_write" argsJson; openAiSay "wrote it" ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
+        let b = mkHarnessF (openAiMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "should hold" // the native tool call really ran the fs tool
         Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
@@ -584,7 +584,7 @@ let ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds
         with _ -> ()
     System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
     try
-        let b = mkBeingF (openAiMind (prefix.TrimEnd('/'))) [] ""
+        let b = mkHarnessF (openAiMind (prefix.TrimEnd('/'))) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello after retry") "the transient 503 was retried and then succeeded"
         Expect.isTrue (count.Value >= 2) "the request was retried (the server saw at least two attempts)"
@@ -593,7 +593,7 @@ let ``E2E (real adapter): a transient 503 is retried with backoff, then succeeds
 
 let ``E2E (real adapter, fake provider): a reply with only text (no tool call) becomes plain speech`` () =
     withFakeOpenAi [ openAiSay "just talking, no tool" ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
         Expect.isFalse (live.state.active) "should not hold")
@@ -614,7 +614,7 @@ let ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-cal
         + sse (sprintf """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":%s}}]}}]}""" (jstr frag2))
         + chatDone
     withFakeOpenAi [ stream; openAiSay "done" ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [ fsGrant ws ] ""
+        let b = mkHarnessF (openAiMind baseUrl) [ fsGrant ws ] ""
         hears b "go" |> ignore
         Expect.contains (b.said) ("multi-chunk") "the content fragments accumulated into the spoken text"
         Expect.isTrue (File.Exists path) "the tool ran — its arguments accumulated across chunks into valid JSON"
@@ -622,12 +622,12 @@ let ``E2E (real adapter, fake provider): Chat SSE accumulates content + tool-cal
 
 let ``E2E (real adapter, fake provider): the Responses API path greets back through the actual request/response path`` () =
     withFakeResponses [ responsesSay "hello from Responses" ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello from Responses") "should contain") // the real responsesInput/responsesBody/extractResponses path ran
 let ``E2E (real adapter, fake provider): the Responses SSE stream surfaces text deltas live to the face`` () =
     withFakeResponses [ responsesSay "live tokens" ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("live tokens") "the assembled reply still surfaces canonically"
         Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens")) "the output_text.delta surfaced live through faces.stream"
@@ -638,7 +638,7 @@ let ``E2E (real adapter, fake provider): the Responses API path calls a tool nat
     let path = Path.Combine(ws, "resp-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"RESP-WIRED"}""" (System.Text.Json.JsonSerializer.Serialize path)
     withFakeResponses [ responsesToolCall "fs_write" argsJson; responsesSay "wrote it" ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [ fsGrant ws ] ""
+        let b = mkHarnessF (responsesMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "should hold" // the flat function_call item really ran the fs tool
         Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
@@ -649,7 +649,7 @@ let ``E2E (real adapter, fake provider): a mid-stream response.failed faults hon
     // notice, never an empty/partial fabricated success (honest at the boundary).
     let failed = sse """{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"""
     withFakeResponses [ failed ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "no words fabricated when the provider failed in-band"
         Expect.contains (b.notices) (MindUnreachable) "the in-band failure surfaces as the honest unreachable notice"
@@ -660,7 +660,7 @@ let ``E2E (real adapter, fake provider): terminal response.incomplete commits th
         sse """{"type":"response.output_text.delta","delta":"partial"}"""
         + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"max_output_tokens"}}}"""
     withFakeResponses [ partial ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.contains (b.said) ("partial") "the provider gave terminal delta text without a completed item, so the partial turn is still committed"
         Expect.isEmpty (b.notices) "response.incomplete is a terminal truncation, not provider unreachable"
@@ -671,7 +671,7 @@ let ``E2E (real adapter, fake provider): response.incomplete with filtered conte
         sse """{"type":"response.output_text.delta","delta":"partial"}"""
         + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"content_filter"}}}"""
     withFakeResponses [ filtered ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "filtered partial output is not committed as a model turn"
         Expect.contains (b.notices) (MindUnreachable) "content-filtered incomplete output faults at the boundary"
@@ -683,7 +683,7 @@ let ``E2E (real adapter, fake provider): incomplete Responses tool-call stream f
         + sse """{"type":"response.function_call_arguments.delta","delta":"{\"path\""}"""
         + sse """{"type":"response.incomplete","response":{"usage":{"input_tokens":11,"output_tokens":7},"incomplete_details":{"reason":"max_output_tokens"}}}"""
     withFakeResponses [ partialTool ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "write a note"
         Expect.isEmpty (b.said) "an incomplete tool call is not treated as silent rest"
         Expect.contains (b.notices) (MindUnreachable) "the incomplete tool-call stream faults at the boundary"
@@ -699,7 +699,7 @@ let ``E2E (real adapter, fake provider): the Responses reasoning path replays th
         + sse (sprintf """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"fs_write","arguments":%s}}""" (jstr argsJson))
         + sse """{"type":"response.completed","response":{}}"""
     withFakeResponsesCapturing [ r1; responsesSay "done reasoning" ] (fun baseUrl captured ->
-        let b = mkBeingF (responsesReasoningMind baseUrl) [ fsGrant ws ] ""
+        let b = mkHarnessF (responsesReasoningMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "the function_call ran the fs tool"
         Expect.contains (b.said) ("done reasoning") "the model replied after the tool result"
@@ -714,7 +714,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes openai-responses to t
         withFakeResponses [ responsesSay "routed through Responses" ] (fun baseUrl ->
             // the full config → dispatch → responses provider → wire path (fromConfig recognizes the openai-responses active)
             let cfg = Config.parse (sprintf """{"mind":{"active":"openai-responses","providers":{"openai-responses":{"model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","contextWindow":200000}}}}""" (jstr baseUrl))
-            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            let b = mkHarnessF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
             hears b "hi" |> ignore
             Expect.contains (b.said) ("routed through Responses") "fromConfig selected the Responses provider and the full wire path ran"))
 
@@ -722,7 +722,7 @@ let ``E2E (real adapter, fake provider): fromConfig routes by explicit provider 
     withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
         withFakeResponses [ responsesSay "routed by kind" ] (fun baseUrl ->
             let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","contextWindow":200000}}}}""" (jstr baseUrl))
-            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            let b = mkHarnessF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
             hears b "hi" |> ignore
             Expect.contains (b.said) ("routed by kind") "fromConfig selected the Responses provider from kind while active remained a profile name"))
 
@@ -730,7 +730,7 @@ let ``E2E (real adapter, fake provider): fromConfig refuses OpenAI-compatible pr
     withEnv "GALATEA_E2E_RESP_KEY" "sk-test" (fun () ->
         withFakeProvider """{"id":"m"}""" [] (fun baseUrl ->
             let cfg = Config.parse (sprintf """{"mind":{"active":"fast","providers":{"fast":{"kind":"openai-responses","model":"m","baseUrl":%s,"keyEnv":"GALATEA_E2E_RESP_KEY","maxTokens":1024}}}}""" (jstr baseUrl))
-            let b = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
+            let b = mkHarnessF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) [] ""
             hears b "hi" |> ignore
             Expect.isTrue (b.said |> Seq.exists (fun s -> s.Contains "stub mind")) "fromConfig shares production resolver gating"
             Expect.isEmpty (b.streamed) "the stub does not stream provider deltas"
@@ -757,7 +757,7 @@ let ``E2E (real adapter, fake provider): resolve applies production discovery an
 
 let ``E2E (real adapter, fake provider): the Anthropic SSE stream greets back and surfaces text deltas live`` () =
     withFakeAnthropic [ anthropicSay "hello from Anthropic" ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("hello from Anthropic") "the assembled reply surfaces" // anthropicStreamReply assembled the content_block deltas
         Expect.isTrue (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic")) "the text_delta surfaced live through faces.stream"
@@ -768,7 +768,7 @@ let ``E2E (real adapter, fake provider): the Anthropic SSE stream assembles a na
     let path = Path.Combine(ws, "anthro-note.txt")
     let argsJson = sprintf """{"path":%s,"content":"ANTHRO"}""" (System.Text.Json.JsonSerializer.Serialize path)
     withFakeAnthropic [ anthropicToolUse "fs_write" argsJson; anthropicSay "wrote it" ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [ fsGrant ws ] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [ fsGrant ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "the assembled tool_use (input_json_delta) ran the fs tool"
         Expect.equal (File.ReadAllText path) ("ANTHRO") "should be equal"
@@ -785,7 +785,7 @@ let ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_r
         + sse """{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}}"""
         + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ refusal ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "do something disallowed"
         Expect.isEmpty (b.said) "the streamed partial is discarded — no reply is fabricated for a classifier refusal"
         Expect.contains (b.notices) (MindUnreachable) "a refusal surfaces as the honest unreachable notice, not an empty rest"
@@ -793,12 +793,12 @@ let ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_r
 
 let ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply`` () =
     // the SSE opens 200 then carries an in-band `error` event (e.g. overloaded) — must surface as a Faulted, never a
-    // silently-swallowed empty/partial reply (the Anthropic path now honors the boundary the Responses path already did).
+    // silently-swallowed empty/partial reply (the Anthropic path now follows the boundary the Responses path already did).
     let errored =
         sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
         + sse """{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"""
     withFakeAnthropic [ errored ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "no words fabricated when the Anthropic stream carries an in-band error"
         Expect.contains (b.notices) (MindUnreachable) "the in-band error surfaces as the honest unreachable notice"
@@ -806,20 +806,20 @@ let ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faul
 
 let ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds`` () =
     // the provider 503s once (a brief overload), then returns the real reply: sendWithRetry must ABSORB the blip and
-    // recover — the being gets its reply, no fabricated fault. Proves in-think retry rides out a momentary transient.
+    // recover — the reply is produced, no fabricated fault. Proves in-think retry rides out a momentary transient.
     withFlakyProvider 1 (anthropicSay "recovered after a blip") (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         hears b "hi" |> ignore
         Expect.contains (b.said) ("recovered after a blip") "the transient 503 was retried within budget and the reply came through")
 
-let ``E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once`` () =
+let ``E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once`` () =
     // the key thunk returns a fresh value each call; two turns must carry DIFFERENT keys on the wire — proving the adapter
     // re-reads the key per request (a key rotated in the env takes effect without a restart), never captures it once.
     let auths = ResizeArray<string>()
     let n = ref 0
     withAuthCapturingAnthropic auths (fun baseUrl ->
-        let rotatingKey () = incr n; sprintf "rotating-key-%d" n.Value // simulate the env var being rotated between requests
-        let b = mkBeingF (fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl rotatingKey blobs 1024 None stream usage) [] ""
+        let rotatingKey () = incr n; sprintf "rotating-key-%d" n.Value // simulate env var rotation between requests
+        let b = mkHarnessF (fun blobs stream usage -> MindAdapter.anthropic "test-model" baseUrl rotatingKey blobs 1024 None stream usage) [] ""
         hears b "one" |> ignore
         hears b "two" |> ignore)
     Expect.isTrue (auths.Count >= 2) "two requests were made"
@@ -828,22 +828,22 @@ let ``E2E (real adapter, fake provider): the API key is re-resolved per request 
 
 let private ctxOverflow = """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"""
 
-let ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks`` () =
+let ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks`` () =
     // think 1 (200) grows the tail; think 2 hits a context-overflow 400 → the loop drops the oldest turns and re-thinks
-    // (request 3) on a smaller tail, which succeeds. Proves the being RECOVERS from an overflow (the char budget can't
+    // (request 3) on a smaller tail, which succeeds. Proves the runtime recovers from an overflow (the char budget can't
     // predict token cost) instead of faulting forever.
     withScriptedProvider [ (200, anthropicSay "ok"); (400, ctxOverflow); (200, anthropicSay "fits now") ] (anthropicSay "extra") (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         hears b "one" |> ignore             // request 1 → 200 "ok" (tail: one, ok)
         let live = hears b "two"            // request 2 → 400 overflow → drop oldest, re-think → request 3 → 200 "fits now"
-        Expect.contains (b.said) ("fits now") "the being recovered from the context overflow by re-thinking on a smaller tail"
+        Expect.contains (b.said) ("fits now") "the runtime recovered from the context overflow by re-thinking on a smaller tail"
         Expect.isFalse (live.state.active) "and came to rest, not stuck faulting")
 
 let ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)`` () =
     // a single-turn tail that overflows can't be shrunk below the newest turn → the loop stops shrinking and faults
     // honestly (never an infinite drop-and-retry), surfaced as the unreachable notice, never a fabricated reply.
     withScriptedProvider [ (400, ctxOverflow) ] ctxOverflow (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"             // 1 turn → overflow → can't drop below 1 → honest Faulted
         Expect.isEmpty (b.said) "no fabricated reply when even the minimal tail overflows"
         Expect.contains (b.notices) (MindUnreachable) "an unshrinkable overflow surfaces honestly"
@@ -857,7 +857,7 @@ let ``E2E (real adapter, fake provider): a content-less completed stream is a si
         + sse """{"type":"message_delta","usage":{"output_tokens":0}}"""
         + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ empty ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "no words are fabricated"
         Expect.isEmpty (b.notices) "a clean silent rest is not a provider fault"
@@ -865,13 +865,13 @@ let ``E2E (real adapter, fake provider): a content-less completed stream is a si
 
 let ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest`` () =
     withFakeOpenAi [ chatDone ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "Chat: no words are fabricated"
         Expect.isEmpty (b.notices) "Chat: a clean [DONE] rest is not a provider fault"
         Expect.isFalse (live.state.active) "Chat: the loop comes to rest")
     withFakeResponses [ sse """{"type":"response.completed","response":{}}""" ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "Responses: no words are fabricated"
         Expect.isEmpty (b.notices) "Responses: a clean response.completed rest is not a provider fault"
@@ -880,7 +880,7 @@ let ``E2E (real adapter, fake provider): content-less completed Chat and Respons
 let ``E2E (real adapter, fake provider): streams without terminal completion fault honestly, never silent-rest`` () =
     let chatPartial = sse """{"choices":[{"delta":{"content":"partial"}}]}"""
     withFakeOpenAi [ chatPartial ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "Chat: an unterminated stream is not committed as speech"
         Expect.contains (b.notices) (MindUnreachable) "Chat: missing [DONE] faults at the boundary"
@@ -888,14 +888,14 @@ let ``E2E (real adapter, fake provider): streams without terminal completion fau
     let responsesPartial =
         sse """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}"""
     withFakeResponses [ responsesPartial ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "Responses: an unterminated stream is not committed as speech"
         Expect.contains (b.notices) (MindUnreachable) "Responses: missing response.completed faults at the boundary"
         Expect.isFalse (live.state.active) "Responses: the loop stops instead of treating EOF as rest")
     let anthropicPartial = sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
     withFakeAnthropic [ anthropicPartial ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "Anthropic: an unterminated stream is not committed as speech"
         Expect.contains (b.notices) (MindUnreachable) "Anthropic: missing message_stop faults at the boundary"
@@ -906,7 +906,7 @@ let ``E2E (real adapter, fake provider): Anthropic message_start then message_st
         sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
         + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ terminalOnly ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "a stream missing the required message_delta is not committed as a silent reply"
         Expect.contains (b.notices) (MindUnreachable) "the incomplete Anthropic stream faults at the boundary"
@@ -917,7 +917,7 @@ let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fa
         sse """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"""
         + chatDone
     withFakeOpenAi [ chatToolWithoutName ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "call a tool"
         Expect.isEmpty (b.said) "Chat: a malformed tool call is not treated as silent rest"
         Expect.contains (b.notices) (MindUnreachable) "Chat: malformed terminal tool-call stream faults"
@@ -926,7 +926,7 @@ let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fa
         sse """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","arguments":"{}"}}"""
         + sse """{"type":"response.completed","response":{}}"""
     withFakeResponses [ responsesToolWithoutName ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "call a tool"
         Expect.isEmpty (b.said) "Responses: a malformed tool call is not treated as silent rest"
         Expect.contains (b.notices) (MindUnreachable) "Responses: malformed terminal tool-call stream faults"
@@ -937,7 +937,7 @@ let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fa
         + sse """{"type":"message_delta","usage":{"output_tokens":1}}"""
         + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ anthropicArgsWithoutToolStart ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "call a tool"
         Expect.isEmpty (b.said) "Anthropic: tool args without a tool_use block are not treated as silent rest"
         Expect.contains (b.notices) (MindUnreachable) "Anthropic: malformed terminal tool-call stream faults"
@@ -946,7 +946,7 @@ let ``E2E (real adapter, fake provider): malformed terminal tool-call streams fa
 let ``E2E (real adapter, fake provider): malformed SSE data faults honestly even if a terminal event follows`` () =
     let garbledThenStop = sse "{not-json}" + sse """{"type":"message_stop"}"""
     withFakeAnthropic [ garbledThenStop ] (fun baseUrl ->
-        let b = mkBeingF (anthropicMind baseUrl) [] ""
+        let b = mkHarnessF (anthropicMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "malformed provider data is not committed as a silent reply"
         Expect.contains (b.notices) (MindUnreachable) "malformed data faults honestly"
@@ -955,14 +955,14 @@ let ``E2E (real adapter, fake provider): malformed SSE data faults honestly even
 let ``E2E (real adapter, fake provider): OpenAI Chat refusal is speech; content-filter still faults`` () =
     let refusal = sse """{"choices":[{"delta":{"refusal":"I cannot comply."}}]}""" + chatDone
     withFakeOpenAi [ refusal ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.contains (b.said) "I cannot comply." "Chat refusal is model text, so it is surfaced as speech"
         Expect.isEmpty (b.notices) "Chat refusal text is not a provider fault"
         Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
     let filtered = sse """{"choices":[{"delta":{},"finish_reason":"content_filter"}]}""" + chatDone
     withFakeOpenAi [ filtered ] (fun baseUrl ->
-        let b = mkBeingF (openAiMind baseUrl) [] ""
+        let b = mkHarnessF (openAiMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.isEmpty (b.said) "filtered content is not treated as a silent reply"
         Expect.contains (b.notices) (MindUnreachable) "content_filter faults honestly at the boundary"
@@ -974,7 +974,7 @@ let ``E2E (real adapter, fake provider): Responses refusal streams are surfaced 
         + sse """{"type":"response.refusal.done","refusal":"I cannot comply."}"""
         + sse """{"type":"response.completed","response":{}}"""
     withFakeResponses [ refusal ] (fun baseUrl ->
-        let b = mkBeingF (responsesMind baseUrl) [] ""
+        let b = mkHarnessF (responsesMind baseUrl) [] ""
         let live = hears b "hi"
         Expect.contains (b.said) "I cannot comply." "Responses refusal text is model output, so it is surfaced as speech"
         Expect.isEmpty (b.notices) "Responses refusal text is not a provider fault"
@@ -983,7 +983,7 @@ let ``E2E (real adapter, fake provider): Responses refusal streams are surfaced 
 // ---------------- LIVE (opt-in): the ACTUAL rented LLM ----------------
 // SKIPPED unless you opt in: set GALATEA_E2E_LLM=1 and GALATEA_E2E_CONFIG=<ABSOLUTE path to galatea.config.json> (the
 // test runner's cwd is the test bin dir, so give an absolute path) whose active provider's key env var is set — exactly
-// the config used to run the being. They cost real tokens and are non-deterministic, so the assertions are BEHAVIOURAL
+// the config used to run the runtime. They cost real tokens and are non-deterministic, so the assertions are BEHAVIOURAL
 // (a reply was produced; the file got written; the fact was recalled), never exact wording. The key is read only from its env
 // var, never printed. Run e.g.:
 //   GALATEA_E2E_LLM=1 GALATEA_E2E_CONFIG="$PWD/galatea.config.json" ANTHROPIC_API_KEY=... \
@@ -1007,7 +1007,7 @@ let private liveCfg () : MindConfig option =
             else
                 failwithf "LIVE e2e config resolved to the stub: active=%s kind=%A keyed=%b contextTarget=%A maxTokens=%A" cfg.active resolved.activeKindName resolved.keyed resolved.contextTarget resolved.effMaxTokens
 
-let private liveBeing cfg grants skills = mkBeingF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) grants skills
+let private liveHarness cfg grants skills = mkHarnessF (fun blobs stream usage -> MindAdapter.fromConfig blobs stream usage cfg) grants skills
 // Honest skip: report the live tests as Ignored (Expecto's skiptest), not a silent pass, when not opted in.
 let private noteSkipped () = skiptest "LIVE e2e — set GALATEA_E2E_LLM=1 + GALATEA_E2E_CONFIG=<abs path> with the provider key env var set"
 
@@ -1015,7 +1015,7 @@ let ``LIVE (opt-in): the model produces a spoken reply to a greeting`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
-        let b = liveBeing cfg [] ""
+        let b = liveHarness cfg [] ""
         hears b "Hello — please greet me back in one short sentence." |> ignore
         Expect.isNonEmpty (b.said) "should be non-empty" // the real model actually produced words
 
@@ -1043,7 +1043,7 @@ let ``LIVE (opt-in): the model writes a file when asked, using the fs tool`` () 
     | Some cfg ->
         let ws = tmp ()
         let path = Path.Combine(ws, "live-note.txt")
-        let b = liveBeing cfg [ fsGrant ws ] ""
+        let b = liveHarness cfg [ fsGrant ws ] ""
         hears b (sprintf "Use your fs_write tool to write exactly the word BANANA into the file at %s, then tell me it's done." path) |> ignore
         Expect.isTrue (File.Exists path) ("the model should have written the file via fs_write")
         Expect.stringContains (File.ReadAllText path) ("BANANA") "should contain"
@@ -1052,7 +1052,7 @@ let ``LIVE (opt-in): the model remembers a fact and recalls it on a later turn``
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
-        let b = liveBeing cfg [] ""
+        let b = liveHarness cfg [] ""
         hears b "Please remember this for later: my favorite number is 42. Just acknowledge briefly." |> ignore
         hears b "What is my favorite number? Use your recall tool if you need to." |> ignore
         Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("42") "should contain"
@@ -1061,7 +1061,7 @@ let ``LIVE (opt-in): the model keeps the conversation thread across turns`` () =
     match liveCfg () with
     | None -> noteSkipped ()
     | Some cfg ->
-        let b = liveBeing cfg [] ""
+        let b = liveHarness cfg [] ""
         hears b "My name is Kai. Please remember it for this conversation." |> ignore
         hears b "What is my name?" |> ignore
         Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("Kai") "should contain"
@@ -1078,7 +1078,7 @@ let ``LIVE (opt-in): prompt caching is wired — a later turn READS the cached p
         // Two turns over a STABLE prefix (tools + system frame, byte-identical each turn): turn 1 writes the cache, a
         // later turn reads it. Proves the cache_control breakpoints actually produce hits on the real wire — not just
         // that the field is on the request. The real tool catalog + frame clears the model's minimum cacheable size.
-        let b = liveBeing cfg [] ""
+        let b = liveHarness cfg [] ""
         hears b "Hello. Please reply in one short sentence." |> ignore
         hears b "Thanks. Please reply in one short sentence." |> ignore
         let usage = String.concat " | " (List.ofSeq b.usage)
@@ -1283,8 +1283,8 @@ let tests =
             testCase "E2E: skill — the model lists the procedure-documents and reads one in" ``E2E: skill — the model lists the procedure-documents and reads one in``
             testCase "E2E: spawn — the model delegates a subtask to a child instance and uses its result" ``E2E: spawn — the model delegates a subtask to a child instance and uses its result``
             testCase "E2E: persistence — a memory and the conversation survive a restart" ``E2E: persistence — a memory and the conversation survive a restart``
-            testCase "E2E: own-time — the loop arms a wake and later rouses on its own clock" ``E2E: own-time — the loop arms a wake and later rouses on its own clock``
-            testCase "E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice" ``E2E: an unreachable mind — nothing fabricated is said; the body surfaces a system notice``
+            testCase "E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception" ``E2E: scheduled wake — the loop arms a wake and later thinks on a clock perception``
+            testCase "E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice" ``E2E: an unreachable mind — nothing fabricated is said; the runtime surfaces a system notice``
             unixCase "E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success" ``E2E: a tool that gives no answer becomes an attributed Invoked Refused, never a fabricated success``
             testCase "E2E: a path outside the granted workspace is honestly refused" ``E2E: a path outside the granted workspace is honestly refused``
             testCase "E2E: an unregistered tool is refused, never fabricated" ``E2E: an unregistered tool is refused, never fabricated``
@@ -1314,8 +1314,8 @@ let tests =
             testCase "E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest" ``E2E (real adapter, fake provider): an Anthropic classifier refusal (stop_reason) faults honestly, never a silent rest``
             testCase "E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply" ``E2E (real adapter, fake provider): a mid-stream Anthropic error event faults honestly, never a fabricated reply``
             testCase "E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds" ``E2E (real adapter, fake provider): a momentary 503 is retried within the budget, then succeeds``
-            testCase "E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once" ``E2E (real adapter, fake provider): the API key is re-resolved per request (honors rotation), not captured once``
-            testCase "E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks" ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks — never bricks``
+            testCase "E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once" ``E2E (real adapter, fake provider): the API key is re-resolved per request (uses rotation), not captured once``
+            testCase "E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks" ``E2E (real adapter, fake provider): a context-overflow 400 drops the oldest turns and re-thinks``
             testCase "E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)" ``E2E (real adapter, fake provider): a context overflow the newest turn can't fit faults honestly (bounded, no infinite shrink)``
             testCase "E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault" ``E2E (real adapter, fake provider): a content-less completed stream is a silent rest, not a fault``
             testCase "E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest" ``E2E (real adapter, fake provider): content-less completed Chat and Responses streams are silent rest``

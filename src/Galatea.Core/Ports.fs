@@ -6,10 +6,10 @@ open System.Threading.Tasks
 type Notice = MindUnreachable
 
 // Raised by a Mind adapter when the provider REJECTS the request because the prompt exceeds the model's context window.
-// The body keeps no tokenizer (it can only APPROXIMATE the limit with a char budget, which is blind to image payloads, the
+// The runtime keeps no tokenizer (it can only APPROXIMATE the limit with a char budget, which is blind to image payloads, the
 // tool catalog, and char-vs-token density), so an open-loop estimate can always overshoot. This closes the loop: the shell
-// catches it and re-thinks on a smaller tail (dropping the oldest turns) rather than faulting — so a mis-sized window can
-// never brick the being. Distinct from a generic provider fault precisely because it is RECOVERABLE by sending less.
+// catches it and re-thinks on a smaller tail (dropping the oldest turns) rather than faulting — so a mis-sized window
+// cannot leave the runtime stuck. Distinct from a generic provider fault precisely because it is RECOVERABLE by sending less.
 exception ContextWindowExceeded of string
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
@@ -22,7 +22,7 @@ type Mind = { think: Prompt -> System.Threading.CancellationToken -> Task<Reply>
 
 type Memory =
     { remember: MemoryEdit -> Task<unit>
-      readAll: unit -> Task<MemoryItem list> } // guaranteed full self-transparency; never the allowlist
+      readAll: unit -> Task<MemoryItem list> } // guaranteed full record visibility; never the allowlist
 
 type Tools =
     { invoke: ToolCall -> Task<Outcome>        // unregistered → Refused, never a fabricated success

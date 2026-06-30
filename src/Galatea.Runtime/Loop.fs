@@ -32,10 +32,10 @@ type Env =
       recentBound: int             // NOT the tail size (the tail is char-bounded to the budget): the near-overflow signal's
                                    // spacing (>= this many committed events between signals) and the callId-resume scan window
       timeout: TimeSpan            // OPTIONAL hard wall-clock cap on a single think (Timeout.InfiniteTimeSpan = none, the default — no ceiling). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled mind faults); a deployment sets a finite value here only to bound cost/latency
-      toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools self-bound (run via its grant, mcp via its call timeout, spawn is a child being), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
+      toolTimeout: TimeSpan        // the per-INVOKE backstop, SEPARATE + generous: tools have their own bounds (run via its grant, mcp via its call timeout, spawn is a child runtime instance), so this only catches a genuinely HUNG tool — binding a tool to the think deadline would wrongly fault a long sub-agent (a claude / codex delegation) mid-work
       pace: unit -> Task<unit>     // compute pacing before a Think: slows, never forbids
       constitution: unit -> Block list // the seeded given (the standing frame), read fresh each think — immutable
-      profile: unit -> Block list // the reserved, self-authored profile, furnished unconditionally by name (the current who-I-am)
+      profile: unit -> Block list // the reserved, model-authored profile, furnished unconditionally by name (the current profile entry)
       report: RuntimeStatus -> unit // surface the live snapshot for the `status` built-in (no-op if unused)
       notePromptChars: int -> unit } // report the assembled input's char size after each assemble — the shell pairs it with the provider's returned token count to calibrate the budget toward a contextWindow (no-op if unused)
 
@@ -59,21 +59,21 @@ module Loop =
     [<Literal>]
     let private substrateWho = "substrate"
 
-    // A neutral substrate notice (a Perceived — the same inbound path a person or the clock uses): the model cannot see the
-    // token budget, so the body, which can, states the bare fact as the window nears full. It carries ONLY the situation and
-    // this body's own mechanics (window filling, the dropped stay recall-able, a reply written now rides the tail) — never a
-    // structured form or a checkpoint practice. Not because a notice could compel a reply (it can't — the model is free to
-    // ignore it; honor governs the OUTPUT, the body never gates the reply), but because a form is behavior-shaping content,
-    // and behavior is authored by the seed and the model's cognition, never hardcoded in the body. A checkpoint form, if an
-    // owner wants one, lives in the constitution seed (or the model's profile), not here. § The window.
+    // A neutral substrate notice (a Perceived — the same inbound path a person or the clock uses): the model cannot see
+    // the token budget, so the runtime, which can, states the bare fact as the window nears full. It carries ONLY the
+    // situation and the runtime mechanics (window filling, the dropped stay recall-able, a reply written now rides
+    // the tail) — never a structured form or a checkpoint practice. Not because a notice could compel a reply (it can't
+    // — the model is free to ignore it; the default interpreter policy governs the OUTPUT, the runtime never gates the
+    // reply), but because a form is behavior-shaping content. A checkpoint form, if an owner wants one, lives in the constitution seed
+    // (or the model's profile), not here. § The window.
     let private nearFullNotice =
-        "(the attention window is nearly full — the oldest turns will soon drop from your view. "
-        + "They remain in the record, reachable by recall. A reply you write now stays in the recent tail.)"
+        "(the attention window is nearly full — the oldest turns will soon drop from the model-visible view. "
+        + "They remain in the record, reachable by recall. A reply written now stays in the recent tail.)"
 
     // what a folded event's outbox entry needs after its commit, carried through the work queue so the
     // single-writer loop stays the only thing that mutates the store.
     type private Ack =
-        | AckNone               // an external input or an own-time clock perception — nothing to settle
+        | AckNone               // an external input or a scheduled wake clock perception — nothing to settle
         | AckOutbox of string   // a dispatched effect's resolution — mark its entry Done now it's journaled
 
     let private faultOf (ex: exn) =
@@ -127,15 +127,15 @@ module Loop =
             | Invoke (cid, tool, args) ->
                 setStatus Started
                 try
-                    // A GENEROUS per-invoke backstop (toolTimeout), separate from the think deadline: a tool self-bounds
-                    // (run via its grant timeout, mcp via its call timeout, spawn is a child being), so this only fires
-                    // for a genuinely hung tool — the being never freezes — while a long sub-agent delegation is NOT
+                    // A GENEROUS per-invoke backstop (toolTimeout), separate from the think deadline: a tool has its own bounds
+                    // (run via its grant timeout, mcp via its call timeout, spawn is a child runtime instance), so this only fires
+                    // for a genuinely hung tool — the runtime never freezes — while a long sub-agent delegation is NOT
                     // faulted at the (short) think timeout.
                     let! outcome = (env.tools.invoke { tool = tool; args = args }).WaitAsync env.toolTimeout
                     return Some(Answered(cid, outcome))
                 with ex ->
-                    // a tool that gives no answer (its own timeout / throw) IS the tool refusing — an attributed Answered
-                    // Refused (Faulted is reserved for MIND faults, which carry no tool), so its Tool turn stays self-described.
+                    // a tool that gives no answer (tool-local timeout / throw) IS the tool refusing — an attributed Answered
+                    // Refused (Faulted is reserved for model-call faults, which carry no tool), so its Tool turn remains attributed to the tool.
                     return Some(Answered(cid, Refused("no answer — " + faultOf ex)))
             | Think ->
                 setStatus Held // committed, awaiting the compute budget
@@ -149,12 +149,12 @@ module Loop =
                 // the cap so the await returns even if a mind ignores the token. A hung mind → Faulted.
                 use cts = new CancellationTokenSource()
                 cts.CancelAfter env.timeout
-                // Close the loop on the provider's context-window limit. The body keeps no tokenizer, so its char budget
+                // Close the loop on the provider's context-window limit. The runtime keeps no tokenizer, so its char budget
                 // can only APPROXIMATE the limit (blind to image payloads, the tool catalog, char-vs-token density) — an
-                // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the body drops the OLDEST
+                // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the runtime drops the OLDEST
                 // turns (by RECENCY — reaching the image / dense turns the char budget can't see) and re-thinks, halving
-                // the tail until it fits or only the newest turn remains. So a mis-sized window can NEVER brick the being;
-                // if even the newest turn overflows, an honest Faulted. The dropped turns stay in the ledger (recall
+                // the tail until it fits or only the newest turn remains. So a mis-sized window cannot leave the runtime
+                // stuck; if even the newest turn overflows, an honest Faulted. The dropped turns stay in the ledger (recall
                 // reaches them) — lossless underneath, as ever.
                 let mutable recent = live.recent // shrunk (oldest-first) on each overflow; an imperative loop (a nested let-rec task is not statically compilable)
                 let mutable outcome = None
@@ -174,7 +174,7 @@ module Loop =
                     | ContextWindowExceeded _ when List.length recent > 1 ->
                         recent <- recent |> List.skip (List.length recent / 2) // drop the oldest half, re-think on a smaller tail
                     | ex ->
-                        do! env.faces.notify MindUnreachable // unreachable, or even the newest turn overflows; the body never speaks for the mind
+                        do! env.faces.notify MindUnreachable // unreachable, or even the newest turn overflows; the runtime never fabricates model output
                         outcome <- Some(Faulted(faultOf ex))
                 return outcome
         }
@@ -184,7 +184,7 @@ module Loop =
     //
     // A thought's several `Invoke`s are a parallel SET (joined by `awaiting`, which `decide` discharges
     // order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock instead of serializing,
-    // while the being-instance stays one continuous self: only the slow IO overlaps; State and the event record are the loop's
+    // while the runtime instance stays one continuous record: only the slow IO overlaps; State and the event record are the loop's
     // alone to write, and the results fold back one event at a time. A lone Think keeps the ordered (serial) path, so its
     // CallId minting is race-free. Concurrency is safe at the store: the single-writer loop alone mutates outbox state.
     let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list> =
@@ -208,7 +208,7 @@ module Loop =
 
     // How far BACK to read the ledger when restoring the tail at boot — a necessary bounded-boot-memory floor (reading the
     // whole ledger is O(life)), generous enough that for realistic turn sizes it over-reads and the char-trim below sizes
-    // the tail precisely to the budget. Only a being of very many TINY turns would under-restore (the older turns stay in
+    // the tail precisely to the budget. Only an instance with very many TINY turns would under-restore (the older turns stay in
     // the ledger, recall-reachable, and the tail re-grows forward). The exact resume point — a tail watermark persisted in
     // the snapshot, read forward from — is the deferred "bound from-genesis replay" refinement (then this becomes exact).
     [<Literal>]
@@ -262,7 +262,7 @@ module Loop =
             | AckOutbox id -> Store.markDone env.dir id
             | AckNone -> ()
 
-            // a committed clock perception (own-time fired) discharges any now-due armed wake — disarm AFTER the commit,
+            // a committed clock perception from a scheduled wake discharges any now-due armed wake — disarm AFTER the commit,
             // never before, so a crash in this window leaves the wake armed and it fires LATE on restart (fire-late, never a silent drop).
             match ev with
             | Perceived (Sender who, _) when who = clockWho && not noop ->
@@ -297,7 +297,7 @@ module Loop =
 
             // near-overflow: when the tail crosses ~80% of that char budget, the model can still see most of what is about
             // to drop, so hand it a substrate Perceived noting so — its next reply MAY be a checkpoint that rides the tail
-            // (the body neither writes nor identifies it; § The window). Rate-limited by WATERMARK DISTANCE: at least
+            // (the runtime neither writes nor identifies it; § The window). Rate-limited by WATERMARK DISTANCE: at least
             // recentBound committed events between signals, so a tool cascade or a perception flood — many active folds
             // over a tail that stays full — yields at most one notice per that many events, and the notice's own think
             // cannot re-trigger it. Best-effort (recomputed, not recovered): a crash before it folds just re-evaluates
@@ -338,8 +338,8 @@ module Loop =
 
     // The production single-writer loop. A turn's cascade drains to rest before the next external input is read (the
     // priority discipline, so an input flood can't starve in-flight results). On start it redrives any outbox a previous
-    // run left. At rest it blocks for the next input, waking when an armed wake falls due (the loop's self-scheduled
-    // own-time — the only spontaneous trigger; there is no imposed heartbeat). Stops on a closed inbox.
+    // run left. At rest it blocks for the next input, waking when an armed wake falls due. A scheduled wake is the only
+    // spontaneous trigger; there is no imposed heartbeat. Stops on a closed inbox.
     let run (env: Env) (inbox: ChannelReader<Sender * Block list>) (state0: State) (wm0: int) : Task =
         task {
             let work = Queue<Ack * Event>()
@@ -360,18 +360,18 @@ module Loop =
                     live <- live'
                     for r in results do work.Enqueue r
                 else
-                    // at rest — self-scheduled own-time is the armed wakes (no imposed beat). Fire a due one as a clock
-                    // perception (an occasion the model answers, the body never naming the topic), else block for the next
+                    // at rest — scheduled wakes are armed wakes (no imposed beat). Fire a due one as a clock
+                    // perception (an occasion the model answers, the runtime never naming the topic), else block for the next
                     // input until the earliest armed wake falls due.
                     let now = nowMs ()
                     let armed = Store.readWakes env.dir // read once per idle pass (this branch blocks afterwards, so it's not a spin)
                     let dueWake = armed |> List.exists (fun (Instant w) -> w <= now)
                     if dueWake then
-                        // fire ONE own-time occasion as a clock perception. A slept host can leave several wakes past-due
-                        // at once; the perception carries no topic, so they collapse to one rousing (fire-late). The DISARM
+                        // fire ONE scheduled wake as a clock perception. A slept host can leave several wakes past-due
+                        // at once; the perception carries no topic, so they collapse to one wake signal (fire-late). The DISARM
                         // happens after that perception commits (in foldOnce), never here — a crash before the commit leaves
                         // the wake armed and it simply fires late, never silently dropped.
-                        work.Enqueue(AckNone, Perceived(Sender clockWho, [ Text "(the time you set has come)" ]))
+                        work.Enqueue(AckNone, Perceived(Sender clockWho, [ Text "(a scheduled wake is due)" ]))
                     else
                         let nextWake = armed |> List.fold (fun acc (Instant w) -> min acc w) Int64.MaxValue
                         use cts = new CancellationTokenSource()

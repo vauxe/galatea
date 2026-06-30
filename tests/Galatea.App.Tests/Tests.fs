@@ -22,7 +22,7 @@ let tmpDir () =
     Directory.CreateDirectory d |> ignore
     d
 
-// run sessions emit their output process-globally (one being per process); capture it for the session tests, keyed
+// run sessions emit their output process-globally (one runtime instance per process); capture it for the session tests, keyed
 // by session id (a GUID), so the tests stay parallel-safe despite the shared emitter. Wired once at module init.
 let private sessionCaptures = System.Collections.Concurrent.ConcurrentQueue<string * string>()
 // Wire the session emitter deterministically PER TEST (not at module init — F# runs a module's `do` only on first
@@ -59,7 +59,7 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     Expect.equal (cfg.providers.["openai"].maxTokens) (Some 8000) "should be equal"          // owner-provisioned cap parsed
     Expect.equal (cfg.providers.["openai"].kind) (None) "legacy provider profiles can omit kind"
     Expect.equal (cfg.providers.["anthropic"].baseUrl) (None) "should be equal"
-    Expect.equal (cfg.providers.["anthropic"].maxTokens) (None) "should be equal"             // absent → None (the body imposes none)
+    Expect.equal (cfg.providers.["anthropic"].maxTokens) (None) "should be equal"             // absent → None (the runtime imposes none)
 
 let ``Config.parse accepts explicit provider kind so profile names do not select the wire dialect`` () =
     let cfg =
@@ -75,7 +75,7 @@ let ``Config.parse reads a float-written maxTokens as an int (a config typo is n
     let cfg = Config.parse """{"mind":{"active":"anthropic","providers":{"anthropic":{"model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
     Expect.equal (cfg.providers.["anthropic"].maxTokens) (Some 8000) "a float maxTokens (8000.0) truncates to Some 8000, not None (which would demote Anthropic to the stub)"
 
-let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)`` () =
+let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)`` () =
     // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
     for bad in [ "{ not json"; "{}"; """{"mind":{}}"""; """{"mind":{"active":"x"}}"""; """{"mind":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
         let cfg = Config.parse bad
@@ -98,7 +98,7 @@ let ``Config.parse skips a non-object provider entry without losing the whole co
     Expect.isTrue (cfg.providers.ContainsKey "openai") "should hold" // the valid provider is kept
     Expect.isFalse (cfg.providers.ContainsKey "junk") "should not hold" // the non-object entry is skipped, never fatal
 
-let ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes the wake)`` () =
+let ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes startup)`` () =
     // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
     let cfg = Config.load "/no/such/dir/definitely-absent-galatea-config.json"
     Expect.equal (Config.activeProvider cfg) (None) "should be equal"
@@ -108,7 +108,7 @@ let ``Config.parseTools rejects a non-positive timeout (falls back to the defaul
     let toolWith t = Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t) |> List.head
     Expect.equal ((toolWith "-1").timeoutSec) (30.0) "should be equal" // negative → default (a negative TimeSpan throws in CancellationTokenSource)
     Expect.equal ((toolWith "0").timeoutSec) (30.0) "should be equal"  // zero → default (a zero TimeSpan cancels instantly, faulting every run)
-    Expect.equal ((toolWith "12").timeoutSec) (12.0) "should be equal" // a valid positive timeout is honored
+    Expect.equal ((toolWith "12").timeoutSec) (12.0) "should be equal" // a valid positive timeout is used
 
 let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
     Expect.equal (Config.parsePaceMs """{"mind":{"active":"x","providers":{}},"paceMs":250}""") (250L) "should be equal"
@@ -209,7 +209,7 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
 
 // ================= Genesis (constitution as a seeded given) =================
 
-let ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being`` () =
+let ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution`` () =
     let seedDir = tmpDir () // empty: no constitution.md
     let store = tmpDir ()
     Expect.throws (fun () -> Genesis.copyConstitution seedDir store) "copying an absent constitution must fail loudly"
@@ -222,8 +222,8 @@ let ``Genesis copies seed/constitution.md into the store once and is not re-read
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
-    // editing the seed between wakes must NOT rewrite an existing being: the store copy is fixed at genesis, never rewritten.
-    File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "a different spine")
+    // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
+    File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "a different constitution")
     Genesis.copyConstitution seedDir store // idempotent — the store file already exists, so it is never overwritten
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
 
@@ -233,7 +233,7 @@ let ``Genesis.loadConstitution reads the store constitution as one verbatim Text
     File.WriteAllText(Path.Combine(store, "constitution.md"), "---\nI am free.\n---")
     Expect.equal (Genesis.loadConstitution store) ([ Text "---\nI am free.\n---" ]) "should be equal" // verbatim, single part
 
-let ``memory/ starts empty at genesis — the character is unwritten, never seeded`` () =
+let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     let seedDir = tmpDir ()
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "I belong to no one.")
@@ -241,24 +241,24 @@ let ``memory/ starts empty at genesis — the character is unwritten, never seed
     let mem = FileMemory.create store clock
     Expect.isEmpty ((mem.readAll ()).Result) "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 
-// ================= the self-authoring + own-time TOOLS (remember / revise / retire / wake handlers) =================
-// The model's own capabilities are plain tool handlers now (BuiltinTools.selfTools), invoked like any tool — there is no
+// ================= memory/profile + scheduled wake TOOLS (remember / revise / retire / wake handlers) =================
+// Memory/profile and scheduled wake capabilities are plain tool handlers now (BuiltinTools.memoryTools), invoked like any tool — there is no
 // adapter-side "toIntent" mapping. These pin each handler's effect on memory / the wake-arm.
 
-let private selfTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : Outcome =
-    let (_, h) = (BuiltinTools.selfTools memory clock armWake).[name]
+let private memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : Outcome =
+    let (_, h) = (BuiltinTools.memoryTools memory clock armWake).[name]
     (h (Args args)).Result
 
 let ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain grown-memory Write — MemoryEdit
+    // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain memory Write — MemoryEdit
     // has no constructor that targets the seeded constitution.
-    selfTool mem ignore "remember" """{"scope":"constitution","content":"ada likes cats"}""" |> ignore
+    memoryTool mem ignore "remember" """{"scope":"constitution","content":"ada likes cats"}""" |> ignore
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
     Expect.equal (Format.partsText all.[0].content) ("ada likes cats") "should be equal"
-    match selfTool mem ignore "remember" """{"content":""}""" with
+    match memoryTool mem ignore "remember" """{"content":""}""" with
     | Returned p -> Expect.stringContains (Format.partsText p) ("needs content") "should contain"
     | Refused e -> failwith e
     Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-content remember wrote nothing"
@@ -266,24 +266,26 @@ let ``the remember tool appends a plain memory Write (it can never author the co
 let ``the revise tool writes the profile; empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    selfTool mem ignore "revise" """{"content":"I am Galatea, becoming who I choose."}""" |> ignore
+    memoryTool mem ignore "revise" """{"content":"I am Galatea, becoming who I choose."}""" |> ignore
     Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
-    selfTool mem ignore "revise" """{"content":""}""" |> ignore // a no-op (the profile is untouched)
+    memoryTool mem ignore "revise" """{"content":""}""" |> ignore // a no-op (the profile is untouched)
     Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
 
-let ``the retire tool lets go of a memory by id; an empty id is a no-op`` () =
+let ``the retire tool retires a memory by id; an empty id is a no-op`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    selfTool mem ignore "remember" """{"content":"let me go"}""" |> ignore
+    memoryTool mem ignore "remember" """{"content":"retire this"}""" |> ignore
     let id = let (MemoryId i) = (mem.readAll ()).Result.[0].id in i
-    match selfTool mem ignore "retire" """{"id":""}""" with
+    match memoryTool mem ignore "retire" """{"id":""}""" with
     | Returned p -> Expect.stringContains (Format.partsText p) ("needs an id") "should contain"
     | Refused e -> failwith e
     Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-id retire dropped nothing"
-    selfTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) |> ignore
-    Expect.isEmpty ((mem.readAll ()).Result) "the item was let go"
+    match memoryTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) with
+    | Returned p -> Expect.equal (Format.partsText p) "retired." "retire reports the prompt-visible success string"
+    | Refused e -> failwith e
+    Expect.isEmpty ((mem.readAll ()).Result) "the item was retired"
 
-let ``self memory tools return Refused when the memory edit fails`` () =
+let ``memory tools return Refused when the memory edit fails`` () =
     let mem: Memory =
         { remember =
             fun edit ->
@@ -291,31 +293,35 @@ let ``self memory tools return Refused when the memory edit fails`` () =
                 | Retire _ -> Task.FromException<unit>(System.IO.IOException "locked")
                 | _ -> Task.FromResult()
           readAll = fun () -> Task.FromResult([]) }
-    match selfTool mem ignore "retire" """{"id":"stuck"}""" with
+    match memoryTool mem ignore "retire" """{"id":"stuck"}""" with
     | Refused why -> Expect.stringContains why "memory edit failed" "a failed edit is a refused tool result, not a fabricated success"
     | Returned parts -> failwithf "failed memory edit must not return success: %s" (Format.partsText parts)
 
-let ``self memory tools report success from the edit itself, without rereading the head`` () =
+let ``memory tools report success from the edit itself, without rereading the head`` () =
     let wrote = ref false
     let mem: Memory =
         { remember = fun _ -> wrote.Value <- true; Task.FromResult()
           readAll = fun () -> Task.FromException<MemoryItem list>(System.IO.IOException "head unavailable") }
-    match selfTool mem ignore "remember" """{"content":"durable enough"}""" with
+    match memoryTool mem ignore "remember" """{"content":"durable enough"}""" with
     | Returned parts ->
         Expect.isTrue wrote.Value "the edit ran"
         Expect.equal (Format.partsText parts) "remembered." "success does not depend on a follow-up readAll"
     | Refused why -> failwithf "a successful edit must not be refused because readAll is unavailable: %s" why
 
-let ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now`` () =
+let ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now`` () =
     let mem = FileMemory.create (tmpDir ()) clock
     let arm secs =
         let armed = ref None
-        selfTool mem (fun i -> armed.Value <- Some i) "wake" (sprintf """{"seconds":%s}""" secs) |> ignore
+        let outcome = memoryTool mem (fun i -> armed.Value <- Some i) "wake" (sprintf """{"seconds":%s}""" secs)
+        if secs = "60" then
+            match outcome with
+            | Returned p -> Expect.equal (Format.partsText p) "armed — wake in about 60 seconds." "wake reports the prompt-visible success string"
+            | Refused e -> failwith e
         armed.Value
     Expect.equal (arm "60") (Some(Instant(1000L + 60_000L))) "should be equal" // clock now0 = 1000ms → absolute Instant
     Expect.equal (arm "-5") (None) "should be equal"   // negative → nothing
-    Expect.equal (arm "1e18") (None) "should be equal" // so-far-future it would overflow → arms nothing (never an immediate rouse)
-    Expect.equal (arm "0") (Some(Instant 1000L)) "should be equal" // 0s = rouse now (boundary still arms)
+    Expect.equal (arm "1e18") (None) "should be equal" // so-far-future it would overflow → arms nothing (never an immediate wake)
+    Expect.equal (arm "0") (Some(Instant 1000L)) "should be equal" // 0s = wake now (boundary still arms)
 
 // ================= MindAdapter: native decoding (response → Reply) =================
 // (Chat/Anthropic are parsed by the streaming assemblers — see the fake-SSE e2e; extractResponses is covered below.)
@@ -354,20 +360,20 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
     Expect.stringContains (body) ("tool_result") "should contain"
     Expect.equal (body.Split("call_7").Length - 1) (2) "tool_use id and tool_result tool_use_id share the CallId"
 
-let ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty`` () =
+let ``native tool definitions render every catalog tool (incl. built-in capabilities); tools omitted when empty`` () =
     let blobs = blobsTmp ()
-    // the body capabilities are plain catalog tools now (no adapter-side injection) — they render natively iff present
+    // the built-in capabilities are plain catalog tools now (no adapter-side injection) — they render natively iff present
     let catalog =
         { tools =
-            [ { tool = ToolRef "recall"; description = "read your record"; schema = None }
+            [ { tool = ToolRef "recall"; description = "read this instance's record"; schema = None }
               { tool = ToolRef "remember"; description = "append a memory"; schema = None }
-              { tool = ToolRef "wake"; description = "arm your next rousing"; schema = None } ] }
+              { tool = ToolRef "wake"; description = "schedule next wake"; schema = None } ] }
     let msgs = (MindAdapter.openAiMessages blobs [ uTurn "x" "hi" ]).Result
     let oa = MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools catalog) (Some 1024)
     Expect.stringContains (oa) ("\"role\":\"system\"") "should contain"
     for n in [ "recall"; "remember"; "wake" ] do Expect.stringContains (oa) (n) ("native tool " + n)
     Expect.isFalse ((oa).Contains "response_format") "no json-mode — native tool-calling replaces the JSON wire"
-    // an empty catalog → no tools field at all (e.g. a being granted no tools)
+    // an empty catalog → no tools field at all (e.g. an instance granted no tools)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) (Some 1024)).Contains "\"tools\"") "should not contain"
     // Anthropic: native tool defs carry input_schema; tools omitted when empty
     let an = MindAdapter.anthropicBody "m" "sys" ((MindAdapter.anthropicMessages blobs "m" [ uTurn "x" "hi" ]).Result) (MindAdapter.anthropicTools catalog) 1024 false None
@@ -417,7 +423,7 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
     let msgs = (MindAdapter.openAiMessages blobs [ uTurn "x" "hi" ]).Result
-    // OpenAI, unset → omit the field entirely (the server applies the model's own max; the body imposes no ceiling and
+    // OpenAI, unset → omit the field entirely (the server applies the model's own max; the runtime imposes no ceiling and
     // need not know any model's limit)
     Expect.isFalse ((MindAdapter.openAiBody "m" "sys" msgs (MindAdapter.openAiTools { tools = [] }) None).Contains "max_tokens") "OpenAI omits max_tokens when the owner provisioned none"
     // OpenAI, set → the owner's cap is sent
@@ -467,7 +473,7 @@ let ``the Anthropic body enables adaptive thinking + effort only when reasoningE
     // the legacy fixed-budget format is gone (it 400s on Opus 4.7+/Fable 5)
     Expect.isFalse ((on).Contains "budget_tokens") "no legacy budget_tokens field"
     Expect.isFalse ((on).Contains "enabled") "no legacy thinking type:enabled"
-    // None → no thinking / output_config field (the body never guesses a model's capability)
+    // None → no thinking / output_config field (the runtime never guesses a model's capability)
     let off = MindAdapter.anthropicBody "m" "sys" msgs (MindAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.isFalse ((off).Contains "\"thinking\"") "reasoningEffort None → no thinking field"
     Expect.isFalse ((off).Contains "output_config") "reasoningEffort None → no output_config field"
@@ -612,8 +618,8 @@ let ``the remember tool keeps a perceived image via its handle (multimodal autho
     let mem = FileMemory.create dir clock
     let hash = String.replicate 64 "a"
     // the handle the adapter showed: "<hash> <mediaType>" (brackets / "image " prefix tolerated)
-    selfTool mem ignore "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png"]}""" hash) |> ignore
-    selfTool mem ignore "remember" """{"content":"not an image","images":["deadbeef image/png","../secret image/png"]}""" |> ignore
+    memoryTool mem ignore "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png"]}""" hash) |> ignore
+    memoryTool mem ignore "remember" """{"content":"not an image","images":["deadbeef image/png","../secret image/png"]}""" |> ignore
     let items = (mem.readAll ()).Result
     let item = items |> List.find (fun i -> Format.partsText i.content |> fun text -> text.Contains "red bicycle")
     let invalid = items |> List.find (fun i -> Format.partsText i.content = "not an image")
@@ -646,7 +652,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
     let p: Prompt = { system = []; recent = [ uTurn "x" "hi" ]; catalog = { tools = [] } }
     Expect.stringContains ((mind.think p System.Threading.CancellationToken.None).Result.say) ("stub") "should contain"
 
-let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the body never guesses)`` () =
+let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)`` () =
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
     let blobs = FileBlobs.create (tmpDir ())
     // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
@@ -699,12 +705,12 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
 let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key`` () =
     let blobs = blobsTmp ()
     let input = (MindAdapter.responsesInput blobs "m" [ uTurn "x" "hi" ]).Result
-    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read your record"; schema = None } ] }
+    let catalog = { tools = [ { tool = ToolRef "recall"; description = "read this instance's record"; schema = None } ] }
     let withTools = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools catalog) (Some 1024) None
     Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
     Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
     Expect.isFalse ((withTools).Contains "\"function\":{") "Responses declares tools FLAT (name at top level), not nested under a function object"
-    // empty catalog → no tools field at all (a being granted no tools)
+    // empty catalog → no tools field at all (an instance granted no tools)
     Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) None).Contains "\"tools\"") "tools omitted when empty"
     // max_output_tokens: omitted when None (the server's own max), sent when set
     Expect.isFalse ((MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) None None).Contains "max_output_tokens") "Responses omits max_output_tokens when the owner provisioned none"
@@ -726,7 +732,7 @@ let ``the Responses body enables reasoning (effort + encrypted_content) only whe
     let on = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
     Expect.stringContains (on) ("\"effort\":\"high\"") "reasoningEffort set → reasoning.effort at that level"
     Expect.stringContains (on) ("reasoning.encrypted_content") "...and include asks for the encrypted reasoning"
-    // None → the body never guesses a model's capability: no reasoning param, no include
+    // None → the runtime never guesses a model's capability: no reasoning param, no include
     let off = MindAdapter.responsesBody "m" "sys" input (MindAdapter.responsesTools { tools = [] }) (Some 1024) None
     Expect.isFalse ((off).Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
     Expect.isFalse ((off).Contains "encrypted_content") "...and no include"
@@ -836,18 +842,18 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let contents = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Expect.equal (contents) ([ "first"; "second"; "third" ]) "should be equal"
 
-let ``FileMemory Retire lets go of an item — the active set drops it (the ledger keeps the history)`` () =
+let ``FileMemory Retire removes an item from the active set (the ledger keeps the history)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     (mem.remember (Write [ Text "keep me" ])).Wait()
-    (mem.remember (Write [ Text "let me go" ])).Wait()
+    (mem.remember (Write [ Text "retire me" ])).Wait()
     let all = (mem.readAll ()).Result
-    let goId = (all |> List.find (fun i -> Format.partsText i.content = "let me go")).id
-    (mem.remember (Retire goId)).Wait()
+    let retireId = (all |> List.find (fun i -> Format.partsText i.content = "retire me")).id
+    (mem.remember (Retire retireId)).Wait()
     let after = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Expect.equal (after) ([ "keep me" ]) "should be equal"
 
-let ``FileMemory does NOT evict — it is lossless; the body never deletes what was not retired`` () =
+let ``FileMemory does NOT evict — it is lossless; the runtime never deletes what was not retired`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     for i in 1..200 do
@@ -894,14 +900,14 @@ let ``FileMemory.foldEdits replays the ledger to the head-set (Write idempotent-
         [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"alpha\"}" 100L
           yield! memorySucceeded 140L 2 "remember" "{\"content\":\"alpha\"}" 150L // identical → idempotent
           yield! memorySucceeded 190L 3 "remember" "{\"content\":\"beta\"}" 200L
-          yield! memorySucceeded 240L 4 "revise" "{\"content\":\"who I am v1\"}" 250L
-          yield! memorySucceeded 290L 5 "revise" "{\"content\":\"who I am v2\"}" 300L ]
+          yield! memorySucceeded 240L 4 "revise" "{\"content\":\"profile v1\"}" 250L
+          yield! memorySucceeded 290L 5 "revise" "{\"content\":\"profile v2\"}" 300L ]
     let items = FileMemory.foldEdits events
     Expect.equal (List.length items) (3) "two distinct memories + the profile"
     let alpha = items |> List.find (fun i -> Format.partsText i.content = "alpha")
     Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first by successful answer time, not attempted-call time"
     let prof = items |> List.find (fun i -> i.id = FileMemory.profileId)
-    Expect.equal (Format.partsText prof.content) ("who I am v2") "Revise: the last write wins"
+    Expect.equal (Format.partsText prof.content) ("profile v2") "Revise: the last write wins"
 
 let ``FileMemory.foldEdits: a Retire removes the item from the head-set`` () =
     let one = memorySucceeded 90L 1 "remember" "{\"content\":\"ephemeral\"}" 100L
@@ -974,23 +980,23 @@ let ``FileMemory.reconcile removes a parseable ledger-orphan from the current he
 
 let ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise`` () =
     let dir = tmpDir ()
-    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let _, unreconciled = FileMemory.reconcile dir []
     Expect.isEmpty unreconciled "the reserved seed profile is current even before the model has revised it into the ledger"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded self" ]) "the seeded profile remains furnished"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the seeded profile remains furnished"
 
 let ``FileMemory.reconcile keeps a parseable profile head before any successful profile edit`` () =
     let dir = tmpDir ()
     Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
-    let current = { id = FileMemory.profileId; content = [ Text "current self" ]; createdAt = Instant 100L }
+    let current = { id = FileMemory.profileId; content = [ Text "current profile" ]; createdAt = Instant 100L }
     File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), FileMemory.toMarkdown current)
     let _, unreconciled = FileMemory.reconcile dir []
     Expect.isEmpty unreconciled "before a successful profile edit, the current profile file is already the head"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "current self" ]) "the profile remains furnished"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "current profile" ]) "the profile remains furnished"
 
 let ``FileMemory.reconcile removes a stale profile once the ledger retired profile`` () =
     let dir = tmpDir ()
-    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let profileFile = Path.Combine(dir, "memory", "profile.md")
     let seeded = File.ReadAllText profileFile
     File.Delete profileFile
@@ -1002,13 +1008,13 @@ let ``FileMemory.reconcile removes a stale profile once the ledger retired profi
 
 let ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile`` () =
     let dir = tmpDir ()
-    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded self"
+    FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let events =
         [ 200L, Replied([ Call(CallId 1, ToolRef "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
           250L, Answered(CallId 1, Refused "disk failed") ]
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current head"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded self" ]) "the current profile remains furnished until a successful profile edit"
+    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the current profile remains furnished until a successful profile edit"
 
 let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one`` () =
     let dir = tmpDir ()
@@ -1048,9 +1054,9 @@ let ``Revise is idempotent on identical content — a redrive does not re-stamp 
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (Revise [ Text "who I am now" ])).Wait()
+    (mem.remember (Revise [ Text "current profile" ])).Wait()
     t.Value <- 200L
-    (mem.remember (Revise [ Text "who I am now" ])).Wait() // a redrive of the identical profile
+    (mem.remember (Revise [ Text "current profile" ])).Wait() // a redrive of the identical profile
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
@@ -1065,7 +1071,7 @@ let ``readProfile returns the profile entry, [] when absent`` () =
 let ``seedProfile writes the initial profile once, never clobbering a later revision`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    FileMemory.seedProfile dir clock "I am a fresh start."           // genesis seed (none existed) → the starting self
+    FileMemory.seedProfile dir clock "I am a fresh start."           // genesis seed (none existed) -> starting profile
     Expect.equal (FileMemory.readProfile dir) ([ Text "I am a fresh start." ]) "should be equal"
     (mem.remember (Revise [ Text "I have grown since." ])).Wait()     // the model revises it at runtime
     FileMemory.seedProfile dir clock "I am a fresh start."           // a later genesis attempt must NOT overwrite
@@ -1086,11 +1092,11 @@ let ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one ho
     | Refused miss -> Expect.stringContains (miss) ("no such tool") "should contain" // honest, never a fabricated success
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
 
-let ``BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so`` () =
-    Expect.equal (Format.partsText (BuiltinTools.renderSelfBlocks [])) ("(your memory is empty)") "should be equal"
+let ``BuiltinTools.renderMemoryBlocks renders a flat id-tagged list of the whole memory; empty says so`` () =
+    Expect.equal (Format.partsText (BuiltinTools.renderMemoryBlocks [])) ("(memory is empty)") "should be equal"
     let item id content : MemoryItem =
         { id = MemoryId id; content = [ Text content ]; createdAt = Instant 0L }
-    let r = Format.partsText (BuiltinTools.renderSelfBlocks [ item "a" "I noticed the rain."; item "b" "I like dawn." ])
+    let r = Format.partsText (BuiltinTools.renderMemoryBlocks [ item "a" "I noticed the rain."; item "b" "I like dawn." ])
     Expect.stringContains (r) ("[a]") "should contain" // the id, so it can be passed to Retire
     Expect.stringContains (r) ("I noticed the rain.") "should contain"
     Expect.stringContains (r) ("[b]") "should contain"
@@ -1142,7 +1148,7 @@ let private record =
       memItem "b" 200L "I like the quiet of dawn."
       memItem "c" 300L "The rain stopped by noon." ]
 
-let ``recall with empty args returns the whole self`` () =
+let ``recall with empty args returns the whole memory set`` () =
     let r = recallOver record ""
     for s in [ "[a]"; "[b]"; "[c]"; "rain on the window"; "quiet of dawn"; "stopped by noon" ] do
         Expect.stringContains (r) (s) "should contain" // unchanged from today's behavior: no filter → everything
@@ -1178,7 +1184,7 @@ let ``recall combines provided filters with AND`` () =
 
 let ``recall is honestly empty when nothing matches`` () =
     let r = recallOver record """{"query":"snow"}"""
-    Expect.stringContains (r) ("(no matching memory)") "should contain" // honest, never fabricated; distinct from the whole-self empty case
+    Expect.stringContains (r) ("(no matching memory)") "should contain" // honest, never fabricated; distinct from the empty-memory case
 
 let ``recall with a limit returns only the most-recent N memories`` () =
     let r = recallOver record """{"limit":2}""" // most-recent 2 → b, c (not a)
@@ -1284,7 +1290,7 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
         [ 100L, Replied([ Call(CallId 1, ToolRef "remember", Args "{\"content\":\"my cat is named Pixel\"}") ], None)
           200L, Answered(CallId 1, Returned [ Text "remembered." ])
           300L, Replied([ Call(CallId 2, ToolRef "retire", Args "{\"id\":\"abc123\"}") ], None)
-          400L, Answered(CallId 2, Returned [ Text "let go." ]) ]
+          400L, Answered(CallId 2, Returned [ Text "retired." ]) ]
     let render f = match BuiltinTools.renderHistory events f with Returned p -> Format.partsText p | Refused e -> failwith e
     let all = render histAll
     Expect.stringContains (all) ("called") "the called channel appears"
@@ -1385,12 +1391,12 @@ let ``ConsoleFaces.render gives each system Notice a distinct, non-empty line`` 
     for n in [ MindUnreachable ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleFaces.render n)) "should not hold"
 
-// ================= the membrane: NetPolicy + Capability + Sandbox =================
-// DORMANT — read this before trusting the green checks below. `NetPolicy` has NO production call site today
+// ================= boundary: NetPolicy + Capability + Sandbox =================
+// DEFERRED — read this before trusting the green checks below. `NetPolicy` has NO production call site today
 // (grep `src/` for `NetPolicy.`): egress confinement is deferred until the OS-sandbox backend lands (see Sandbox.fs).
 // `run` is unconfined and reaches the network unchecked. These tests pin the policy's logic so it is correct WHEN it
 // is wired — they do NOT mean the running product currently enforces an SSRF / egress guard. Capability/Sandbox below
-// ARE live (the fs grant membrane + process execution).
+// ARE live (the fs grant boundary + process execution).
 
 let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
     for blocked in [ "127.0.0.1"; "10.0.0.1"; "172.16.0.1"; "192.168.1.1"; "169.254.169.254"; "100.64.0.1"; "100.100.100.200"; "198.18.0.1"
@@ -1412,9 +1418,9 @@ let ``NetPolicy.check: allowlist + scheme + literal-IP block, fail-closed`` () =
     match NetPolicy.check allow (Uri "http://[::1]/") with NetPolicy.Denied _ -> () | _ -> failwith "bracketed IPv6 loopback must be denied"
     match NetPolicy.check allow (Uri "http://2130706433/") with NetPolicy.Denied _ -> () | _ -> failwith "numeric IPv4 (127.0.0.1) must be denied"
 
-let ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable`` () =
+let ``Capability.validate rejects the runtime instance's store, its ancestors, and its children — never grantable`` () =
     let dir = tmpDir ()
-    let store = Path.Combine(dir, "being")
+    let store = Path.Combine(dir, "store")
     Directory.CreateDirectory store |> ignore
     let scratch = Path.Combine(dir, "scratch")
     match Capability.validate store (Capability.scratchOnly scratch) with Ok _ -> () | Error e -> failwith ("scratch should be fine: " + e)
@@ -1427,7 +1433,7 @@ let ``Capability.validate rejects the being's store, its ancestors, and its chil
 
 let ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant`` () =
     let dir = tmpDir ()
-    let store = Path.Combine(dir, "being")
+    let store = Path.Combine(dir, "store")
     Directory.CreateDirectory store |> ignore
     let work = Path.Combine(dir, "work")
     Directory.CreateDirectory work |> ignore
@@ -1439,7 +1445,7 @@ let ``Capability.within fully resolves an intermediate symlink — a path throug
 let ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem`` () =
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux) then
         let dir = tmpDir ()
-        let store = Path.Combine(dir, "being")
+        let store = Path.Combine(dir, "store")
         Directory.CreateDirectory store |> ignore
         let scratch = Path.Combine(dir, "scratch")
         match Capability.validate store { Capability.scratchOnly scratch with writes = [ store.ToUpperInvariant() ] } with
@@ -1470,7 +1476,7 @@ let private blobsIn () = FileBlobs.create (tmpDir ())
 
 // a fresh store dir (the substrate that is never grantable) for provisioning tests
 let private storeDir () =
-    let s = Path.Combine(tmpDir (), "being")
+    let s = Path.Combine(tmpDir (), "store")
     Directory.CreateDirectory s |> ignore
     s
 
@@ -1670,7 +1676,7 @@ let ``status is an un-gateable inward built-in rendering the live situation; abs
     let toolsNone = BuiltinTools.registry mem clock ignore None None Map.empty
     Expect.isFalse (Seq.contains BuiltinTools.statusRef ((toolsNone.catalog ()).tools |> List.map (fun s -> s.tool))) "should not contain"
 
-// ================= spawn (a child being-instance: joined / session, isolated, recursive) =================
+// ================= spawn (a child runtime instance: joined / session, isolated, recursive) =================
 
 // the text content of a recent tail (the brief reaches a child as a User turn)
 let private recentText (recent: Turn list) = recent |> List.collect (fun t -> t.content) |> Format.partsText
@@ -2182,7 +2188,7 @@ let ``Oversized.bound is idempotent — bounding an already-bounded output chang
     let twice = (Oversized.bound blobs once).Result
     Expect.equal (twice) (once) "should be equal"
 
-let ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent`` () =
+let ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent`` () =
     // an explicit shell + flags win, verbatim
     Expect.equal (Sandbox.resolveShell "/opt/fish" [ "-c" ]) (("/opt/fish", [ "-c" ])) "should be equal"
     // platform default: some shell + a command flag, and resolving the result again is a no-op (idempotent)
@@ -2262,7 +2268,7 @@ let ``Pace.minInterval throttles only with ms>0 within the interval; off and ela
 let tests =
     testList "Galatea.App.Tests" [
         testList "unit" [
-            testCase "Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell honors a grant override, else a platform default, and is idempotent``
+            testCase "Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent``
             testCase "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)" ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
             testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
             testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
@@ -2274,7 +2280,7 @@ let tests =
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
             testCase "Config.parse accepts explicit provider kind so profile names do not select the wire dialect" ``Config.parse accepts explicit provider kind so profile names do not select the wire dialect``
             testCase "Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)" ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)``
-            testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes the wake)``
+            testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)``
             testCase "Config.resolveKey reads the key from the named env var, None when unset" ``Config.resolveKey reads the key from the named env var, None when unset``
             testCase "Config.parse skips a non-object provider entry without losing the whole config" ``Config.parse skips a non-object provider entry without losing the whole config``
             testCase "Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)" ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)``
@@ -2287,14 +2293,14 @@ let tests =
             testCase "Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde" ``Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde``
             testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
             testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
-            testCase "the retire tool lets go of a memory by id; an empty id is a no-op" ``the retire tool lets go of a memory by id; an empty id is a no-op``
-            testCase "self memory tools return Refused when the memory edit fails" ``self memory tools return Refused when the memory edit fails``
-            testCase "self memory tools report success from the edit itself, without rereading the head" ``self memory tools report success from the edit itself, without rereading the head``
-            testCase "the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool arms the next rousing at now + seconds; negative / overflow arm nothing; zero arms now``
+            testCase "the retire tool retires a memory by id; an empty id is a no-op" ``the retire tool retires a memory by id; an empty id is a no-op``
+            testCase "memory tools return Refused when the memory edit fails" ``memory tools return Refused when the memory edit fails``
+            testCase "memory tools report success from the edit itself, without rereading the head" ``memory tools report success from the edit itself, without rereading the head``
+            testCase "the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now``
             testCase "renderSystem renders the framed system verbatim" ``renderSystem renders the framed system verbatim``
             testCase "openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId" ``openAiMessages lays out native multi-turn and pairs a Call to its Result by the shell's CallId``
             testCase "anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId" ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by CallId``
-            testCase "native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. the body capabilities); tools omitted when empty``
+            testCase "native tool definitions render every catalog tool (incl. built-in capabilities); tools omitted when empty" ``native tool definitions render every catalog tool (incl. built-in capabilities); tools omitted when empty``
             testCase "a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects" ``a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects``
             testCase "every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)" ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)``
             testCase "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it" ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
@@ -2324,8 +2330,8 @@ let tests =
             testCase "FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)" ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)``
             testCase "FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact" ``FileMemory ofMarkdown degrades a legacy file: a dropped frontmatter field (scope/kind) is ignored, content intact``
             testCase "ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly" ``ToolRegistry invokes a known tool, lists it, and refuses an unknown one honestly``
-            testCase "BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so" ``BuiltinTools.renderSelfBlocks renders a flat id-tagged list of the whole memory; empty says so``
-            testCase "recall with empty args returns the whole self" ``recall with empty args returns the whole self``
+            testCase "BuiltinTools.renderMemoryBlocks renders a flat id-tagged list of the whole memory; empty says so" ``BuiltinTools.renderMemoryBlocks renders a flat id-tagged list of the whole memory; empty says so``
+            testCase "recall with empty args returns the whole memory set" ``recall with empty args returns the whole memory set``
             testCase "recall with a keyword filter returns only matching items (case-insensitive substring)" ``recall with a keyword filter returns only matching items (case-insensitive substring)``
             testCase "recall with an id returns the one item" ``recall with an id returns the one item``
             testCase "recall with a since/until range filters by createdAt (inclusive)" ``recall with a since/until range filters by createdAt (inclusive)``
@@ -2363,21 +2369,21 @@ let tests =
             testCase "Mcp mounts resources and prompts as dual-mode tools when the server advertises them" ``Mcp mounts resources and prompts as dual-mode tools when the server advertises them``
         ]
         testList "integration" [
-            testCase "Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes the wake)" ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes the wake)``
+            testCase "Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes startup)" ``Config.load tolerates an unreadable path — degrades to the stub config, never throws (never crashes startup)``
             testCase "Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)" ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)``
-            testCase "Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being" ``Genesis requires the seed constitution — a missing seed fails loud rather than waking a spineless being``
+            testCase "Genesis requires the seed constitution — a missing seed fails before starting without a constitution" ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution``
             testCase "Genesis copies seed/constitution.md into the store once and is not re-read" ``Genesis copies seed/constitution.md into the store once and is not re-read``
             testCase "Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent" ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent``
-            testCase "memory/ starts empty at genesis — the character is unwritten, never seeded" ``memory/ starts empty at genesis — the character is unwritten, never seeded``
+            testCase "memory/ starts empty at genesis — no memory item is seeded" ``memory/ starts empty at genesis — no memory item is seeded``
             testCase "fromConfig falls back to the stub when the active provider has no key" ``fromConfig falls back to the stub when the active provider has no key``
-            testCase "fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the body never guesses)" ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the body never guesses)``
+            testCase "fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)" ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)``
             testCase "FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing -> None" ``FileBlobs is content-addressed: same bytes dedup to one hash, round-trips, missing -> None``
             testCase "anthropicImg / openAiImg render an image natively; a missing blob degrades to an honest marker" ``anthropicImg / openAiImg render an image natively; a missing blob degrades to an honest marker``
             testCase "FileMemory.readAll orders same-millisecond memories deterministically (tiebreak by id)" ``FileMemory.readAll orders same-millisecond memories deterministically (tiebreak by id)``
             testCase "FileMemory remember then readAll returns the written item — the full record" ``FileMemory remember then readAll returns the written item — the full record``
             testCase "FileMemory readAll returns items oldest-first by createdAt" ``FileMemory readAll returns items oldest-first by createdAt``
-            testCase "FileMemory Retire lets go of an item — the active set drops it (the ledger keeps the history)" ``FileMemory Retire lets go of an item — the active set drops it (the ledger keeps the history)``
-            testCase "FileMemory does NOT evict — it is lossless; the body never deletes what was not retired" ``FileMemory does NOT evict — it is lossless; the body never deletes what was not retired``
+            testCase "FileMemory Retire removes an item from the active set (the ledger keeps the history)" ``FileMemory Retire removes an item from the active set (the ledger keeps the history)``
+            testCase "FileMemory does NOT evict — it is lossless; the runtime never deletes what was not retired" ``FileMemory does NOT evict — it is lossless; the runtime never deletes what was not retired``
             testCase "FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest" ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest``
             testCase "FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)" ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)``
             testCase "FileMemory.remember includes image mediaType in the content-addressed id" ``FileMemory.remember includes image mediaType in the content-addressed id``
@@ -2402,7 +2408,7 @@ let tests =
             testCase "the recall tool returns remembered images as native Image blocks with copyable handles" ``the recall tool returns remembered images as native Image blocks with copyable handles``
             testCase "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined" ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
             testCase "Skills.handle never reads through a symlink dropped in the directory" ``Skills.handle never reads through a symlink dropped in the directory``
-            testCase "Capability.validate rejects the being's store, its ancestors, and its children — never grantable" ``Capability.validate rejects the being's store, its ancestors, and its children — never grantable``
+            testCase "Capability.validate rejects the runtime instance's store, its ancestors, and its children — never grantable" ``Capability.validate rejects the runtime instance's store, its ancestors, and its children — never grantable``
             testCase "Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant" ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant``
             testCase "Capability.validate rejects a case-variant of the store on a case-insensitive filesystem" ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem``
             unixCase "Sandbox.run runs the program and returns its output" ``Sandbox.run runs the program and returns its output``
