@@ -17,9 +17,6 @@ open Galatea.Runtime.UnitTestSupport
 // ================= the loop (the live cycle): interpret · dispatch · pace =================
 
 let clock: Clock = { now = (fun () -> now0) }
-let private mem: Memory =
-    { remember = (fun _ -> Task.FromResult ())
-      readAll = (fun () -> Task.FromResult []) }
 let private tools (outcome: string) : Tools =
     { invoke = (fun _ -> Task.FromResult(Returned [ Text outcome ])); catalog = (fun () -> { tools = [] }) }
 
@@ -42,7 +39,7 @@ let mindAlways (r: Reply) : Mind = { think = fun _ _ -> Task.FromResult r }
 let mindFaulting: Mind = { think = fun _ _ -> Task.FromException<Reply>(Exception "unreachable") }
 
 let env dir mind faces tools : Env =
-    { dir = dir; mind = mind; memory = mem; tools = tools; faces = faces; clock = clock
+    { dir = dir; mind = mind; tools = tools; faces = faces; clock = clock
       budget = (fun () -> { chars = 8000 }); recentBound = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore }

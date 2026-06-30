@@ -41,7 +41,7 @@ let ``the model remembers, then recalls it by keyword`` () =
     hears b "remember that I love dawn" |> ignore
     let live = hears b "what do I love?"
     Expect.stringContains (notedText live) ("Kai loves the quiet of dawn") "should contain" // recall surfaced the written memory
-    Expect.stringContains (Format.partsText ((b.env.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in the memory
+    Expect.stringContains (Format.partsText ((b.memory.readAll ()).Result |> List.collect (fun i -> i.content))) ("Kai loves the quiet of dawn") "should contain" // and it is durably in the memory
 
 let ``recall is honestly empty when nothing matches — never fabricated`` () =
     let b = mkHarness (mindScript [ callC "remember" """{"content":"a note about tea"}""";

@@ -24,7 +24,6 @@ module RuntimeStatus =
 type Env =
     { dir: string
       mind: Mind
-      memory: Memory
       tools: Tools
       faces: Faces
       clock: Clock

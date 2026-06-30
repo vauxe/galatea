@@ -111,9 +111,11 @@ loop: perceive -> decide -> dispatch effects -> fold results
 stateless model function
 ```
 
-Ports are `Mind`, `Memory`, `Tools`, `Faces`, `Clock`, and `Blobs`. The core
-depends on none of their implementations. The shell implements the loop,
-persistence, provider adapters, tool execution, and expression surfaces.
+Core-facing ports are `Mind`, `Tools`, `Faces`, `Clock`, and `Blobs`. Runtime
+owns curated memory as tool vocabulary reached through `Invoke`; the core does
+not fold memory directly. The core depends on none of the port implementations.
+The shell implements the loop, persistence, provider adapters, tool execution,
+and expression surfaces.
 
 ## Core Algebra
 
