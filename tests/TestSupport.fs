@@ -73,6 +73,8 @@ let validateKnownTestFilter (argv: string[]) : int option =
         Some 2
     | None -> None
 
+let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
+
 // --- FsCheck ---
 // Domain strings are never the CLR null (they come from JSON or a person), so exclude null from the default string
 // generator: a counterexample then always means a real defect rather than null noise.

@@ -11,6 +11,6 @@ let main argv =
     | Some code -> code
     | None ->
         runTestsWithCLIArgs
-            [ Sequenced ]
+            expectoDefaults
             argv
             (testList "Galatea.App" [ Galatea.App.TestSuites.tests; Galatea.App.PropertyTests.tests; Galatea.App.RuntimeEndToEndTests.tests ])
