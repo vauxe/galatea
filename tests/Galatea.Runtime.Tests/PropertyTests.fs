@@ -1,4 +1,4 @@
-module Galatea.Runtime.Properties
+module Galatea.Runtime.PropertyTests
 
 // Property-based tests for the durable boundary. The serialization round-trips earn their keep: they exercise the
 // generic FSharp.SystemTextJson converter across every generated shape (the Block↔Outcome recursion, the awaiting set,
@@ -11,7 +11,7 @@ open Galatea.Runtime
 open System.Threading.Tasks
 
 let tests =
-    testList "Galatea.Runtime.Properties" [
+    testList "Galatea.Runtime.PropertyTests" [
         testList "unit" [
             testPropertyWithConfig fsConfig "an Event round-trips through the ledger JSON" (fun (e: Event) ->
                 Json.deserialize<Event> (Json.serialize e) = e)

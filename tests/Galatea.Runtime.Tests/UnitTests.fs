@@ -1,4 +1,4 @@
-module Galatea.Runtime.Tests
+module Galatea.Runtime.UnitTests
 
 open Expecto
 open Galatea.TestSupport
@@ -944,7 +944,7 @@ let ``a complete but unparseable ledger record fails loudly — never silently d
     Expect.throws (fun () -> Store.readLedgerAfter dir 0 |> ignore) "an unknown event case must fail loudly, never be silently dropped"
 
 let tests =
-    testList "Galatea.Runtime.Tests" [
+    testList "Galatea.Runtime.UnitTests" [
         testList "unit" [
             testCase "each Event kind round-trips through JSON" ``each Event kind round-trips through JSON``
             testCase "a Perceived carrying an image Blob round-trips through the ledger JSON" ``a Perceived carrying an image Blob round-trips through the ledger JSON``
