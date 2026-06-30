@@ -6,7 +6,29 @@ on:
   pull_request:
 
 jobs:
-  test:
+  unit:
+    name: Unit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
+          global-json-file: global.json
+      - name: Build
+        run: dotnet build galatea.slnx -v quiet -m:1
+      - name: Run unit suites
+        run: |
+          dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
+          dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
+          dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
+
+  full:
+    name: Full suite (ubuntu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,5 +39,10 @@ jobs:
       # Builds the solution (warnings are errors, per Directory.Build.props) and runs the full suite as the
       # three native Expecto runners. The live tests (LLM / agent MCP) are opt-in via their env gates and stay
       # Ignored here; the run / session tests are Unix-bound and run on this Linux host.
-      - name: Run the suite
-        run: bash run-tests.sh
+      - name: Build
+        run: dotnet build galatea.slnx -v quiet -m:1
+      - name: Run full suites
+        run: |
+          dotnet run --project tests/Galatea.Core.Tests --no-build
+          dotnet run --project tests/Galatea.Runtime.Tests --no-build
+          dotnet run --project tests/Galatea.App.Tests --no-build

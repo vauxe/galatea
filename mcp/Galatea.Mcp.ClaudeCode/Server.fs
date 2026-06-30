@@ -12,7 +12,7 @@ open System.Threading.Tasks
 // stdin/stdout, diagnostics on stderr only. It speaks exactly the subset Galatea's MCP client drives — initialize,
 // notifications/initialized, tools/list, tools/call, ping — so any server written with it mounts as world tools with
 // ZERO client change. This lives outside src/ and references no core: it is a world adapter the owner runs and trusts,
-// not part of the body. A second server in this directory reuses this module unchanged.
+// not part of the core runtime. A second server in this directory reuses this module unchanged.
 module Server =
 
     // A content block of a tool result. Text is the common case; Image carries a base64 payload + mime for a native

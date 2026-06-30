@@ -21,12 +21,17 @@ let parseArgs (argv: string[]) : Map<string, string> * string list =
         else go (i + 1) flags (argv.[i] :: pos)
     go 0 Map.empty []
 
-// Parse an `@image <path> [caption]` console line into (path, caption). Splits on the first space. Pure.
+// Parse an `@image <path> [caption]` console line into (path, caption). A quoted path may contain spaces. Pure.
 let parseImageCommand (line: string) : string * string =
     let rest = line.Substring("@image ".Length).Trim()
-    match rest.IndexOf ' ' with
-    | i when i > 0 -> rest.Substring(0, i), rest.Substring(i + 1).Trim()
-    | _ -> rest, ""
+    if rest.StartsWith "\"" then
+        match rest.IndexOf('"', 1) with
+        | i when i > 0 -> rest.Substring(1, i - 1), rest.Substring(i + 1).Trim()
+        | _ -> rest.Substring 1, ""
+    else
+        match rest.IndexOf ' ' with
+        | i when i > 0 -> rest.Substring(0, i), rest.Substring(i + 1).Trim()
+        | _ -> rest, ""
 
 // A console input line, classified. Pure — extracted from the read loop so the branching (EOF / blank / image /
 // speech) is testable without a console; the loop does the per-line IO for an ImageCmd.
