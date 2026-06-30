@@ -360,6 +360,6 @@ let tests =
             testCase "the recall tool returns remembered images as native Image blocks with copyable handles" ``the recall tool returns remembered images as native Image blocks with copyable handles``
             testCase "status is an un-gateable inward built-in rendering the live situation; absent when no reader is wired" ``status is an un-gateable inward built-in rendering the live situation; absent when no reader is wired``
             testCase "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined" ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
-            testCase "Skills.handle never reads through a symlink dropped in the directory" ``Skills.handle never reads through a symlink dropped in the directory``
+            fileSymlinkCase "Skills.handle never reads through a symlink dropped in the directory" ``Skills.handle never reads through a symlink dropped in the directory``
         ]
     ]

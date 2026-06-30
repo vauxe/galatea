@@ -31,10 +31,12 @@ let ``Sandbox.resolveShell uses a grant override, else a platform default, and i
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Windows) then
         Expect.equal (argv) ([ "-lc" ]) "should be equal"
 
-let ``Program.parseImageCommand splits the first space into (path, caption), trimming`` () =
+let ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces`` () =
     Expect.equal (Program.parseImageCommand "@image /tmp/a.png a red bike") ("/tmp/a.png", "a red bike") "path then caption"
     Expect.equal (Program.parseImageCommand "@image /tmp/a.png") ("/tmp/a.png", "") "no caption → empty"
     Expect.equal (Program.parseImageCommand "@image   /p/q.jpg  hi ") ("/p/q.jpg", "hi") "surrounding space trimmed"
+    Expect.equal (Program.parseImageCommand "@image \"/tmp/my photo.png\" a red bike") ("/tmp/my photo.png", "a red bike") "quoted path may contain spaces"
+    Expect.equal (Program.parseImageCommand "@image \"C:\\Users\\Ada\\My Photos\\a.png\"") ("C:\\Users\\Ada\\My Photos\\a.png", "") "quoted Windows path may contain spaces"
 
 let ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored`` () =
     let flags, pos = Program.parseArgs [| "--role"; "scholar"; "/srv/store"; "--project"; "/p"; "--config"; "/c.json" |]
@@ -94,7 +96,7 @@ let tests =
         testList "unit" [
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
             testCase "Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent``
-            testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
+            testCase "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces" ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
             testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
             testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``
             testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``

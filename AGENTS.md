@@ -45,11 +45,13 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Build, Test, Run
 
 ```sh
-./run-tests.sh
-./run-tests.sh --filter-test-list unit
-dotnet run --project tests/Galatea.Core.Tests
-dotnet run --project tests/Galatea.Runtime.Tests
-dotnet run --project tests/Galatea.App.Tests
+dotnet build galatea.slnx -v quiet -m:1
+dotnet run --project tests/Galatea.Core.Tests --no-build
+dotnet run --project tests/Galatea.Runtime.Tests --no-build
+dotnet run --project tests/Galatea.App.Tests --no-build
+dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
+dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
+dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
 dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
 ```

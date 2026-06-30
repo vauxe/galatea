@@ -4,6 +4,7 @@ module Galatea.TestSupport
 // the FsCheck configuration. Assertions are native Expecto `Expect.*` at the call sites.
 
 open System
+open System.IO
 open Expecto
 open FsCheck
 
@@ -17,6 +18,60 @@ let unixCase (name: string) (body: unit -> unit) : Test =
     testCase name (fun () ->
         if isUnix then body ()
         else skiptest "Unix-only: drives a Unix shell command")
+
+let private probeSymlink (createTarget: string -> unit) (createLink: string -> string -> unit) =
+    let root = Path.Combine(Path.GetTempPath(), "galatea-symlink-probe-" + Guid.NewGuid().ToString("N"))
+    try
+        try
+            Directory.CreateDirectory root |> ignore
+            let target = Path.Combine(root, "target")
+            let link = Path.Combine(root, "link")
+            createTarget target
+            createLink link target
+            true
+        with _ ->
+            false
+    finally
+        try Directory.Delete(root, true) with _ -> ()
+
+let private canCreateDirectorySymlink () =
+    probeSymlink
+        (fun target -> Directory.CreateDirectory target |> ignore)
+        (fun link target -> Directory.CreateSymbolicLink(link, target) |> ignore)
+
+let private canCreateFileSymlink () =
+    probeSymlink
+        (fun target -> File.WriteAllText(target, "probe"))
+        (fun link target -> File.CreateSymbolicLink(link, target) |> ignore)
+
+let directorySymlinkCase (name: string) (body: unit -> unit) : Test =
+    testCase name (fun () ->
+        if canCreateDirectorySymlink () then body ()
+        else skiptest "Symlink creation is not permitted on this host")
+
+let fileSymlinkCase (name: string) (body: unit -> unit) : Test =
+    testCase name (fun () ->
+        if canCreateFileSymlink () then body ()
+        else skiptest "Symlink creation is not permitted on this host")
+
+let validateKnownTestFilter (argv: string[]) : int option =
+    let known = set [ "unit"; "integration"; "e2e"; "live" ]
+    let expected = "unit|integration|e2e|live"
+
+    let rec scan i =
+        if i >= argv.Length then
+            None
+        elif argv.[i] = "--filter-test-list" then
+            let value = if i + 1 < argv.Length then argv.[i + 1] else ""
+            if Set.contains value known then scan (i + 2) else Some value
+        else
+            scan (i + 1)
+
+    match scan 0 with
+    | Some value ->
+        eprintfn "unknown --filter-test-list '%s' (expected: %s)" value expected
+        Some 2
+    | None -> None
 
 // --- FsCheck ---
 // Domain strings are never the CLR null (they come from JSON or a person), so exclude null from the default string
