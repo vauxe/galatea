@@ -56,6 +56,12 @@ let ``Capability.validate rejects the runtime instance's store, its ancestors, a
     match Capability.validate store { Capability.scratchOnly scratch with writes = [ store ] } with Error _ -> () | Ok _ -> failwith "the store must be rejected"
     match Capability.validate store { Capability.scratchOnly scratch with reads = [ dir ] } with Error _ -> () | Ok _ -> failwith "an ancestor of the store must be rejected"
     match Capability.validate store { Capability.scratchOnly scratch with reads = [ string Path.DirectorySeparatorChar ] } with Error _ -> () | Ok _ -> failwith "the filesystem root (an ancestor of the store) must be rejected"
+
+let ``Capability.validate rejects a directory symlink into the store`` () =
+    let dir = tmpDir ()
+    let store = Path.Combine(dir, "store")
+    Directory.CreateDirectory store |> ignore
+    let scratch = Path.Combine(dir, "scratch")
     let link = Path.Combine(dir, "into-store")
     Directory.CreateSymbolicLink(link, store) |> ignore
     match Capability.validate store { Capability.scratchOnly scratch with writes = [ link ] } with Error _ -> () | Ok _ -> failwith "a symlink into the store must be rejected"
@@ -109,7 +115,8 @@ let tests =
         ]
         testList "integration" [
             testCase "Capability.validate rejects the runtime instance's store, its ancestors, and its children — never grantable" ``Capability.validate rejects the runtime instance's store, its ancestors, and its children — never grantable``
-            testCase "Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant" ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant``
+            directorySymlinkCase "Capability.validate rejects a directory symlink into the store" ``Capability.validate rejects a directory symlink into the store``
+            directorySymlinkCase "Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant" ``Capability.within fully resolves an intermediate symlink — a path through a link into the store is outside the grant``
             testCase "Capability.validate rejects a case-variant of the store on a case-insensitive filesystem" ``Capability.validate rejects a case-variant of the store on a case-insensitive filesystem``
             unixCase "Sandbox.run runs the program and returns its output" ``Sandbox.run runs the program and returns its output``
             unixCase "Sandbox.run times out into an honest fault (no answer), never hangs" ``Sandbox.run times out into an honest fault (no answer), never hangs``

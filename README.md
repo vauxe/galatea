@@ -21,8 +21,10 @@ execution, and honest failure reporting. Prefer precise terms such as
 ## Quick Start
 
 ```sh
-./run-tests.sh
-./run-tests.sh --filter-test-list unit
+dotnet build galatea.slnx -v quiet -m:1
+dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
+dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
+dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
 dotnet run --project src/Galatea.App -- <store-dir>  # legacy explicit store path
 ```
