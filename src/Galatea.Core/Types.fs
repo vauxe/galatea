@@ -5,7 +5,6 @@ namespace Galatea.Core
 
 type Instant = Instant of int64          // epoch ms; the shell stamps it, the core only carries it
 type Sender = Sender of string           // who reached the loop: a person, a peer instance, or the clock (Sender "clock") — opaque; the core never branches on which
-type MemoryId = MemoryId of string
 type ToolRef = ToolRef of string
 type Args = Args of string               // opaque, schema-checked at the boundary
 
@@ -23,7 +22,7 @@ type ToolCatalog = { tools: ToolSchema list }
 
 // The content atom — the mainstream API's own typed blocks; shared by events (what was said) and the projected record
 // (a Call and its Result co-located by the shared CallId). Text/Image are the modalities; Call/Result are the tool
-// round-trip. A perception or a memory uses only Text/Image; a reply adds Call; the projected Tool turn adds Result.
+// round-trip. Inbound content uses Text/Image; a reply may add Call; the projected Tool turn adds Result.
 type Block =
     | Text of string
     | Image of BlobRef                                 // bytes behind the Blobs port
@@ -32,15 +31,6 @@ type Block =
 and Outcome =
     | Returned of Block list                           // a tool ran (opaque, untrusted, possibly multimodal Text/Image)
     | Refused of string                                // the boundary refused, or the tool gave no usable answer — never fabricated
-
-type MemoryItem =
-    { id: MemoryId; content: Block list; createdAt: Instant }   // curated memory; the constitution is a separate seeded given, never a memory item
-type MemoryEdit =
-    | Write of Block list                 // append a memory record — the constitution is structurally un-authorable by the model
-    | Revise of Block list                // revise the profile in place — the one reserved, named entry, superseded (not appended), furnished unconditionally by name
-    | Retire of MemoryId
-// Memory is reached entirely through tools (remember / revise / retire): the kernel knows nothing of it. MemoryItem /
-// MemoryEdit are the Memory port's vocabulary, constructed by the tool handlers, never folded by decide.
 
 // The model's reply, as the Mind port returns it — before the shell mints CallIds and forms the Replied event.
 type Reply =
@@ -58,10 +48,9 @@ type Event =
 
 type Effect =
     | Think                               // call the model (serial — no id)
-    | Invoke of CallId * ToolRef * Args   // run ONE tool (memory / scheduled wake / recall / the world / spawn — all tools), correlated by CallId
+    | Invoke of CallId * ToolRef * Args   // run ONE tool behind the tool boundary, correlated by CallId
 // An Effect is a dispatch decide must correlate (Think → Replied/Faulted, Invoke → Answered). Speaking has no result to
-// fold, so it is NOT an effect — the shell surfaces the reply's text. Memory and scheduled wake
-// are tools behind Invoke, never effects; there is no Cease — stopping is resting.
+// fold, so it is NOT an effect — the shell surfaces the reply's text. There is no Cease — stopping is resting.
 
 // The record — the model-facing VIEW assemble projects from the Event ledger (Role/Turn group Blocks into native
 // messages); never folded by decide.

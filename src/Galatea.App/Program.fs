@@ -336,7 +336,6 @@ let main argv =
     let env: Env =
         { dir = dir
           mind = mind
-          memory = memory
           tools = tools
           faces = faces
           clock = clock

@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 // The ONE assembly of the tool surface — Program and the test harness both call this, so the wiring can't drift
 // between them. Given the owner's provisioned world tools (+ any mounted MCP, already merged by the caller), it

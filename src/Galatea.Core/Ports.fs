@@ -20,10 +20,6 @@ exception ContextWindowExceeded of string
 // and the late fault is unobserved. The loop cancels it at the per-think deadline.
 type Mind = { think: Prompt -> System.Threading.CancellationToken -> Task<Reply> }
 
-type Memory =
-    { remember: MemoryEdit -> Task<unit>
-      readAll: unit -> Task<MemoryItem list> } // guaranteed full record visibility; never the allowlist
-
 type Tools =
     { invoke: ToolCall -> Task<Outcome>        // unregistered → Refused, never a fabricated success
       catalog: unit -> ToolCatalog }

@@ -53,6 +53,7 @@ let internal runGrant ws sec : ToolGrant =
 type Harness =
     { dir: string
       env: Env
+      memory: Memory
       said: ResizeArray<string>
       streamed: ResizeArray<string>   // live text deltas surfaced mid-think (the streaming preview channel)
       usage: ResizeArray<string>      // the server's token usage per think (in=/out=), via the reportUsage sink
@@ -98,7 +99,7 @@ let internal mkHarnessF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
-        { dir = dir; mind = mind; memory = memory; tools = tools; faces = faces; clock = clock
+        { dir = dir; mind = mind; tools = tools; faces = faces; clock = clock
           budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
@@ -106,7 +107,7 @@ let internal mkHarnessF (mkMind: Blobs -> (string -> unit) -> (string -> unit) -
           report = (fun rs -> statusSnapshot.Value <- rs)
           notePromptChars = ignore }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
-    { dir = dir; env = env; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
+    { dir = dir; env = env; memory = memory; said = said; streamed = streamed; usage = usage; notices = notices; time = time; st = State.initial; wm = 0 }
 
 // the scripted-mind harness used by the deterministic scenarios above (the mind ignores the runtime substrate)
 let internal mkHarness (mind: Mind) (grants: ToolGrant list) (skillsDir: string) : Harness = mkHarnessF (fun _ _ _ -> mind) grants skillsDir
