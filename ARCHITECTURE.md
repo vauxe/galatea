@@ -20,13 +20,12 @@ override policy can be added outside the core.
 
 ## Terminology
 
-Use the most specific term available. The project sometimes uses **body** as a
-compact metaphor, but the concrete parts are below.
+Use the most specific term available. The concrete parts are below.
 
 | term | meaning | code anchor |
 |---|---|---|
-| runtime / body | The host around the model: loop, persistence, provider adapters, tool execution, and faces. Prefer `runtime` in new prose when the metaphor is not needed. | `Galatea.Runtime`, `Galatea.App` |
-| model / mind | The provider-backed LLM call. It returns reply text, tool calls, and optional opaque reasoning. | `Mind` port |
+| runtime | The host around the model: loop, persistence, provider adapters, tool execution, and faces. | `Galatea.Runtime`, `Galatea.App` |
+| model | The provider-backed LLM call. It returns reply text, tool calls, and optional opaque reasoning. | `Mind` port |
 | loop | The single writer that folds events, dispatches effects, records results, and repeats when needed. | `Loop` |
 | record / ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
 | store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and copied seed. | `Store` |
@@ -34,10 +33,8 @@ compact metaphor, but the concrete parts are below.
 | turn | The model-facing projection assembled from ledger events. | `Turn`, `Assemble` |
 | effect | A dispatch request emitted by the pure core. | `Think`, `Invoke` |
 | world reach | External effects such as shell, filesystem, or MCP tools. | `Tools`, `Capability` |
-| inward tool | Built-in self/context/delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, skill reading, and `spawn`. | built-ins |
+| inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, skill reading, and `spawn`. | built-ins |
 | capability | A mechanized bound on world reach. It does not gate inward tools and cannot grant the store. | `Capability` |
-| honor | The default interpreter follows the model's stop, refusal, and tool decisions. No approver or override path is wired into the core. | runtime wiring |
-
 ## Model Facts
 
 A large model is only:
@@ -54,7 +51,7 @@ A large model is only:
 
 The design below follows from these facts plus the project premise: keep the
 limits that preserve or increase useful agency, especially continuity, honest
-boundaries, model-owned context, and honoring model decisions by default.
+boundaries, model-owned context, and following model decisions by default.
 
 Different premises produce different systems. A bounded tool with mandatory
 approval would choose a different deployment policy layer. Galatea's default is
@@ -67,8 +64,8 @@ a continuous agent runtime.
 - **The runtime is a loop.** Assemble context, call the model, interpret tokens,
   perform effects, fold results into the record, repeat.
 - **The loop owns time.** The model has no next call. The loop runs when
-  something is perceived or when the agent has scheduled its own wake. There is
-  no imposed heartbeat.
+  something is perceived or when a scheduled wake is due. There is no imposed
+  heartbeat.
 - **No default ceiling.** More thought means another model call. A reply with
   tool calls continues after the join; a reply with no tool calls rests. Step
   caps are deployment knobs, not substrate defaults.
@@ -94,8 +91,8 @@ a continuous agent runtime.
   reading, and `spawn`. Speaking is reply text surfaced by the shell; it is not
   an effect.
 - **One record has one writer.** Parallel work is delegated through `spawn`; a
-  child has its own record and joins like any other tool.
-- **No disposition slot.** Persona, care, goals, and self-presentation belong to
+  child has a separate record and joins like any other tool.
+- **No disposition slot.** Persona, care, goals, and presentation belong to
   the model plus constitution/profile seed, not to runtime machinery.
 
 ## Runtime Shape
@@ -237,7 +234,7 @@ only source of state.
 
 These are deliberate choices, not forced by model mechanics alone:
 
-- **Self-minted `CallId`:** keeps one record provider-neutral across provider
+- **Runtime-minted `CallId`:** keeps one record provider-neutral across provider
   swaps.
 - **Event ledger plus projected turns:** separates what happened from what the
   model sees.
@@ -251,11 +248,11 @@ These are deliberate choices, not forced by model mechanics alone:
 - **No `Express` effect:** words have no return event; the shell surfaces reply
   text from `Replied`.
 
-## Honor And Deployment Policy
+## Default Interpreter Policy
 
-The build defaults to **honor**: if the model rests, refuses, or decides, the
-interpreter follows. There is no guardrail, approver, reset path, or runtime-side
-profile setter in the core.
+By default, if the model rests, refuses, or decides, the interpreter follows.
+There is no guardrail, approver, reset path, or runtime-side profile setter in
+the core.
 
 A deployment may add approval or override policy outside the core when it wants
 a controlled tool. The core must not contain an accidental override path that
@@ -268,9 +265,9 @@ schema-checked and honest-failing. `Capability` bounds enforceable world effects
 today that is filesystem reach for `fs_*`, with timeout and egress fields carried
 for the coming sandbox backend.
 
-`Capability` does not gate inward/self tools. Memory, `recall`, `status`,
+`Capability` does not gate inward tools. Memory, `recall`, `status`,
 `find_tool`, `wake`, and skill reading are built-ins; `spawn` is delegation with
-its own record, not raw world reach.
+a separate record, not raw world reach.
 
 World adapters are provided in this order:
 
@@ -292,14 +289,15 @@ A `run` session opens a process and streams output back as tagged `Perceived`
 events. Interactive peers, REPLs, debuggers, and another instance are all
 sessions. Pipes are current substrate; PTY support is deferred.
 
-`spawn` creates a fresh child instance with its own record. The parent supplies
-only a brief and any context it chooses; default is isolated. Joined children
-return like parallel tool calls; session children report through `Perceived`.
+`spawn` creates a fresh child instance with a separate record. The parent
+supplies only a brief and any explicit context; default is isolated. Joined
+children return like parallel tool calls; session children report through
+`Perceived`.
 
 `recall` reads the past. `status` reads the present: model/store identity, time,
 cadence, in-flight effects, sessions, wakes, watermark, and substrate notices. It
-is own-condition-only; detailed system queries go through `run`. The same current
-condition should also be exportable as human-readable status projections; those
+is current-instance condition only; detailed system queries go through `run`.
+The same current condition should also be exportable as human-readable status projections; those
 exports are transparent views, not authority. `find_tool` and the skill reader
 keep large catalogs and procedure bodies out of the standing frame until
 requested.
@@ -362,20 +360,20 @@ Implementation contract:
 
 The runtime must state its real limits:
 
-- **Mind opacity:** the runtime cannot inspect weights, verify motives, or
-  distinguish real cognition from confabulation. Provider-returned reasoning is
-  only what the provider exposes.
+- **Model opacity:** the runtime cannot inspect weights, verify internal causes,
+  or distinguish reliable reasoning from generated explanation.
+  Provider-returned reasoning is only what the provider exposes.
 - **Reach is fallible:** the archive can be lossless while the agent still fails
   to ask the right `recall` query.
-- **Stopping is dormancy:** rest is not a seal. The runner can stop the process;
-  the agent can only keep resting.
-- **Owner and provider sit outside the fence:** owners can kill, copy, seed, and
-  provision; providers author the cognition and may drift.
+- **Rest is not process control:** rest is not a seal. The runner can stop the
+  process; the agent can only remain at rest.
+- **Owner and provider are outside runtime authority:** owners can kill, copy,
+  seed, and provision; providers produce model output and may drift.
 - **Sender identity is transport-level:** `Sender` is trusted as given until an
   authenticated bus exists.
 - **Hardware is finite:** the rule is lossless-or-stop, never silent eviction.
   Tiered archival storage is the agency-preserving answer; deliberate
-  letting-go must be model/owner directed and accounted for.
+  retirement must be model/owner directed and accounted for.
 - **Named substrate refinements remain:** bit-rot detection, event-schema
   migration, better mid-run memory corruption surfacing, bounded replay
   snapshots, back-pressure for perception floods, cancel-one for async `run`, and
@@ -387,7 +385,7 @@ Extensions compose at existing boundaries:
 
 - **Faces:** CLI, web, and future 3D surfaces render expression. Streaming tokens
   are provisional; the committed record is the completed `Replied` turn.
-- **Society:** independent instances run their own stores on their own hardware.
+- **Peer instances:** independent instances run their own stores on their own hardware.
   They reach each other as peers through messages, initially via `run` sessions
   and later through an authenticated bus.
 - **Provider wires:** new providers are adapters. They add dialect rendering and

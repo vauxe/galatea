@@ -18,10 +18,10 @@ Before changing design-sensitive code, preserve these guardrails:
 - Effects stay `Think` and `Invoke`; add capabilities as tools behind `Invoke`, not as new effects.
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
-- Inward/self tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
+- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, skill reading, and `spawn`.
 - `Capability` gates world reach only. The store, including `memory/`, is not raw fs-grantable.
-- Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the body never fabricates success.
-- The build wires no approver, critic, guardrail mind, override path, or body-side profile setter.
+- Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
+- The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.
 - Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
 
 ## Code Boundaries
@@ -29,7 +29,7 @@ Before changing design-sensitive code, preserve these guardrails:
 - `src/Galatea.Core`: algebra, ports, `assemble`, `decide`.
 - `src/Galatea.Runtime`: loop, store, persistence, serialization.
 - `src/Galatea.App`: config, provider adapters, built-in/world tools, MCP mounting, spawn, and process wiring.
-- `mcp/`: project-owned MCP servers. They are world adapters, not body core.
+- `mcp/`: project-owned MCP servers. They are world adapters, not runtime core.
 - `seed/`: runtime seed material, not developer documentation.
 - `docs/`: detailed design notes that are not first-read entry points.
 
@@ -38,7 +38,7 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Documentation
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
-- Say model, loop, record, agent, or body. Do not use gendered or anthropomorphic developer prose.
+- Say model, loop, record, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
 - `seed/constitution.md` is the exception: it is first-person seed text for the agent.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
 
@@ -58,7 +58,7 @@ Test kinds:
 
 - `unit`: pure, fast, CI-suitable.
 - `integration`: real filesystem/process/local HTTP.
-- `e2e`: whole wired body with scripted or fake mind.
+- `e2e`: whole wired runtime with scripted or fake model adapter.
 - `live`: ignored unless explicitly enabled. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
 
 `run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.

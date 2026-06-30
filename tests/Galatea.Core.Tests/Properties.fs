@@ -3,7 +3,7 @@ module Galatea.Core.Properties
 // Property-based tests for the pure kernel — the laws the algebra must hold for ALL inputs, not just the
 // hand-picked examples in Tests.fs. FsCheck generates States/Events/Turns and shrinks any counterexample to
 // its minimal form. These pin the derivation's load-bearing guarantees: decide is total and routes (never both
-// thinks and invokes at once), an absorbed answer is inert, and assemble honors the budget.
+// thinks and invokes at once), an absorbed answer is inert, and assemble respects the budget.
 
 open Expecto
 open Galatea.TestSupport

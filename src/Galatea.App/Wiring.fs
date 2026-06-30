@@ -17,7 +17,7 @@ module Wiring =
           memory: Memory
           spawnMind: Mind          // the mind a spawned child rents (the same model as the parent)
           clock: Clock
-          armWake: Instant -> unit // arm a durable own-time occasion (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
+          armWake: Instant -> unit // arm a durable scheduled wake (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
           budget: unit -> Budget
           recentBound: int
           timeout: TimeSpan
@@ -32,7 +32,7 @@ module Wiring =
 
     let private capabilityToolNames = Set.ofList [ "fs_read"; "fs_write"; "fs_edit"; "run" ]
 
-    // `spawn` is always available — a fresh child instance of the body, given the same owner grants so it can act and
+    // `spawn` is always available — a fresh child runtime instance, given the same owner grants so it can act and
     // itself spawn (recursion, depth-bounded in Spawn). `skill` only when a skills dir is configured. The UNWRAPPED
     // `we` feeds the loop's own Oversized.wrap below, so each parent handler is bounded EXACTLY once — wrapping twice
     // would re-blob an already-bounded result behind a truncated ref. A child re-provisions capability tools against

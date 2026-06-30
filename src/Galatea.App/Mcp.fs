@@ -210,7 +210,7 @@ module Mcp =
                 let id = Interlocked.Increment(&nextId)
                 let tcs = TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
                 pending.[id] <- tcs
-                // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not a cognition
+                // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not model-call
                 // ceiling. Without it an unresponsive server would orphan one tcs per call for the process's life.
                 // Disposed when the call resolves, so a normal response cancels the timer.
                 use cts = new CancellationTokenSource()

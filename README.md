@@ -6,8 +6,7 @@ model outcomes, and surfaces replies through an interface such as the CLI.
 
 In the default runtime, the model remains the only component that chooses what to
 say or which tools to call. The runtime supplies continuity, persistence, tool
-execution, and honest failure reporting. These docs use **body** as project
-shorthand for that runtime around the model; when precision matters, prefer
+execution, and honest failure reporting. Prefer precise terms such as
 **runtime**, **loop**, **record**, **store**, **tool boundary**, or
 **provider adapter**.
 
@@ -66,7 +65,7 @@ Core rules:
   `spawn`, which creates a child instance with its own store.
 - **Honest boundary:** missing, refused, timed-out, or throwing tools report
   refusal. The runtime never fabricates success.
-- **Deployment policy outside core:** the default build honors the model's stop,
+- **Deployment policy outside core:** the default build follows the model's stop,
   refusal, and tool decisions. Approval or override policy belongs outside the
   pure core.
 

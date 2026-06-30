@@ -8,12 +8,12 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
-// spawn: delegate a bounded task to a fresh, ephemeral CHILD instance of the being — its own body, given only the
-// brief the model writes (+ any context; none by default → isolated, its own scratch, BLIND to the parent's memory).
-// The child runs on its own temporary store to rest, and its expressed result returns to the parent. It is a tool
-// behind Invoke; the kernel is unchanged (a child is just another being-instance run to completion).
+// spawn: delegate a bounded task to a fresh, ephemeral child runtime instance, given only the
+// brief the model writes (+ any context; none by default → isolated, separate scratch, BLIND to the parent's memory).
+// The child runs on a temporary store until completion, and its expressed result returns to the parent. It is a tool
+// behind Invoke; the kernel is unchanged (a child is just another runtime instance run to completion).
 //
-//   joined   {task [, context]}                 → block until the child rests; return its result.
+//   joined   {task [, context]}                 → block until the child completes; return its result.
 //   session  {task [, context], session:true}   → return a handle now; the result arrives later as a Perceived (the
 //                                                  same inbound path a run session uses).
 //
@@ -66,10 +66,10 @@ module Spawn =
             with _ -> false
         else false
 
-    // Run a child to rest on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
-    // expressed output. The child has its OWN memory (isolated — its recall sees nothing of the parent's). Capability-
+    // Run a child to completion on a fresh ephemeral store, seeded with the brief as its first Perceived; collect its
+    // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). Capability-
     // enforced world tools are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
-    // Its store is deleted when it rests.
+    // Its store is deleted when it completes.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir = Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
         task {
@@ -81,7 +81,7 @@ module Spawn =
             try
                 Store.init childDir
                 // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
-                // is never fs-grantable (Capability.validate), so the child can't reach its own scratch by inheriting
+                // is never fs-grantable (Capability.validate), so the child cannot access its scratch by inheriting
                 // a parent-validated fs handler whose grant happens to cover /tmp. No status (the child is ephemeral);
                 // shared world adapters (incl. spawn → recursion and mounted MCP) come from `world`. Tool-output blobs
                 // use the parent's blob store: the child rents the parent mind adapter, and its final result is joined
@@ -94,12 +94,12 @@ module Spawn =
                 let childMem = FileMemory.create childDir d.clock
                 let childFaces: Faces =
                     { express = (fun s -> lock gate (fun () -> captured.Add s); Task.FromResult())
-                      stream = ignore // a child's words are collected whole on rest, not streamed live
+                      stream = ignore // child output is collected whole on completion, not streamed live
                       notify = (fun _ -> Task.FromResult()) }
                 let childTools =
                     BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childWorld
                     |> Map.map (fun _ (s, h) -> s, Oversized.wrap d.blobs h)
-                    |> ToolRegistry.create // child: own recall + self-authoring over its own (empty) scratch memory; no status / no history
+                    |> ToolRegistry.create // child: isolated recall plus memory/profile tools over its empty scratch memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
@@ -121,18 +121,18 @@ module Spawn =
                 else
                     let lvl = depth.Value
                     if lvl >= maxDepth then
-                        return Refused(sprintf "spawn nested too deep (depth %d) — a resource guard, not a limit on your reach" maxDepth)
+                        return Refused(sprintf "spawn nested too deep (depth %d) — a resource guard, not a delegation permission limit" maxDepth)
                     else
                         let context = str "context" args
-                        let brief = brief0 + (if context = "" then "" else "\n\nContext you were given:\n" + context)
+                        let brief = brief0 + (if context = "" then "" else "\n\nContext supplied:\n" + context)
                         if isTrue "session" args then
-                            // async: a fresh flow at depth+1; its result reaches the parent as a Perceived when it finishes
+                            // async: a fresh flow at depth+1; its result is emitted to the parent as a Perceived when it finishes
                             let id = Guid.NewGuid().ToString("N").Substring(0, 8)
                             let work () : Task =
                                 task {
                                     depth.Value <- lvl + 1
                                     // Honest at the (async) boundary: if child genesis/drive throws, surface the failure
-                                    // down the SAME Perceived path as the success — never let an unobserved Task fault swallow the promised delivery.
+                                    // down the SAME Perceived path as the success — never let an unobserved Task fault drop the promised delivery.
                                     try
                                         let! result = runChild d brief
                                         emitter ("spawn " + id) result
@@ -140,9 +140,9 @@ module Spawn =
                                         emitter ("spawn " + id) (sprintf "(spawned task %s failed: %s)" id ex.Message)
                                 }
                             Task.Run(work) |> ignore
-                            return Returned [ Text(sprintf "spawned %s (running) — its result will reach you when it finishes" id) ]
+                            return Returned [ Text(sprintf "spawned %s (running) — its result will be delivered when it finishes" id) ]
                         else
-                            // joined: await the child to rest, then return its result. depth flows into the child's loop.
+                            // joined: await the child to complete, then return its result. depth flows into the child's loop.
                             depth.Value <- lvl + 1
                             try
                                 let! result = runChild d brief
@@ -154,5 +154,5 @@ module Spawn =
     let schema =
         { tool = spawnRef
           description =
-            "Delegate a bounded task to a fresh helper instance of yourself — it works on its own scratch (it does NOT see your memory) and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — it is isolated) and {\"session\": true} to run it in the background (its result reaches you as a message when it finishes) rather than waiting. You can run several at once, and a helper can itself spawn."
-          schema = Some """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — it is isolated)"},"session":{"type":"boolean","description":"run in the background; its result reaches you as a message"}},"required":["task"]}""" }
+            "Delegate a bounded task to a fresh helper instance. It works on a separate scratch store, does not see parent memory, and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — isolated) and {\"session\": true} to run in the background; the result is delivered as a message when it finishes. Several helpers can run at once, and a helper can itself spawn."
+          schema = Some """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"},"session":{"type":"boolean","description":"run in the background; the result is delivered as a message"}},"required":["task"]}""" }

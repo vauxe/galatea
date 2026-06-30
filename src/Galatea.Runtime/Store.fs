@@ -690,7 +690,7 @@ module Store =
         writeSnapshotTx conn tx seq state
         tx.Commit()
 
-    // ---- armed wakes (self-scheduled own-time occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
+    // ---- armed wakes (scheduled wake occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
 
     let armWake (dir: string) (Instant ms) =
         use conn = openConnection dir

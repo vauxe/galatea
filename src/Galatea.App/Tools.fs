@@ -9,8 +9,8 @@ open Galatea.Core
 
 // The runtime's provisionable world-reach: a minimal set of world-effect primitives — fs (structured / multimodal file
 // I/O over a granted workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
-// behind the one Invoke verb, bounded by a Capability membrane (Sandbox.fs). Owner-provisioned; default none, so the
-// being-instance reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
+// behind the one Invoke verb, bounded by a Capability boundary (Sandbox.fs). Owner-provisioned; default none, so the
+// runtime instance reaches nothing in the world until granted. Honest at the boundary: outside the grant it Refuses; no answer at all
 // (timeout / unreachable) raises → the shell folds it to an attributed Invoked Refused (a tool gave no answer; Faulted
 // is reserved for MIND faults), never a fabricated success. A multimodal result
 // (an image file) comes back as an Image part through the Blobs port — the reason Outcome carries Part list.
@@ -238,12 +238,12 @@ module WorldTools =
             | Ok cap ->
                 match g.kind with
                 | "fs" ->
-                    [ entry "fs_read" "Read a file in your granted workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (Some """{"type":"object","properties":{"path":{"type":"string","description":"path within the granted workspace"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines"}},"required":["path"]}""") (fsRead blobs cap)
-                      entry "fs_write" "Write a file in your granted workspace, creating it or overwriting it whole. args: {\"path\": \"...\", \"content\": \"...\"}. (To change part of an existing file, fs_edit a snippet instead.)" (Some """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}""") (fsWrite cap)
-                      entry "fs_edit" "Replace an exact, unique snippet in a file in your granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (Some """{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"the exact, unique snippet to replace"},"new":{"type":"string","description":"its replacement"}},"required":["path","old","new"]}""") (fsEdit cap) ]
+                    [ entry "fs_read" "Read a file in the granted workspace. args: {\"path\": \"...\"} (or just the path), optional {\"offset\": 1-based first line, \"limit\": max lines} for a slice. Returns its text, or the image." (Some """{"type":"object","properties":{"path":{"type":"string","description":"path within the granted workspace"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"max lines"}},"required":["path"]}""") (fsRead blobs cap)
+                      entry "fs_write" "Write a file in the granted workspace, creating it or overwriting it whole. args: {\"path\": \"...\", \"content\": \"...\"}. (To change part of an existing file, fs_edit a snippet instead.)" (Some """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}""") (fsWrite cap)
+                      entry "fs_edit" "Replace an exact, unique snippet in a file in the granted workspace. args: {\"path\": \"...\", \"old\": \"...\", \"new\": \"...\"}. The old text must occur exactly once." (Some """{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"the exact, unique snippet to replace"},"new":{"type":"string","description":"its replacement"}},"required":["path","old","new"]}""") (fsEdit cap) ]
                 | "run" ->
                     // The OS sandbox is not built, so `run` cannot be confined IN-PROCESS — a spawned command has
-                    // this process's full privileges and can reach the store, voiding the whole membrane. So it is
+                    // this process's full privileges and can reach the store, voiding the whole boundary. So it is
                     // OFF by default and registers ONLY on an explicit `unconfined: true` opt-in (the owner, on
                     // their own hardware, accepting arbitrary code execution). Default: skipped, never a silent gun.
                     if not g.unconfined then
@@ -251,7 +251,7 @@ module WorldTools =
                         []
                     else
                         warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/egress are NOT enforced; a command it runs has this process's full privileges and can reach the store"
-                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and its output reaches you as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run cap g.shell g.shellArgs) ]
+                        [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} blocks and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and streams output as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run cap g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
                     []

@@ -5,36 +5,36 @@ open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
 
-// One cognition provider's settings. The key is NEVER stored here — only the name of the env var to read it
+// One model provider's settings. The key is NEVER stored here — only the name of the env var to read it
 // from at runtime (keyEnv), so no secret lives in any tracked file.
 type ProviderConfig =
     { kind: string option // Optional native wire dialect. When absent, the legacy profile name selects the dialect.
       model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option // owner-provisioned output cap. The body never GUESSES a limit: OpenAI omits the field when
+      maxTokens: int option // owner-provisioned output cap. The runtime never GUESSES a limit: OpenAI omits the field when
                             // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
                             // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
                             // provider fall to the stub mind (like a missing key).
       reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
                                      // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
                                      // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
-                                     // which the API requires). None → reasoning is not requested (the body never guesses a model's
+                                     // which the API requires). None → reasoning is not requested (the runtime never guesses a model's
                                      // capability). A resource knob, never a disposition; needs a model that supports the chosen effort.
       contextWindow: int option } // owner-provisioned TARGET for input tokens per think. When None it is DISCOVERED from the
                                   // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
                                   // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
                                   // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
-                                  // the being fills toward it and compacts near it. The body never guesses, it reads or asks.
+                                  // the runtime fills toward it and compacts near it. The runtime never guesses, it reads or asks.
 
 // The mind configuration: a set of named provider profiles, with exactly one `active` at a time.
 type MindConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
 
-// One owner-provisioned world tool, as plain config data. The Capability membrane is built from this in WorldTools
+// One owner-provisioned world tool, as plain config data. The Capability boundary is built from this in WorldTools
 // (which is compiled after Sandbox, where Capability lives). The store is never grantable (validated where the
-// Capability is built). Default: no tools — the being-instance reaches nothing until provisioned.
+// Capability is built). Default: no tools — the runtime instance reaches nothing until provisioned.
 type ToolGrant =
     { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
@@ -187,7 +187,7 @@ module Config =
         | "" -> None
         | k -> Some k
 
-    // The compute-pacing interval (ms between Think dispatches): slows self-scheduled own-time cognition, never forbids it.
+    // The compute-pacing interval (ms between Think dispatches): slows scheduled wake model calls, never forbids them.
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try
@@ -281,7 +281,7 @@ module Config =
 
 // The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the
-// caller decides what exists. Honors XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
+// caller decides what exists. Uses XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
 // ~/.local/state. Path separators are platform-native (Path.Combine).
 module Layout =
 
@@ -333,7 +333,7 @@ module Layout =
             (roleArg, Path.Combine(rolesDir (), roleArg))
 
     // The convention-derived store for a (roleName, projectDir): <stateHome>/<roleName>/<sanitized-project>. Re-running
-    // the same role in the same project lands on the same store (continuity); another project is another self; the same
+    // the same role in the same project lands on the same store (continuity); another project is another instance; the same
     // store opened twice is refused by the single-writer lock.
     let derivedStore (roleName: string) (projectDir: string) : string =
         Path.Combine(stateHome (), roleName, sanitizeProject projectDir)
