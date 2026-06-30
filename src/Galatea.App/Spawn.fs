@@ -101,7 +101,7 @@ module Spawn =
                     |> Map.map (fun _ (s, h) -> s, Oversized.wrap d.blobs h)
                     |> ToolRegistry.create // child: isolated recall plus memory/profile tools over its empty scratch memory; no status / no history
                 let childEnv: Env =
-                    { dir = childDir; mind = d.mind; memory = childMem; tools = childTools; faces = childFaces
+                    { dir = childDir; mind = d.mind; tools = childTools; faces = childFaces
                       clock = d.clock; budget = d.budget; recentBound = d.recentBound
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore } // a child is ephemeral — no budget calibration

@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 // Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
 // multimodal content to a string, for logs and inward reads.
