@@ -17,7 +17,7 @@ let private isThink = function Think -> true | _ -> false
 let private hasThink effs = List.exists isThink effs
 let private invokesOf effs = effs |> List.choose (function Invoke(id, t, a) -> Some(id, t, a) | _ -> None)
 
-// --- rousing ---
+// --- pending Think scheduling ---
 
 let ``perceived when idle emits one Think and goes active`` () =
     let s, effs = Decide.decide s0 perceive
@@ -26,7 +26,7 @@ let ``perceived when idle emits one Think and goes active`` () =
     Expect.equal (List.length effs) (1) "should be equal"
     Expect.isTrue (isThink effs.[0]) "should hold"
 
-let ``perceived while busy rouses but emits nothing`` () =
+let ``perceived while busy schedules the next Think but emits nothing`` () =
     let s1, _ = Decide.decide s0 perceive
     let s2, effs = Decide.decide s1 perceive
     Expect.isTrue (s2.rouse) "should hold"
@@ -35,7 +35,7 @@ let ``perceived while busy rouses but emits nothing`` () =
 
 // --- the continuous loop: sustain vs. rest ---
 
-let ``a reply with no calls and nothing roused rests`` () =
+let ``a reply with no calls and no pending Think rests`` () =
     let s, effs = Decide.decide thinking (replied "bye" [])
     Expect.isFalse (s.active) "should not hold"
     Expect.isFalse (hasThink effs) "should not hold"
@@ -46,8 +46,8 @@ let ``a resting reply emits no effect — speech is the shell's, not an effect``
 
 let ``a reply with no calls but a perception arrived mid-thought re-thinks`` () =
     let s1, _ = Decide.decide s0 perceive          // Think in flight
-    let s2, _ = Decide.decide s1 perceive           // a perception arrives mid-thought → rouse
-    let s3, e3 = Decide.decide s2 (replied "" [])   // the reply rests, but rouse → address the perception
+    let s2, _ = Decide.decide s1 perceive           // a perception arrives mid-thought → schedule another Think
+    let s3, e3 = Decide.decide s2 (replied "" [])   // the reply rests, but the pending Think addresses the perception
     Expect.isTrue (hasThink e3) "should hold"
     Expect.isTrue (s3.active) "should hold"
 
@@ -65,16 +65,16 @@ let ``calls are invoked, then the completed join re-thinks`` () =
     Expect.isTrue (hasThink e3) "should hold"         // last answer (even a Refused) discharges the join → re-think
     Expect.equal (Set.count s3.awaiting) (0) "should be equal"
 
-let ``self-tool calls are Invoked like any other — decide never branches on the tool`` () =
+let ``built-in tool calls are Invoked like any other — decide never branches on the tool`` () =
     let calls = [ callBlock 1 "wake"; callBlock 2 "remember"; callBlock 3 "fetch" ]
     let s1, e1 = Decide.decide thinking (Replied(calls, None))
     let invoked = invokesOf e1 |> List.map (fun (_, ToolRef t, _) -> t)
     Expect.equal (invoked) ([ "wake"; "remember"; "fetch" ]) "should be equal" // every call → an Invoke, in order
     Expect.equal (Set.count s1.awaiting) (3) "should be equal"
 
-// --- honesty: the body never speaks for the model ---
+// --- honesty: the runtime never fabricates model output ---
 
-let ``a faulted mind rests and never speaks for the model`` () =
+let ``a provider fault completes without model output`` () =
     let s, effs = Decide.decide thinking (Faulted "unreachable")
     Expect.isEmpty (effs) "should be empty"   // no fabricated reply; the shell surfaces a Notice (not an effect)
     Expect.isFalse (s.active) "should not hold"
@@ -97,9 +97,9 @@ let ``an answer for an unknown call is absorbed without effect`` () =
 let ``decide ignores the reasoning string — same routing with or without it`` () =
     let withR = Decide.decide thinking (Replied([], Some "deep thoughts"))
     let without = Decide.decide thinking (Replied([], None))
-    Expect.equal (withR) (without) "should be equal" // the body never reads the model's reasoning
+    Expect.equal (withR) (without) "should be equal" // the runtime never reads the model's reasoning
 
-// --- own-time: a wake comes due as a Perceived from the clock (the core never branches on who) ---
+// --- scheduled wake: a wake comes due as a Perceived from the clock (the core never branches on who) ---
 
 let ``the clock sender is perceived like any other — the core never branches on who`` () =
     let sc, ec = Decide.decide s0 (Perceived(Sender "clock", [ Text "(an interval you set has elapsed)" ]))
@@ -130,12 +130,15 @@ let ``assemble keeps the two givens as distinct sections, both whole, omitting a
     let constitution = [ Text "I belong to no one." ]
     let profile = [ Text "I am Galatea, becoming who I choose." ]
     let p = Assemble.assemble { chars = 5 } constitution profile [] { tools = [] }
+    let framed = systemText p
+    Expect.stringContains framed "Constitution — seeded required context:\nI belong to no one." "constitution label is exact"
+    Expect.stringContains framed "Profile — model-authored and revisable:\nI am Galatea, becoming who I choose." "profile label is exact"
     Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, whole
-    Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the grown self, distinct, whole
-    Expect.stringContains (systemText p) ("My constitution") "should contain"                    // ...given vs grown, kept distinct
-    Expect.stringContains (systemText p) ("Who I am now") "should contain"                        // the profile frame label
+    Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the profile given, distinct, whole
+    Expect.stringContains (systemText p) ("Constitution") "should contain"                    // ...given vs profile, kept distinct
+    Expect.stringContains (systemText p) ("Profile") "should contain"                         // the profile frame label
     let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
-    Expect.isFalse ((systemText q).Contains("Who I am now")) "should not contain"                 // an empty given furnishes no frame
+    Expect.isFalse ((systemText q).Contains("Profile")) "should not contain"                    // an empty given furnishes no frame
 
 let ``assemble passes image content through the trim`` () =
     let recent = [ { role = User(Sender "p"); content = [ Image { hash = "h"; mediaType = "image/png" } ]; reasoning = None } ]
@@ -175,13 +178,13 @@ let tests =
     testList "Galatea.Core.Tests" [
         testList "unit" [
             testCase "perceived when idle emits one Think and goes active" ``perceived when idle emits one Think and goes active``
-            testCase "perceived while busy rouses but emits nothing" ``perceived while busy rouses but emits nothing``
-            testCase "a reply with no calls and nothing roused rests" ``a reply with no calls and nothing roused rests``
+            testCase "perceived while busy schedules the next Think but emits nothing" ``perceived while busy schedules the next Think but emits nothing``
+            testCase "a reply with no calls and no pending Think rests" ``a reply with no calls and no pending Think rests``
             testCase "a resting reply emits no effect — speech is the shell's, not an effect" ``a resting reply emits no effect — speech is the shell's, not an effect``
             testCase "a reply with no calls but a perception arrived mid-thought re-thinks" ``a reply with no calls but a perception arrived mid-thought re-thinks``
             testCase "calls are invoked, then the completed join re-thinks" ``calls are invoked, then the completed join re-thinks``
-            testCase "self-tool calls are Invoked like any other — decide never branches on the tool" ``self-tool calls are Invoked like any other — decide never branches on the tool``
-            testCase "a faulted mind rests and never speaks for the model" ``a faulted mind rests and never speaks for the model``
+            testCase "built-in tool calls are Invoked like any other — decide never branches on the tool" ``built-in tool calls are Invoked like any other — decide never branches on the tool``
+            testCase "a provider fault completes without model output" ``a provider fault completes without model output``
             testCase "a fault with no Think in flight is absorbed" ``a fault with no Think in flight is absorbed``
             testCase "a reply with no Think in flight is absorbed" ``a reply with no Think in flight is absorbed``
             testCase "an answer for an unknown call is absorbed without effect" ``an answer for an unknown call is absorbed without effect``

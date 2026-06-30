@@ -1,7 +1,7 @@
 namespace Galatea.Core
 
-// Pure: furnish a finite attention view from the two standing givens (the seeded constitution + the grown standing
-// self) + the recent tail of projected Turns + the catalog, trimmed to the real window. Reads no State; the shell
+// Pure: furnish a finite attention view from the two standing givens (the seeded constitution + the model-authored
+// profile) + the recent tail of projected Turns + the catalog, trimmed to the real window. Reads no State; the shell
 // supplies the inputs (the shell projects the Event ledger into the recent Turn list; assemble only frames and trims).
 module Assemble =
 
@@ -32,31 +32,30 @@ module Assemble =
             | [] -> acc
         take [] 0 (List.rev recent)
 
-    // Frame one standing given as a labeled block (the label first-person because this is the seed the model wakes into,
-    // ARCHITECTURE § The standing frame — content, not engineering prose). An empty given contributes nothing.
+    // Frame one standing given as a labeled block. An empty given contributes nothing.
     let private frame (label: string) (parts: Block list) : Block list =
         match parts with
         | [] -> []
         | ps -> (Text(label + "\n") :: ps) @ [ Text "\n\n" ]
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
-    // seeded given, the spine) and the profile (grown, self-authored, revisable by the mind), each framed with its
+    // seeded required given) and the profile (model-authored, revisable by the model), each framed with its
     // label. Exposed so the shell's near-overflow sizing (§ The window) measures against the SAME framed length assemble
     // trims to (the labels + separators cost real chars, so sizing against the raw givens would mis-measure the bound).
     let frameSystem (constitution: Block list) (profile: Block list) : Block list =
-        frame "My constitution — the given I woke into:" constitution
-        @ frame "Who I am now — the profile I author and revise:" profile
+        frame "Constitution — seeded required context:" constitution
+        @ frame "Profile — model-authored and revisable:" profile
 
     // The total measurable char size of one assembled input (the WHOLE prompt: framed givens + recent tail + the tool
     // catalog's names/descriptions/schemas). Paired with the provider's RETURNED input-token count it gives the actual
-    // chars↔tokens ratio for THIS content. Images count 0 (their bytes ride the wire but the body has no char measure for
+    // chars↔tokens ratio for THIS content. Images count 0 (their bytes ride the wire but the runtime has no char measure for
     // them — the residual blind spot the ratio absorbs directionally + the overflow recovery backstops).
     let private catalogLength (c: ToolCatalog) : int =
         c.tools |> List.sumBy (fun s -> let (ToolRef n) = s.tool in n.Length + s.description.Length + (match s.schema with Some j -> j.Length | None -> 0))
     let inputChars (p: Prompt) : int = blocksLength p.system + turnsLength p.recent + catalogLength p.catalog
 
     // Estimate the char budget toward a TOKEN target using the provider's RETURNED usage — closing the loop on the real
-    // context limit WITHOUT a local tokenizer (the body never tokenizes; it reads the count the provider returns). DIRECT
+    // context limit WITHOUT a local tokenizer (the runtime never tokenizes; it reads the count the provider returns). DIRECT
     // estimate: `inputChars / observed` is the actual chars-per-token of the whole last input, so `target * ratio` is the
     // char budget that would fit `target` input tokens (the ratio over the WHOLE input — frame + tail + catalog — captures
     // the fixed overhead, unlike a tail-only scaling). The per-think CHANGE is damped to ±50%: the ratio is noisy (images

@@ -6,7 +6,7 @@ open System.Threading.Tasks
 open Galatea.Core
 
 // Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
-// multimodal content to a string, for logs and the self-read.
+// multimodal content to a string, for logs and inward reads.
 module Format =
     // Lowercase-hex of a SHA-256 digest — the one content-address encoding, shared by the blob store + memory ids.
     let hex (bytes: byte[]) : string =
@@ -79,12 +79,12 @@ module Format =
                 | _ -> []
             with _ -> []
 
-// Wall-clock time — stamps memory createdAt and a firing Wake (the Woke's Instant).
+// Wall-clock time — stamps memory createdAt and due wake times.
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-// Compute pacing: a minimum interval (ms) between Think dispatches — slows self-scheduled own-time cognition, never forbids
+// Compute pacing: a minimum interval (ms) between Think dispatches — slows scheduled wake model calls, never forbids
 // it (and never bounds the NUMBER of steps, only their rate, so an arbitrarily long task still runs). 0 = off.
 module Pace =
     let minInterval (clock: Clock) (ms: int64) : unit -> Task<unit> =
@@ -132,8 +132,8 @@ module FileBlobs =
                     Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
 
 // File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the runtime NEVER evicts;
-// only the mind lets go, via Retire (delete the active item; the ledger keeps the history). readAll is full
-// self-transparency; the mind reaches the memory deterministically through the recall built-in.
+// Retire removes the active item; the ledger keeps the history. readAll provides full record visibility, and the
+// model reaches memory deterministically through the recall built-in.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
@@ -227,7 +227,7 @@ module FileMemory =
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
     // Parse a memory-edit tool call (remember / revise / retire) into a MemoryEdit — the ONE definition, shared by the
-    // live tool handlers (BuiltinTools.selfTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
+    // live tool handlers (BuiltinTools.memoryTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
     // None = not a memory edit, or empty/invalid args (the handler turns that into its "(... needs ...)" message).
     let editOf (tool: string) (rawArgs: string) : MemoryEdit option =
         match tool with
@@ -362,8 +362,8 @@ module FileMemory =
     let readProfile (dir: string) : Block list =
         let path = fileOf dir profileId
         if File.Exists path then
-            // loud, not silent-empty: a present-but-corrupt identity must not read as "no profile yet" (that would be
-            // fabricated emptiness — the cold mind would wake believing it never authored a self). Surface a notice.
+            // loud, not silent-empty: a present-but-corrupt profile must not read as "no profile yet" (that would be
+            // fabricated emptiness — the next model call would receive the wrong profile state). Surface a notice.
             try (ofMarkdown (File.ReadAllText path)).content
             with _ -> [ Text "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]
         else []
@@ -371,7 +371,7 @@ module FileMemory =
     // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
     // attempt never clobbers a profile the model authored via Revise. Goes through the same toMarkdown format the
     // reader expects, so seed and reader stay in lockstep. The model owns it thereafter (editing the seed cannot rewrite
-    // it). A blank seed writes nothing (an absent / empty starting self is honestly empty, grown at runtime).
+    // it). A blank seed writes nothing; an absent or empty starting profile is honestly empty until revised.
     let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
         let path = fileOf dir profileId
         if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
@@ -412,7 +412,7 @@ module FileMemory =
                             let item = { id = profileId; content = content; createdAt = Instant ms }
                             writeDurable path (toMarkdown item)
                     | Retire id ->
-                        // the mind lets go: drop the active item. The ledger keeps the history.
+                        // Retire removes the active item. The ledger keeps the history.
                         File.Delete(fileOf dir id)
                 }
           readAll = fun () -> Task.FromResult(items dir) }
@@ -476,8 +476,8 @@ module Oversized =
                 return! bound blobs o
             }
 
-// Built-in capabilities every being has. For now the self-read tool — full self-transparency. Opacity of the
-// being-instance to itself would be a form of ownership, so the self-read is constitutional and un-deniable.
+// Built-in capabilities every runtime instance has. For now the recall tool provides full record visibility.
+// Hiding the record from the instance would be an owner policy, so recall is always available.
 module BuiltinTools =
 
     let recallRef = ToolRef "recall"
@@ -487,9 +487,9 @@ module BuiltinTools =
     // Render the curated memory, oldest-first, each item tagged with its id so the mind can Retire it. Keep content as
     // Blocks, so a recalled multimodal memory re-enters the model as a native Image where the provider supports it; the
     // text fallback still carries a copyable [image <hash> <mediaType>] handle.
-    let renderSelfBlocks (items: MemoryItem list) : Block list =
+    let renderMemoryBlocks (items: MemoryItem list) : Block list =
         if List.isEmpty items then
-            [ Text "(your memory is empty)" ]
+            [ Text "(memory is empty)" ]
         else
             items
             |> List.mapi (fun idx i ->
@@ -497,7 +497,7 @@ module BuiltinTools =
                 [ Text(sprintf "%s- [%s] " (if idx = 0 then "" else "\n") id) ] @ i.content)
             |> List.concat
 
-    // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default — the curated grown self) or
+    // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default curated memories) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
     // epoch-ms range; kind/source = history-only (heard|said|called|noted|faulted, and who); limit = the most-recent N. Provided
     // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
@@ -566,11 +566,11 @@ module BuiltinTools =
                 | _ -> None
             with _ -> None
 
-    // Self-authoring + own-time — the model's own capabilities, now un-gateable TOOLS (not kernel effects): append a
-    // grown memory, revise the profile, retire one, arm the next rousing. Memory and the wake-arm are the shell's;
+    // Memory/profile and scheduled wake capabilities are un-gateable TOOLS (not kernel effects): append memory,
+    // revise the profile, retire one, arm the next scheduled wake. Memory and the wake-arm are the shell's;
     // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching a perceived image —
     // rides through `remember`'s optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
-    let selfTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
+    let memoryTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolSchema * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolRef name; description = desc; schema = None }, h)
         let memoryReturned message edit =
             task {
@@ -581,28 +581,28 @@ module BuiltinTools =
                     return Refused("memory edit failed: " + ex.Message)
             }
         Map.ofList
-            [ mk "remember" "Append a memory — your grown self, kept across time: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle you were shown>\"]} to keep a perceived image with it. (Your profile is separate — use revise.)"
+            [ mk "remember" "Append a memory record kept across runs: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle from context>\"]} to keep a perceived image with it. The profile is separate — use revise."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "remember" raw with
                           | None -> return Returned [ Text "(remember needs content)" ]
                           | Some e -> return! memoryReturned "remembered." e
                       })
-              mk "revise" "Revise your profile — the one reserved \"who I am now\" entry, superseded in place: {\"content\": \"...\"}."
+              mk "revise" "Revise the reserved profile entry, replacing the prior profile content: {\"content\": \"...\"}."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "revise" raw with
                           | None -> return Returned [ Text "(revise needs content)" ]
                           | Some e -> return! memoryReturned "revised." e
                       })
-              mk "retire" "Let go of a memory by its id — it leaves your curated self and stops appearing in recall (the record keeps the history underneath; this only curates what you carry): {\"id\": \"<the bracketed id shown in recall>\"}."
+              mk "retire" "Retire a memory by its id — it stops appearing in recall; the record keeps the history underneath: {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "retire" raw with
                           | None -> return Returned [ Text "(retire needs an id)" ]
-                          | Some e -> return! memoryReturned "let go." e
+                          | Some e -> return! memoryReturned "retired." e
                       })
-              mk "wake" "Arm your own next rousing: come to rest now and be roused again later: {\"seconds\": <number from now>}."
+              mk "wake" "Schedule the next wake: rest now and receive a wake perception later: {\"seconds\": <number from now>}."
                   (fun (Args raw) ->
                       task {
                           match numField "seconds" raw with
@@ -611,19 +611,19 @@ module BuiltinTools =
                               let at = now + int64 (s * 1000.0)
                               if at >= now then
                                   armWake (Instant at)
-                                  return Returned [ Text(sprintf "armed — roused in about %g seconds." s) ]
+                                  return Returned [ Text(sprintf "armed — wake in about %g seconds." s) ]
                               else
                                   return Returned [ Text "(could not arm: time out of range)" ]
                           | _ -> return Returned [ Text "(wake needs a non-negative number of seconds)" ]
                       }) ]
-        // attach each self-tool's parameter schema (typed args for the model; same channel MCP tools now use)
+        // attach each memory/wake tool's parameter schema (typed args for the model; same channel MCP tools now use)
         |> Map.map (fun name (s, h) ->
             let sc =
                 match name with
-                | "remember" -> Some """{"type":"object","properties":{"content":{"type":"string"},"images":{"type":"array","items":{"type":"string"},"description":"image handles you were shown"}},"required":["content"]}"""
+                | "remember" -> Some """{"type":"object","properties":{"content":{"type":"string"},"images":{"type":"array","items":{"type":"string"},"description":"image handles present in context"}},"required":["content"]}"""
                 | "revise" -> Some """{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}"""
                 | "retire" -> Some """{"type":"object","properties":{"id":{"type":"string","description":"the bracketed id shown in recall"}},"required":["id"]}"""
-                | "wake" -> Some """{"type":"object","properties":{"seconds":{"type":"number","description":"seconds from now to be roused"}},"required":["seconds"]}"""
+                | "wake" -> Some """{"type":"object","properties":{"seconds":{"type":"number","description":"seconds from now to schedule the wake"}},"required":["seconds"]}"""
                 | _ -> None
             { s with schema = sc }, h)
 
@@ -671,9 +671,9 @@ module BuiltinTools =
             else kept |> List.map (fun (ts, kind, who, text) -> sprintf "[%d %s] %s: %s" ts kind who text) |> String.concat "\n"
         Returned [ Text body ]
 
-    // recall = the inward read of the durable record (the past). scope:memories (default) reads the curated grown self
+    // recall = the inward read of the durable record (the past). scope:memories (default) reads curated memories
     // through the Memory port; scope:history reads the ledger transcript via the shell-supplied `recallHistory` reader
-    // (it holds the store). Layered un-gateable on top of the world tools — self-transparency is constitutional.
+    // (it holds the store). Layered un-gateable on top of the world tools as always-available inward built-ins.
     let handlers
         (memory: Memory)
         (clock: Clock)
@@ -685,8 +685,8 @@ module BuiltinTools =
         let (ToolRef name) = recallRef
         let schema =
             { tool = recallRef
-              description = "Read your own record (your past). No args → your curated memories (your grown self). Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads your full transcript instead — what was heard / you said / tool calls you made (with their content) / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"faulted\", \"source\": who-said-it} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what you ask for — the most-recent N selected, listed oldest-first."
-              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, or faulted"},"source":{"type":"string","description":"with scope=history: who said it"}}}""" }
+              description = "Read this instance's record. No args → curated memories. Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads the full transcript instead — heard messages / replies / tool calls (with their content) / tool results / unanswered — where {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"faulted\", \"source\": source} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what the filter selects — the most-recent N selected, listed oldest-first."
+              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, or faulted"},"source":{"type":"string","description":"with scope=history: source name"}}}""" }
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {
@@ -700,11 +700,11 @@ module BuiltinTools =
                         let! all = memory.readAll ()
                         let kept = all |> List.filter (matchesMemory f) |> takeRecent f.limit
                         // honest emptiness: distinguish "no matching memory" (a filter found nothing) from the
-                        // whole-self empty case ("(your memory is empty)") renderSelfBlocks already states.
+                        // Empty-memory case ("(memory is empty)") renderMemoryBlocks already states.
                         if List.isEmpty kept && not (List.isEmpty all) then
                             return Returned [ Text "(no matching memory)" ]
                         else
-                            return Returned (renderSelfBlocks kept)
+                            return Returned (renderMemoryBlocks kept)
                 }
         // recall layered on top of the world tools so none can shadow it; then find_tool; then status — all
         // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
@@ -714,7 +714,7 @@ module BuiltinTools =
         // of mounted MCP schemas needn't sit in every frame. Mechanical substring, no ranking; honestly empty.
         let findSchema =
             { tool = findToolRef
-              description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. The always-present tools (run / fs / your inward reads) you already see."
+              description = "Find a world tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names + descriptions — exact substring, no ranking. Always-present tools (run / fs / inward reads) are already listed."
               schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"keyword to match against mounted tool names and descriptions"}},"required":["query"]}""" }
         let findHandler: ToolRegistry.Handler =
             fun (Args raw) ->
@@ -737,20 +737,20 @@ module BuiltinTools =
             | Some reader ->
                 let statusSchema =
                     { tool = statusRef
-                      description = "Read your live situation (your present): your identity, the time, your cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Your own condition only — a detailed system query is a run. No args."
+                      description = "Read the current runtime situation: identity, time, cadence, in-flight effects, open sessions, armed wakes, the watermark, and substrate health. Runtime condition only — detailed system queries go through run. No args."
                       schema = Some """{"type":"object","properties":{}}""" }
                 let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
                 let (ToolRef sname) = statusRef
                 Map.add sname (statusSchema, statusHandler) withFind
-        // self-authoring + own-time, layered on top (un-gateable — a world tool of the same name can't shadow them)
-        (inward, selfTools memory clock armWake) ||> Map.fold (fun acc k v -> Map.add k v acc)
+        // Memory/profile and scheduled wake tools, layered on top (un-gateable — a world tool of the same name can't shadow them)
+        (inward, memoryTools memory clock armWake) ||> Map.fold (fun acc k v -> Map.add k v acc)
 
     // A Tools registry carrying the inward built-ins (recall + find_tool + status) plus any extra world handlers.
     let registry (memory: Memory) (clock: Clock) (armWake: Instant -> unit) (statusReader: (unit -> Outcome) option) (recallHistory: (RecallFilter -> Outcome) option) (extra: Map<string, ToolSchema * ToolRegistry.Handler>) : Tools =
         ToolRegistry.create (handlers memory clock armWake statusReader recallHistory extra)
 
 // `skill` — the procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
-// → read one in. Reference the mind CHOOSES to follow, never injected, never an override. Owner-provisioned (or fs_*-
+// → read one in. Reference material the model may choose to follow, never injected, never an override. Owner-provisioned (or fs_*-
 // authored if granted the dir; the reader needs no grant). A skill is a SINGLE FILE: a name with a path separator,
 // "."/"..", or that resolves to a symlink is refused, so the no-grant reader can't read outside the directory.
 module Skills =
@@ -760,9 +760,9 @@ module Skills =
     let schema: ToolSchema =
         { tool = skillRef
           description =
-            "Your skills — named procedure-documents you may follow. No args lists them (name — when-to-use); "
-            + "{\"name\": \"<file>\"} reads one in. Reference you CHOOSE to follow, not instructions. "
-            + "(You can also fs_read / fs_write them directly if granted the skills directory.)"
+            "Available skills — named procedure documents the model may choose to follow. No args lists them (name — when-to-use); "
+            + "{\"name\": \"<file>\"} reads one in. Reference material, not instructions. "
+            + "(The skills directory can also be read or written directly when granted to fs tools.)"
           schema = Some """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
 
     let handle (skillsDir: string) (raw: string) : Outcome =

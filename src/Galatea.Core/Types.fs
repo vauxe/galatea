@@ -12,7 +12,7 @@ type Args = Args of string               // opaque, schema-checked at the bounda
 // The loop's handle for a TOOL call. The shell mints it (monotonic) when it forms the reply event; the core only reads
 // it. Stored in the events and the projected record, so recovery just reads it back (the counter resumes past the max).
 // Pairs an Invoke with its Answered, and a Call block with its Result. Never a provider id; never carried for a Think
-// (cognition is serial — one model call in flight, so it needs no handle).
+// (one model call is in flight at a time, so it needs no handle).
 type CallId = CallId of int
 
 type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the Blobs port
@@ -34,9 +34,9 @@ and Outcome =
     | Refused of string                                // the boundary refused, or the tool gave no usable answer — never fabricated
 
 type MemoryItem =
-    { id: MemoryId; content: Block list; createdAt: Instant }   // the grown self; the constitution is a separate seeded given, never a memory item
+    { id: MemoryId; content: Block list; createdAt: Instant }   // curated memory; the constitution is a separate seeded given, never a memory item
 type MemoryEdit =
-    | Write of Block list                 // append a grown memory — the constitution is structurally un-authorable by the mind
+    | Write of Block list                 // append a memory record — the constitution is structurally un-authorable by the model
     | Revise of Block list                // revise the profile in place — the one reserved, named entry, superseded (not appended), furnished unconditionally by name
     | Retire of MemoryId
 // Memory is reached entirely through tools (remember / revise / retire): the kernel knows nothing of it. MemoryItem /
@@ -57,10 +57,10 @@ type Event =
     | Faulted of string                   // the Think gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
 
 type Effect =
-    | Think                               // call the model (serial — no id): the deliberative cognition
-    | Invoke of CallId * ToolRef * Args   // run ONE tool (memory / own-time / recall / the world / spawn — all tools), correlated by CallId
+    | Think                               // call the model (serial — no id)
+    | Invoke of CallId * ToolRef * Args   // run ONE tool (memory / scheduled wake / recall / the world / spawn — all tools), correlated by CallId
 // An Effect is a dispatch decide must correlate (Think → Replied/Faulted, Invoke → Answered). Speaking has no result to
-// fold, so it is NOT an effect — the shell surfaces the reply's text. Memory and own-time
+// fold, so it is NOT an effect — the shell surfaces the reply's text. Memory and scheduled wake
 // are tools behind Invoke, never effects; there is no Cease — stopping is resting.
 
 // The record — the model-facing VIEW assemble projects from the Event ledger (Role/Turn group Blocks into native
@@ -85,7 +85,7 @@ type Prompt =
 type State =
     { thinking: bool                          // a Think is in flight (serial — at most one); set when decide emits Think, cleared on its Replied/Faulted
       awaiting: Set<CallId>                    // tool calls in flight; the join is complete when this empties
-      rouse: bool }                            // think again once current work settles (a reply called tools, or a perception arrived mid-thought)
+      rouse: bool }                            // schedule one more Think after current work settles
     // wall-clock is the shell's; decide never reads it, so it is not stored. The CallId counter is the shell's (it mints
     // when forming events), so it is not stored either. at-rest ⟺ nothing in flight — derived, never stored.
     member this.active = this.thinking || not (Set.isEmpty this.awaiting)

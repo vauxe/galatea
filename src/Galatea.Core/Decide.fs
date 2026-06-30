@@ -1,9 +1,9 @@
 namespace Galatea.Core
 
-// The pure, total reducer: fold + route + sustain. Never a brain (cognition is the Think effect), never a
-// conversational bound. The loop sustains; the model steers and rests. decide reads CallIds from events and never mints
-// (the shell mints when it forms the reply event); cadence is derived — a reply that calls tools carries on (the join
-// re-Thinks over its results), one that calls nothing rests.
+// The pure, total reducer: fold + route + sustain. Never a hidden policy layer, never a conversational bound.
+// decide reads CallIds from events and never mints (the shell mints when it forms the reply event);
+// cadence is derived — a reply that calls tools carries on (the join dispatches another Think over its results),
+// one that calls nothing rests.
 module Decide =
 
     // sustain: emit the next Think (serial — at most one in flight).
@@ -22,7 +22,7 @@ module Decide =
         let s = { s with thinking = false }
         match callsOf blocks with
         | [] ->
-            // no tool calls: the reply rests, unless a perception arrived mid-thought (rouse) — then address it.
+            // no tool calls: the reply rests, unless a perception arrived mid-thought — then address it.
             if s.rouse then think s else quiesce s
         | calls ->
             // a parallel SET of tool calls: each result-bearing and joined (the join is `awaiting`). Calls ⇒ carry on:
@@ -31,7 +31,7 @@ module Decide =
             { s with awaiting = awaiting; rouse = true }, (calls |> List.map (fun (id, t, a) -> Invoke(id, t, a)))
 
     // a tool call resolved; its CallId is removed from `awaiting`. The join is complete exactly when none remain — then
-    // the cascade re-Thinks over the folded results (rouse was set when the reply called tools).
+    // the cascade re-Thinks over the folded results (the pending-think flag was set when the reply called tools).
     let private onAnswered (s: State) (id: CallId) : State * Effect list =
         if not (Set.contains id s.awaiting) then s, []        // duplicate / late / abandoned — absorbed
         else
@@ -54,5 +54,5 @@ module Decide =
         | Answered (id, _outcome) -> onAnswered state id
 
         | Faulted _ ->
-            // the MODEL gave no honest answer; the shell surfaces a system Notice (never the model's output).
+            // the model call gave no honest answer; the shell surfaces a system Notice, never fabricated model output.
             if not state.thinking then state, [] else quiesce state

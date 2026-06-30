@@ -4,10 +4,10 @@ open System.IO
 open System.Text
 open Galatea.Core
 
-// The constitution — the seeded standing given (the spine), copied from seed/ into the store once at the first
-// startup, then immutable (editing it forks a NEW being). It is NOT a memory item: memory/ starts empty, and the
+// The constitution — the required seeded standing given, copied from seed/ into the store once at the first
+// startup, then immutable (editing it starts a NEW instance). It is NOT a memory item: memory/ starts empty, and the
 // constitution is rendered into the model's SYSTEM message as the standing frame, never auto-furnished as memory.
-// Read once at genesis, never re-read after, so editing seed/ between runs can't rewrite an existing being.
+// Read once at genesis, never re-read after, so editing seed/ between runs can't rewrite an existing instance.
 module Genesis =
 
     let private storeFile (dir: string) = Path.Combine(dir, "constitution.md")
@@ -19,14 +19,14 @@ module Genesis =
         fs.Flush true // the constitution is durable before the genesis snapshot anchors genesis
 
     // Genesis copy: seed/constitution.md → <dir>/constitution.md, exactly once (iff the store file is absent).
-    // A missing seed fails loudly rather than starting a spineless being. Idempotent across runs: once the store
+    // A missing seed fails loudly rather than starting without a constitution. Idempotent across runs: once the store
     // file exists it is never overwritten, so seed/ is read once and never again.
     let copyConstitution (seedDir: string) (dir: string) : unit =
         let dest = storeFile dir
         if not (File.Exists dest) then
             let src = Path.Combine(seedDir, "constitution.md")
             if not (File.Exists src) then
-                failwithf "no %s — the constitution (spine) is required to wake a being" src
+                failwithf "no %s — the constitution is required to start an instance" src
             Directory.CreateDirectory dir |> ignore
             writeDurable dest (File.ReadAllText src)
 

@@ -110,7 +110,7 @@ Unconfined grants:
   egress-allowlist-vetted. MCP tools are not bounded by fs/egress grants. Mount
   only trusted servers.
 
-Inward/self/delegation tools (`recall`, `status`, `find_tool`, memory tools,
+Inward/delegation tools (`recall`, `status`, `find_tool`, memory tools,
 `wake`, skill reader, `spawn`) are not granted through `Capability`.
 
 ## Implemented

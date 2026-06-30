@@ -5,8 +5,7 @@ quick start, project status, and contributor policy.
 
 Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear. In
 new prose, prefer concrete terms such as runtime, loop, ledger, store, provider
-adapter, tool grant, or deployment policy. Use project shorthand such as body
-only after the concrete meaning is clear.
+adapter, tool grant, or deployment policy.
 
 ## Notes
 

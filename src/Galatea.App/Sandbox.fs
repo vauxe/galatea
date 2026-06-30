@@ -10,7 +10,7 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-// The membrane between the being-instance and the world: one capability = the world-effects a tool may reach. Not a judge of
+// The boundary between the runtime instance and the world: one capability = the world-effects a tool may reach. Not a judge of
 // intent — a bound on effects, enforced by mechanism. The substrate is never grantable; egress default-deny.
 type Egress =
     | NoNetwork
@@ -81,7 +81,7 @@ module Capability =
     // between check and use. (The residual leaf-symlink race awaits the OS-sandbox backend's O_NOFOLLOW-equivalent.)
     let canonical (p: string) : string = canon p
 
-    // Reject a capability that would let a tool reach the being's own store — event record / seed / memory are never
+    // Reject a capability that would let a tool reach the runtime instance's own store — event record / seed / memory are never
     // grantable (the irreversible identity boundary that does not move). Rejects the store, anything under it, and
     // any ancestor that would contain it — after fully resolving symlinks and case.
     let validate (storeDir: string) (cap: Capability) : Result<Capability, string> =
@@ -90,7 +90,7 @@ module Capability =
             let q = canon p
             eq q store || under store q || under q store
         if (cap.reads @ cap.writes) |> List.exists touchesStore then
-            Error "capability must not name the being's store"
+            Error "capability must not name the runtime instance's store"
         else
             Ok cap
 
@@ -267,11 +267,11 @@ module Sandbox =
 
 // ---- run SESSIONS: the non-blocking / interactive mode of `run` ----
 //
-// A long or interactive process shouldn't freeze cognition. A session opens a command, returns its id at once,
+// A long or interactive process should not block model calls. A session opens a command, returns its id at once,
 // and the process's output streams back as a `Perceived` (coalesced per burst, tagged with the session) — the same
 // inbound path a person uses, so the kernel needs no new shape (a session is just another producer of Perceived).
 // The mind writes to it verbatim ({session, input}) and closes it (cancel-in-flight). This is also the peer channel of
-// § Beyond: reaching another self IS a session — input in, its Perceived out.
+// § Beyond: reaching another instance IS a session — input in, its Perceived out.
 //
 // The channel is PIPES, not a PTY. PTY-backed TTY semantics (so readline / prompts / full-screen TUIs behave, and a
 // literal \x03 becomes SIGINT) are a DEFERRED substrate refinement — symmetric with the OS-sandbox `run` defers: the
@@ -290,7 +290,7 @@ module Sessions =
           closed: bool ref        // closed deliberately by the mind → suppress the exit notice it didn't ask for
           disposing: int ref }    // dispose-once guard: Exited / close / shutdown may all race to clean up
 
-    // Process-global: there is one being per process, so the registry is the process's (symmetric with the old
+    // Process-global: there is one runtime instance per process, so the registry is the process's (symmetric with the old
     // background-run registry it replaces, and with the MCP clients).
     let private sessions = System.Collections.Concurrent.ConcurrentDictionary<string, Session>()
 
@@ -341,7 +341,7 @@ module Sessions =
             proc.Exited.Add(fun _ ->
                 // Drain the readers to EOF first so the final output flushes BEFORE the exit notice (honest ordering).
                 // The PARAMETERLESS WaitForExit() waits for the output handlers; run it bounded so a grandchild holding
-                // the pipe open can't park us forever (its late tail just arrives later; self-heals on close → EOF).
+                // the pipe open can't park us forever (its late tail just arrives later; the close path produces EOF).
                 (try (Task.Run(fun () -> proc.WaitForExit())).Wait 2000 |> ignore with _ -> ())
                 flush ()
                 if not closed.Value then
@@ -361,7 +361,7 @@ module Sessions =
                 sessions.TryRemove id |> ignore
                 dispose proc timer guard
                 reraise ()
-            Returned [ Text(sprintf "session %s opened — its output reaches you as it arrives. Write to it with {\"session\":\"%s\",\"input\":\"...\"}; close it with {\"session\":\"%s\",\"close\":true}." id id id) ]
+            Returned [ Text(sprintf "session %s opened — output streams as it arrives. Write to it with {\"session\":\"%s\",\"input\":\"...\"}; close it with {\"session\":\"%s\",\"close\":true}." id id id) ]
         with ex ->
             Refused("could not open session: " + ex.Message)
 
@@ -401,7 +401,7 @@ module Sessions =
     let openSessions () : (string * bool) list =
         [ for kv in sessions -> kv.Key, (try not kv.Value.proc.HasExited with _ -> false) ]
 
-    // Kill every surviving session when the loop ends — a session never outlives the being-instance (symmetric with MCP clients).
+    // Kill every surviving session when the loop ends — a session never outlives the runtime instance (symmetric with MCP clients).
     let shutdownAll () =
         for kv in sessions do
             kv.Value.closed.Value <- true
