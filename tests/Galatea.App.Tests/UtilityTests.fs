@@ -1,0 +1,104 @@
+module Galatea.App.UtilityTests
+
+open Expecto
+open Galatea.TestSupport
+
+open System
+open System.IO
+open System.Text.Json
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.Runtime
+open Galatea.App
+open Galatea.App.UnitTestSupport
+
+
+// ================= Format =================
+
+let ``Format.partsText renders text and marks images`` () =
+    Expect.equal (Format.partsText [ Text "hello" ]) ("hello") "should be equal"
+    Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image h image/png]") "the marker carries the hash so a recalled image remains addressable"
+
+let ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent`` () =
+    // an explicit shell + flags win, verbatim
+    Expect.equal (Sandbox.resolveShell "/opt/fish" [ "-c" ]) (("/opt/fish", [ "-c" ])) "should be equal"
+    // platform default: some shell + a command flag, and resolving the result again is a no-op (idempotent)
+    let prog, argv = Sandbox.resolveShell "" []
+    Expect.isTrue (prog <> "") ("a default shell must be chosen")
+    Expect.isNonEmpty (argv) "should be non-empty"
+    Expect.equal (Sandbox.resolveShell prog argv) ((prog, argv)) "should be equal"
+    // the suite runs on Unix → the default is a POSIX/bash-style shell invoked with -lc
+    if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Windows) then
+        Expect.equal (argv) ([ "-lc" ]) "should be equal"
+
+let ``Program.parseImageCommand splits the first space into (path, caption), trimming`` () =
+    Expect.equal (Program.parseImageCommand "@image /tmp/a.png a red bike") ("/tmp/a.png", "a red bike") "path then caption"
+    Expect.equal (Program.parseImageCommand "@image /tmp/a.png") ("/tmp/a.png", "") "no caption → empty"
+    Expect.equal (Program.parseImageCommand "@image   /p/q.jpg  hi ") ("/p/q.jpg", "hi") "surrounding space trimmed"
+
+let ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored`` () =
+    let flags, pos = Program.parseArgs [| "--role"; "scholar"; "/srv/store"; "--project"; "/p"; "--config"; "/c.json" |]
+    Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
+    Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
+    Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
+    Expect.equal pos [ "/srv/store" ] "a bare arg is positional (the back-compat store)"
+    let flags2, pos2 = Program.parseArgs [| "/store"; "--store" |] // trailing valueless flag
+    Expect.equal pos2 [ "/store" ] "the positional still parses"
+    Expect.isFalse (Map.containsKey "store" flags2) "a trailing valueless flag is dropped, not assigned an empty value"
+    Expect.equal (Program.parseArgs [||]) (Map.empty, []) "no args → no flags, no positionals (today's default path)"
+
+let ``Program.classifyInput routes EOF / blank / image-command / speech`` () =
+    Expect.equal (Program.classifyInput null) (Program.Eof) "null is EOF"
+    Expect.equal (Program.classifyInput "   ") (Program.Blank) "whitespace-only is blank"
+    Expect.equal (Program.classifyInput "@image /a.png hi") (Program.ImageCmd("/a.png", "hi")) "an @image line"
+    Expect.equal (Program.classifyInput "hello there") (Program.Say "hello there") "a plain spoken line"
+
+let ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise`` () =
+    Expect.equal (Format.imageMediaTypeOf "a.png") (Some "image/png") "png"
+    Expect.equal (Format.imageMediaTypeOf "a.jpg") (Some "image/jpeg") "jpg"
+    Expect.equal (Format.imageMediaTypeOf "a.jpeg") (Some "image/jpeg") "jpeg"
+    Expect.equal (Format.imageMediaTypeOf "a.gif") (Some "image/gif") "gif"
+    Expect.equal (Format.imageMediaTypeOf "a.webp") (Some "image/webp") "webp"
+    Expect.equal (Format.imageMediaTypeOf "/x/Y.PNG") (Some "image/png") "uppercase extension recognized"
+    Expect.equal (Format.imageMediaTypeOf "notes.txt") (None) "non-image extension → None"
+    Expect.equal (Format.imageMediaTypeOf "noext") (None) "no extension → None"
+
+let ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise`` () =
+    Expect.equal (Format.jsonFieldOrBare "query" "weather") ("weather") "bare keyword passes through"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":\"cats\"}") ("cats") "named field read"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"other\":\"x\"}") ("") "missing field → empty"
+    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":5}") ("") "non-string field → empty"
+    Expect.equal (Format.jsonFieldOrBare "query" "{bad json") ("") "malformed JSON → empty, never a throw"
+    Expect.equal (Format.jsonFieldOrBare "query" null) ("") "null → empty"
+
+let ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops`` () =
+    // ms <= 0 → off: the pacer never suspends (an already-completed task). Asserting on synchronous completion rather
+    // than wall-clock keeps the test deterministic (no timing flake).
+    let off = Pace.minInterval { now = fun () -> Instant 0L } 0L
+    Expect.isTrue ((off ()).IsCompletedSuccessfully) "ms<=0 must not throttle"
+    // ms > 0 but the clock has already advanced past the interval → no wait
+    let clk = ref 0L
+    let pacer = Pace.minInterval { now = fun () -> Instant clk.Value } 50L
+    clk.Value <- 1000L
+    (pacer ()).Wait() // arms last = 1000
+    clk.Value <- 5000L // 4000ms elapsed >> the 50ms interval
+    Expect.isTrue ((pacer ()).IsCompletedSuccessfully) "no throttle once the interval has elapsed"
+    // ms > 0 and called within the interval (clock not advanced) → it suspends to wait
+    let within = (Pace.minInterval { now = fun () -> Instant 0L } 120L) ()
+    Expect.isFalse (within.IsCompletedSuccessfully) "must throttle when called within the interval"
+    within.Wait()
+
+
+let tests =
+    testList "Galatea.App.UtilityTests" [
+        testList "unit" [
+            testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
+            testCase "Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a grant override, else a platform default, and is idempotent``
+            testCase "Program.parseImageCommand splits the first space into (path, caption), trimming" ``Program.parseImageCommand splits the first space into (path, caption), trimming``
+            testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
+            testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``
+            testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
+            testCase "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise" ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
+            testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
+        ]
+    ]

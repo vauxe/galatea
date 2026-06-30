@@ -10,7 +10,11 @@
     <Compile Include="..\TestSupport.fs">
       <Link>TestSupport.fs</Link>
     </Compile>
-    <Compile Include="UnitTests.fs" />
+    <Compile Include="UnitTestSupport.fs" />
+    <Compile Include="SerializationTests.fs" />
+    <Compile Include="StoreTests.fs" />
+    <Compile Include="LoopTests.fs" />
+    <Compile Include="TestSuites.fs" />
     <Compile Include="PropertyTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
