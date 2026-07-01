@@ -36,5 +36,5 @@ let waitUntil (pred: unit -> bool) =
 let blobsIn () = FileBlobStore.create (tmpDir ())
 
 let memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : ToolOutcome =
-    let (_, handler) = (BuiltinTools.memoryTools memory clock armWake).[name]
+    let (_, handler) = (BuiltinTools.memoryAndWakeTools memory clock armWake).[name]
     (handler (Args args)).Result

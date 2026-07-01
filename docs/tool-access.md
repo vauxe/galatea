@@ -6,7 +6,7 @@ earlier layers still apply. Add entries to `tools` only when you accept the reac
 described here.
 
 Inward tools such as `recall`, `status`, `find_tool`, memory tools, `wake`,
-configured skill reading, and `spawn` are built in and are not enabled through
+`skill`, and `spawn` are built in and are not enabled through
 these entries.
 
 ## Files

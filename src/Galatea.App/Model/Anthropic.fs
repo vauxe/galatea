@@ -32,7 +32,7 @@ module Anthropic =
             | Returned ps -> return box (Format.partsText ps)
         }
 
-    let anthropicMessages (blobs: BlobStore) (model: string) (recent: Message list) : Task<obj list> =
+    let anthropicMessages (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
             let entries = System.Collections.Generic.List<string * bool * obj[]>()
@@ -41,7 +41,7 @@ module Anthropic =
                 | Assistant ->
                     let! textParts = t.content |> List.choose (function Text _ as part -> Some part | _ -> None) |> List.map partOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
-                    entries.Add("assistant", false, Array.concat [ replayReasoning model t; Array.concat textParts; List.toArray tus ])
+                    entries.Add("assistant", false, Array.concat [ replayReasoning binding t; Array.concat textParts; List.toArray tus ])
                 | Tool ->
                     let trs = System.Collections.Generic.List<obj>()
                     for (id, _, o) in resultsOf t.content do
@@ -213,8 +213,10 @@ module Anthropic =
         { respond =
             fun prompt ct ->
                 task {
-                    let! msgs = anthropicMessages blobs model prompt.recent
+                    let k = key ()
+                    let binding = reasoningBinding "anthropic" model baseUrl k
+                    let! msgs = anthropicMessages blobs binding prompt.recent
                     let body = anthropicBody model (renderSystem prompt) msgs (anthropicTools prompt.catalog) maxTokens cacheSystem reasoningEffort
-                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl (key ())) body ct
-                    return envelopeReasoning model reply
+                    let! reply = anthropicStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/v1/messages") (anthropicAuth baseUrl k) body ct
+                    return envelopeReasoning binding reply
                 } }

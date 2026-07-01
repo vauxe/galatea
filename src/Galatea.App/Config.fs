@@ -8,7 +8,7 @@ open System.Text.Json.Nodes
 // One model provider's settings. The key is NEVER stored here — only the name of the env var to read it
 // from at runtime (keyEnv), so no secret lives in any tracked file.
 type ProviderConfig =
-    { kind: string // Required native wire dialect. Profile names are only names; they never select the provider protocol.
+    { kind: string // Required native wire dialect. Provider entry names are only names; they never select the wire dialect.
       model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
@@ -27,7 +27,7 @@ type ProviderConfig =
                                   // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
                                   // the runtime fills toward it and compacts near it. The runtime never guesses, it reads or asks.
 
-// The model configuration: a set of named provider profiles, with exactly one `active` at a time.
+// The model configuration: a set of named provider entries, with exactly one `active` at a time.
 type ModelConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
@@ -178,7 +178,7 @@ module Config =
     // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
     // now an exact-match (keyword / id / time) reader over the memory and the ledger, never a relevance ranking.
 
-    // The active provider profile (None if `active` names no configured provider).
+    // The active provider entry (None if `active` names no configured provider).
     let activeProvider (cfg: ModelConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
 
     // Resolve a provider's key from its env var (None if unset/blank) — the only place the secret is read.
@@ -230,9 +230,10 @@ module Config =
 
     let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
-    // The owner-provisioned external tool access entries (top-level `tools` array). Each entry: { kind, reads?, writes?, allowedHosts?,
-    // timeout?, command?, args?, url? }. Absent/malformed → []; a non-object or kind-less entry is dropped — never crashes the loop's
-    // startup, so a bad config line costs one tool, not the whole run.
+    // The owner-provisioned external tool access entries (top-level `tools` array). Each entry's fields are the
+    // `ToolAccessConfig` record below (kind, reads?, writes?, allowedHosts?, timeout?, command?, args?, url?, prefix?, shell?,
+    // shellArgs?, and the load-bearing `unconfined` that gates `run`). Absent/malformed → []; a non-object or kind-less entry
+    // is dropped — never crashes the loop's startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolAccessConfig list =
         try
             use doc = parseConfig json

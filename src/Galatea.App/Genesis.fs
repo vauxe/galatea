@@ -4,10 +4,10 @@ open System.IO
 open System.Text
 open Galatea.Core
 
-// The constitution — the required seeded standing given, copied from seed/ into the store once at the first
+// The constitution — the required seeded standing given, copied from the role dir into the store once at the first
 // startup, then immutable (editing it starts a NEW instance). It is NOT a memory item: memory/ starts empty, and the
 // constitution is rendered into the model's SYSTEM message as the standing frame, never auto-furnished as memory.
-// Read once at genesis, never re-read after, so editing seed/ between runs can't rewrite an existing instance.
+// Read once at genesis, never re-read after, so editing the role dir between runs can't rewrite an existing instance.
 module Genesis =
 
     let private storeFile (dir: string) = Path.Combine(dir, "constitution.md")
@@ -18,13 +18,13 @@ module Genesis =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // the constitution is durable before the genesis snapshot anchors genesis
 
-    // Genesis copy: seed/constitution.md → <dir>/constitution.md, exactly once (iff the store file is absent).
-    // A missing seed fails loudly rather than starting without a constitution. Idempotent across runs: once the store
-    // file exists it is never overwritten, so seed/ is read once and never again.
-    let copyConstitution (seedDir: string) (dir: string) : unit =
+    // Genesis copy: <role>/constitution.md → <dir>/constitution.md, exactly once (iff the store file is absent).
+    // A missing role constitution fails loudly rather than starting without one. Idempotent across runs: once the store
+    // file exists it is never overwritten, so the role dir is read once and never again.
+    let copyConstitution (roleDir: string) (dir: string) : unit =
         let dest = storeFile dir
         if not (File.Exists dest) then
-            let src = Path.Combine(seedDir, "constitution.md")
+            let src = Path.Combine(roleDir, "constitution.md")
             if not (File.Exists src) then
                 failwithf "no %s — the constitution is required to start an instance" src
             Directory.CreateDirectory dir |> ignore
