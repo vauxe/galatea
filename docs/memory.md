@@ -48,6 +48,18 @@ tools so the ledger remains authoritative.
   or source,
 - honest empty result when nothing matches.
 
+Under `scope:history`, each ledger event projects to one model-facing `kind`, and
+`source` names its origin. These are the model-facing names for the ledger's
+`Event` cases, and are what a `kind:` / `source:` filter matches:
+
+| kind | ledger event | source |
+|---|---|---|
+| `heard` | an input that reached the loop | the sender (person, peer, or clock) |
+| `said` | the model's own reply text | `I` |
+| `called` | a tool call the model made (text is its args) | the tool name |
+| `noted` | a tool result | the tool name |
+| `model_error` | a model call that returned no honest answer | `-` |
+
 Semantic `search` is deferred. Do not add a speculative embedding port without
 the tool and backend. If added, it must be local by default, derived from the
 ledger, watermark its ledger offset, scan when behind, and rebuild when corrupt.

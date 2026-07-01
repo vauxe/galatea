@@ -239,7 +239,20 @@ module ModelCommon =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
         |> Array.map (fun b -> b.ToString("x2")) |> String.concat "" |> fun h -> h.Substring(0, 32)
 
-    let replayReasoning (model: string) (t: Message) : obj[] =
+    // A NON-SECRET fingerprint of the credential (baseUrl + key) behind a model call. SHA256 (cacheKeyOf) never exposes
+    // the key, so this is safe to store in the ledger. Folded into the reasoning binding below.
+    let credFingerprint (baseUrl: string) (key: string) : string = cacheKeyOf (baseUrl + "\n" + key)
+
+    // The identity opaque reasoning is bound to: the provider WIRE DIALECT + model + the credential fingerprint. Reasoning
+    // is replayed only where this matches exactly, so it is dropped on a dialect, model, OR credential change (ARCHITECTURE
+    // § Provider dialects: replay only under the same provider/model/key). A key rotation or endpoint change (e.g. official
+    // Anthropic -> a Bearer-auth proxy) changes the fingerprint; switching kind on a shared gateway (same baseUrl+key+model
+    // serving both the Anthropic and OpenAI Responses wires) changes the dialect — either way the stored reasoning no longer
+    // matches, so a thinking block is never replayed into a request of the wrong dialect (which the provider would reject).
+    let reasoningBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : string =
+        dialect + "\n" + model + "\n" + credFingerprint baseUrl key
+
+    let replayReasoning (binding: string) (t: Message) : obj[] =
         let hasTools = t.content |> List.exists (function ToolCall _ -> true | _ -> false)
         if not hasTools then [||]
         else
@@ -248,7 +261,7 @@ module ModelCommon =
                 try
                     use doc = JsonDocument.Parse env
                     let root = doc.RootElement
-                    if strProp root "model" "" = model then
+                    if strProp root "id" "" = binding then
                         match root.TryGetProperty "entries" with
                         | true, b when b.ValueKind = JsonValueKind.Array -> [| for e in b.EnumerateArray() -> box (e.Clone()) |]
                         | _ -> [||]
@@ -256,5 +269,5 @@ module ModelCommon =
                 with _ -> [||]
             | None -> [||]
 
-    let envelopeReasoning (model: string) (reply: ModelResponse) : ModelResponse =
-        { reply with reasoning = reply.reasoning |> Option.map (fun entries -> sprintf "{\"model\":%s,\"entries\":%s}" (JsonSerializer.Serialize model) entries) }
+    let envelopeReasoning (binding: string) (reply: ModelResponse) : ModelResponse =
+        { reply with reasoning = reply.reasoning |> Option.map (fun entries -> sprintf "{\"id\":%s,\"entries\":%s}" (JsonSerializer.Serialize binding) entries) }

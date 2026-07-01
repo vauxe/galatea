@@ -82,7 +82,7 @@ Implemented:
   checkpoint signaling.
 - Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
   `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
-  `status`, `find_tool`, memory tools, configured skill reading, and `spawn`.
+  `status`, `find_tool`, memory tools, `skill`, and `spawn`.
 - Native provider adapters for OpenAI Chat Completions, Anthropic Messages, and
   OpenAI Responses.
 

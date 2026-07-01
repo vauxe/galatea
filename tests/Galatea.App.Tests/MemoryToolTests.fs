@@ -14,7 +14,7 @@ open Galatea.App.UnitTestSupport
 
 
 // ================= memory/profile + scheduled wake tools (remember / revise / retire / wake handlers) =================
-// Memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryTools), called like
+// Memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryAndWakeTools), called like
 // any tool — there is no adapter-side "toIntent" mapping. These pin each handler's write to memory / the wake-arm.
 
 let ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing`` () =

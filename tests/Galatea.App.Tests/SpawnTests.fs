@@ -41,7 +41,7 @@ let private spawnWith (model: Model) : ToolRegistry.Handler =
     let parentStore = tmpDir ()
     let deps: Spawn.Deps =
         { model = model; blobs = blobsIn (); clock = clock; toolAccess = []; budget = (fun () -> { chars = 8000 })
-          parentStore = parentStore; recentBound = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; sharedTools = sharedTools }
+          parentStore = parentStore; eventWindow = 64; timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; sharedTools = sharedTools }
     let h = Spawn.handler deps
     sharedTools.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
     h
@@ -71,11 +71,11 @@ let ``spawn recursion is depth-bounded — the depth guard refuses past the limi
     | Returned p -> Expect.stringContains (Format.partsText p) ("depth limit reached") "the depth guard's refusal must bubble to the top — proving maxDepth bounded the recursion"
     | Refused m -> Expect.stringContains (m) ("too deep") "the top spawn itself was refused at the depth limit"
 
-let ``spawn session runs in the background and delivers its result as an Input`` () =
+let ``spawn in the background delivers its result as an Input`` () =
     let captured = System.Collections.Concurrent.ConcurrentQueue<string>()
     Spawn.setEmitter (fun _ result -> captured.Enqueue result)
     let h = spawnWith echoModel
-    match (h (Args "{\"task\": \"background-marker-xyz\", \"session\": true}")).Result with
+    match (h (Args "{\"task\": \"background-marker-xyz\", \"background\": true}")).Result with
     | Returned p -> Expect.stringContains (Format.partsText p) ("running") "should contain" // returns a handle at once
     | Refused e -> failwith e
     waitUntil (fun () -> captured |> Seq.exists (fun s -> s.Contains "background-marker-xyz"))
@@ -115,7 +115,7 @@ let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAcc
         let tools =
             Wiring.buildTools
                 { blobs = blobs; memory = memory; spawnModel = childModel; clock = clock; armWake = Store.armWake parentStore
-                  budget = (fun () -> { chars = 8000 }); recentBound = 64; timeout = TimeSpan.FromSeconds 5.0
+                  budget = (fun () -> { chars = 8000 }); eventWindow = 64; timeout = TimeSpan.FromSeconds 5.0
                   toolTimeout = TimeSpan.FromSeconds 5.0; externalTools = provisioned; toolAccess = toolAccess; parentStore = parentStore; deferred = Set.empty
                   skillsDir = ""; status = None; recall = None }
         match (tools.call { tool = Spawn.spawnRef; args = Args "{\"task\":\"inspect catalog\"}" }).Result with
@@ -160,7 +160,7 @@ let ``spawn writes child tool-output blobs into the parent blob store before del
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnModel = childModel; clock = clock; armWake = Store.armWake parentStore
-              budget = (fun () -> { chars = 8000 }); recentBound = 64; timeout = TimeSpan.FromSeconds 5.0
+              budget = (fun () -> { chars = 8000 }); eventWindow = 64; timeout = TimeSpan.FromSeconds 5.0
               toolTimeout = TimeSpan.FromSeconds 5.0; externalTools = provisioned; toolAccess = toolAccess; parentStore = parentStore; deferred = Set.empty
               skillsDir = ""; status = None; recall = None }
     match (tools.call { tool = Spawn.spawnRef; args = Args "{\"task\":\"read the image\"}" }).Result with
@@ -179,7 +179,7 @@ let tests =
             testCase "joined spawn runs a child to rest on the brief and returns its expressed result" ``joined spawn runs a child to rest on the brief and returns its expressed result``
             testCase "spawn passes the context handed to it into the child's brief" ``spawn passes the context handed to it into the child's brief``
             testCase "spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs" ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs``
-            testCase "spawn session runs in the background and delivers its result as an Input" ``spawn session runs in the background and delivers its result as an Input``
+            testCase "spawn in the background delivers its result as an Input" ``spawn in the background delivers its result as an Input``
             testCase "spawn revalidates fs ToolAccess against the child store, so a temp ToolAccess entry cannot expose child memory" ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAccess entry cannot expose child memory``
             testCase "spawn writes child tool-output blobs into the parent blob store before deleting child scratch" ``spawn writes child tool-output blobs into the parent blob store before deleting child scratch``
         ]

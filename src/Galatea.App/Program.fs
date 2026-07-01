@@ -57,7 +57,7 @@ let main argv =
     let flag k = Map.tryFind k flags
 
     // The PROJECT this instance works for: --project, else the cwd. It locates the per-project config layer and, by
-    // convention, keys the store — so two projects under one role stay distinct selves.
+    // convention, keys the store — so two projects under one role stay distinct instances.
     let project = match flag "project" with Some p when p <> "" -> Path.GetFullPath p | _ -> cwd
 
     // The ROLE (the model-agnostic seed: constitution + optional profile/skills): --role names one (a bare name under
@@ -208,7 +208,7 @@ let main argv =
     // stream errors), which never cuts a long-but-active model call; a deployment that wants a hard cap for cost/latency sets a
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
-    let recentBound = 64 // near-overflow signal spacing + ToolCallId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
+    let eventWindow = 64 // near-overflow signal spacing + ToolCallId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
     let modelCallHardCap = System.Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
     // The per-tool-call backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its configured
@@ -334,7 +334,7 @@ let main argv =
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnModel = model; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = modelCallHardCap; toolTimeout = toolTimeout
+              eventWindow = eventWindow; timeout = modelCallHardCap; toolTimeout = toolTimeout
               externalTools = externalEntries; toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp")); parentStore = dir; deferred = mcpDeferred; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
     let externalToolCount = Map.count provisioned + List.length mcpEntries
@@ -348,7 +348,7 @@ let main argv =
           ui = ui
           clock = clock
           budget = budget
-          recentBound = recentBound  // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
+          eventWindow = eventWindow  // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
           timeout = modelCallHardCap
           toolTimeout = toolTimeout
           pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them

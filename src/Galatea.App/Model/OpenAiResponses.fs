@@ -10,14 +10,14 @@ module OpenAiResponses =
 
     open ModelCommon
 
-    let responsesInput (blobs: BlobStore) (model: string) (recent: Message list) : Task<obj list> =
+    let responsesInput (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
         task {
             let userPart = partContent nativeInputText (responsesImg blobs)
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
                 | Assistant ->
-                    for r in replayReasoning model t do out.Add r
+                    for r in replayReasoning binding t do out.Add r
                     let text = textOf t.content
                     if text <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = text |} |] |})
                     for (id, name, a) in callsOf t.content do
@@ -192,8 +192,10 @@ module OpenAiResponses =
         { respond =
             fun prompt ct ->
                 task {
-                    let! input = responsesInput blobs model prompt.recent
+                    let k = key ()
+                    let binding = reasoningBinding "openai-responses" model baseUrl k
+                    let! input = responsesInput blobs binding prompt.recent
                     let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
-                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + key () ] body ct
-                    return envelopeReasoning model reply
+                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + k ] body ct
+                    return envelopeReasoning binding reply
                 } }

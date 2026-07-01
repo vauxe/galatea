@@ -10,6 +10,9 @@ module ModelAdapter =
 
     let renderSystem = ModelCommon.renderSystem
 
+    let credFingerprint = ModelCommon.credFingerprint
+    let reasoningBinding = ModelCommon.reasoningBinding
+
     let openAiMessages = OpenAiChat.openAiMessages
     let openAiTools = OpenAiChat.openAiTools
     let openAiBody = OpenAiChat.openAiBody

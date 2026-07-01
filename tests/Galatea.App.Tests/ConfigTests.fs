@@ -198,21 +198,21 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
 // ================= Genesis (constitution as a seeded given) =================
 
 let ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution`` () =
-    let seedDir = tmpDir () // empty: no constitution.md
+    let roleDir = tmpDir () // empty: no constitution.md
     let store = tmpDir ()
-    Expect.throws (fun () -> Genesis.copyConstitution seedDir store) "copying an absent constitution must fail loudly"
+    Expect.throws (fun () -> Genesis.copyConstitution roleDir store) "copying an absent constitution must fail loudly"
 
 let ``Genesis copies seed/constitution.md into the store once and is not re-read`` () =
-    let seedDir = tmpDir ()
+    let roleDir = tmpDir ()
     let store = tmpDir ()
-    File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "I tell the truth.")
-    Genesis.copyConstitution seedDir store
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I tell the truth.")
+    Genesis.copyConstitution roleDir store
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
     // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
-    File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "a different constitution")
-    Genesis.copyConstitution seedDir store // idempotent — the store file already exists, so it is never overwritten
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
+    Genesis.copyConstitution roleDir store // idempotent — the store file already exists, so it is never overwritten
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
 
 let ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent`` () =
@@ -222,10 +222,10 @@ let ``Genesis.loadConstitution reads the store constitution as one verbatim Text
     Expect.equal (Genesis.loadConstitution store) ([ Text "---\nI am free.\n---" ]) "should be equal" // verbatim, single part
 
 let ``memory/ starts empty at genesis — no memory item is seeded`` () =
-    let seedDir = tmpDir ()
+    let roleDir = tmpDir ()
     let store = tmpDir ()
-    File.WriteAllText(Path.Combine(seedDir, "constitution.md"), "I belong to no one.")
-    Genesis.copyConstitution seedDir store
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I belong to no one.")
+    Genesis.copyConstitution roleDir store
     let mem = FileMemory.create store clock
     Expect.isEmpty ((mem.readAll ()).Result) "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 

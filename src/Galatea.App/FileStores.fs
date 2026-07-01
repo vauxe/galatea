@@ -154,7 +154,7 @@ module FileMemory =
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
     // Parse a memory-edit tool call (remember / revise / retire) into a MemoryEdit — the ONE definition, shared by the
-    // live tool handlers (BuiltinTools.memoryTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
+    // live tool handlers (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
     // None = not a memory edit, or empty/invalid args (the handler messages that into its "(... needs ...)" message).
     let editOf (tool: string) (rawArgs: string) : MemoryEdit option =
         match tool with
@@ -165,7 +165,7 @@ module FileMemory =
 
     type private FoldState =
         { current: Map<string, MemoryItem>
-          calls: Map<int, MemoryEdit>
+          pendingEdits: Map<int, MemoryEdit>  // edits whose ToolCall has folded but whose committing ToolCompleted has not, keyed by ToolCallId
           profileEdited: bool }
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
@@ -190,30 +190,30 @@ module FileMemory =
         |> List.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
 
     let private foldEditState (events: (int64 * Event) list) : MemoryItem list * bool =
-        let initial = { current = Map.empty; calls = Map.empty; profileEdited = false }
+        let initial = { current = Map.empty; pendingEdits = Map.empty; profileEdited = false }
         let final =
             (initial, events)
             ||> List.fold (fun state (ts, ev) ->
                 match ev with
                 | Reply (parts, _) ->
-                    let calls =
-                        (state.calls, parts)
-                        ||> List.fold (fun calls part ->
+                    let pending =
+                        (state.pendingEdits, parts)
+                        ||> List.fold (fun pending part ->
                             match part with
                             | ToolCall(ToolCallId id, ToolName t, Args a) ->
                                 match editOf t a with
-                                | Some edit -> Map.add id edit calls
-                                | None -> calls
-                            | _ -> calls)
-                    { state with calls = calls }
+                                | Some edit -> Map.add id edit pending
+                                | None -> pending
+                            | _ -> pending)
+                    { state with pendingEdits = pending }
                 | ToolCompleted(ToolCallId id, Returned _) ->
-                    let edit = Map.tryFind id state.calls
-                    let state = { state with calls = Map.remove id state.calls }
+                    let edit = Map.tryFind id state.pendingEdits
+                    let state = { state with pendingEdits = Map.remove id state.pendingEdits }
                     match edit with
                     | Some edit -> applyCommit state ts edit
                     | None -> state
                 | ToolCompleted(ToolCallId id, Refused _) ->
-                    { state with calls = Map.remove id state.calls }
+                    { state with pendingEdits = Map.remove id state.pendingEdits }
                 | _ -> state)
         sortedCurrent final.current, final.profileEdited
 

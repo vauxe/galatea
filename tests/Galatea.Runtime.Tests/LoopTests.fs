@@ -40,7 +40,7 @@ let modelFaulting: Model = { respond = fun _ _ -> Task.FromException<ModelRespon
 
 let env dir model ui tools : Env =
     { dir = dir; model = model; tools = tools; ui = ui; clock = clock
-      budget = (fun () -> { chars = 8000 }); recentBound = 64
+      budget = (fun () -> { chars = 8000 }); eventWindow = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore }
 
@@ -115,10 +115,10 @@ let ``a tool result's content survives a restart even when the window trimmed it
     let model = modelReturning [ reply "" [ call "search" ]; reply "found it" [] ]
     // a TINY recent window: on rehydrate the ToolCall falls outside the projected tail, so the ToolName cannot be re-derived
     // and degrades to the defensive generic attribution — but the result CONTENT (lossless) still reaches the model.
-    let small = { env dir model ui (tools "CAT-RESULT") with recentBound = 2 }
+    let small = { env dir model ui (tools "CAT-RESULT") with eventWindow = 2 }
     (Loop.drive small s0 0 [ Input(msg "look") ]).Result |> ignore
     let wm, state = Persistence.recover dir (fun () -> s0)
-    let after = (Loop.drive { env dir (modelReturning []) ui (tools "x") with recentBound = 2 } state wm []).Result
+    let after = (Loop.drive { env dir (modelReturning []) ui (tools "x") with eventWindow = 2 } state wm []).Result
     Expect.isTrue (toolResults after.recent |> List.exists (fun (_, o) -> o = Returned [ Text "CAT-RESULT" ])) "should hold"
 
 let ``one ModelResponse with several tool calls dispatches concurrently, not serially`` () =
@@ -233,10 +233,10 @@ let ``the near-overflow signal re-fires over a sustained-full burst, not just on
     let model = modelAlways (reply "ok" [])
     let big i = sprintf "m%d-%s" i (String.replicate 2500 "x") // ~2500 chars each; an 8-message tail holds ~4 of them (>6400, over)
     let msgs = [ for i in 1..12 -> Input(msg (big i)) ]
-    // a small recentBound makes the signal spacing short (recentBound committed events); driving well past it must
+    // a small eventWindow makes the signal spacing short (eventWindow committed events); driving well past it must
     // produce MORE THAN ONE signal — the rate-limit must not collapse to "once ever" (the failure mode of a guard that
     // never resets). The cascade test above pins the other side (no storm).
-    let _ = (Loop.drive { env dir model ui (tools "ok") with recentBound = 8 } s0 0 msgs).Result
+    let _ = (Loop.drive { env dir model ui (tools "ok") with eventWindow = 8 } s0 0 msgs).Result
     let signals = Store.readLedgerAfter dir 0 |> List.filter (fun r -> match r.event with Input(Sender "substrate", _) -> true | _ -> false)
     Expect.isTrue (List.length signals >= 2) (sprintf "the signal re-fires across a sustained-full burst, not once — saw %d" (List.length signals))
 
