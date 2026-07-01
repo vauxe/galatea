@@ -20,7 +20,7 @@ module Wiring =
           clock: Clock
           armWake: Instant -> unit // arm a durable scheduled wake (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
           budget: unit -> Budget
-          recentBound: int
+          eventWindow: int
           timeout: TimeSpan
           toolTimeout: TimeSpan    // the generous per-tool-call backstop (Loop.Env.toolTimeout), passed to a spawned child's loop
           externalTools: Map<string, ToolDefinition * ToolRegistry.Handler>   // provisioned fs / run (+ mcp), merged by the caller
@@ -42,7 +42,7 @@ module Wiring =
         let spawnSharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref = ref Map.empty
         let spawnDeps: Spawn.Deps =
             { model = t.spawnModel; blobs = t.blobs; clock = t.clock; toolAccess = t.toolAccess; budget = t.budget
-              parentStore = t.parentStore; recentBound = t.recentBound; timeout = t.timeout; toolTimeout = t.toolTimeout; sharedTools = spawnSharedTools }
+              parentStore = t.parentStore; eventWindow = t.eventWindow; timeout = t.timeout; toolTimeout = t.toolTimeout; sharedTools = spawnSharedTools }
         let withSpawn = Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.externalTools
         let withSkill = if t.skillsDir <> "" then Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) withSpawn else withSpawn
         spawnSharedTools.Value <- withSkill |> Map.filter (fun name _ -> not (Set.contains name toolAccessToolNames))

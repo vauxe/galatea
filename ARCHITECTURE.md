@@ -34,7 +34,7 @@ Use the most specific term available. The concrete parts are below.
 | message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
 | command | A dispatch request emitted by the pure core. | `CallModel`, `CallTool` |
 | tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
-| inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, configured skill reading, and `spawn`. | built-ins |
+| inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, `skill` (reads configured skill documents), and `spawn`. | built-ins |
 | tool access | A mechanized bound on tool reach. It does not gate inward tools and cannot expose the store. | `ToolAccess` |
 ## Model Facts
 
@@ -89,7 +89,7 @@ a continuous agent runtime.
   possible because commands return as events.
 - **One interpreter table.** Outside speaking, every act is a tool behind
   `CallTool`: tool reach, memory writes, `recall`, `status`, `wake`,
-  configured skill reading, and `spawn`. Speaking is reply text surfaced by
+  `skill`, and `spawn`. Speaking is reply text surfaced by
   the shell; it is not a command.
 - **One ledger has one writer.** Parallel work is delegated through `spawn`; a
   child has a separate ledger and joins like any other tool.
@@ -269,7 +269,7 @@ today that is filesystem reach for `fs_*`, with timeout and `allowedHosts` field
 for the coming sandbox backend.
 
 `ToolAccess` does not gate inward tools. Memory, `recall`, `status`,
-`find_tool`, `wake`, and configured skill reading are built-ins; `spawn` is
+`find_tool`, `wake`, and `skill` are built-ins; `spawn` is
 delegation with a separate ledger, not raw tool reach.
 
 External tools are provided in this order:
@@ -292,15 +292,16 @@ sessions. Pipes are current substrate; PTY support is deferred.
 
 `spawn` creates a fresh child instance with a separate ledger. The parent
 supplies only a brief and any explicit context; default is isolated. Joined
-children return like parallel tool calls; session children report through
-`Input`.
+children return like parallel tool calls; background children report through
+`Input` (the same inbound path a `run` session uses, but a background child fires
+once and is not an interactive session).
 
 `recall` reads the past. `status` reads the present: model/store identity, time,
 cadence, in-flight commands, sessions, wakes, watermark, and substrate notices. It
 is current-instance condition only; detailed system queries go through `run`.
 The same current condition should also be exportable as human-readable status projections; those
-exports are transparent views, not authority. `find_tool` and configured skill
-reading keep large catalogs and skill documents out of the standing frame
+exports are transparent views, not authority. `find_tool` and `skill` keep
+large catalogs and skill documents out of the standing frame
 until requested.
 
 ## Persistence And Recovery
@@ -315,7 +316,7 @@ A store contains:
 
 - `state.sqlite`: the authoritative structured store. It contains append-only
   `events`, recovery `snapshots`, durable `outbox` commands, durable `wakes`,
-  schema/metadata, and projection watermarks.
+  schema/metadata, and the snapshot's recovery watermark.
 - `memory/`: human-readable current memory items rebuilt from journaled memory edits.
   These files are transparent current projections, not a second source of truth.
 - `status/`: human-readable current-condition projections such as in-flight
@@ -333,7 +334,8 @@ config, and `cwd/.galatea` store are fallback cases in that layout, not a
 separate source of truth.
 
 Recovery reads the last SQLite snapshot and re-folds the event tail past the
-watermark. In-flight commands are recovered from the durable outbox and are
+watermark. In-flight commands are recovered from the durable outbox (each entry
+is `Queued`, `Held` for a paced model call, `Started`, or `Done`) and are
 at-least-once: idempotent memory writes are safe; non-idempotent tool actions
 may repeat. `run` sessions do not survive restart; writes to dead sessions are
 refused. A wake remains armed until its fired `Input` commits, so crashes
@@ -377,8 +379,9 @@ The runtime must state its real limits:
   retirement must be model/owner directed and accounted for.
 - **Named substrate refinements remain:** bit-rot detection, event-schema
   migration, better mid-run memory corruption surfacing, bounded replay
-  snapshots, back-pressure for input floods, cancel-one for async `run`, and
-  durable handling of missed timers.
+  snapshots, per-projection watermarks (so memory/status rebuilds need not
+  replay from genesis), back-pressure for input floods, cancel-one for async
+  `run`, and durable handling of missed timers.
 
 ## Beyond The Core
 

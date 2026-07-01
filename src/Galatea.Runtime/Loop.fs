@@ -19,7 +19,7 @@ type RuntimeStatus =
 module RuntimeStatus =
     let empty = { inFlight = 0; openToolCalls = 0; watermark = 0; idle = true }
 
-// The adapters + tunables the loop runs against. The tunables (budget, recentBound, pace) are the
+// The adapters + tunables the loop runs against. The tunables (budget, eventWindow, pace) are the
 // "settled in code" knobs ARCHITECTURE.md leaves to the shell — none is a conversational ceiling.
 type Env =
     { dir: string
@@ -28,8 +28,8 @@ type Env =
       ui: Ui
       clock: Clock
       budget: unit -> Budget       // the attention window assemble trims to, read fresh each model call
-      recentBound: int             // NOT the tail size (the tail is char-bounded to the budget): the near-overflow signal's
-                                   // spacing (>= this many committed events between signals) and the ToolCallId-resume scan window
+      eventWindow: int             // a span of committed events: spaces the near-overflow signal (>= this many committed
+                                   // events between signals) and scopes the ToolCallId-resume scan. NOT the tail size — the tail is char-bounded to the budget.
       timeout: TimeSpan            // optional hard wall-clock cap on a single model call
       toolTimeout: TimeSpan        // the per-tool-call backstop, separate from the model timeout
       pace: unit -> Task<unit>     // compute pacing before a CallModel: slows, never forbids
@@ -219,14 +219,14 @@ module Loop =
         // build newest-first (prepend the <=1 projected message) so the fold is O(n), not O(n^2) from repeated append; then
         // reverse to oldest-first. toolNameOf scans by ToolCallId, so acc order does not affect the attribution.
         let recent = (([], tail) ||> List.fold (fun acc r -> messagesOf acc r.event @ acc)) |> List.rev |> Assemble.trimMessages recentBudget
-        { state = state; wm = wm; recent = recent; lastSignal = wm - env.recentBound }
+        { state = state; wm = wm; recent = recent; lastSignal = wm - env.eventWindow }
 
     // The ToolCallId counter's resume point: past the max ToolCallId BOTH in the recent ledger window AND in the still-open join
-    // (`state.pendingToolCalls`). The pendingToolCalls set is restored verbatim from the snapshot and is NOT bounded by recentBound, so a
+    // (`state.pendingToolCalls`). The pendingToolCalls set is restored verbatim from the snapshot and is NOT bounded by eventWindow, so a
     // long-outstanding call's id could sit outside the window; including it guarantees a fresh mint never collides with an
     // in-flight call (which would mis-pair its ToolCompleted).
     let private nextCallId (env: Env) (state: State) (wm: int) : int =
-        let fromWindow = Store.readLedgerAfter env.dir (max 0 (wm - env.recentBound)) |> List.collect (fun r -> cidsIn r.event)
+        let fromWindow = Store.readLedgerAfter env.dir (max 0 (wm - env.eventWindow)) |> List.collect (fun r -> cidsIn r.event)
         let fromAwaiting = state.pendingToolCalls |> Set.toList |> List.map (fun (ToolCallId i) -> i)
         match fromWindow @ fromAwaiting with [] -> 0 | xs -> List.max xs
 
@@ -276,7 +276,7 @@ module Loop =
 
             // the recency tail, CHAR-bounded to the same budget assemble trims the prompt to — the model carries the whole
             // window, never an arbitrary message count (a 64-message cap would waste a 1M-token window). Lossless: the dropped
-            // oldest messages stay in the ledger, reached by recall. (recentBound no longer bounds the tail; it now only
+            // oldest messages stay in the ledger, reached by recall. (eventWindow does not bound the tail; it only
             // spaces the near-overflow signal and scopes the ToolCallId-resume scan.)
             let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
             let messages = if noop then [] else messagesOf live.recent ev
@@ -293,12 +293,12 @@ module Loop =
             // near-overflow: when the tail crosses ~80% of that char budget, the model can still see most of what is about
             // to drop, so hand it a substrate Input noting so — its next reply MAY be a checkpoint that rides the tail
             // (the runtime neither writes nor identifies it; § The window). Rate-limited by WATERMARK DISTANCE: at least
-            // recentBound committed events between signals, so a tool cascade or an input flood — many active folds
+            // eventWindow committed events between signals, so a tool cascade or an input flood — many active folds
             // over a tail that stays full — yields at most one notice per that many events, and the notice's own model call
             // cannot re-trigger it. Best-effort (recomputed, not recovered): a crash before it folds just re-evaluates
             // after restart. (A lone oversized message can overshoot the headroom; the char-trim + recall backstop it.)
             let over = not noop && state'.active && recentBudget > 0 && Assemble.messagesLength recent' > recentBudget / 5 * 4
-            let emitSignal = over && wm' - live.lastSignal >= env.recentBound
+            let emitSignal = over && wm' - live.lastSignal >= env.eventWindow
             let lastSignal' = if emitSignal then wm' else live.lastSignal
 
             let live' = { state = state'; wm = wm'; recent = recent'; lastSignal = lastSignal' }

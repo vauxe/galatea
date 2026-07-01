@@ -78,7 +78,7 @@ let internal mkHarnessF (mkModel: BlobStore -> (string -> unit) -> (string -> un
     let memory = FileMemory.create dir clock
     Store.init dir
     let budget: unit -> Budget = fun () -> { chars = 24000 }
-    let recentBound, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-model-call deadline (a real LLM call can take seconds; instant for a scripted model)
+    let eventWindow, timeout = 64, TimeSpan.FromSeconds 120.0 // 120s per-model-call deadline (a real LLM call can take seconds; instant for a scripted model)
     let toolTimeout = TimeSpan.FromSeconds 120.0 // the generous per-tool-call backstop (separate from the model-call timeout)
 
     let provisioned, _ = ExternalTools.provision dir blobs toolAccess
@@ -94,13 +94,13 @@ let internal mkHarnessF (mkModel: BlobStore -> (string -> unit) -> (string -> un
     let tools =
         Wiring.buildTools
             { blobs = blobs; memory = memory; spawnModel = model; clock = clock; armWake = Store.armWake dir; budget = budget
-              recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
+              eventWindow = eventWindow; timeout = timeout; toolTimeout = toolTimeout
               externalTools = provisioned; toolAccess = toolAccess; parentStore = dir; deferred = Set.empty; skillsDir = skillsDir
               status = Some renderStatus; recall = Some recallHistory }
 
     let env: Env =
         { dir = dir; model = model; tools = tools; ui = ui; clock = clock
-          budget = budget; recentBound = recentBound; timeout = timeout; toolTimeout = toolTimeout
+          budget = budget; eventWindow = eventWindow; timeout = timeout; toolTimeout = toolTimeout
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
           profile = (fun () -> FileMemory.readProfile dir)

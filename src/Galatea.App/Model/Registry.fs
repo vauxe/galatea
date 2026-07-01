@@ -56,12 +56,12 @@ module ModelRegistry =
            | Some OpenAiChatKind | Some OpenAiResponsesKind -> true
            | None -> false
 
-    let discoverModel (kindOrLegacyName: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
+    let discoverModel (kind: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
         task {
             try
                 let trimmed = baseUrl.TrimEnd('/')
                 let target =
-                    match parseKind kindOrLegacyName with
+                    match parseKind kind with
                     | Some AnthropicKind -> Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, Anthropic.anthropicAuth baseUrl key)
                     | Some OpenAiChatKind | Some OpenAiResponsesKind -> Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
                     | None -> None

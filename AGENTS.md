@@ -18,7 +18,7 @@ Before changing design-sensitive code, preserve these guardrails:
 - Commands stay `CallModel` and `CallTool`; add external reach as tools behind `CallTool`, not as new commands.
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
-- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, configured skill reading, and `spawn`.
+- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`.
 - `ToolAccess` gates explicit external reach only. The store, including `memory/`, is not raw filesystem-accessible through external tools.
 - Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
 - The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.

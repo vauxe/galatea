@@ -98,7 +98,7 @@ module BuiltinTools =
     // revise the profile, retire one, arm the next scheduled wake. Memory and the wake-arm are the shell's;
     // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching an input image —
     // rides through `remember`'s optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
-    let memoryTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolDefinition * ToolRegistry.Handler> =
+    let memoryAndWakeTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolDefinition * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolName name; description = desc; schema = None }, h)
         let memoryReturned message edit =
             task {
@@ -271,7 +271,7 @@ module BuiltinTools =
                 let (ToolName sname) = statusRef
                 Map.add sname (statusSchema, statusHandler) withFind
         // Memory/profile and scheduled wake tools, layered on top (un-gateable — an external tool of the same name can't shadow them)
-        (inward, memoryTools memory clock armWake) ||> Map.fold (fun acc k v -> Map.add k v acc)
+        (inward, memoryAndWakeTools memory clock armWake) ||> Map.fold (fun acc k v -> Map.add k v acc)
 
     // A Tools registry carrying the inward built-ins (recall + find_tool + status) plus any extra external handlers.
     let registry (memory: Memory) (clock: Clock) (armWake: Instant -> unit) (statusReader: (unit -> ToolOutcome) option) (recallHistory: (RecallFilter -> ToolOutcome) option) (extra: Map<string, ToolDefinition * ToolRegistry.Handler>) : Tools =

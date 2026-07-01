@@ -214,7 +214,7 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
     Expect.stringContains (oa) (sprintf "[image %s image/png]" b.hash) "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
 
 let ``an orphaned tool result (its ToolCall trimmed out of the window) is dropped — no dangling pair on the wire`` () =
-    // a window that opens with a ToolResult whose ToolCall fell outside it (the recentBound / char-trim boundary case). Both
+    // a window that opens with a ToolResult whose ToolCall fell outside it (the eventWindow / char-trim boundary case). Both
     // providers' official APIs reject a dangling tool_result; like cc/codex, the orphan is dropped (recall keeps it).
     let blobs = blobsTmp ()
     let recent =
@@ -238,20 +238,23 @@ let ``an orphaned tool call (its ToolResult outside the window) keeps the call a
     Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
     Expect.equal (an.Split("call_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the ToolCallId"
 
-let ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change`` () =
+let ``anthropic reasoning is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
-    // an assistant tool-use message carrying its model-enveloped Anthropic thinking block (with a signature)
+    let baseUrl = "https://api.anthropic.com"
+    let binding = ModelAdapter.reasoningBinding "anthropic" "m" baseUrl "k1"
+    // an assistant tool-use message carrying its binding-enveloped Anthropic thinking block (with a signature)
     let asst: Message =
         { role = Assistant
           content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
-          reasoning = Some """{"model":"m","entries":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" }
+          reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" (System.Text.Json.JsonSerializer.Serialize binding)) }
     let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
-    // same model → the Anthropic thinking block (signature included) is replayed verbatim, leading the assistant content
-    let same = ModelAdapter.anthropicBody "m" "sys" ((ModelAdapter.anthropicMessages blobs "m" recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
-    Expect.stringContains (same) ("SIG123") "the verbatim Anthropic thinking block (signature) is replayed to the same model"
-    // a model change → the signature would not validate, so it is dropped
-    let swapped = ModelAdapter.anthropicBody "other" "sys" ((ModelAdapter.anthropicMessages blobs "other" recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
-    Expect.isFalse ((swapped).Contains "SIG123") "a different model must drop the model-bound Anthropic thinking block"
+    let bodyFor b = ModelAdapter.anthropicBody "m" "sys" ((ModelAdapter.anthropicMessages blobs b recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
+    // same model + same credential → the Anthropic thinking block (signature included) is replayed verbatim
+    Expect.stringContains (bodyFor binding) ("SIG123") "reasoning is replayed to the same model and credential"
+    // a model change → a different binding → the signature would not validate, so it is dropped
+    Expect.isFalse ((bodyFor (ModelAdapter.reasoningBinding "anthropic" "other" baseUrl "k1")).Contains "SIG123") "a different model must drop the model-bound thinking block"
+    // a credential change (same model, rotated key) → a different binding → dropped
+    Expect.isFalse ((bodyFor (ModelAdapter.reasoningBinding "anthropic" "m" baseUrl "k2")).Contains "SIG123") "a credential change must drop the credential-bound thinking block"
 
 let ``a window beginning on an assistant message is sent as-is (current models accept it); only an emptied window is anchored`` () =
     let blobs = blobsTmp ()
@@ -427,20 +430,40 @@ let ``the Responses body enables reasoning (effort + encrypted_content) only whe
     Expect.isFalse ((off).Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
     Expect.isFalse ((off).Contains "encrypted_content") "...and no include"
 
-let ``responses reasoning item is replayed to the same model on a tool-use message and dropped on a model change`` () =
+let ``responses reasoning item is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
-    // an assistant tool-use message carrying its model-enveloped reasoning item (with encrypted_content)
+    let baseUrl = "https://api.openai.com/v1"
+    let binding = ModelAdapter.reasoningBinding "openai-responses" "m" baseUrl "k1"
+    // an assistant tool-use message carrying its binding-enveloped reasoning item (with encrypted_content)
     let asst: Message =
         { role = Assistant
           content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
-          reasoning = Some """{"model":"m","entries":[{"type":"reasoning","summary":[],"encrypted_content":"ENC777"}]}""" }
+          reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"reasoning","summary":[],"encrypted_content":"ENC777"}]}""" (System.Text.Json.JsonSerializer.Serialize binding)) }
     let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
-    // same model → the reasoning item (encrypted_content) is replayed, leading the message before the function_call
-    let same = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput blobs "m" recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
-    Expect.stringContains (same) ("ENC777") "the encrypted reasoning is replayed to the same model (a store:false continuation needs it)"
-    // a model change → the encrypted state is model-bound, so it is dropped
-    let swapped = ModelAdapter.responsesBody "other" "sys" ((ModelAdapter.responsesInput blobs "other" recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
-    Expect.isFalse ((swapped).Contains "ENC777") "a different model must drop the model-bound reasoning item"
+    let bodyFor b = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput blobs b recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
+    // same model + same credential → the reasoning item (encrypted_content) is replayed, leading the message before the function_call
+    Expect.stringContains (bodyFor binding) ("ENC777") "the encrypted reasoning is replayed to the same model and credential (a store:false continuation needs it)"
+    // a model change → a different binding → dropped
+    Expect.isFalse ((bodyFor (ModelAdapter.reasoningBinding "openai-responses" "other" baseUrl "k1")).Contains "ENC777") "a different model must drop the model-bound reasoning item"
+    // a credential change (same model, rotated key) → a different binding → dropped
+    Expect.isFalse ((bodyFor (ModelAdapter.reasoningBinding "openai-responses" "m" baseUrl "k2")).Contains "ENC777") "a credential change must drop the credential-bound reasoning item"
+
+let ``reasoning is not replayed across wire dialects on a shared gateway (same model and credential)`` () =
+    let blobs = blobsTmp ()
+    // one gateway serving BOTH wires: same baseUrl + key + model, only the dialect differs
+    let baseUrl = "https://gateway.example/v1"
+    let anthropicBinding = ModelAdapter.reasoningBinding "anthropic" "m" baseUrl "k1"
+    let responsesBinding = ModelAdapter.reasoningBinding "openai-responses" "m" baseUrl "k1"
+    Expect.notEqual anthropicBinding responsesBinding "the binding must distinguish wire dialects, even at the same model + credential"
+    // reasoning produced under the Anthropic dialect (a thinking block with a signature)
+    let asst: Message =
+        { role = Assistant
+          content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
+          reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" (System.Text.Json.JsonSerializer.Serialize anthropicBinding)) }
+    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    // driving the OpenAI Responses dialect against the SAME model + credential: the Anthropic thinking block must NOT cross over
+    let body = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput blobs responsesBinding recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
+    Expect.isFalse ((body).Contains "SIG123") "an Anthropic thinking block must not be replayed into a Responses request even at the same model/credential"
 
 let ``responsesInput carries an input image as a native input_image plus a copyable handle marker`` () =
     let blobs = blobsTmp ()
@@ -470,7 +493,7 @@ let tests =
             testCase "a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect" ``a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect``
             testCase "an orphaned tool result (its ToolCall trimmed out of the window) is dropped — no dangling pair on the wire" ``an orphaned tool result (its ToolCall trimmed out of the window) is dropped — no dangling pair on the wire``
             testCase "an orphaned tool call (its ToolResult outside the window) keeps the call and gets a synthetic result, completing the pair" ``an orphaned tool call (its ToolResult outside the window) keeps the call and gets a synthetic result, completing the pair``
-            testCase "anthropic reasoning is replayed verbatim to the same model and dropped on a model change" ``anthropic reasoning is replayed verbatim to the same model and dropped on a model change``
+            testCase "anthropic reasoning is replayed only to the same model and credential" ``anthropic reasoning is replayed only to the same model and credential``
             testCase "a window beginning on an assistant message is sent as-is (current models accept it); only an emptied window is anchored" ``a window beginning on an assistant message is sent as-is (current models accept it); only an emptied window is anchored``
             testCase "a user message carries its sender (the API has no sender field), and consecutive senders merge into one message" ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
             testCase "an empty assistant reply does not render an empty content array (Anthropic rejects content:[])" ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])``
@@ -482,7 +505,8 @@ let tests =
             testCase "responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId" ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId``
             testCase "the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key" ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key``
             testCase "the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set" ``the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set``
-            testCase "responses reasoning item is replayed to the same model on a tool-use message and dropped on a model change" ``responses reasoning item is replayed to the same model on a tool-use message and dropped on a model change``
+            testCase "responses reasoning item is replayed only to the same model and credential" ``responses reasoning item is replayed only to the same model and credential``
+            testCase "reasoning is not replayed across wire dialects on a shared gateway (same model and credential)" ``reasoning is not replayed across wire dialects on a shared gateway (same model and credential)``
             testCase "responsesInput carries an input image as a native input_image plus a copyable handle marker" ``responsesInput carries an input image as a native input_image plus a copyable handle marker``
         ]
         testList "integration" [

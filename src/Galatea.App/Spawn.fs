@@ -13,9 +13,11 @@ open Galatea.Runtime
 // The child runs on a temporary store until completion, and its expressed result returns to the parent. It is a tool
 // behind CallTool; the core is unchanged (a child is just another runtime instance run to completion).
 //
-//   joined   {task [, context]}                 → block until the child completes; return its result.
-//   session  {task [, context], session:true}   → return a handle now; the result arrives later as an Input (the
-//                                                  same inbound path a run session uses).
+//   joined      {task [, context]}                     → block until the child completes; return its result.
+//   background  {task [, context], background:true}    → return a handle now; the result arrives later as an Input
+//                                                         (the same inbound PATH a run session uses — a shared
+//                                                         mechanism, not a session: a background child fires once,
+//                                                         with no write-back or close; `session` stays the run/peer concept).
 //
 // Recursive (a child has spawn too), depth-bounded as a RESOURCE guard (a fork-bomb bound on instant resource, never
 // a limit on the parent's reach). model override is deferred (the child rents the same model as the parent).
@@ -40,7 +42,7 @@ module Spawn =
           toolAccess: ToolAccessConfig list
           parentStore: string
           budget: unit -> Budget
-          recentBound: int
+          eventWindow: int
           timeout: TimeSpan
           toolTimeout: TimeSpan
           sharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref }
@@ -102,7 +104,7 @@ module Spawn =
                     |> ToolRegistry.create // child: isolated recall plus memory/profile tools over its empty scratch memory; no status / no history
                 let childEnv: Env =
                     { dir = childDir; model = d.model; tools = childTools; ui = childUi
-                      clock = d.clock; budget = d.budget; recentBound = d.recentBound
+                      clock = d.clock; budget = d.budget; eventWindow = d.eventWindow
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
                       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore } // a child is ephemeral — no budget calibration
                 let! _ = Loop.drive childEnv State.initial 0 [ Input(Sender "spawn", [ Text brief ]) ]
@@ -117,7 +119,7 @@ module Spawn =
             task {
                 let brief0 = str "task" args
                 if brief0 = "" then
-                    return Refused "bad args: expected {task} (a brief for the helper), optional {context}, {session:true}"
+                    return Refused "bad args: expected {task} (a brief for the helper), optional {context}, {background:true}"
                 else
                     let lvl = depth.Value
                     if lvl >= maxDepth then
@@ -125,7 +127,7 @@ module Spawn =
                     else
                         let context = str "context" args
                         let brief = brief0 + (if context = "" then "" else "\n\nContext supplied:\n" + context)
-                        if isTrue "session" args then
+                        if isTrue "background" args then
                             // async: a fresh flow at depth+1; its result is emitted to the parent as an Input when it finishes
                             let id = Guid.NewGuid().ToString("N").Substring(0, 8)
                             let work () : Task =
@@ -154,5 +156,5 @@ module Spawn =
     let schema =
         { tool = spawnRef
           description =
-            "Delegate a bounded task to a fresh helper instance. It works on a separate scratch store, does not see parent memory, and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — isolated) and {\"session\": true} to run in the background; the result is delivered as a message when it finishes. Several helpers can run at once, and a helper can itself spawn."
-          schema = Some """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"},"session":{"type":"boolean","description":"run in the background; the result is delivered as a message"}},"required":["task"]}""" }
+            "Delegate a bounded task to a fresh helper instance. It works on a separate scratch store, does not see parent memory, and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — isolated) and {\"background\": true} to run in the background; the result is delivered as a message when it finishes. Several helpers can run at once, and a helper can itself spawn."
+          schema = Some """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"},"background":{"type":"boolean","description":"run in the background; the result is delivered as a message"}},"required":["task"]}""" }

@@ -113,7 +113,7 @@ Unconfined entries:
   entries. Mount only trusted servers.
 
 Inward/delegation tools (`recall`, `status`, `find_tool`, memory tools,
-`wake`, configured skill reading, `spawn`) are not enabled through
+`wake`, `skill`, `spawn`) are not enabled through
 `ToolAccess`.
 
 ## Implemented
