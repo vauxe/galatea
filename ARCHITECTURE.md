@@ -25,7 +25,7 @@ Use the most specific term available. The concrete parts are below.
 | ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
 | store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and copied seed. | `Store` |
 | memory set | Model-authored current memory items derived from journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
-| pinned entry | A model-authored memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry by convention. | `pinned`, `readPinned` |
+| pinned entry | A model-authored memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry whenever it exists. | `pinned`, `readPinned` |
 | message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
 | command | A dispatch request emitted by the pure core; the model step is cadence (`due`), never a command. | `CallTool` |
 | tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
@@ -217,10 +217,13 @@ substrate-attributed message.
 The ledger is the lossless source. The current memory set is the file state
 under `memory/`: a journaled map of entries authored through the memory tools —
 `remember` (an upsert carrying an optional id and a model-controlled pin) and
-`retire`. Pinned entries are furnished into every model call's frame; the
-reserved `profile` entry is the pinned standing self-entry by convention. Old
-ledgers' journaled `revise` calls fold as pinned profile upserts forever. Boot
-reconciliation rebuilds missing or corrupt items from the ledger when possible.
+`retire`. Explicit memory ids are opaque map keys, not filesystem paths; the
+runtime accepts only bounded safe key syntax at the tool boundary and uses that
+same key for the transparent projection. Pinned entries are furnished into every
+model call's frame; the reserved `profile` entry is the pinned standing
+self-entry whenever it exists, so a `pin:false` argument can unpin only
+non-profile entries. Boot reconciliation rebuilds missing or corrupt items from
+the ledger when possible.
 
 The store is not raw filesystem-accessible through external tools; curation
 must pass through the journaled tool path. Reads go through exact `recall`;
@@ -236,7 +239,9 @@ Every model call receives the constitution seed, the pinned memory entries
 mechanical budget), the recent projected messages that fit the prompt budget,
 and the current tool catalog. Identity and use-shaping come from seed and
 pinned entries, never from hidden runtime state; working context is carried by
-recent messages and, near overflow, by a model-written checkpoint.
+recent messages and, near overflow, by a model-written checkpoint. Mechanical
+view metadata such as the elision mark is mandatory prompt metadata, not
+ordinary recent history, so newest-tail trimming cannot remove it first.
 
 ## Provider Dialects
 
@@ -409,10 +414,8 @@ The runtime must state its real limits:
 - **Hardware is finite:** the rule is lossless-or-stop, never silent eviction.
   Tiered archival storage is the agency-preserving answer; deliberate
   retirement must be model/owner directed and accounted for.
-- **Named substrate refinements remain:** bit-rot detection, event-schema
-  migration (a tolerant old-vocabulary reader, built when a long-lived store
-  must cross a rename; development stores are recreated instead), better
-  mid-run memory corruption surfacing, bounded replay snapshots,
+- **Named substrate refinements remain:** bit-rot detection, better mid-run
+  memory corruption surfacing, bounded replay snapshots,
   per-projection watermarks (so memory/status rebuilds need not replay from
   genesis), back-pressure for input floods, cancel-one for async `run`, and
   durable handling of missed timers.

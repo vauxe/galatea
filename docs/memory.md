@@ -31,13 +31,12 @@ through history.
 
 - `remember`: append or update a memory entry. An optional `id` upserts in
   place; an optional `pin` furnishes the entry into every model call's frame
-  (omitted keeps the entry's current pin). The reserved id `profile` is the
-  pinned standing self-entry by convention.
+  (omitted keeps the entry's current pin). Explicit ids are opaque memory keys,
+  not path fragments; accepted ids use only letters, digits, `_`, and `-`, with
+  a bounded length. The reserved id `profile` is the pinned standing self-entry
+  whenever it exists; `pin:false` can unpin only non-profile entries.
 - `retire`: remove a current curated item (its pin goes with it).
 - `recall`: read current memory items or raw history by exact filters.
-
-`revise` is no longer a live tool; old ledgers journal its calls, and they fold
-as pinned upserts of the `profile` entry forever.
 
 Raw fs access cannot edit the store or `memory/`; curation goes through memory
 tools so the ledger remains authoritative.
@@ -77,7 +76,9 @@ a synthesis of the current working context.
 
 The runtime does not create or identify checkpoint content. It only trims old
 verbatim from the prompt view, not from the ledger, and a trimmed view carries
-a mechanical elision mark.
+a mechanical elision mark. That mark is mandatory prompt metadata, not ordinary
+recent history, so it is not the first item lost when the ordinary tail fills
+the budget.
 
 The checkpoint is:
 

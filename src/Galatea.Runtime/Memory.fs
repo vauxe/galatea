@@ -18,7 +18,7 @@ type MemoryItem =
 type MemoryEdit =
     | Set of MemoryId option * Part list * bool option // upsert: None id → a fresh content-addressed id; the bool pins
                                                        // (None keeps the entry's current pin; false for a new entry).
-                                                       // The reserved id "profile" is the pinned self-entry by convention.
+                                                       // The reserved id "profile" is the pinned self-entry whenever it exists.
     | Retire of MemoryId
 
 type Memory =
