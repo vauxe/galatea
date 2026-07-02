@@ -7,7 +7,7 @@ open Microsoft.Data.Sqlite
 
 // An in-flight command awaiting dispatch. `Queued` never ran; `Paced` is a `CallModel` waiting on the compute
 // budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
-// `Done` is settled. A result-bearing command's outcome is journaled as its `Reply` / `ToolCompleted` / `ModelError` event,
+// `Done` is settled. A result-bearing command's outcome is journaled as its `Reply` / `ToolResolved` / `ModelError` event,
 // not here.
 type OutboxStatus =
     | Queued
@@ -42,14 +42,14 @@ module Store =
     let private statusText =
         function
         | Queued -> "Queued"
-        | Paced -> "Held" // durable token stays "Held" — existing stores CHECK it; flip alongside event-schema migration
+        | Paced -> "Paced"
         | Started -> "Started"
         | Done -> "Done"
 
     let private parseStatus =
         function
         | "Queued" -> Queued
-        | "Held" | "Paced" -> Paced
+        | "Paced" -> Paced
         | "Started" -> Started
         | "Done" -> Done
         | other -> failwithf "unreadable outbox status %s (corruption or unknown schema)" other
@@ -231,7 +231,7 @@ module Store =
                     parameter cmd "@id" (int64 badId)
                     parameter cmd "@state_json" (Json.serialize State.initial))
 
-        for idx, status in [ 0, "Queued"; 1, "Held"; 2, "Started"; 3, "Done" ] do
+        for idx, status in [ 0, "Queued"; 1, "Paced"; 2, "Started"; 3, "Done" ] do
             expectSuccess
                 conn
                 "outbox.status allowed values"
@@ -342,7 +342,7 @@ module Store =
                     failwithf "state.sqlite table '%s' column '%s' must be NOT NULL (unsupported schema)" table column
 
         requireNormalizedSchema conn "snapshots" "check(id=1)"
-        requireNormalizedSchema conn "outbox" "check(statusin('queued','held','started','done'))"
+        requireNormalizedSchema conn "outbox" "check(statusin('queued','paced','started','done'))"
         validateConstraintBehavior conn
 
         use cmd = conn.CreateCommand()
@@ -398,7 +398,7 @@ module Store =
                 seq INTEGER NOT NULL,
                 idx INTEGER NOT NULL,
                 command_json TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('Queued', 'Held', 'Started', 'Done'))
+                status TEXT NOT NULL CHECK (status IN ('Queued', 'Paced', 'Started', 'Done'))
             );
             """
 
@@ -621,7 +621,7 @@ module Store =
         cmd.ExecuteNonQuery() |> ignore
         tx.Commit()
 
-    // Mark an entry Done once its result-bearing event (Reply / ToolCompleted / ModelError) is journaled — so a crash before
+    // Mark an entry Done once its result-bearing event (Reply / ToolResolved / ModelError) is journaled — so a crash before
     // this leaves the entry redrivable, never lost. No-op if absent.
     let markDone (dir: string) (id: string) =
         use conn = openConnection dir

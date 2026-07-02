@@ -156,7 +156,7 @@ let ``init refuses schema without required not null constraints`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER, event_json TEXT);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER, state_json TEXT);
-            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Held','Started','Done')));
+            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Paced','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -210,7 +210,7 @@ let ``init accepts equivalent check constraint formatting`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Held','Started','Done')));
+            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Paced','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -228,13 +228,14 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
             """
             CREATE TABLE Events(Seq INTEGER PRIMARY KEY, Ts INTEGER NOT NULL, Event_Json TEXT NOT NULL);
             CREATE TABLE Snapshots(Id INTEGER PRIMARY KEY CHECK(Id=1), Watermark INTEGER NOT NULL, State_Json TEXT NOT NULL);
-            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Held','Started','Done')));
+            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Paced','Started','Done')));
             CREATE TABLE Wakes(Ms INTEGER PRIMARY KEY);
             CREATE TABLE Metadata(Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL);
             INSERT INTO Metadata(Key, Value) VALUES ('schema_version', '1');
             """
         cmd.ExecuteNonQuery() |> ignore
     Store.init dir
+
 
 let ``init refuses invalid stored outbox status`` () =
     let dir = tmpDir ()

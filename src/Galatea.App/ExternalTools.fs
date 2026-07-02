@@ -11,7 +11,7 @@ open Galatea.Core
 // I/O over an allowed workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
 // behind the one CallTool verb, bounded by ToolAccess (ToolAccess.fs). Owner-provisioned; default none, so the
 // runtime instance reaches no external system until configured. Honest at the tool outcome boundary: outside ToolAccess it refuses; no answer at all
-// (timeout / unreachable) raises → the shell folds it to an attributed ToolCompleted Refused (a tool gave no answer; ModelError
+// (timeout / unreachable) raises → the shell folds it to an attributed ToolResolved Refused (a tool gave no answer; ModelError
 // is reserved for model-call failures), never a fabricated success. A multimodal result
 // (an image file) comes back as an Image part through the BlobStore port — the reason ToolOutcome carries Part list.
 // (Search / network / sequencing are `run` — `a && b | c` via the resolved shell; an external service is `mcp`.)
