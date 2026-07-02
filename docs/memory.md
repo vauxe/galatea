@@ -58,6 +58,7 @@ Under `scope:history`, each ledger event projects to one model-facing `kind`, an
 | `said` | the model's own reply text | `I` |
 | `called` | a tool call the model made (text is its args) | the tool name |
 | `noted` | a tool result | the tool name |
+| `marked` | a runtime lifecycle fact (process start, active model identity) | `substrate` |
 | `model_error` | a model call that returned no honest answer | `-` |
 
 Semantic `search` is deferred. Do not add a speculative embedding port without

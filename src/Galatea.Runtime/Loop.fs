@@ -107,6 +107,7 @@ module Loop =
         | Input (s, parts) -> [ { role = User s; content = parts; reasoning = None } ]
         | Reply (parts, reasoning) -> [ { role = Agent; content = parts; reasoning = reasoning } ]
         | ToolResolved (cid, outcome) -> [ { role = Tool; content = [ ToolResult(cid, toolNameOf cid recent, outcome) ]; reasoning = None } ]
+        | Mark note -> [ { role = User(Sender substrateWho); content = [ Text note ]; reasoning = None } ]
         | ModelError _ -> []
 
     // ToolCallIds appearing in an event (the shell's mints), so recovery resumes the counter past the max — a fresh CallModel's
@@ -117,6 +118,7 @@ module Loop =
         | Reply (bs, _) -> fromParts bs
         | Input (_, bs) -> fromParts bs
         | ToolResolved (ToolCallId i, _) -> [ i ]
+        | Mark _ -> []
         | ModelError _ -> []
 
     // The text the model said this reply (its Text parts), for the shell to surface.
@@ -273,7 +275,7 @@ module Loop =
                 | Reply _ -> not live.state.modelCallInFlight
                 | ToolResolved (id, _) -> not (Set.contains id live.state.pendingToolCalls)
                 | ModelError _ -> not live.state.modelCallInFlight
-                | Input _ -> false
+                | Input _ | Mark _ -> false
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
             let wm' = if noop then live.wm else Persistence.commit env.dir live.wm ts ev state' commands
             match ack with

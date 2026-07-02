@@ -24,6 +24,7 @@ let ``each Event kind round-trips through JSON`` () =
           Reply([ Text "hello"; ToolCall(ToolCallId 1, ToolName "search", Args "cats") ], Some "my private reasoning")
           ToolResolved(ToolCallId 1, Returned [ Text "hit" ])
           ToolResolved(ToolCallId 2, Refused "no answer")
+          Mark "(process started — model: anthropic claude-x)"
           ModelError "model unreachable" ]
     for ev in evs do
         Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"
