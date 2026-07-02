@@ -58,7 +58,8 @@ derivation matrix:
 
 - **Durable ledger, pure core:** every committed event is kept append-only;
   `decide` and `assemble` are pure and total, IO stays in the shell.
-- **Two commands:** `CallModel` calls the model; `CallTool` runs every tool.
+- **One command:** `CallTool` runs every tool; the model step is the loop's
+  cadence (`due`), never a command.
 - **Model-owned cadence, single writer:** tool calls continue after the join,
   no tool calls rest; one loop owns one store, parallel work goes through
   `spawn`.

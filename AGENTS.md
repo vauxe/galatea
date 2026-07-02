@@ -15,7 +15,7 @@ Keep the architecture in one place: if a rule needs a full explanation, put it i
 Before changing design-sensitive code, preserve these guardrails:
 
 - `decide` and `assemble` stay pure and total.
-- Commands stay `CallModel` and `CallTool`; add external reach as tools behind `CallTool`, not as new commands.
+- The command algebra stays `CallTool`-only; the model step is the loop's cadence (`Decide.due`), never a command. Add external reach as tools behind `CallTool`, not as new commands.
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
 - Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`.

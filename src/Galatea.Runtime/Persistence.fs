@@ -7,8 +7,8 @@ open Galatea.Core
 // re-folding the event tail past the watermark and re-applying the outbox idempotently.
 module Persistence =
 
-    // Stage a fold's commands in the durable outbox (idempotent on `id` = "seq:index"). Every command goes here —
-    // both CallModel and CallTool, the only two — so dispatch is at-least-once and survives a crash. Does NOT append
+    // Stage a fold's tool commands in the durable outbox (idempotent on `id` = "seq:index"). Every command goes here —
+    // CallTool is the whole algebra — so dispatch survives a crash. Does NOT append
     // the ledger or write the snapshot; the caller frames those.
     let private stage (dir: string) (seq: int) (commands: Command list) =
         commands

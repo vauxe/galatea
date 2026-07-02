@@ -11,7 +11,7 @@ module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-// Compute pacing: a minimum interval (ms) between CallModel dispatches — slows scheduled wake model calls, never forbids
+// Compute pacing: a minimum interval (ms) between model steps — slows scheduled wake model calls, never forbids
 // it (and never bounds the NUMBER of steps, only their rate, so an arbitrarily long task still runs). 0 = off.
 module Pace =
     let minInterval (clock: Clock) (ms: int64) : unit -> Task<unit> =

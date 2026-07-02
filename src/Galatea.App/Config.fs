@@ -187,7 +187,7 @@ module Config =
         | "" -> None
         | k -> Some k
 
-    // The compute-pacing interval (ms between CallModel dispatches): slows scheduled wake model calls, never forbids them.
+    // The compute-pacing interval (ms between model steps): slows scheduled wake model calls, never forbids them.
     // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
     let parsePaceMs (json: string) : int64 =
         try

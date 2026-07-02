@@ -68,11 +68,11 @@ let ``snapshot writes and reads back with its watermark`` () =
     let dir = tmpDir ()
     for i in 1..5 do
         Store.appendEvent dir i 0L (Input(msg (string i)))
-    Store.writeSnapshot dir 5 { s0 with continueRequested = true }
+    Store.writeSnapshot dir 5 { s0 with callOwed = true }
     match Store.readSnapshot dir with
     | Some s ->
         Expect.equal (s.watermark) (5) "should be equal"
-        Expect.isTrue (s.state.continueRequested) "should hold"
+        Expect.isTrue (s.state.callOwed) "should hold"
     | None -> failwith "no snapshot"
 
 let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
@@ -124,7 +124,7 @@ let ``init refuses snapshot payload corruption`` () =
 let ``init refuses outbox payload corruption`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     setOutboxCommandJson dir "1:0" "{\"Case\":\"Nonsense\"}"
     Expect.throws (fun () -> Store.init dir) "outbox payload corruption must fail at init"
 
@@ -156,7 +156,7 @@ let ``init refuses schema without required not null constraints`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER, event_json TEXT);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER, state_json TEXT);
-            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Paced','Started','Done')));
+            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -210,7 +210,7 @@ let ``init accepts equivalent check constraint formatting`` () =
             """
             CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
             CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Paced','Started','Done')));
+            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Started','Done')));
             CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
             CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
@@ -228,7 +228,7 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
             """
             CREATE TABLE Events(Seq INTEGER PRIMARY KEY, Ts INTEGER NOT NULL, Event_Json TEXT NOT NULL);
             CREATE TABLE Snapshots(Id INTEGER PRIMARY KEY CHECK(Id=1), Watermark INTEGER NOT NULL, State_Json TEXT NOT NULL);
-            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Paced','Started','Done')));
+            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Started','Done')));
             CREATE TABLE Wakes(Ms INTEGER PRIMARY KEY);
             CREATE TABLE Metadata(Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL);
             INSERT INTO Metadata(Key, Value) VALUES ('schema_version', '1');
@@ -240,7 +240,7 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
 let ``init refuses invalid stored outbox status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     do
         use conn = sqliteConnection dir
         use cmd = conn.CreateCommand()
@@ -261,26 +261,26 @@ let ``init refuses snapshot watermark corruption`` () =
 let ``init refuses outbox id and stored order mismatch`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallModel; status = Done }
+    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Done }
     setOutboxStoredOrder dir "2:0" 1 0
     Expect.throws (fun () -> Store.init dir) "outbox id must match stored seq/index"
 
 let ``init refuses outbox rows whose event seq does not exist`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "2:0" 2 0 (Json.serialize CallModel) "Queued"
+    insertRawOutbox dir "2:0" 2 0 (Json.serialize (CallTool(ToolCallId 1, ToolName "t", Args ""))) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox seq beyond max event seq must fail at init"
 
 let ``init refuses non-canonical outbox ids`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "01:0" 1 0 (Json.serialize CallModel) "Queued"
+    insertRawOutbox dir "01:0" 1 0 (Json.serialize (CallTool(ToolCallId 1, ToolName "t", Args ""))) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox ids must be canonical seq:index keys"
 
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    let e = { id = "1:0"; command = CallModel; status = Queued }
+    let e = { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
@@ -291,14 +291,14 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
     appendEvents dir 10
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
     for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
-        Store.putOutboxIfAbsent dir { id = id; command = CallModel; status = Queued }
+        Store.putOutboxIfAbsent dir { id = id; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0"; "1:1"; "2:0"; "10:0" ]) "should be equal"
 
 let ``structured store writes do not create file-backed authority artifacts`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Input(msg "x"))
     Store.writeSnapshot dir 1 s0
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallModel; status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     Store.armWake dir (Instant 1000L)
     Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
     Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
@@ -316,7 +316,7 @@ let ``structured store does not leave SQLite WAL sidecars as extra authority fil
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    let mk id = { id = id; command = CallModel; status = Queued }
+    let mk id = { id = id; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
     Store.putOutboxIfAbsent dir (mk "1:0")
     Store.putOutboxIfAbsent dir (mk "2:0")
     Store.updateOutbox dir { mk "1:0" with status = Done }
@@ -342,12 +342,14 @@ let ``disarmWake removes one occasion, others remain; an absent disarm is a no-o
     Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
     Expect.equal (Store.readWakes dir) ([ Instant 1L; Instant 3L ]) "should be equal"
 
+let private owed = { State.initial with callOwed = true } // a model step owed — folding a Reply from it stages its tool calls
+
 // ================= commit =================
 
 let ``commit appends the event, snapshots state', and stages every command to the outbox`` () =
     let dir = tmpDir ()
-    let ev = Input(msg "hello")
-    let state', commands = Decide.decide s0 ev // commands = [ CallModel ]
+    let ev = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let state', commands = Decide.decide owed ev // commands = [ its CallTool ]
     let seq = Persistence.commit dir 0 0L ev state' commands
     Expect.equal (seq) (1) "should be equal"
     Expect.equal ((Store.readLedgerAfter dir 0).Length) (1) "should be equal"
@@ -358,14 +360,9 @@ let ``commit stages a memory-tool call to the outbox like any other CallTool (at
     let dir = tmpDir ()
     // a reply that calls the `remember` memory tool: it stages as a CallTool, identical to any other tool — memory is a
     // tool behind CallTool, never a special command the fold commits with it.
-    let input = Input(msg "tea")
-    let s1, e1 = Decide.decide s0 input
-    Persistence.commit dir 0 0L input s1 e1 |> ignore
-    Store.markDone dir "1:0"
-    Store.pruneCompleted dir 1
     let reply = Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{}") ], None)
-    let s2, e2 = Decide.decide s1 reply
-    Persistence.commit dir 1 0L reply s2 e2 |> ignore
+    let s2, e2 = Decide.decide owed reply
+    Persistence.commit dir 0 0L reply s2 e2 |> ignore
     let outbox = Store.readOutbox dir
     Expect.equal (outbox.Length) (1) "should be equal"
     Expect.isTrue (outbox |> List.exists (fun e -> match e.command with CallTool(_, ToolName "remember", _) -> true | _ -> false)) "should hold"
@@ -395,8 +392,8 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
 
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
-    let ev1 = Input(msg "a")
-    let s1, e1 = Decide.decide s0 ev1
+    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let s1, e1 = Decide.decide owed ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
@@ -405,8 +402,8 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
 
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
-    let ev1 = Input(msg "a")
-    let s1, e1 = Decide.decide s0 ev1
+    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let s1, e1 = Decide.decide owed ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done } // the dispatcher ran it
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
@@ -415,9 +412,9 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
 
 let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
-    let ev1 = Input(msg "a")
-    let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (a CallModel)
+    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let s1, e1 = Decide.decide owed ev1
+    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (its CallTool)
     let before = Store.readOutbox dir |> List.length
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
