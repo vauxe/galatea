@@ -39,12 +39,13 @@ module Assemble =
         | ps -> (Text(label + "\n") :: ps) @ [ Text "\n\n" ]
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
-    // seeded required given) and the profile (model-authored, revisable by the model), each framed with its
-    // label. Exposed so the shell's near-overflow sizing (§ Derived Rules, bounded window) measures against the SAME framed length assemble
-    // trims to (the labels + separators cost real chars, so sizing against the raw givens would mis-measure the bound).
-    let frameSystem (constitution: Part list) (profile: Part list) : Part list =
+    // seeded required given) and the pinned memory entries (model-authored; the model decides which entries ride every
+    // frame), each framed with its label. Exposed so the shell's near-overflow sizing (§ Derived Rules, bounded window)
+    // measures against the SAME framed length assemble trims to (the labels + separators cost real chars, so sizing
+    // against the raw givens would mis-measure the bound).
+    let frameSystem (constitution: Part list) (pinned: Part list) : Part list =
         frame "Constitution — seeded required context:" constitution
-        @ frame "Profile — model-authored and revisable:" profile
+        @ frame "Pinned — model-authored, furnished every model call:" pinned
 
     // The total measurable char size of one assembled input (the WHOLE prompt: framed givens + recent tail + the tool
     // catalog's names/descriptions/schemas). Paired with the provider's RETURNED input-token count it gives the actual
@@ -71,13 +72,13 @@ module Assemble =
 
     // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
     // trims to (and the shell's near-overflow sizing measures against, § Derived Rules, bounded window).
-    let recentBudget (budget: Budget) (constitution: Part list) (profile: Part list) : int =
-        max 0 (budget.chars - partsLength (frameSystem constitution profile))
+    let recentBudget (budget: Budget) (constitution: Part list) (pinned: Part list) : int =
+        max 0 (budget.chars - partsLength (frameSystem constitution pinned))
 
     // Recent (volatile) is trimmed to whatever char budget the framed givens leave. The catalog rides through to the
     // adapter, which renders it as native tool definitions (not text in the frame).
-    let assemble (budget: Budget) (constitution: Part list) (profile: Part list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
-        let system = frameSystem constitution profile
+    let assemble (budget: Budget) (constitution: Part list) (pinned: Part list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
+        let system = frameSystem constitution pinned
         { system = system
-          recent = trimMessages (recentBudget budget constitution profile) recent
+          recent = trimMessages (recentBudget budget constitution pinned) recent
           catalog = catalog }

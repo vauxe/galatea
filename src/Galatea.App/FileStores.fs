@@ -65,8 +65,9 @@ module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    // The reserved, well-known name of the profile — one entry, furnished unconditionally BY THIS NAME (never
-    // a scope tag, never a relevance guess). The writer and reader both go through this id so they always agree.
+    // The reserved, well-known name of the standing self-entry — pinned by convention, furnished like any pinned
+    // entry (never a scope tag, never a relevance guess). The writer and reader both go through this id so they
+    // always agree.
     let profileId = MemoryId "profile"
 
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
@@ -83,6 +84,7 @@ module FileMemory =
             ([ "---"
                "id: " + id
                "createdAt: " + string c ]
+             @ (if it.pinned then [ "pinned: true" ] else [])
              @ (if List.isEmpty images then []
                 else [ "images: " + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
              @ [ "---"; bodyOf it.content ])
@@ -116,7 +118,8 @@ module FileMemory =
             | _ -> []
         { id = MemoryId(get "id")
           content = (if body = "" then [] else [ Text body ]) @ images
-          createdAt = Instant(parseLong (get "createdAt")) }
+          createdAt = Instant(parseLong (get "createdAt"))
+          pinned = get "pinned" = "true" }
 
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
@@ -153,13 +156,40 @@ module FileMemory =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
-    // Parse a memory-edit tool call (remember / revise / retire) into a MemoryEdit — the ONE definition, shared by the
-    // live tool handlers (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
+    // Strict JSON-object field readers for remember's optional id/pin (bare args are content, never an id).
+    let private jsonStrOpt (name: string) (raw: string) : string option =
+        try
+            use d = System.Text.Json.JsonDocument.Parse raw
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then None
+            else
+                match d.RootElement.TryGetProperty name with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> (match v.GetString() with "" -> None | s -> Some s)
+                | _ -> None
+        with _ -> None
+
+    let private jsonBoolOpt (name: string) (raw: string) : bool option =
+        try
+            use d = System.Text.Json.JsonDocument.Parse raw
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then None
+            else
+                match d.RootElement.TryGetProperty name with
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.True -> Some true
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.False -> Some false
+                | _ -> None
+        with _ -> None
+
+    // Parse a memory-edit tool call into a MemoryEdit — the ONE definition, shared by the live tool handlers
+    // (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
+    // "revise" is no longer a live tool, but ledgers journal its calls forever, so its mapping (a pinned upsert of
+    // the reserved profile entry) folds forever too.
     // None = not a memory edit, or empty/invalid args (the handler messages that into its "(... needs ...)" message).
     let editOf (tool: string) (rawArgs: string) : MemoryEdit option =
         match tool with
-        | "remember" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Write(Text c :: Format.imagesField rawArgs)))
-        | "revise" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Revise [ Text c ]))
+        | "remember" ->
+            (match Format.jsonFieldOrBare "content" rawArgs with
+             | "" -> None
+             | c -> Some(Set(jsonStrOpt "id" rawArgs |> Option.map MemoryId, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
+        | "revise" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Set(Some profileId, [ Text c ], Some true)))
         | "retire" -> (match Format.jsonFieldOrBare "id" rawArgs with "" -> None | id -> Some(Retire(MemoryId id)))
         | _ -> None
 
@@ -170,15 +200,18 @@ module FileMemory =
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
         match edit with
-        | Write content ->
-            let it = { id = idOf content; content = content; createdAt = Instant ts }
-            let (MemoryId id) = it.id
-            if Map.containsKey id state.current then state
-            else { state with current = Map.add id it state.current }
-        | Revise content ->
-            let it = { id = profileId; content = content; createdAt = Instant ts }
-            let (MemoryId id) = profileId
-            { state with current = Map.add id it state.current; profileEdited = true }
+        | Set (idOpt, content, pinOpt) ->
+            let id = idOpt |> Option.defaultValue (idOf content)
+            let (MemoryId key) = id
+            let existing = Map.tryFind key state.current
+            let pin = pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+            match idOpt, existing with
+            | None, Some _ -> state // content-addressed duplicate → the first stamp stands (idempotent redrive)
+            | _, Some e when e.content = content && e.pinned = pin -> state // identical upsert → no re-stamp
+            | _ ->
+                { state with
+                    current = Map.add key { id = id; content = content; createdAt = Instant ts; pinned = pin } state.current
+                    profileEdited = state.profileEdited || id = profileId }
         | Retire id ->
             let (MemoryId key) = id
             { state with current = Map.remove key state.current; profileEdited = state.profileEdited || id = profileId }
@@ -218,8 +251,8 @@ module FileMemory =
         sortedCurrent final.current, final.profileEdited
 
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
-    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. Write remains content-addressed +
-    // idempotent-first; Revise overwrites the profile; Retire removes. Failed/refused calls never become current memory.
+    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Set remains
+    // idempotent-first; an id-carrying Set upserts in place; Retire removes. Failed/refused calls never become current memory.
     let foldEdits (events: (int64 * Event) list) : MemoryItem list =
         foldEditState events |> fst
 
@@ -264,7 +297,7 @@ module FileMemory =
             |> Set.ofList
         let agreesWith (expected: MemoryItem) (path: string) =
             match readItem path with
-            | Some current -> current.id = expected.id && current.content = expected.content && current.createdAt = expected.createdAt
+            | Some current -> current.id = expected.id && current.content = expected.content && current.createdAt = expected.createdAt && current.pinned = expected.pinned
             | None -> false
         let repaired =
             [ for it in expectedHeads do
@@ -284,16 +317,29 @@ module FileMemory =
                 |> List.ofArray
         repaired, unreconciled
 
-    // Read the profile — the reserved, named entry — as raw content parts ([] when none has been authored).
-    // Used by the furnisher, which mirrors the reserved-name logic so the writer and reader stay in lockstep.
-    let readProfile (dir: string) : Part list =
-        let path = fileOf dir profileId
-        if File.Exists path then
-            // loud, not silent-empty: a present-but-corrupt profile must not read as "no profile yet" (that would be
-            // fabricated emptiness — the next model call would receive the wrong profile state). Surface a notice.
-            try (ofMarkdown (File.ReadAllText path)).content
-            with _ -> [ Text "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]
-        else []
+    // Read every pinned entry as raw content parts, oldest-first — the furnisher's source ([] when none is pinned).
+    // The reserved "profile" entry renders without a header (the standing self-entry by convention); other pinned
+    // entries carry their bracketed id. Loud, not silent-empty: a present-but-corrupt profile file must not read as
+    // "no profile yet" (fabricated emptiness) — it surfaces a notice.
+    let readPinned (dir: string) : Part list =
+        let d = memDir dir
+        if not (Directory.Exists d) then []
+        else
+            Directory.GetFiles(d, "*.md")
+            |> Array.choose (fun f ->
+                try
+                    let it = ofMarkdown (File.ReadAllText f)
+                    if it.pinned then Some it else None
+                with _ ->
+                    if Path.GetFileName f = "profile.md" then
+                        Some { id = profileId; content = [ Text "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]; createdAt = Instant 0L; pinned = true }
+                    else None)
+            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
+            |> Array.toList
+            |> List.mapi (fun i it ->
+                let header = if it.id = profileId then [] else [ Text(sprintf "[%s] " (let (MemoryId id) = it.id in id)) ]
+                (if i = 0 then [] else [ Text "\n" ]) @ header @ it.content)
+            |> List.concat
 
     // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
     // attempt never clobbers a profile the model authored via Revise. Goes through the same toMarkdown format the
@@ -304,7 +350,7 @@ module FileMemory =
         if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
             Directory.CreateDirectory(memDir dir) |> ignore
             let (Instant ms) = clock.now ()
-            let item = { id = profileId; content = [ Text text ]; createdAt = Instant ms }
+            let item = { id = profileId; content = [ Text text ]; createdAt = Instant ms; pinned = true }
             writeDurable path (toMarkdown item)
 
     let create (dir: string) (clock: Clock) : Memory =
@@ -314,32 +360,26 @@ module FileMemory =
             fun edit ->
                 task {
                     match edit with
-                    | Write content ->
-                        let id = idOf content
+                    | Set (idOpt, content, pinOpt) ->
+                        // upsert, mirroring applyCommit exactly (live writer and ledger replay must agree).
+                        // Content-addressed (no id): identical content already kept → a redrive is a no-op; the
+                        // lossless ledger still records every occurrence. Id-carrying: SUPERSEDED IN PLACE, idempotent
+                        // on identical content+pin; a real change re-stamps createdAt to now.
+                        let id = idOpt |> Option.defaultValue (idOf content)
                         let path = fileOf dir id
-                        // idempotent: this exact content is already kept → a redrive is a no-op. The lossless ledger
-                        // still records every occurrence; the curated set holds the fact once.
-                        if File.Exists path then ()
-                        else
-                            let (Instant ms) = clock.now ()
-                            let item = { id = id; content = content; createdAt = Instant ms }
-                            writeDurable path (toMarkdown item)
-                    | Revise content ->
-                        // the profile: one reserved, named entry, SUPERSEDED IN PLACE. Idempotent on identical
-                        // content (a redrive is a no-op); when the content changes, the entry is overwritten and its
-                        // createdAt re-stamped to now. readAll surfaces it like any other item.
-                        let path = fileOf dir profileId
-                        // Compares the round-tripped on-disk content against the new content. The wire only ever sends
-                        // non-empty content here (the model authors a profile with substance), and toMarkdown/
-                        // ofMarkdown round-trips that faithfully — so the equality is exact for every reachable input.
-                        let unchanged = File.Exists path && (readProfile dir = content)
+                        let existing = readItem path
+                        let pin = pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+                        let unchanged =
+                            match idOpt, existing with
+                            | None, Some _ -> true
+                            | _, Some e -> e.content = content && e.pinned = pin
+                            | _ -> false
                         if unchanged then ()
                         else
                             let (Instant ms) = clock.now ()
-                            let item = { id = profileId; content = content; createdAt = Instant ms }
-                            writeDurable path (toMarkdown item)
+                            writeDurable path (toMarkdown { id = id; content = content; createdAt = Instant ms; pinned = pin })
                     | Retire id ->
-                        // Retire removes the active item. The ledger keeps the history.
+                        // Retire removes the active item (and its pin with it). The ledger keeps the history.
                         File.Delete(fileOf dir id)
                 }
           readAll = fun () -> Task.FromResult(items dir) }

@@ -74,8 +74,8 @@ Implemented:
 - Core/runtime/app test suites.
 - Append-only event ledger, snapshots, blobs, outbox, wakes, and
   model-curated memory files.
-- `recall`, `status`, `wake`, `remember`, `revise`, `retire`, and near-overflow
-  checkpoint signaling.
+- `recall`, `status`, `wake`, `remember` (an upsert with an optional id and a
+  model-controlled pin), `retire`, and near-overflow checkpoint signaling.
 - Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
   `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
   `status`, `find_tool`, memory tools, `wake`, `skill`, and `spawn`.
@@ -107,5 +107,5 @@ enabling filesystem, shell, or MCP reach.
 
 `seed/constitution.md` is the default given. It states only facts about the
 runtime and should stay first-person. An owner may provide a richer role seed or
-optional `seed/profile.md`; the runtime copies the starting profile once, and the
-model revises its runtime profile after that.
+optional `seed/profile.md`; the runtime seeds the pinned `profile` entry from it
+once, and the model curates its pinned entries after that.

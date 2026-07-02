@@ -104,7 +104,7 @@ let internal mkHarnessF (mkModel: BlobStore -> (string -> unit) -> (string -> un
           externalTool = (fun (ToolName n) -> n = "spawn" || Map.containsKey n provisioned) // same classification Program wires
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
-          profile = (fun () -> FileMemory.readProfile dir)
+          pinned = (fun () -> FileMemory.readPinned dir)
           report = (fun rs -> statusSnapshot.Value <- rs)
           notePromptChars = ignore }
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)

@@ -13,14 +13,14 @@ open Galatea.App
 open Galatea.App.UnitTestSupport
 
 
-// ================= memory/profile + scheduled wake tools (remember / revise / retire / wake handlers) =================
+// ================= memory + scheduled wake tools (remember / retire / wake handlers) =================
 // Memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryAndWakeTools), called like
 // any tool — there is no adapter-side "toIntent" mapping. These pin each handler's write to memory / the wake-arm.
 
-let ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing`` () =
+let ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain memory Write — MemoryEdit
+    // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain memory Set — MemoryEdit
     // has no constructor that targets the seeded constitution.
     memoryTool mem ignore "remember" """{"scope":"constitution","content":"ada likes cats"}""" |> ignore
     let all = (mem.readAll ()).Result
@@ -31,13 +31,13 @@ let ``the remember tool appends a plain memory Write (it can never author the co
     | Refused e -> failwith e
     Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-content remember wrote nothing"
 
-let ``the revise tool writes the profile; empty content writes nothing`` () =
+let ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    memoryTool mem ignore "revise" """{"content":"I am Galatea, becoming who I choose."}""" |> ignore
-    Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
-    memoryTool mem ignore "revise" """{"content":""}""" |> ignore // a no-op (the profile is untouched)
-    Expect.equal (FileMemory.readProfile dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    memoryTool mem ignore "remember" """{"id":"profile","pin":true,"content":"I am Galatea, becoming who I choose."}""" |> ignore
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    memoryTool mem ignore "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
 
 let ``the retire tool retires a memory by id; an empty id is a no-op`` () =
     let dir = tmpDir ()
@@ -95,8 +95,8 @@ let ``the wake tool schedules the next wake at now + seconds; negative / overflo
 let tests =
     testList "Galatea.App.MemoryToolTests" [
         testList "unit" [
-            testCase "the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory Write (it can never author the constitution); empty content writes nothing``
-            testCase "the revise tool writes the profile; empty content writes nothing" ``the revise tool writes the profile; empty content writes nothing``
+            testCase "the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
+            testCase "remember with the reserved profile id pins the standing self-entry; empty content writes nothing" ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing``
             testCase "the retire tool retires a memory by id; an empty id is a no-op" ``the retire tool retires a memory by id; an empty id is a no-op``
             testCase "memory tools return Refused when the memory edit fails" ``memory tools return Refused when the memory edit fails``
             testCase "memory tools report success from the edit itself, without rereading memory" ``memory tools report success from the edit itself, without rereading memory``

@@ -45,14 +45,16 @@ let ``FileMemory markdown round-trips text + image refs and an inner --- fence``
     let item: MemoryItem =
         { id = MemoryId "7-2"
           content = [ Text "line one\n--- not a fence ---\nthe photo"; Image { hash = "deadbeef"; mediaType = "image/png" } ]
-          createdAt = Instant 111L }
+          createdAt = Instant 111L
+          pinned = false }
     Expect.equal (FileMemory.ofMarkdown (FileMemory.toMarkdown item)) (item) "should be equal"
 
-let ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)`` () =
+let ``FileMemory markdown preserves a CRLF body verbatim (lossless; the identical-content no-op holds)`` () =
     let item: MemoryItem =
         { id = MemoryId "crlf-1"
           content = [ Text "first line\r\nsecond line\r\nthird" ] // a body the model emitted with \r\n
-          createdAt = Instant 222L }
+          createdAt = Instant 222L
+          pinned = false }
     let rt = FileMemory.ofMarkdown (FileMemory.toMarkdown item)
     Expect.equal (rt) (item) "should be equal" // the \r is preserved — never silently normalized away
 
@@ -68,14 +70,14 @@ let ``FileMemory.readAll orders same-millisecond memories deterministically (tie
     let clk: Clock = { now = fun () -> Instant 500L } // several writes share a millisecond (one Intent can carry many Write edits)
     let mem = FileMemory.create dir clk
     for w in [ "alpha"; "beta"; "gamma"; "delta" ] do
-        (mem.remember (Write [ Text w ])).Wait()
+        (mem.remember (Set(None, [ Text w ], None))).Wait()
     let ids = (mem.readAll ()).Result |> List.map (fun i -> let (MemoryId id) = i.id in id)
     Expect.equal (ids) (List.sort ids) "should be equal" // same-ms items come back in deterministic id order, not fs-enumeration order
 
 let ``FileMemory remember then readAll returns the written item — the full memory set`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write [ Text "I noticed the rain." ])).Wait()
+    (mem.remember (Set(None, [ Text "I noticed the rain." ], None))).Wait()
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
     Expect.equal (Format.partsText all.[0].content) ("I noticed the rain.") "should be equal"
@@ -85,19 +87,19 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let t = ref 0L
     let mem = FileMemory.create dir (clockRef t)
     t.Value <- 300L
-    (mem.remember (Write [ Text "third" ])).Wait()
+    (mem.remember (Set(None, [ Text "third" ], None))).Wait()
     t.Value <- 100L
-    (mem.remember (Write [ Text "first" ])).Wait()
+    (mem.remember (Set(None, [ Text "first" ], None))).Wait()
     t.Value <- 200L
-    (mem.remember (Write [ Text "second" ])).Wait()
+    (mem.remember (Set(None, [ Text "second" ], None))).Wait()
     let contents = (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
     Expect.equal (contents) ([ "first"; "second"; "third" ]) "should be equal"
 
 let ``FileMemory Retire removes an item from the active set (the ledger keeps the history)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write [ Text "keep me" ])).Wait()
-    (mem.remember (Write [ Text "retire me" ])).Wait()
+    (mem.remember (Set(None, [ Text "keep me" ], None))).Wait()
+    (mem.remember (Set(None, [ Text "retire me" ], None))).Wait()
     let all = (mem.readAll ()).Result
     let retireId = (all |> List.find (fun i -> Format.partsText i.content = "retire me")).id
     (mem.remember (Retire retireId)).Wait()
@@ -108,13 +110,13 @@ let ``FileMemory does NOT evict — it is lossless; the runtime never deletes wh
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     for i in 1..200 do
-        (mem.remember (Write [ Text(sprintf "memory %d" i) ])).Wait()
+        (mem.remember (Set(None, [ Text(sprintf "memory %d" i) ], None))).Wait()
     Expect.equal (List.length (mem.readAll ()).Result) (200) "should be equal" // all 200 kept — no cap, no forgetting bound
 
 let ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write [ Text "a good memory" ])).Wait()
+    (mem.remember (Set(None, [ Text "a good memory" ], None))).Wait()
     File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
@@ -124,9 +126,9 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (Write [ Text "the same note" ])).Wait()
+    (mem.remember (Set(None, [ Text "the same note" ], None))).Wait()
     t.Value <- 200L
-    (mem.remember (Write [ Text "the same note" ])).Wait() // a redrive of the identical write, later
+    (mem.remember (Set(None, [ Text "the same note" ], None))).Wait() // a redrive of the identical write, later
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal" // kept once — never duplicated by a redrive
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
@@ -134,8 +136,8 @@ let ``FileMemory.remember is idempotent by content — an identical write is a n
 let ``FileMemory.remember includes image mediaType in the content-addressed id`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/png" } ])).Wait()
-    (mem.remember (Write [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/jpeg" } ])).Wait()
+    (mem.remember (Set(None, [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/png" } ], None))).Wait()
+    (mem.remember (Set(None, [ Text "same image bytes"; Image { hash = "abc123"; mediaType = "image/jpeg" } ], None))).Wait()
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 2 "same hash with different media type is different memory content"
     Expect.equal (all |> List.collect (fun i -> i.content) |> List.choose (function Image b -> Some b.mediaType | _ -> None) |> Set.ofList)
@@ -146,7 +148,7 @@ let private memorySucceeded callTs cid tool args answerTs =
     [ callTs, Reply([ ToolCall(ToolCallId(0, cid), ToolName tool, Args args) ], None)
       answerTs, ToolResolved(ToolCallId(0, cid), Returned [ Text "ok" ]) ]
 
-let ``FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)`` () =
+let ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)`` () =
     let events: (int64 * Event) list =
         [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"alpha\"}" 100L
           yield! memorySucceeded 140L 2 "remember" "{\"content\":\"alpha\"}" 150L // identical → idempotent
@@ -175,7 +177,7 @@ let ``FileMemory.foldEdits ignores refused memory calls because only a successfu
 let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.remember (Write [ Text "my recoverable memory" ])).Wait()
+    (mem.remember (Set(None, [ Text "my recoverable memory" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     File.WriteAllText(memFile, "corrupt — no fences") // the recoverable one (has a ledger source)
     File.WriteAllText(Path.Combine(dir, "memory", "orphan.md"), "corrupt — no fences") // no ledger source
@@ -190,7 +192,7 @@ let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledg
 let ``FileMemory.reconcile repairs a parseable but drifted current item from the ledger`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.remember (Write [ Text "ledger truth" ])).Wait()
+    (mem.remember (Set(None, [ Text "ledger truth" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
     let drifted = { original with content = [ Text "tampered but parseable" ] }
@@ -203,7 +205,7 @@ let ``FileMemory.reconcile repairs a parseable but drifted current item from the
 let ``FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.remember (Write [ Text "ledger time" ])).Wait()
+    (mem.remember (Set(None, [ Text "ledger time" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
     let drifted = { original with createdAt = Instant 999L }
@@ -216,7 +218,7 @@ let ``FileMemory.reconcile repairs a parseable current item whose timestamp drif
 let ``FileMemory.reconcile removes a parseable ledger-orphan from the current memory set`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.remember (Write [ Text "retired truth" ])).Wait()
+    (mem.remember (Set(None, [ Text "retired truth" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let item = FileMemory.ofMarkdown (File.ReadAllText memFile)
     (mem.remember (Retire item.id)).Wait()
@@ -234,16 +236,16 @@ let ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any
     FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let _, unreconciled = FileMemory.reconcile dir []
     Expect.isEmpty unreconciled "the reserved seed profile is current even before the model has revised it into the ledger"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the seeded profile remains furnished"
+    Expect.equal (FileMemory.readPinned dir) ([ Text "seeded profile" ]) "the seeded profile remains furnished"
 
 let ``FileMemory.reconcile keeps a parseable profile entry before any successful profile edit`` () =
     let dir = tmpDir ()
     Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
-    let current = { id = FileMemory.profileId; content = [ Text "current profile" ]; createdAt = Instant 100L }
+    let current = { id = FileMemory.profileId; content = [ Text "current profile" ]; createdAt = Instant 100L; pinned = true }
     File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), FileMemory.toMarkdown current)
     let _, unreconciled = FileMemory.reconcile dir []
     Expect.isEmpty unreconciled "before a successful profile edit, the current profile file is already current"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "current profile" ]) "the profile remains furnished"
+    Expect.equal (FileMemory.readPinned dir) ([ Text "current profile" ]) "the profile remains furnished"
 
 let ``FileMemory.reconcile removes a stale profile once the ledger retired profile`` () =
     let dir = tmpDir ()
@@ -255,7 +257,7 @@ let ``FileMemory.reconcile removes a stale profile once the ledger retired profi
     let events = memorySucceeded 190L 1 "retire" "{\"id\":\"profile\"}" 200L
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.stringContains (String.concat "," unreconciled) ("profile.md") "a profile retired in the ledger is not protected by the pre-edit current-profile rule"
-    Expect.equal (FileMemory.readProfile dir) ([]) "the retired profile is no longer furnished as current"
+    Expect.equal (FileMemory.readPinned dir) ([]) "the retired profile is no longer furnished as current"
 
 let ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile`` () =
     let dir = tmpDir ()
@@ -265,12 +267,12 @@ let ``FileMemory.reconcile ignores a refused profile revise and preserves the se
           250L, ToolResolved(ToolCallId(0, 1), Refused "disk failed") ]
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current profile"
-    Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the current profile remains furnished until a successful profile edit"
+    Expect.equal (FileMemory.readPinned dir) ([ Text "seeded profile" ]) "the current profile remains furnished until a successful profile edit"
 
 let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.remember (Write [ Text "a deleted memory" ])).Wait()
+    (mem.remember (Set(None, [ Text "a deleted memory" ], None))).Wait()
     File.Delete((Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]) // out-of-band deletion (not corruption)
     Expect.equal (List.length (mem.readAll ()).Result) (0) "the file is gone"
     let events = memorySucceeded 90L 1 "remember" "{\"content\":\"a deleted memory\"}" 100L
@@ -278,58 +280,85 @@ let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, no
     Expect.equal (List.length repaired) (1) "the deleted file is rebuilt from the ledger (a lost current item, not only a corrupt one)"
     Expect.equal (Format.partsText (mem.readAll ()).Result.[0].content) ("a deleted memory") "the memory is back"
 
-let ``readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty`` () =
+let ``readPinned surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty`` () =
     let dir = tmpDir ()
     Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
     File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), "corrupt — no fences")
-    let p = FileMemory.readProfile dir
+    let p = FileMemory.readPinned dir
     Expect.isNonEmpty (p) "a present-but-corrupt profile is not silent-empty"
     Expect.stringContains (Format.partsText p) ("unreadable") "it reads as a corruption notice (distinguishable from absent)"
-    Expect.isEmpty (FileMemory.readProfile (tmpDir ())) "an absent profile is honestly empty"
+    Expect.isEmpty (FileMemory.readPinned (tmpDir ())) "an absent profile is honestly empty"
 
-// ================= FileMemory: the profile (reserved, named, superseded in place) =================
-
-let ``Revise writes then supersedes the single named entry in place — one entry, latest content`` () =
+let ``readPinned furnishes every pinned entry — profile bare, others with their bracketed id`` () =
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (Revise [ Text "I am just waking." ])).Wait()
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "the self-entry" ], Some true))).Wait()
     t.Value <- 200L
-    (mem.remember (Revise [ Text "I am Galatea, and I choose my own becoming." ])).Wait()
+    (mem.remember (Set(Some(MemoryId "goals"), [ Text "ship the runtime" ], Some true))).Wait()
+    t.Value <- 300L
+    (mem.remember (Set(None, [ Text "unpinned fact" ], None))).Wait()
+    let text = Format.partsText (FileMemory.readPinned dir)
+    Expect.stringContains text "the self-entry" "profile content furnished, bare"
+    Expect.stringContains text "[goals]" "a pinned entry carries its bracketed id"
+    Expect.stringContains text "ship the runtime" "pinned content furnished"
+    Expect.isFalse (text.Contains "unpinned fact") "unpinned entries stay out of the frame"
+
+let ``remember with an id upserts in place; an omitted pin preserves the entry's pin`` () =
+    let dir = tmpDir ()
+    let t = ref 100L
+    let mem = FileMemory.create dir (clockRef t)
+    (mem.remember (Set(Some(MemoryId "goals"), [ Text "v1" ], Some true))).Wait()
+    t.Value <- 200L
+    (mem.remember (Set(Some(MemoryId "goals"), [ Text "v2" ], None))).Wait() // an update that omits pin
+    let all = (mem.readAll ()).Result
+    Expect.equal (List.length all) (1) "superseded in place, never duplicated"
+    Expect.equal (Format.partsText all.[0].content) ("v2") "latest content wins"
+    Expect.isTrue (all.[0].pinned) "the pin survives an update that omits it"
+
+// ================= FileMemory: the profile (reserved, named, superseded in place) =================
+
+let ``a pinned profile Set writes then supersedes the single named entry in place — one entry, latest content`` () =
+    let dir = tmpDir ()
+    let t = ref 100L
+    let mem = FileMemory.create dir (clockRef t)
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "I am just waking." ], Some true))).Wait()
+    t.Value <- 200L
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "I am Galatea, and I choose my own becoming." ], Some true))).Wait()
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal" // never duplicated — one reserved entry, superseded in place
     Expect.equal (Format.partsText all.[0].content) ("I am Galatea, and I choose my own becoming.") "should be equal" // latest content wins
     Expect.equal (all.[0].createdAt) (Instant 200L) "should be equal" // createdAt re-stamped when the content changed
 
-let ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt`` () =
+let ``an identical profile Set is idempotent — a redrive does not re-stamp createdAt`` () =
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.remember (Revise [ Text "current profile" ])).Wait()
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait()
     t.Value <- 200L
-    (mem.remember (Revise [ Text "current profile" ])).Wait() // a redrive of the identical profile
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait() // a redrive of the identical profile
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) (1) "should be equal"
     Expect.equal (all.[0].createdAt) (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
 
-let ``readProfile returns the profile entry, [] when absent`` () =
+let ``readPinned returns the pinned profile entry, [] when nothing is pinned`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    Expect.equal (FileMemory.readProfile dir) ([]) "should be equal" // absent → honestly empty
-    (mem.remember (Revise [ Text "I belong to no one." ])).Wait()
-    Expect.equal (FileMemory.readProfile dir) ([ Text "I belong to no one." ]) "should be equal"
+    Expect.equal (FileMemory.readPinned dir) ([]) "should be equal" // absent → honestly empty
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "I belong to no one." ], Some true))).Wait()
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I belong to no one." ]) "should be equal"
 
 let ``seedProfile writes the initial profile once, never clobbering a later revision`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     FileMemory.seedProfile dir clock "I am a fresh start."           // genesis seed (none existed) -> starting profile
-    Expect.equal (FileMemory.readProfile dir) ([ Text "I am a fresh start." ]) "should be equal"
-    (mem.remember (Revise [ Text "I have grown since." ])).Wait()     // the model revises it at runtime
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I am a fresh start." ]) "should be equal"
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "I have grown since." ], Some true))).Wait()     // the model revises it at runtime
     FileMemory.seedProfile dir clock "I am a fresh start."           // a later genesis attempt must NOT overwrite
-    Expect.equal (FileMemory.readProfile dir) ([ Text "I have grown since." ]) "should be equal" // the revision stands
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I have grown since." ]) "should be equal" // the revision stands
     let blank = tmpDir ()
     FileMemory.seedProfile blank clock "   "                          // a blank seed writes nothing
-    Expect.equal (FileMemory.readProfile blank) ([]) "should be equal"
+    Expect.equal (FileMemory.readPinned blank) ([]) "should be equal"
 
 // ================= Tools: registry + builtins =================
 
@@ -337,7 +366,7 @@ let tests =
     testList "Galatea.App.PersistenceTests" [
         testList "unit" [
             testCase "FileMemory markdown round-trips text + image refs and an inner --- fence" ``FileMemory markdown round-trips text + image refs and an inner --- fence``
-            testCase "FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)" ``FileMemory markdown preserves a CRLF body verbatim (lossless; Revise's identical-content no-op holds)``
+            testCase "FileMemory markdown preserves a CRLF body verbatim (lossless; the identical-content no-op holds)" ``FileMemory markdown preserves a CRLF body verbatim (lossless; the identical-content no-op holds)``
             testCase "FileMemory ofMarkdown ignores unknown frontmatter fields, content intact" ``FileMemory ofMarkdown ignores unknown frontmatter fields, content intact``
         ]
         testList "integration" [
@@ -351,7 +380,7 @@ let tests =
             testCase "FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest" ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest``
             testCase "FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)" ``FileMemory.remember is idempotent by content — an identical write is a no-op (at-least-once safe)``
             testCase "FileMemory.remember includes image mediaType in the content-addressed id" ``FileMemory.remember includes image mediaType in the content-addressed id``
-            testCase "FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)" ``FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)``
+            testCase "FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)" ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)``
             testCase "FileMemory.foldEdits: a Retire removes the item from the current memory set" ``FileMemory.foldEdits: a Retire removes the item from the current memory set``
             testCase "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits" ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
             testCase "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported" ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
@@ -363,10 +392,12 @@ let tests =
             testCase "FileMemory.reconcile removes a stale profile once the ledger retired profile" ``FileMemory.reconcile removes a stale profile once the ledger retired profile``
             testCase "FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile" ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile``
             testCase "FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one" ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one``
-            testCase "readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty" ``readProfile surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty``
-            testCase "Revise writes then supersedes the single named entry in place — one entry, latest content" ``Revise writes then supersedes the single named entry in place — one entry, latest content``
-            testCase "Revise is idempotent on identical content — a redrive does not re-stamp createdAt" ``Revise is idempotent on identical content — a redrive does not re-stamp createdAt``
-            testCase "readProfile returns the profile entry, [] when absent" ``readProfile returns the profile entry, [] when absent``
+            testCase "readPinned surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty" ``readPinned surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty``
+            testCase "readPinned furnishes every pinned entry — profile bare, others with their bracketed id" ``readPinned furnishes every pinned entry — profile bare, others with their bracketed id``
+            testCase "remember with an id upserts in place; an omitted pin preserves the entry's pin" ``remember with an id upserts in place; an omitted pin preserves the entry's pin``
+            testCase "a pinned profile Set writes then supersedes the single named entry in place — one entry, latest content" ``a pinned profile Set writes then supersedes the single named entry in place — one entry, latest content``
+            testCase "an identical profile Set is idempotent — a redrive does not re-stamp createdAt" ``an identical profile Set is idempotent — a redrive does not re-stamp createdAt``
+            testCase "readPinned returns the pinned profile entry, [] when nothing is pinned" ``readPinned returns the pinned profile entry, [] when nothing is pinned``
             testCase "seedProfile writes the initial profile once, never clobbering a later revision" ``seedProfile writes the initial profile once, never clobbering a later revision``
         ]
     ]
