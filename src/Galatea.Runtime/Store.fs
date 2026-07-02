@@ -5,13 +5,13 @@ open System.IO
 open Galatea.Core
 open Microsoft.Data.Sqlite
 
-// An in-flight command awaiting dispatch. `Queued` never ran; `Held` is a paced `CallModel` waiting on the compute
+// An in-flight command awaiting dispatch. `Queued` never ran; `Paced` is a `CallModel` waiting on the compute
 // budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
 // `Done` is settled. A result-bearing command's outcome is journaled as its `Reply` / `ToolCompleted` / `ModelError` event,
 // not here.
 type OutboxStatus =
     | Queued
-    | Held
+    | Paced
     | Started
     | Done
 
@@ -42,14 +42,14 @@ module Store =
     let private statusText =
         function
         | Queued -> "Queued"
-        | Held -> "Held"
+        | Paced -> "Held" // durable token stays "Held" — existing stores CHECK it; flip alongside event-schema migration
         | Started -> "Started"
         | Done -> "Done"
 
     let private parseStatus =
         function
         | "Queued" -> Queued
-        | "Held" -> Held
+        | "Held" | "Paced" -> Paced
         | "Started" -> Started
         | "Done" -> Done
         | other -> failwithf "unreadable outbox status %s (corruption or unknown schema)" other

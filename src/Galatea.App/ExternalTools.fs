@@ -9,7 +9,7 @@ open Galatea.Core
 
 // The runtime's provisionable external tools: a minimal set of external primitives — fs (structured / multimodal file
 // I/O over an allowed workspace) and run (a shell, the universal local actuator) — each a Tool registered as data
-// behind the one CallTool verb, bounded by ToolAccess (Sandbox.fs). Owner-provisioned; default none, so the
+// behind the one CallTool verb, bounded by ToolAccess (ToolAccess.fs). Owner-provisioned; default none, so the
 // runtime instance reaches no external system until configured. Honest at the tool outcome boundary: outside ToolAccess it refuses; no answer at all
 // (timeout / unreachable) raises → the shell folds it to an attributed ToolCompleted Refused (a tool gave no answer; ModelError
 // is reserved for model-call failures), never a fabricated success. A multimodal result
@@ -189,7 +189,7 @@ module ExternalTools =
     //   close    {session, close:true}              → close (cancel) a session.
 
     let run (access: ToolAccess) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
-        let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs // resolve once at build time; the same shell for sync + session
+        let shellProg, shellArgv = Exec.resolveShell shell shellArgs // resolve once at build time; the same shell for sync + session
         fun args ->
             task {
                 let session = argStrict "session" args
@@ -207,7 +207,7 @@ module ExternalTools =
                 elif argBool "interactive" args then
                     return Sessions.openSession shellProg shellArgv (argStrict "cwd" args) command // non-blocking; output returns as Input
                 else
-                    return! Sandbox.run access shellProg (shellArgv @ [ command ]) (argStrict "cwd" args)
+                    return! Exec.run access shellProg (shellArgv @ [ command ]) (argStrict "cwd" args)
             }
 
 

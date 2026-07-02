@@ -87,7 +87,7 @@ let main argv =
         | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // a bare positional arg is the store
         | _ -> match roleNameOpt with Some roleName -> Layout.derivedStore roleName project | None -> Path.Combine(cwd, ".galatea")
 
-    // The config STACK (docs/layout-and-config.md §4; later overrides earlier): the shared user config, the per-project
+    // The config STACK (docs/layout-and-config.md § Merge Stack; later overrides earlier): the shared user config, the per-project
     // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
     // consume (deep-merge / scalar-override / array concat+dedup). Existing files only; a missing layer is skipped.
     let configLayers =

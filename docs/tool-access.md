@@ -25,7 +25,7 @@ these entries.
 ## Shell
 
 `run` is unconfined until OS sandboxing exists. Enable it only on a machine where
-arbitrary command execution is acceptable.
+arbitrary command execution is acceptable. `timeout` is in seconds.
 
 ```jsonc
 {

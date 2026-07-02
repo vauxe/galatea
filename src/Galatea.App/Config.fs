@@ -33,7 +33,7 @@ type ModelConfig =
       providers: Map<string, ProviderConfig> }
 
 // One owner-provisioned external tool access entry, as plain config data. The ToolAccess value is built from this in ExternalTools
-// (which is compiled after Sandbox, where ToolAccess lives). The store is never exposed through this path
+// (which is compiled after ToolAccess.fs, where ToolAccess lives). The store is never exposed through this path
 // (validated where the ToolAccess is built). Default: no tools — the runtime instance reaches nothing until provisioned.
 type ToolAccessConfig =
     { kind: string            // "fs" | "run" | "mcp"
