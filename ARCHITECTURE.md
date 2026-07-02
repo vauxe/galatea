@@ -60,8 +60,8 @@ legitimate system (a bounded tool with mandatory approval changes S3):
   linear sequence that survives model replacement.
 - **S2 Witness:** the system asserts only what it witnessed, provenance
   included. Failure is never presented as success; derived content is never
-  presented as original. Retention of committed history is S1's duty, not
-  S2's.
+  presented as original. The duty runs toward the model no less than toward
+  the owner. Retention of committed history is S1's duty, not S2's.
 - **S3 Sovereignty:** within the owner-provisioned envelope, every decision
   the facts do not force - what to say, what to do, what to remember, when to
   rest - belongs to the model. The runtime adds no second decision-maker.
@@ -267,8 +267,10 @@ These are deliberate choices, not forced by model mechanics alone:
 - **No `Display` command:** words have no return event; the shell surfaces reply
   text from `Reply`.
 
-Refinements the derivation reaches but the implementation has not adopted; the
-axioms permit either encoding, and these are the strictly smaller ones:
+Refinements the derivation reaches but the implementation has not adopted. The
+first three are strictly smaller encodings; the last three are honesty
+obligations that an independent clean-room derivation from the same axioms
+argues S2 forces:
 
 - **Cadence as a pure function:** `CallModel` stops being a durable command;
   `due : State -> Call | Rest` re-derives the model step on replay, and the
@@ -279,6 +281,16 @@ axioms permit either encoding, and these are the strictly smaller ones:
   composition becomes model-owned.
 - **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
   `ToolCallId`, so ids are neither minted nor stored.
+- **Unknown-outcome recovery:** an in-flight external tool call found at
+  recovery resolves to an explicit `Refused` ("outcome unknown — crashed in
+  flight") surfaced to the model, which decides whether to re-issue. Today the
+  outbox redrives at-least-once, so a pre-crash firing can go unrecorded.
+- **Marked elision:** the assembled view marks where older verbatim was
+  trimmed and that `recall` reaches it, so a partial view never presents
+  itself as whole. Today trimming is unmarked.
+- **Event provenance and lifecycle marks:** each reply carries the producing
+  model's identity, and model swaps and process starts become ledger events.
+  Today only reasoning replay is credential-bound.
 
 ## Default Interpreter Policy
 
