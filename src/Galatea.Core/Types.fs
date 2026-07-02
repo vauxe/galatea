@@ -69,7 +69,7 @@ type Budget = { chars: int }
 // definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
 // is the derivation's "one interpreter table" (ARCHITECTURE § Standing Frame) made faithful.
 type Prompt =
-    { system: Part list     // the complete, already-framed standing frame (constitution + profile) — rendered verbatim into the system field
+    { system: Part list     // the complete, already-framed standing frame (constitution + pinned entries) — rendered verbatim into the system field
       recent: Message list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native messages
       catalog: ToolCatalog } // the tools offerable for this model call -> native tool definitions; empty when no tools are offerable
 

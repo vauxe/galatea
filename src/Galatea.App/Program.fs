@@ -366,7 +366,7 @@ let main argv =
           externalTool = (fun (ToolName n) -> Set.contains n externalToolNames)
           pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each model call (the seed is read once, at genesis; editing it starts a new instance)
-          profile = fun () -> FileMemory.readProfile dir // the model-authored profile entry, furnished unconditionally by its reserved name, read fresh each model call
+          pinned = fun () -> FileMemory.readPinned dir // the model-authored pinned entries (the reserved profile among them), furnished unconditionally, read fresh each model call
           report = (fun rs -> statusSnapshot.Value <- rs) // the loop's live snapshot for the status built-in
           notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
 

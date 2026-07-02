@@ -22,7 +22,7 @@ module BuiltinTools =
             items
             |> List.mapi (fun idx i ->
                 let (MemoryId id) = i.id
-                [ Text(sprintf "%s- [%s] " (if idx = 0 then "" else "\n") id) ] @ i.content)
+                [ Text(sprintf "%s- [%s]%s " (if idx = 0 then "" else "\n") id (if i.pinned then " (pinned)" else "")) ] @ i.content)
             |> List.concat
 
     // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default curated memories) or
@@ -109,21 +109,14 @@ module BuiltinTools =
                     return Refused("memory edit failed: " + ex.Message)
             }
         Map.ofList
-            [ mk "remember" "Append a memory item kept across runs: {\"content\": \"...\"}, optionally {\"images\": [\"<paste an [image ...] handle from context>\"]} to keep an input image with it. The profile is separate — use revise."
+            [ mk "remember" "Append or update a memory item kept across runs: {\"content\": \"...\"}. Optional: {\"id\": \"<an id shown in recall>\"} updates that item in place; {\"pin\": true} furnishes the item into every model call's frame (false unpins; omitted keeps its pin); {\"images\": [\"<paste an [image ...] handle from context>\"]} keeps an input image with it. The reserved id \"profile\" is the pinned standing self-entry."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "remember" raw with
                           | None -> return Returned [ Text "(remember needs content)" ]
                           | Some e -> return! memoryReturned "remembered." e
                       })
-              mk "revise" "Revise the reserved profile entry, replacing the prior profile content: {\"content\": \"...\"}."
-                  (fun (Args raw) ->
-                      task {
-                          match FileMemory.editOf "revise" raw with
-                          | None -> return Returned [ Text "(revise needs content)" ]
-                          | Some e -> return! memoryReturned "revised." e
-                      })
-              mk "retire" "Retire a memory by its id — it stops appearing in recall; the ledger keeps the edit history underneath: {\"id\": \"<the bracketed id shown in recall>\"}."
+              mk "retire" "Retire a memory by its id — it stops appearing in recall (and leaves the frame if pinned); the ledger keeps the edit history underneath: {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
                           match FileMemory.editOf "retire" raw with
