@@ -195,6 +195,18 @@ let ``the trimmed view carries a mechanical elision mark — a partial view neve
     Expect.isTrue (hasMark (Seq.last seen)) "should hold" // once trimming happened, every later view says so
     Expect.isTrue (live.elided) "should hold"
 
+let ``the elision mark is mandatory view metadata — it is not trimmed as ordinary recent history`` () =
+    let dir = tmpDir ()
+    let _, _, ui = recordingUi ()
+    let seen = ResizeArray<Prompt>()
+    let capturing: Model = { respond = fun p _ -> seen.Add p; Task.FromResult(reply "ok" []) }
+    for i in 1..4 do
+        Store.appendEvent dir i 0L (Input(msg (sprintf "m%d-%s" i (String.replicate 50 "x"))))
+    let e = { env dir capturing ui (tools "ok") with budget = fun () -> { chars = 140 } }
+    (Loop.drive e { s0 with callOwed = true } 4 []).Result |> ignore
+    let text = seen.[0].recent |> List.collect (fun m -> m.content) |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
+    Expect.stringContains text "elided from this view" "the mandatory partial-view mark survives even when the ordinary tail fills the budget"
+
 let ``recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal`` () =
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
@@ -429,6 +441,7 @@ let tests =
             testCase "an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
             testCase "a Mark folds inertly — journaled and projected as a substrate fact, never a trigger" ``a Mark folds inertly — journaled and projected as a substrate fact, never a trigger``
             testCase "the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole" ``the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole``
+            testCase "the elision mark is mandatory view metadata — it is not trimmed as ordinary recent history" ``the elision mark is mandatory view metadata — it is not trimmed as ordinary recent history``
             testCase "recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal" ``recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal``
             testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``
             testCase "the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap" ``the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap``

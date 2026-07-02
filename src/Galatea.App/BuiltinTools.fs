@@ -94,10 +94,10 @@ module BuiltinTools =
                 | _ -> None
             with _ -> None
 
-    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands): append memory,
-    // revise the profile, retire one, arm the next scheduled wake. Memory and the wake-arm are the shell's;
-    // these are the handlers the model reaches them through. (Multimodal memory authoring — attaching an input image —
-    // rides through `remember`'s optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
+    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands): upsert memory,
+    // retire one, arm the next scheduled wake. Memory and the wake-arm are the shell's; these are the handlers the
+    // model reaches them through. (Multimodal memory authoring — attaching an input image — rides through `remember`'s
+    // optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
     let memoryAndWakeTools (memory: Memory) (clock: Clock) (armWake: Instant -> unit) : Map<string, ToolDefinition * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) = name, ({ tool = ToolName name; description = desc; schema = None }, h)
         let memoryReturned message edit =
@@ -112,16 +112,18 @@ module BuiltinTools =
             [ mk "remember" "Append or update a memory item kept across runs: {\"content\": \"...\"}. Optional: {\"id\": \"<an id shown in recall>\"} updates that item in place; {\"pin\": true} furnishes the item into every model call's frame (false unpins; omitted keeps its pin); {\"images\": [\"<paste an [image ...] handle from context>\"]} keeps an input image with it. The reserved id \"profile\" is the pinned standing self-entry."
                   (fun (Args raw) ->
                       task {
-                          match FileMemory.editOf "remember" raw with
+                          match FileMemory.parseEditOf "remember" raw with
                           | None -> return Returned [ Text "(remember needs content)" ]
-                          | Some e -> return! memoryReturned "remembered." e
+                          | Some(Error reason) -> return Returned [ Text("(remember needs a valid id: " + reason + ")") ]
+                          | Some(Ok e) -> return! memoryReturned "remembered." e
                       })
               mk "retire" "Retire a memory by its id — it stops appearing in recall (and leaves the frame if pinned); the ledger keeps the edit history underneath: {\"id\": \"<the bracketed id shown in recall>\"}."
                   (fun (Args raw) ->
                       task {
-                          match FileMemory.editOf "retire" raw with
+                          match FileMemory.parseEditOf "retire" raw with
                           | None -> return Returned [ Text "(retire needs an id)" ]
-                          | Some e -> return! memoryReturned "retired." e
+                          | Some(Error reason) -> return Returned [ Text("(retire needs a valid id: " + reason + ")") ]
+                          | Some(Ok e) -> return! memoryReturned "retired." e
                       })
               mk "wake" "Schedule the next wake: rest now and receive a wake input later: {\"seconds\": <number from now>}."
                   (fun (Args raw) ->
@@ -139,11 +141,12 @@ module BuiltinTools =
                       }) ]
         // attach each memory/wake tool's parameter schema (typed args for the model; same channel MCP tools now use)
         |> Map.map (fun name (s, h) ->
+            let idSchema desc =
+                sprintf """"id":{"type":"string","pattern":"%s","not":{"pattern":"%s"},"minLength":1,"maxLength":%d,"description":"%s"}""" FileMemory.idPattern FileMemory.idInvalidCharPattern FileMemory.idMaxLength desc
             let sc =
                 match name with
-                | "remember" -> Some """{"type":"object","properties":{"content":{"type":"string"},"images":{"type":"array","items":{"type":"string"},"description":"image handles present in context"}},"required":["content"]}"""
-                | "revise" -> Some """{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}"""
-                | "retire" -> Some """{"type":"object","properties":{"id":{"type":"string","description":"the bracketed id shown in recall"}},"required":["id"]}"""
+                | "remember" -> Some(sprintf """{"type":"object","properties":{"content":{"type":"string"},%s,"pin":{"type":"boolean","description":"true furnishes this entry every model call; false unpins non-profile entries; omitted preserves the current pin"},"images":{"type":"array","items":{"type":"string"},"description":"image handles present in context"}},"required":["content"]}""" (idSchema "optional memory id to upsert; 1-80 letters, digits, _ or -"))
+                | "retire" -> Some(sprintf """{"type":"object","properties":{%s},"required":["id"]}""" (idSchema "the bracketed id shown in recall"))
                 | "wake" -> Some """{"type":"object","properties":{"seconds":{"type":"number","description":"seconds from now to schedule the wake"}},"required":["seconds"]}"""
                 | _ -> None
             { s with schema = sc }, h)
@@ -168,7 +171,7 @@ module BuiltinTools =
                 | Reply (parts, _) ->
                     let text = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
                     let said = if text = "" then [] else [ ts, "said", "I", text ]
-                    // every tool call the model made, with its args — so a memory edit's CONTENT (remember / revise content,
+                    // every tool call the model made, with its args — so a memory edit's CONTENT (remember content,
                     // retire id) is reachable here: the verbatim past behind the current memory set.
                     let called = parts |> List.choose (function ToolCall(_, ToolName t, Args a) -> Some(ts, "called", t, a) | _ -> None)
                     said @ called

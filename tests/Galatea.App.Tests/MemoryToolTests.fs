@@ -39,13 +39,57 @@ let ``remember with the reserved profile id pins the standing self-entry; empty 
     memoryTool mem ignore "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
     Expect.equal (FileMemory.readPinned dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
 
-let ``the retire tool retires a memory by id; an empty id is a no-op`` () =
+let ``profile is the reserved standing self-entry — remember cannot write it unpinned`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    memoryTool mem ignore "remember" """{"id":"profile","content":"profile without an explicit pin"}""" |> ignore
+    Expect.equal (FileMemory.readPinned dir) ([ Text "profile without an explicit pin" ]) "profile is pinned by its id"
+    memoryTool mem ignore "remember" """{"id":"profile","pin":false,"content":"profile still pinned"}""" |> ignore
+    Expect.equal (FileMemory.readPinned dir) ([ Text "profile still pinned" ]) "pin=false cannot unpin the reserved profile"
+
+let ``remember and retire reject ids with path syntax — memory ids are map keys, not paths`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    match memoryTool mem ignore "remember" """{"id":"../outside","content":"escape"}""" with
+    | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid id is refused before it can name a file"
+    | Refused e -> failwith e
+    Expect.isEmpty ((mem.readAll ()).Result) "invalid id wrote nothing"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "outside.md"))) "invalid id did not escape memory/"
+    match memoryTool mem ignore "retire" """{"id":"../outside"}""" with
+    | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid retire id is refused"
+    | Refused e -> failwith e
+
+let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    for raw in [ """{"id":"\u00e9","content":"unicode"}"""; """{"id":"abc ","content":"trailing space"}"""; """{"id":"abc\n","content":"newline"}"""; """{"id":"abc\r","content":"carriage return"}""" ] do
+        match memoryTool mem ignore "remember" raw with
+        | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid remember id is refused"
+        | Refused e -> failwith e
+    Expect.isEmpty ((mem.readAll ()).Result) "invalid ids wrote nothing"
+    for raw in [ """{"id":"\u00e9"}"""; """{"id":"abc "}"""; """{"id":"abc\n"}"""; """{"id":"abc\r"}""" ] do
+        match memoryTool mem ignore "retire" raw with
+        | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid retire id is refused"
+        | Refused e -> failwith e
+
+let ``remember tool schema exposes id and pin because they are part of the public tool contract`` () =
+    let mem = FileMemory.create (tmpDir ()) clock
+    let schema, _ = (BuiltinTools.memoryAndWakeTools mem clock ignore).["remember"]
+    let raw = schema.schema |> Option.defaultValue ""
+    Expect.stringContains raw "\"id\"" "id must be typed in the tool schema"
+    Expect.stringContains raw "\"pin\"" "pin must be typed in the tool schema"
+    Expect.stringContains raw FileMemory.idPattern "the advertised pattern must be the runtime memory id pattern"
+    Expect.stringContains raw FileMemory.idInvalidCharPattern "the schema must reject any character outside the runtime id alphabet"
+    Expect.stringContains raw "\"minLength\":1" "the advertised min length must be the runtime memory id lower bound"
+    Expect.stringContains raw (sprintf "\"maxLength\":%d" FileMemory.idMaxLength) "the advertised max length must be the runtime memory id length"
+
+let ``the retire tool retires a memory by id; an empty id is invalid and writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     memoryTool mem ignore "remember" """{"content":"retire this"}""" |> ignore
     let id = let (MemoryId i) = (mem.readAll ()).Result.[0].id in i
     match memoryTool mem ignore "retire" """{"id":""}""" with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("needs an id") "should contain"
+    | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "empty id is outside the current id schema"
     | Refused e -> failwith e
     Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-id retire dropped nothing"
     match memoryTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) with
@@ -97,7 +141,11 @@ let tests =
         testList "unit" [
             testCase "the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing" ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
             testCase "remember with the reserved profile id pins the standing self-entry; empty content writes nothing" ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing``
-            testCase "the retire tool retires a memory by id; an empty id is a no-op" ``the retire tool retires a memory by id; an empty id is a no-op``
+            testCase "profile is the reserved standing self-entry — remember cannot write it unpinned" ``profile is the reserved standing self-entry — remember cannot write it unpinned``
+            testCase "remember and retire reject ids with path syntax — memory ids are map keys, not paths" ``remember and retire reject ids with path syntax — memory ids are map keys, not paths``
+            testCase "remember and retire enforce the advertised ASCII id schema exactly" ``remember and retire enforce the advertised ASCII id schema exactly``
+            testCase "remember tool schema exposes id and pin because they are part of the public tool contract" ``remember tool schema exposes id and pin because they are part of the public tool contract``
+            testCase "the retire tool retires a memory by id; an empty id is invalid and writes nothing" ``the retire tool retires a memory by id; an empty id is invalid and writes nothing``
             testCase "memory tools return Refused when the memory edit fails" ``memory tools return Refused when the memory edit fails``
             testCase "memory tools report success from the edit itself, without rereading memory" ``memory tools report success from the edit itself, without rereading memory``
             testCase "the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now" ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now``

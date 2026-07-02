@@ -105,7 +105,7 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
         | None -> ()
     // and the real schemas reach the wire (distinctive fragments present only if they parsed + rendered, not fell back)
     let an = ModelAdapter.anthropicBody "m" "sys" [] (ModelAdapter.anthropicTools catalog) 1024 false None
-    Expect.stringContains (an) ("\"required\":[\"content\"]") "remember/revise schema reached the wire"
+    Expect.stringContains (an) ("\"pin\"") "remember id/pin schema reached the wire"
     Expect.stringContains (an) ("\"seconds\"") "wake schema reached the wire"
     Expect.stringContains (an) ("\"path\"") "fs_* schema reached the wire"
     Expect.stringContains (an) ("\"task\"") "spawn schema reached the wire"

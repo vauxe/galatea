@@ -58,8 +58,8 @@ module Format =
 
     // Parse a remember call's optional "images" field: a JSON array of the self-describing handles the adapter showed
     // the model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes
-    // are already in the store). The ONE definition, shared by the live remember handler and the ledger-replay rebuild
-    // (FileMemory.editOf), so multimodal memory authoring reconstructs identically on replay.
+    // are already in the store). The ONE definition is consumed by FileMemory.parseEditOf, shared by the live remember
+    // handler and the ledger-replay rebuild, so multimodal memory authoring reconstructs identically on replay.
     let imagesField (raw: string) : Part list =
         if System.String.IsNullOrWhiteSpace raw then []
         else
