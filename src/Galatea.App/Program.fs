@@ -341,6 +341,11 @@ let main argv =
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
+    // The external tool names (provisioned + MCP): recovery resolves a crash-suspect external call to an explicit
+    // unknown-outcome refusal instead of re-running it; inward tools and model calls redrive at-least-once.
+    let externalToolNames =
+        Set.union (provisioned |> Map.toSeq |> Seq.map fst |> Set.ofSeq) (mcpEntries |> List.map fst |> Set.ofList)
+
     let env: Env =
         { dir = dir
           model = model
@@ -351,6 +356,7 @@ let main argv =
           eventWindow = eventWindow  // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
           timeout = modelCallHardCap
           toolTimeout = toolTimeout
+          externalTool = (fun (ToolName n) -> Set.contains n externalToolNames)
           pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each model call (the seed is read once, at genesis; editing it starts a new instance)
           profile = fun () -> FileMemory.readProfile dir // the model-authored profile entry, furnished unconditionally by its reserved name, read fresh each model call

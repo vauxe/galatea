@@ -106,6 +106,7 @@ module Spawn =
                     { dir = childDir; model = d.model; tools = childTools; ui = childUi
                       clock = d.clock; budget = d.budget; eventWindow = d.eventWindow
                       timeout = d.timeout; toolTimeout = d.toolTimeout; pace = (fun () -> Task.FromResult())
+                      externalTool = (fun (ToolName n) -> Map.containsKey n childExternalTools)
                       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore } // a child is ephemeral — no budget calibration
                 let! _ = Loop.drive childEnv State.initial 0 [ Input(Sender "spawn", [ Text brief ]) ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
