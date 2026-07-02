@@ -98,7 +98,9 @@ operational contracts.
 - **The window is bounded mechanically.** `assemble` provides the standing frame
   plus a recent tail; the runtime never summarizes, templates, or ranks
   importance. Near overflow the model is signaled and may write a checkpoint as
-  ordinary reply text; dropped verbatim stays reachable through exact `recall`.
+  ordinary reply text; dropped verbatim stays reachable through exact `recall`,
+  and the trimmed view carries a mechanical elision mark — a partial view never
+  presents itself as whole.
 - **The ledger is append-only.** A stateless model cannot recover deleted
   experience. Corrections are journaled edits to the current memory set, never erasure
   of history.
@@ -268,9 +270,9 @@ These are deliberate choices, not forced by model mechanics alone:
   text from `Reply`.
 
 Refinements the derivation reaches but the implementation has not adopted. The
-first three are strictly smaller encodings; the last two are honesty
-obligations that an independent clean-room derivation from the same axioms
-argues S2 forces:
+first three are strictly smaller encodings; the last is an honesty obligation
+that an independent clean-room derivation from the same axioms argues S2
+forces:
 
 - **Cadence as a pure function:** `CallModel` stops being a durable command;
   `due : State -> Call | Rest` re-derives the model step on replay, and the
@@ -281,9 +283,6 @@ argues S2 forces:
   composition becomes model-owned.
 - **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
   `ToolCallId`, so ids are neither minted nor stored.
-- **Marked elision:** the assembled view marks where older verbatim was
-  trimmed and that `recall` reaches it, so a partial view never presents
-  itself as whole. Today trimming is unmarked.
 - **Event provenance and lifecycle marks:** each reply carries the producing
   model's identity, and model swaps and process starts become ledger events.
   Today only reasoning replay is credential-bound.
@@ -367,9 +366,10 @@ is `Queued`, `Paced` for a model call awaiting its pacing window, `Started`, or
 `Done`). `Queued` and `Paced` entries never ran and redrive. A crash-suspect
 `Started` model call or inward tool redrives at-least-once (idempotent; a
 duplicate resolution is absorbed). A crash-suspect `Started` external tool call
-is never re-run — the runtime cannot know whether the pre-crash attempt fired,
-so it resolves to an explicit `Refused` naming the unknown outcome, and the
-model decides whether to re-issue. `run` sessions do not survive restart; writes to dead
+(or `spawn` — a re-run child would repeat its external work) is never re-run —
+the runtime cannot know whether the pre-crash attempt fired, so it resolves to
+an explicit `Refused` naming the unknown outcome, and the model decides whether
+to re-issue. `run` sessions do not survive restart; writes to dead
 sessions are refused. A wake remains armed until its fired `Input` commits, so
 crashes make wakes late, not silently lost.
 

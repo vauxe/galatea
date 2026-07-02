@@ -101,7 +101,7 @@ let internal mkHarnessF (mkModel: BlobStore -> (string -> unit) -> (string -> un
     let env: Env =
         { dir = dir; model = model; tools = tools; ui = ui; clock = clock
           budget = budget; eventWindow = eventWindow; timeout = timeout; toolTimeout = toolTimeout
-          externalTool = (fun (ToolName n) -> Map.containsKey n provisioned)
+          externalTool = (fun (ToolName n) -> n = "spawn" || Map.containsKey n provisioned) // same classification Program wires
           pace = (fun () -> Task.FromResult())
           constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
           profile = (fun () -> FileMemory.readProfile dir)
