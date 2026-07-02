@@ -142,9 +142,9 @@ let internal toolRefused (live: Live) (name: string) =
 // a User input message carrying exactly this text reached the tail
 let internal heardExactly (live: Live) (text: string) =
     live.recent |> List.exists (fun t -> (match t.role with User _ -> true | _ -> false) && t.content = [ Text text ])
-// an Assistant (spoken) message containing this text reached the tail
+// an Agent (spoken) message containing this text reached the tail
 let internal saidContains (live: Live) (text: string) =
-    live.recent |> List.exists (fun t -> t.role = Assistant && t.content |> List.exists (function Text x -> x.Contains text | _ -> false))
+    live.recent |> List.exists (fun t -> t.role = Agent && t.content |> List.exists (function Text x -> x.Contains text | _ -> false))
 
 
 let internal freePort () =

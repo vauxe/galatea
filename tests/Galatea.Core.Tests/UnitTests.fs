@@ -110,7 +110,7 @@ let ``the clock sender is input like any other — the core never branches on wh
 // --- assemble: a finite view ---
 
 let private user (s: string) : Message = { role = User(Sender "p"); content = [ Text s ]; reasoning = None }
-let private asst (s: string) : Message = { role = Assistant; content = [ Text s ]; reasoning = None }
+let private asst (s: string) : Message = { role = Agent; content = [ Text s ]; reasoning = None }
 let private systemText (p: Prompt) = p.system |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
 
 let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
@@ -156,7 +156,7 @@ let ``messagesLength measures the rendered tail (what assemble trims against)`` 
     Expect.equal (Assemble.messagesLength recent) (4) "should be equal" // "hi"=2 + "yo"=2
 
 let ``an assistant message's reasoning counts toward its length`` () =
-    let t: Message = { role = Assistant; content = [ Text "x" ]; reasoning = Some "rrrr" }
+    let t: Message = { role = Agent; content = [ Text "x" ]; reasoning = Some "rrrr" }
     Expect.equal (Assemble.messageLength t) (5) "should be equal" // 1 (content) + 4 (reasoning)
 
 let ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)`` () =

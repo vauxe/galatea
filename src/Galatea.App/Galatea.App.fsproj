@@ -14,7 +14,7 @@
     <Compile Include="BuiltinTools.fs" />
     <Compile Include="Skills.fs" />
     <Compile Include="ConsoleUi.fs" />
-    <Compile Include="Sandbox.fs" />
+    <Compile Include="ToolAccess.fs" />
     <Compile Include="ExternalTools.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Model/Common.fs" />

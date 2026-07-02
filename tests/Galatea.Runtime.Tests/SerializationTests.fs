@@ -60,8 +60,8 @@ let ``each Command kind round-trips through JSON`` () =
     for e in commands do
         Expect.equal (Json.deserialize<Command>(Json.serialize e)) (e) "should be equal"
 
-let ``each OutboxStatus round-trips — Held survives the durable form`` () =
-    for status in [ Queued; Held; Started; Done ] do
+let ``each OutboxStatus round-trips — Paced survives the durable form`` () =
+    for status in [ Queued; Paced; Started; Done ] do
         let e = { id = "1:0"; command = CallModel; status = status }
         Expect.equal (Json.deserialize<OutboxEntry>(Json.serialize e)) (e) "should be equal"
 
@@ -75,6 +75,6 @@ let tests =
             testCase "a rich State round-trips through JSON — the pendingToolCalls set included" ``a rich State round-trips through JSON — the pendingToolCalls set included``
             testCase "a stale snapshot carrying an unmapped 'active' field cannot override derived active" ``a stale snapshot carrying an unmapped 'active' field cannot override derived active``
             testCase "each Command kind round-trips through JSON" ``each Command kind round-trips through JSON``
-            testCase "each OutboxStatus round-trips — Held survives the durable form" ``each OutboxStatus round-trips — Held survives the durable form``
+            testCase "each OutboxStatus round-trips — Paced survives the durable form" ``each OutboxStatus round-trips — Paced survives the durable form``
         ]
     ]

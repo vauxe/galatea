@@ -175,7 +175,7 @@ module NetPolicy =
 // the program has this process's full privileges; the ToolAccess's fs/allowedHosts are advisory here, not enforced
 // (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
 // `backend wraps argv`, enforcing the ToolAccess — the seam is this module and the unchanged `ToolAccess` type.
-module Sandbox =
+module Exec =
 
     [<Literal>]
     let private maxRunOutput = 262144 // 256 KiB — bound one run's output into one attention window (oversized → blob is a later seam)
@@ -307,14 +307,14 @@ module Sessions =
             (try timer.Dispose() with _ -> ())
             (try proc.Dispose() with _ -> ())
 
-    // Open a session: spawn `command` via the resolved shell (Sandbox.resolveShell — "" / [] = platform default),
+    // Open a session: spawn `command` via the resolved shell (Exec.resolveShell — "" / [] = platform default),
     // stream coalesced output to the inbox (as Input), return the id. Unconfined, like sync `run` — there is no
     // `ToolAccess` to wrap until the OS-sandbox backend lands (same deferral).
     let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : ToolOutcome =
         if not wired then Refused "sessions are not wired in this context (no Input channel) — its output would be lost"
         else
 
-        let shellProg, shellArgv = Sandbox.resolveShell shell shellArgs
+        let shellProg, shellArgv = Exec.resolveShell shell shellArgs
         try
             let psi = ProcessStartInfo(shellProg, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false)
             for a in shellArgv do psi.ArgumentList.Add a

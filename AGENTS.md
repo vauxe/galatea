@@ -61,8 +61,10 @@ Test kinds:
 - `unit`: pure, fast, CI-suitable.
 - `integration`: real filesystem/process/local HTTP.
 - `e2e`: whole wired runtime with scripted or fake model adapter.
-- `live`: ignored unless explicitly enabled. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
+- `live`: ignored unless explicitly enabled, and spends real provider usage. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
 
 `run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.
+
+The .NET SDK is pinned by `global.json`; `Directory.Build.props` treats compiler warnings as errors.
 
 Provider keys are read only from environment variables named by `keyEnv`. Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.

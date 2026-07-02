@@ -23,11 +23,10 @@ execution, and honest failure reporting. Prefer precise terms such as
 ```sh
 dotnet build galatea.slnx -v quiet -m:1
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
-dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
-dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- <store-dir>  # positional explicit store path
 ```
+
+The full test matrix and run variants are in [AGENTS.md](AGENTS.md).
 
 Without provider config, the app uses the honest stub model adapter. To use a real
 provider, copy `galatea.config.example.json` to
@@ -54,22 +53,18 @@ append-only event ledger -> assemble prompt -> model
 tool results <- CallTool tools <- model reply
 ```
 
-Core rules:
+Core rules, each derived in [ARCHITECTURE.md](ARCHITECTURE.md)'s axioms and
+derivation matrix:
 
-- **Durable ledger:** every committed event is kept in an append-only event
-  ledger.
-- **Pure core:** `decide` and `assemble` are pure and total; IO stays in the
-  runtime shell.
+- **Durable ledger, pure core:** every committed event is kept append-only;
+  `decide` and `assemble` are pure and total, IO stays in the shell.
 - **Two commands:** `CallModel` calls the model; `CallTool` runs every tool.
-- **Model-owned cadence:** a reply with tool calls continues after the tools
-  join; a reply with no tool calls rests.
-- **Single writer:** one loop owns one store. Parallel work goes through
-  `spawn`, which creates a child instance with its own store.
-- **Honest boundary:** missing, refused, timed-out, or throwing tools report
-  refusal. The runtime never fabricates success.
-- **Deployment policy outside core:** the default build follows the model's
-  rest/no-tool-call, refusal, and tool decisions. Approval or override policy
-  belongs outside the pure core.
+- **Model-owned cadence, single writer:** tool calls continue after the join,
+  no tool calls rest; one loop owns one store, parallel work goes through
+  `spawn`.
+- **Honest boundary, policy outside core:** failing tools report refusal and
+  the runtime never fabricates success; approval or override policy belongs
+  outside the pure core.
 
 ## Current Status
 
@@ -82,7 +77,7 @@ Implemented:
   checkpoint signaling.
 - Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
   `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
-  `status`, `find_tool`, memory tools, `skill`, and `spawn`.
+  `status`, `find_tool`, memory tools, `wake`, `skill`, and `spawn`.
 - Native provider adapters for OpenAI Chat Completions, Anthropic Messages, and
   OpenAI Responses.
 

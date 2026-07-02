@@ -234,7 +234,7 @@ let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them 
     Expect.equal (withShell.shell) ("/opt/fish") "should be equal"
     Expect.equal (withShell.shellArgs) ([ "-c" ]) "should be equal"
     let bare = Config.parseTools """{"tools":[{"kind":"run","unconfined":true}]}""" |> List.head
-    Expect.equal (bare.shell) ("") "should be equal" // "" → Sandbox.resolveShell picks the platform default at run time
+    Expect.equal (bare.shell) ("") "should be equal" // "" → Exec.resolveShell picks the platform default at run time
     Expect.isEmpty (bare.shellArgs) "should be empty"
 
 
