@@ -15,6 +15,12 @@ open Galatea.App.RuntimeEndToEndSupport
 
 // ---------------- scenarios ----------------
 
+let ``recovery classifies spawn as crash-suspect external — inward built-ins redrive`` () =
+    let b = mkHarness (modelScript []) [] ""
+    Expect.isTrue (b.env.externalTool (ToolName "spawn")) "should hold" // a re-run child would repeat its external work
+    Expect.isFalse (b.env.externalTool (ToolName "recall")) "should not hold"
+    Expect.isFalse (b.env.externalTool (ToolName "remember")) "should not hold"
+
 let ``the loop lives — a greeting drives a full message to a reply, then rest (committed to the ledger)`` () =
     let b = mkHarness (modelScript [ rest [ "hello, Kai" ] ]) [] ""
     let live = hears b "hi"
@@ -207,6 +213,7 @@ let tests =
     testList "Galatea.App.RuntimeScenarioEndToEndTests" [
         testList "e2e" [
             testCase "the loop lives — a greeting drives a full message to a reply, then rest (committed to the ledger)" ``the loop lives — a greeting drives a full message to a reply, then rest (committed to the ledger)``
+            testCase "recovery classifies spawn as crash-suspect external — inward built-ins redrive" ``recovery classifies spawn as crash-suspect external — inward built-ins redrive``
             testCase "a multi-message conversation keeps its thread across messages" ``a multi-message conversation keeps its thread across messages``
             testCase "the model remembers, then recalls it by keyword" ``the model remembers, then recalls it by keyword``
             testCase "recall is honestly empty when nothing matches — never fabricated" ``recall is honestly empty when nothing matches — never fabricated``

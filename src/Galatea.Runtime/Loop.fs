@@ -45,7 +45,8 @@ type Live =
     { state: State
       wm: int
       recent: Message list              // oldest-first, CHAR-bounded to the budget — the volatile short-term tail, projected from the ledger
-      lastSignal: int }              // the watermark at the last near-overflow signal — rate-limits it (shell bookkeeping; not journaled, recomputed on restart)
+      lastSignal: int                // the watermark at the last near-overflow signal — rate-limits it (shell bookkeeping; not journaled, recomputed on restart)
+      elided: bool }                 // older content has ever dropped from the VIEW (boot under-restore, char trim, overflow halving) — once true, stays true, and every assembled view carries a mechanical elision mark (view-only, never journaled)
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Commands; the fold is committed;
 // the durable outbox is dispatched through the ports; each result-bearing command's resolution folds back as an event
@@ -71,6 +72,13 @@ module Loop =
     let private nearFullNotice =
         "(the attention window is nearly full — the oldest messages will soon drop from the model-visible view. "
         + "They remain in the ledger, reachable by recall. A reply written now stays in the recent tail.)"
+
+    // The mechanical elision mark (view-only, never journaled): once anything has dropped from the visible tail, every
+    // assembled view says so — a partial view must never present itself as whole. § Derived Rules, bounded window.
+    let private elisionMark: Message =
+        { role = User(Sender substrateWho)
+          content = [ Text "(older messages are elided from this view — the full history remains in the ledger, reachable through recall)" ]
+          reasoning = None }
 
     // what a folded event's outbox entry needs after its commit, carried through the work queue so the
     // single-writer loop stays the only thing that mutates the store.
@@ -160,7 +168,9 @@ module Loop =
                 let mutable outcome = None
                 while Option.isNone outcome do
                     try
-                        let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) recent (env.tools.catalog ())
+                        // mark the view as elided once anything has dropped from it (incl. an overflow halving this call)
+                        let viewTail = if live.elided || List.length recent < List.length live.recent then elisionMark :: recent else recent
+                        let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) viewTail (env.tools.catalog ())
                         env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
 
                         let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
@@ -227,8 +237,10 @@ module Loop =
         let tail = Store.readLedgerAfter env.dir (max 0 (wm - bootScan))
         // build newest-first (prepend the <=1 projected message) so the fold is O(n), not O(n^2) from repeated append; then
         // reverse to oldest-first. toolNameOf scans by ToolCallId, so acc order does not affect the attribution.
-        let recent = (([], tail) ||> List.fold (fun acc r -> messagesOf acc r.event @ acc)) |> List.rev |> Assemble.trimMessages recentBudget
-        { state = state; wm = wm; recent = recent; lastSignal = wm - env.eventWindow }
+        let untrimmed = (([], tail) ||> List.fold (fun acc r -> messagesOf acc r.event @ acc)) |> List.rev
+        let recent = Assemble.trimMessages recentBudget untrimmed
+        { state = state; wm = wm; recent = recent; lastSignal = wm - env.eventWindow
+          elided = wm > bootScan || List.length recent < List.length untrimmed }
 
     // The ToolCallId counter's resume point: past the max ToolCallId BOTH in the recent ledger window AND in the still-open join
     // (`state.pendingToolCalls`). The pendingToolCalls set is restored verbatim from the snapshot and is NOT bounded by eventWindow, so a
@@ -310,7 +322,9 @@ module Loop =
             let emitSignal = over && wm' - live.lastSignal >= env.eventWindow
             let lastSignal' = if emitSignal then wm' else live.lastSignal
 
-            let live' = { state = state'; wm = wm'; recent = recent'; lastSignal = lastSignal' }
+            let live' =
+                { state = state'; wm = wm'; recent = recent'; lastSignal = lastSignal'
+                  elided = live.elided || List.length trimmed < List.length combined }
             let! results = dispatchEligible env live' nextId false
             Store.pruneCompleted env.dir wm' // the outbox is now redrive-state only, so prune Done entries at-or-below the watermark
             env.report (statusOf live') // surface the live snapshot for the status built-in

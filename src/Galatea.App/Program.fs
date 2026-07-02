@@ -345,6 +345,7 @@ let main argv =
     // unknown-outcome refusal instead of re-running it; inward tools and model calls redrive at-least-once.
     let externalToolNames =
         Set.union (provisioned |> Map.toSeq |> Seq.map fst |> Set.ofSeq) (mcpEntries |> List.map fst |> Set.ofList)
+        |> Set.add "spawn" // a re-run child would repeat its external work — crash-suspect spawn resolves unknown-outcome too
 
     let env: Env =
         { dir = dir

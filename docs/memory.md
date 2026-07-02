@@ -71,7 +71,8 @@ When the view nears the context budget, current code emits a substrate
 a synthesis of the current working context.
 
 The runtime does not create or identify checkpoint content. It only trims old
-verbatim from the prompt view, not from the ledger.
+verbatim from the prompt view, not from the ledger, and a trimmed view carries
+a mechanical elision mark.
 
 The checkpoint is:
 
@@ -104,6 +105,7 @@ implicitly shared.
 - Near-overflow substrate signaling is implemented and rate-limited.
 - Overflow still has the mechanical floor: trim oldest whole messages by recency,
   lossless underneath.
+- A trimmed view carries a mechanical elision mark.
 
 ## Deferred
 
