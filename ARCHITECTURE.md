@@ -164,6 +164,7 @@ type Event =
     | Reply of Part list * string option
     | ToolResolved of ToolCallId * ToolOutcome
     | ModelError of string
+    | Mark of string
 
 type Command =
     | CallModel
@@ -197,6 +198,12 @@ and the `CallTool` command are different things by design.
 The model-facing `Message` list is a projection of the event ledger. A `ModelError`
 event is not a message. Tool calls and tool results are re-paired by `ToolCallId` when
 rendering provider-native requests.
+
+`Mark` records a runtime-attributed lifecycle fact: each process start journals
+the active model identity, so a reply's producer is the identity in the latest
+preceding mark and a model swap is evident where consecutive marks differ. It
+folds inertly — never a trigger, never a command — and projects as a
+substrate-attributed message.
 
 ## Memory
 
@@ -269,10 +276,8 @@ These are deliberate choices, not forced by model mechanics alone:
 - **No `Display` command:** words have no return event; the shell surfaces reply
   text from `Reply`.
 
-Refinements the derivation reaches but the implementation has not adopted. The
-first three are strictly smaller encodings; the last is an honesty obligation
-that an independent clean-room derivation from the same axioms argues S2
-forces:
+Refinements the derivation reaches but the implementation has not adopted; the
+axioms permit either encoding, and these are the strictly smaller ones:
 
 - **Cadence as a pure function:** `CallModel` stops being a durable command;
   `due : State -> Call | Rest` re-derives the model step on replay, and the
@@ -283,9 +288,6 @@ forces:
   composition becomes model-owned.
 - **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
   `ToolCallId`, so ids are neither minted nor stored.
-- **Event provenance and lifecycle marks:** each reply carries the producing
-  model's identity, and model swaps and process starts become ledger events.
-  Today only reasoning replay is credential-bound.
 
 ## Default Interpreter Policy
 

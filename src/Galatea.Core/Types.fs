@@ -43,6 +43,7 @@ type Event =
     | Reply of Part list * string option   // the in-flight CallModel returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
     | ToolResolved of ToolCallId * ToolOutcome        // a tool call (that ToolCallId) resolved — discharges the join
     | ModelError of string                   // the CallModel gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
+    | Mark of string                         // a runtime-attributed lifecycle fact (process start + active model identity) — folds inertly, projects as a substrate message, never a trigger
 
 type Command =
     | CallModel                               // call the model (serial — no id)

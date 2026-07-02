@@ -161,6 +161,12 @@ let main argv =
         | Some r -> r.canUseProvider
         | None -> false
 
+    // The active model identity for the boot provenance mark: provider label + model name, or the stub.
+    let modelIdentity =
+        if canUseProvider then
+            sprintf "%s %s" (providerLabel ()) (Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?")
+        else "stub"
+
     let model =
         match resolvedModel with
         | Some r ->
@@ -382,6 +388,12 @@ let main argv =
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
         let wm, state = Persistence.recover dir genesis
+
+        // Journal the boot as a ledger fact carrying the active model identity: a reply's producer is the identity in
+        // the latest preceding boot mark, and a model swap is evident where consecutive marks differ (S2 provenance).
+        // The mark folds inertly — it never triggers a model call.
+        Store.appendEvent dir (wm + 1) (let (Instant ms) = clock.now () in ms) (Mark(sprintf "(process started — model: %s)" modelIdentity))
+        let wm = wm + 1
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
         // Memory integrity (files = current memory set, event history = source): replay memory edit calls, repair any curated file
