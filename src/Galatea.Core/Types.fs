@@ -10,8 +10,8 @@ type Args = Args of string               // opaque, schema-checked at the bounda
 
 // The loop's handle for a TOOL call. The shell mints it (monotonic) when it forms the reply event; the core only reads
 // it. Stored in the events and the projected model view, so recovery just reads it back (the counter resumes past the max).
-// Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never carried for a CallModel
-// (one model call is in flight at a time, so it needs no handle).
+// Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never carried
+// for the model step (serial — at most one at a time, so it needs no handle).
 type ToolCallId = ToolCallId of int
 
 type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the BlobStore port
@@ -37,19 +37,20 @@ type ModelResponse =
       reasoning: string option }          // the model's verbatim reasoning (opaque; None where the provider returns none)
 
 // The core events decide folds. Each result-bearing return is its own case; only a tool call carries a ToolCallId
-// (parallel correlation). The serial CallModel's Reply and ModelError carry none.
+// (parallel correlation). The serial model step's Reply and ModelError carry none.
 type Event =
     | Input of Sender * Part list    // an external input reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
-    | Reply of Part list * string option   // the in-flight CallModel returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
+    | Reply of Part list * string option   // the due model step returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
     | ToolResolved of ToolCallId * ToolOutcome        // a tool call (that ToolCallId) resolved — discharges the join
-    | ModelError of string                   // the CallModel gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
+    | ModelError of string                   // the model step gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
     | Mark of string                         // a runtime-attributed lifecycle fact (process start + active model identity) — folds inertly, projects as a substrate message, never a trigger
 
 type Command =
-    | CallModel                               // call the model (serial — no id)
     | CallTool of ToolCallId * ToolName * Args   // run ONE tool through the tool outcome boundary, correlated by ToolCallId
-// A Command is a dispatch decide must correlate (CallModel -> Reply/ModelError, CallTool -> ToolResolved). Speaking has no result to
-// fold, so it is NOT a command — the shell surfaces the reply's text. Rest is the absence of another command.
+// The command algebra is CallTool alone: an act the loop must dispatch and correlate (CallTool -> ToolResolved). The
+// model step is NOT a command — it is the loop's cadence, `Decide.due`, re-derived from the folded state, so a crash
+// before a reply commits simply leaves the step due again; nothing durable tracks it. Speaking has no result to fold,
+// so it is not a command either — the shell surfaces the reply's text. Rest is the absence of a due step.
 
 // The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
 // never folded by decide.
@@ -71,15 +72,13 @@ type Prompt =
       catalog: ToolCatalog } // the tools offerable for this model call -> native tool definitions; empty when no tools are offerable
 
 type State =
-    { modelCallInFlight: bool                 // a CallModel is in flight (serial — at most one)
-      pendingToolCalls: Set<ToolCallId>       // tool calls in flight; the join is complete when this empties
-      continueRequested: bool }               // schedule one more CallModel after current work settles
+    { pendingToolCalls: Set<ToolCallId>       // tool calls in flight; the join is complete when this empties
+      callOwed: bool }                        // a model step is owed (input arrived, or a reply called tools) — `Decide.due` reads it off this
     // wall-clock is the shell's; decide never reads it, so it is not stored. The ToolCallId counter is the shell's (it mints
-    // when forming events), so it is not stored either. at-rest ⟺ nothing in flight — derived, never stored.
-    member this.active = this.modelCallInFlight || not (Set.isEmpty this.pendingToolCalls)
+    // when forming events), so it is not stored either. at-rest ⟺ nothing owed and nothing in flight — derived, never stored.
+    member this.active = this.callOwed || not (Set.isEmpty this.pendingToolCalls)
 
 module State =
     let initial =
-        { modelCallInFlight = false
-          pendingToolCalls = Set.empty
-          continueRequested = false }
+        { pendingToolCalls = Set.empty
+          callOwed = false }

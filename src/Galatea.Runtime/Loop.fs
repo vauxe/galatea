@@ -11,10 +11,10 @@ open Galatea.Core
 // each fold; the builtin reads it). Only what the loop alone knows — the rest of status (open sessions, armed wakes,
 // the clock, substrate) the App layers on, since those live outside the loop.
 type RuntimeStatus =
-    { inFlight: int       // result-bearing commands in flight (a CallModel out, plus the awaited tool calls)
+    { inFlight: int       // result-bearing work outstanding (an owed model step, plus the awaited tool calls)
       openToolCalls: int  // the join: tool calls still awaited
       watermark: int      // the durable watermark (events committed)
-      idle: bool }        // nothing in flight
+      idle: bool }        // nothing owed, nothing in flight
 
 module RuntimeStatus =
     let empty = { inFlight = 0; openToolCalls = 0; watermark = 0; idle = true }
@@ -32,8 +32,8 @@ type Env =
                                    // events between signals) and scopes the ToolCallId-resume scan. NOT the tail size — the tail is char-bounded to the budget.
       timeout: TimeSpan            // optional hard wall-clock cap on a single model call
       toolTimeout: TimeSpan        // the per-tool-call backstop, separate from the model timeout
-      externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools and model calls redrive at-least-once
-      pace: unit -> Task<unit>     // compute pacing before a CallModel: slows, never forbids
+      externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools redrive at-least-once
+      pace: unit -> Task<unit>     // compute pacing before a model step: slows, never forbids
       constitution: unit -> Part list // the seeded given (the standing frame), read fresh each model call — immutable
       profile: unit -> Part list // the reserved, model-authored profile, furnished unconditionally by name (the current profile entry)
       report: RuntimeStatus -> unit // surface the live snapshot for the `status` built-in (no-op if unused)
@@ -48,12 +48,14 @@ type Live =
       lastSignal: int                // the watermark at the last near-overflow signal — rate-limits it (shell bookkeeping; not journaled, recomputed on restart)
       elided: bool }                 // older content has ever dropped from the VIEW (boot under-restore, char trim, overflow halving) — once true, stays true, and every assembled view carries a mechanical elision mark (view-only, never journaled)
 
-// The shell's interpreter + single-writer loop. `decide` folds an event into State + Commands; the fold is committed;
-// the durable outbox is dispatched through the ports; each result-bearing command's resolution folds back as an event
-// (Reply / ToolResolved / ModelError), its outbox entry marked Done only once that event is journaled. A crash-suspect
-// model call or inward tool is re-run on redrive (at-least-once; a duplicate resolution is absorbed by `decide`); a
-// crash-suspect EXTERNAL call resolves to an explicit unknown-outcome refusal instead — the runtime cannot know
-// whether the pre-crash attempt fired, and re-running could repeat an irreversible effect the ledger would under-count.
+// The shell's interpreter + single-writer loop. `decide` folds an event into State + tool Commands; the fold is
+// committed; the durable outbox (tool effects only) is dispatched through the ports, each resolution folding back as a
+// ToolResolved whose outbox entry is marked Done only once that event is journaled. The model step is NOT an outbox
+// entry: `Decide.due` re-derives it from the folded state, the loop runs it whenever it holds, and a crash before the
+// reply commits simply leaves the step due again. A crash-suspect (Started) inward tool is re-run on redrive
+// (at-least-once; a duplicate resolution is absorbed by `decide`); a crash-suspect EXTERNAL call resolves to an
+// explicit unknown-outcome refusal instead — the runtime cannot know whether the pre-crash attempt fired, and
+// re-running could repeat an irreversible effect the ledger would under-count.
 module Loop =
 
     [<Literal>]
@@ -83,8 +85,8 @@ module Loop =
     // what a folded event's outbox entry needs after its commit, carried through the work queue so the
     // single-writer loop stays the only thing that mutates the store.
     type private Ack =
-        | AckNone               // an external input or a scheduled wake clock input — nothing to settle
-        | AckOutbox of string   // a dispatched command's resolution — mark its entry Done now it's journaled
+        | AckNone               // an input, a wake clock input, or a model-step event — nothing to settle
+        | AckOutbox of string   // a dispatched tool command's resolution — mark its entry Done now it's journaled
 
     let private errorTextOf (ex: exn) =
         match ex with
@@ -110,8 +112,8 @@ module Loop =
         | Mark note -> [ { role = User(Sender substrateWho); content = [ Text note ]; reasoning = None } ]
         | ModelError _ -> []
 
-    // ToolCallIds appearing in an event (the shell's mints), so recovery resumes the counter past the max — a fresh CallModel's
-    // calls never collide with anything still in the recent window.
+    // ToolCallIds appearing in an event (the shell's mints), so recovery resumes the counter past the max — a fresh model
+    // step's calls never collide with anything still in the recent window.
     let private cidsIn (ev: Event) : int list =
         let fromParts bs = bs |> List.choose (function ToolCall(ToolCallId i, _, _) -> Some i | _ -> None)
         match ev with
@@ -125,87 +127,85 @@ module Loop =
     let private textOf (parts: Part list) : string =
         parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
 
-    // Dispatch one outbox command. Both commands are result-bearing and return the event they fold to (NOT marked Done
-    // here — the loop does that once it's journaled). A throwing/timing-out port becomes an honest result (model →
-    // ModelError; tool → an attributed ToolResolved Refused), never a hang. The CallModel branch is where the shell mints the
-    // reply's ToolCallIds (serial — CallModel dispatches on the ordered path).
-    let private dispatchOne (env: Env) (live: Live) (nextId: int ref) (e: OutboxEntry) : Task<Event option> =
+    // Dispatch one outbox tool command, returning the event it folds to (NOT marked Done here — the loop does that once
+    // it's journaled). A throwing/timing-out port becomes an honest result (an attributed ToolResolved Refused), never a hang.
+    let private dispatchTool (env: Env) (e: OutboxEntry) : Task<Event> =
         task {
-            let setStatus s = Store.updateOutbox env.dir { e with status = s }
-
-            match e.command with
-            | CallTool (cid, tool, args) ->
-                setStatus Started
-                try
-                    // A GENEROUS per-tool-call backstop (toolTimeout), separate from the model-call deadline: a tool has its own bounds
-                    // (run via its configured timeout, mcp via its call timeout, spawn is a child runtime instance), so this only fires
-                    // for a genuinely hung tool — the runtime never freezes — while a long sub-agent delegation is NOT
-                    // refused at the (short) model-call timeout.
-                    let! outcome = (env.tools.call { tool = tool; args = args }).WaitAsync env.toolTimeout
-                    return Some(ToolResolved(cid, outcome))
-                with ex ->
-                    // a tool that gives no answer (tool-local timeout / throw) IS the tool refusing — an attributed ToolResolved
-                    // Refused (ModelError is reserved for model-call errors, which carry no tool), so its Tool message remains attributed to the tool.
-                    return Some(ToolResolved(cid, Refused("no answer — " + errorTextOf ex)))
-            | CallModel ->
-                setStatus Paced // committed; apply model-call pacing before marking the call started
-                do! env.pace ()
-                setStatus Started
-                // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the model is a port
-                // that can hang. The never-freezes guarantee is the adapter's stream-idle backstop: a stalled SSE stream
-                // tears the read down → the model call returns ModelError, while a long-but-ACTIVE model call (extended reasoning) is
-                // never cut. env.timeout is the OPTIONAL hard wall-clock cap on top (Infinite = none, the default); the
-                // token (cancelled at that cap) threads through so a real adapter tears the stream down. WaitAsync mirrors
-                // the cap so the await returns even if a model ignores the token. A hung model → ModelError.
-                use cts = new CancellationTokenSource()
-                cts.CancelAfter env.timeout
-                // Close the loop on the provider's context-window limit. The runtime keeps no tokenizer, so its char budget
-                // can only APPROXIMATE the limit (blind to image payloads, the tool catalog, char-vs-token density) — an
-                // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the runtime drops the OLDEST
-                // messages (by RECENCY — reaching the image / dense messages the char budget can't see) and calls the model again, halving
-                // the tail until it fits or only the newest message remains. So a mis-sized window cannot leave the runtime
-                // stuck; if even the newest message overflows, an honest ModelError. The dropped messages stay in the ledger (recall
-                // reaches them) — lossless underneath, as ever.
-                let mutable recent = live.recent // shrunk (oldest-first) on each overflow; an imperative loop (a nested let-rec task is not statically compilable)
-                let mutable outcome = None
-                while Option.isNone outcome do
-                    try
-                        // mark the view as elided once anything has dropped from it (incl. an overflow halving this call)
-                        let viewTail = if live.elided || List.length recent < List.length live.recent then elisionMark :: recent else recent
-                        let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) viewTail (env.tools.catalog ())
-                        env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
-
-                        let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
-                        // form the reply event: text first, then the tool calls — the shell mints a ToolCallId for each
-                        // (the one handle the ledger's ToolCall, the CallTool, and its ToolResolved all share).
-                        let parts =
-                            (if response.text <> "" then [ Text response.text ] else [])
-                            @ (response.toolCalls |> List.map (fun c -> incr nextId; ToolCall(ToolCallId !nextId, c.tool, c.args)))
-                        outcome <- Some(Reply(parts, response.reasoning))
-                    with
-                    | ContextWindowExceeded _ when List.length recent > 1 ->
-                        recent <- recent |> List.skip (List.length recent / 2) // drop the oldest half, re-model call on a smaller tail
-                    | ex ->
-                        do! env.ui.notify ModelUnavailable // unreachable, or even the newest message overflows; the runtime never fabricates model output
-                        outcome <- Some(ModelError(errorTextOf ex))
-                return outcome
+            let (CallTool (cid, tool, args)) = e.command
+            Store.updateOutbox env.dir { e with status = Started }
+            try
+                // A GENEROUS per-tool-call backstop (toolTimeout), separate from the model-call deadline: a tool has its own bounds
+                // (run via its configured timeout, mcp via its call timeout, spawn is a child runtime instance), so this only fires
+                // for a genuinely hung tool — the runtime never freezes — while a long sub-agent delegation is NOT
+                // refused at the (short) model-call timeout.
+                let! outcome = (env.tools.call { tool = tool; args = args }).WaitAsync env.toolTimeout
+                return ToolResolved(cid, outcome)
+            with ex ->
+                // a tool that gives no answer (tool-local timeout / throw) IS the tool refusing — an attributed ToolResolved
+                // Refused (ModelError is reserved for model-step errors, which carry no tool), so its Tool message remains attributed to the tool.
+                return ToolResolved(cid, Refused("no answer — " + errorTextOf ex))
         }
 
-    // Dispatch the eligible outbox entries (Queued/Paced always; Started only on redrive, at-least-once), returning each
-    // result-bearing command's `(id, event)`.
+    // The model step. NOT an outbox command: the loop runs this whenever `Decide.due` holds, and a crash before the
+    // reply commits simply leaves the step due again (pacing is volatile; the ledger is untouched until the reply folds).
+    // This is where the shell mints the reply's ToolCallIds (the step is serial, so minting is race-free).
+    let private callModel (env: Env) (live: Live) (nextId: int ref) : Task<Event> =
+        task {
+            do! env.pace () // compute pacing: slows scheduled wake model steps, never forbids them
+            // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the model is a port
+            // that can hang. The never-freezes guarantee is the adapter's stream-idle backstop: a stalled SSE stream
+            // tears the read down → the model step returns ModelError, while a long-but-ACTIVE model call (extended reasoning) is
+            // never cut. env.timeout is the OPTIONAL hard wall-clock cap on top (Infinite = none, the default); the
+            // token (cancelled at that cap) threads through so a real adapter tears the stream down. WaitAsync mirrors
+            // the cap so the await returns even if a model ignores the token. A hung model → ModelError.
+            use cts = new CancellationTokenSource()
+            cts.CancelAfter env.timeout
+            // Close the loop on the provider's context-window limit. The runtime keeps no tokenizer, so its char budget
+            // can only APPROXIMATE the limit (blind to image payloads, the tool catalog, char-vs-token density) — an
+            // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the runtime drops the OLDEST
+            // messages (by RECENCY — reaching the image / dense messages the char budget can't see) and calls the model again, halving
+            // the tail until it fits or only the newest message remains. So a mis-sized window cannot leave the runtime
+            // stuck; if even the newest message overflows, an honest ModelError. The dropped messages stay in the ledger (recall
+            // reaches them) — lossless underneath, as ever.
+            let mutable recent = live.recent // shrunk (oldest-first) on each overflow; an imperative loop (a nested let-rec task is not statically compilable)
+            let mutable outcome = None
+            while Option.isNone outcome do
+                try
+                    // mark the view as elided once anything has dropped from it (incl. an overflow halving this call)
+                    let viewTail = if live.elided || List.length recent < List.length live.recent then elisionMark :: recent else recent
+                    let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) viewTail (env.tools.catalog ())
+                    env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
+
+                    let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
+                    // form the reply event: text first, then the tool calls — the shell mints a ToolCallId for each
+                    // (the one handle the ledger's ToolCall, the CallTool, and its ToolResolved all share).
+                    let parts =
+                        (if response.text <> "" then [ Text response.text ] else [])
+                        @ (response.toolCalls |> List.map (fun c -> incr nextId; ToolCall(ToolCallId !nextId, c.tool, c.args)))
+                    outcome <- Some(Reply(parts, response.reasoning))
+                with
+                | ContextWindowExceeded _ when List.length recent > 1 ->
+                    recent <- recent |> List.skip (List.length recent / 2) // drop the oldest half, re-call on a smaller tail
+                | ex ->
+                    do! env.ui.notify ModelUnavailable // unreachable, or even the newest message overflows; the runtime never fabricates model output
+                    outcome <- Some(ModelError(errorTextOf ex))
+            return Option.get outcome
+        }
+
+    // Dispatch the eligible outbox entries (Queued always; Started only on redrive), returning each entry's `(id, event)`.
     //
     // One reply's several `CallTool`s are a parallel SET (joined by `pendingToolCalls`, which `decide` discharges
     // order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock instead of serializing,
     // while the runtime instance stays one continuous ledger: only the slow IO overlaps; State and the event ledger are the loop's
-    // alone to write, and the results fold back one event at a time. A lone CallModel keeps the ordered (serial) path, so its
-    // ToolCallId minting is race-free. Concurrency is safe at the store: the single-writer loop alone mutates outbox state.
-    let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list> =
+    // alone to write, and the results fold back one event at a time. Concurrency is safe at the store: the single-writer
+    // loop alone mutates outbox state.
+    let private dispatchEligible (env: Env) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
-                e.status = Queued || e.status = Paced || (includeStarted && e.status = Started)
+                e.status = Queued || (includeStarted && e.status = Started)
 
             let results = List<string * Event>()
-            let toolTasks = List<string * Task<Event option>>()
+            let toolTasks = List<string * Task<Event>>()
             for e in Store.readOutbox env.dir |> List.filter eligible do
                 match e.command with
                 | CallTool (cid, tool, _) when e.status = Started && env.externalTool tool ->
@@ -214,13 +214,10 @@ module Loop =
                     // irreversible effect the ledger would then under-count. The honest resolution states exactly
                     // what is known — outcome unknown — and the model decides whether to re-issue.
                     results.Add(e.id, ToolResolved(cid, Refused "outcome unknown — the process crashed while this call was in flight"))
-                | CallTool _ -> toolTasks.Add(e.id, dispatchOne env live nextId e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited below
-                | _ ->
-                    let! ev = dispatchOne env live nextId e // a lone CallModel stays serial — its ToolCallId minting is the loop's alone
-                    match ev with Some r -> results.Add(e.id, r) | None -> ()
+                | CallTool _ -> toolTasks.Add(e.id, dispatchTool env e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited below
             for (id, t) in toolTasks do
                 let! ev = t
-                match ev with Some r -> results.Add(id, r) | None -> ()
+                results.Add(id, ev)
             return List.ofSeq results
         }
 
@@ -255,7 +252,7 @@ module Loop =
 
     // The compact live snapshot the `status` built-in reads (only what the loop knows; the App adds sessions etc.).
     let private statusOf (live: Live) : RuntimeStatus =
-        { inFlight = (if live.state.modelCallInFlight then 1 else 0) + Set.count live.state.pendingToolCalls
+        { inFlight = (if live.state.callOwed then 1 else 0) + Set.count live.state.pendingToolCalls
           openToolCalls = Set.count live.state.pendingToolCalls
           watermark = live.wm
           idle = not live.state.active }
@@ -263,18 +260,18 @@ module Loop =
     // Fold one event: decide; commit (a no-op — an absorbed duplicate resolution from at-least-once redrive — is NOT
     // journaled, else replay would append a second copy of a result); settle the acked entry; disarm a now-due wake on a
     // committed clock input; surface the reply's words; update the live
-    // caches; dispatch the newly-committed commands. Returns the new live and the results to fold next.
-    let private foldOnce (env: Env) (live: Live) (nextId: int ref) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
+    // caches; dispatch the newly-committed tool commands. Returns the new live and the results to fold next.
+    let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
             let state', commands = Decide.decide live.state ev
-            // a NO-OP fold is an ABSORBED duplicate resolution (decide returns the state unchanged with no commands) from
-            // at-least-once redrive: a Reply/ModelError with no CallModel out, or a ToolResolved for an already-discharged call.
-            // Journaling it would append a second copy to the ledger; it is still settled (markDone), just not re-written.
+            // a NO-OP fold is an ABSORBED duplicate resolution (decide returns the state unchanged with no commands):
+            // a Reply/ModelError when no model step was due, or a ToolResolved for an already-discharged call
+            // (exactly what an at-least-once redrive produces). Journaling it would append a second copy to the
+            // ledger; it is still settled (markDone), just not re-written.
             let noop =
                 match ev with
-                | Reply _ -> not live.state.modelCallInFlight
+                | Reply _ | ModelError _ -> not (Decide.due live.state)
                 | ToolResolved (id, _) -> not (Set.contains id live.state.pendingToolCalls)
-                | ModelError _ -> not live.state.modelCallInFlight
                 | Input _ | Mark _ -> false
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
             let wm' = if noop then live.wm else Persistence.commit env.dir live.wm ts ev state' commands
@@ -317,7 +314,7 @@ module Loop =
             // to drop, so hand it a substrate Input noting so — its next reply MAY be a checkpoint that rides the tail
             // (the runtime neither writes nor identifies it; § Derived Rules, bounded window). Rate-limited by WATERMARK DISTANCE: at least
             // eventWindow committed events between signals, so a tool cascade or an input flood — many active folds
-            // over a tail that stays full — yields at most one notice per that many events, and the notice's own model call
+            // over a tail that stays full — yields at most one notice per that many events, and the notice's own model step
             // cannot re-trigger it. Best-effort (recomputed, not recovered): a crash before it folds just re-evaluates
             // after restart. (A lone oversized message can overshoot the headroom; the char-trim + recall backstop it.)
             let over = not noop && state'.active && recentBudget > 0 && Assemble.messagesLength recent' > recentBudget / 5 * 4
@@ -327,40 +324,48 @@ module Loop =
             let live' =
                 { state = state'; wm = wm'; recent = recent'; lastSignal = lastSignal'
                   elided = live.elided || List.length trimmed < List.length combined }
-            let! results = dispatchEligible env live' nextId false
+            let! results = dispatchEligible env false
             Store.pruneCompleted env.dir wm' // the outbox is now redrive-state only, so prune Done entries at-or-below the watermark
             env.report (statusOf live') // surface the live snapshot for the status built-in
             let extra = if emitSignal then [ AckNone, Input(Sender substrateWho, [ Text nearFullNotice ]) ] else []
             return live', (results |> List.map (fun (id, e) -> AckOutbox id, e)) @ extra
         }
 
-    // Drive a batch of events to rest (a message's own cascade drains before the next queued event) — synchronous and
-    // deterministic, the testable core. Rehydrates the live context first.
+    // Drive a batch of events to rest (a message's own cascade — its due model steps included — drains before the next
+    // queued event, the same priority discipline `run` keeps) — synchronous and deterministic, the testable core.
+    // Rehydrates the live context first.
     let drive (env: Env) (state: State) (wm: int) (events: Event list) : Task<Live> =
         let nextId = ref (nextCallId env state wm)
-        let rec loop (live: Live) queue =
+        let rec loop (live: Live) (cascade: (Ack * Event) list) (upcoming: Event list) =
             task {
-                match queue with
-                | [] -> return live
+                match cascade with
                 | (ack, ev) :: rest ->
-                    let! live', results = foldOnce env live nextId ack ev
-                    return! loop live' (results @ rest)
+                    let! live', results = foldOnce env live ack ev
+                    return! loop live' (results @ rest) upcoming
+                | [] when Decide.due live.state ->
+                    let! ev = callModel env live nextId
+                    return! loop live [ AckNone, ev ] upcoming
+                | [] ->
+                    match upcoming with
+                    | e :: more -> return! loop live [ AckNone, e ] more
+                    | [] -> return live
             }
-        loop (rehydrate env state wm) (events |> List.map (fun e -> AckNone, e))
+        loop (rehydrate env state wm) [] events
 
-    // Redrive a prior run's in-flight outbox (Queued/Paced/Started) — recovery, exposed for tests. Model calls and
-    // inward tools re-run at-least-once; a crash-suspect external call resolves to an unknown-outcome refusal.
-    let redrive (env: Env) (state: State) (wm: int) : Task<Event list> =
+    // Redrive a prior run's in-flight outbox (Queued/Started) — recovery, exposed for tests. Inward tools re-run
+    // at-least-once; a crash-suspect external call resolves to an unknown-outcome refusal. The model step is not
+    // redriven at all: `Decide.due` re-derives it from the recovered state.
+    let redrive (env: Env) (_state: State) (_wm: int) : Task<Event list> =
         task {
-            let nextId = ref (nextCallId env state wm)
-            let! results = dispatchEligible env (rehydrate env state wm) nextId true
+            let! results = dispatchEligible env true
             return results |> List.map snd
         }
 
     // The production single-writer loop. A message's cascade drains to rest before the next external input is read (the
     // priority discipline, so an input flood can't starve in-flight results). On start it redrives any outbox a previous
-    // run left. At rest it parts for the next input, waking when an armed wake falls due. A scheduled wake is the only
-    // spontaneous trigger; there is no imposed heartbeat. Stops on a closed inbox.
+    // run left, and an owed model step re-derives from the recovered state. At rest it parts for the next input, waking
+    // when an armed wake falls due. A scheduled wake is the only spontaneous trigger; there is no imposed heartbeat.
+    // Stops on a closed inbox.
     let run (env: Env) (inbox: ChannelReader<Sender * Part list>) (state0: State) (wm0: int) : Task =
         task {
             let work = Queue<Ack * Event>()
@@ -371,15 +376,19 @@ module Loop =
 
             let nowMs () = let (Instant n) = env.clock.now () in n
 
-            let! redriven = dispatchEligible env live nextId true
+            let! redriven = dispatchEligible env true
             for (id, ev) in redriven do work.Enqueue(AckOutbox id, ev)
 
             while alive do
                 if work.Count > 0 then
                     let ack, ev = work.Dequeue()
-                    let! live', results = foldOnce env live nextId ack ev
+                    let! live', results = foldOnce env live ack ev
                     live <- live'
                     for r in results do work.Enqueue r
+                elif Decide.due live.state then
+                    // the owed model step falls due (an input folded, or the join emptied) — run it and fold its reply.
+                    let! ev = callModel env live nextId
+                    work.Enqueue(AckNone, ev)
                 else
                     // at rest — scheduled wakes are armed wakes (no imposed beat). Fire a due one as a clock
                     // input (an occasion the model answers, the runtime never naming the topic), else block for the next

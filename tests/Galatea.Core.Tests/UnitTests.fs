@@ -6,68 +6,61 @@ open Galatea.TestSupport
 open Galatea.Core
 
 let private s0 = State.initial
-let private modelCallInFlight = { s0 with modelCallInFlight = true }   // a CallModel is in flight — the precondition for handling a Reply
+let private owed = { s0 with callOwed = true }   // a model step is owed — the precondition for handling a Reply
 
 let private input = Input(Sender "p", [ Text "hi" ])
 let private textParts (say: string) = if say = "" then [] else [ Text say ]
 let private toolCallPart id name = ToolCall(ToolCallId id, ToolName name, Args "")
 let private replyEvent say calls = Reply(textParts say @ calls, None)
 
-let private isCallModel = function CallModel -> true | _ -> false
-let private hasCallModel cmds = List.exists isCallModel cmds
-let private callsOf cmds = cmds |> List.choose (function CallTool(id, t, a) -> Some(id, t, a) | _ -> None)
+let private callsOf cmds = cmds |> List.map (function CallTool(id, t, a) -> (id, t, a))
 
-// --- pending CallModel scheduling ---
+// --- cadence: due is read off the folded state, never a command ---
 
-let ``input when idle emits one CallModel and goes active`` () =
+let ``input owes a model step — due immediately when idle`` () =
     let s, cmds = Decide.decide s0 input
     Expect.isTrue (s.active) "should hold"
-    Expect.isTrue (s.modelCallInFlight) "should hold"
-    Expect.equal (List.length cmds) (1) "should be equal"
-    Expect.isTrue (isCallModel cmds.[0]) "should hold"
+    Expect.isTrue (Decide.due s) "should hold"
+    Expect.isEmpty (cmds) "should be empty" // the model step is the loop's cadence, not a command
 
-let ``input while busy schedules the next CallModel but emits nothing`` () =
-    let s1, _ = Decide.decide s0 input
+let ``input while the join is open keeps the step owed but not yet due`` () =
+    let s1, _ = Decide.decide owed (replyEvent "" [ toolCallPart 1 "x" ]) // a call in flight
     let s2, cmds = Decide.decide s1 input
-    Expect.isTrue (s2.continueRequested) "should hold"
     Expect.isEmpty (cmds) "should be empty"
-    Expect.equal (s2.modelCallInFlight) (s1.modelCallInFlight) "should be equal"
+    Expect.isTrue (s2.callOwed) "should hold"
+    Expect.isFalse (Decide.due s2) "should not hold" // the join must empty first
 
 // --- the continuous loop: sustain vs. rest ---
 
-let ``a reply with no calls and no pending CallModel rests`` () =
-    let s, cmds = Decide.decide modelCallInFlight (replyEvent "bye" [])
+let ``a reply with no calls rests — nothing due, no command`` () =
+    let s, cmds = Decide.decide owed (replyEvent "bye" [])
     Expect.isFalse (s.active) "should not hold"
-    Expect.isFalse (hasCallModel cmds) "should not hold"
-
-let ``a resting reply emits no command — speech is the shell's, not a command`` () =
-    let _, cmds = Decide.decide modelCallInFlight (replyEvent "goodbye" [])
+    Expect.isFalse (Decide.due s) "should not hold"
     Expect.isEmpty (cmds) "should be empty"   // no Display command — the shell surfaces the Reply event's text itself
 
-let ``a reply with no calls but input arrived mid-call requests another CallModel`` () =
-    let s1, _ = Decide.decide s0 input          // CallModel in flight
-    let s2, _ = Decide.decide s1 input          // input arrives mid-call -> schedule another CallModel
-    let s3, e3 = Decide.decide s2 (replyEvent "" [])   // the reply rests, but the pending CallModel addresses the input
-    Expect.isTrue (hasCallModel e3) "should hold"
-    Expect.isTrue (s3.active) "should hold"
+let ``after a resting reply, a fresh input owes the next step`` () =
+    let s1, _ = Decide.decide owed (replyEvent "done" [])
+    let s2, _ = Decide.decide s1 input
+    Expect.isTrue (Decide.due s2) "should hold"
 
 // --- the join: any tool outcome discharges it; no step ceiling ---
 
-let ``calls are called, then the completed join calls the model again`` () =
-    let s1, e1 = Decide.decide modelCallInFlight (replyEvent "" [ toolCallPart 1 "x"; toolCallPart 2 "y" ])
+let ``calls are called, then the completed join leaves the owed step due again`` () =
+    let s1, e1 = Decide.decide owed (replyEvent "" [ toolCallPart 1 "x"; toolCallPart 2 "y" ])
     Expect.equal (Set.count s1.pendingToolCalls) (2) "should be equal"
-    Expect.isFalse (hasCallModel e1) "should not hold"
     Expect.equal (List.length (callsOf e1)) (2) "should be equal"
-    Expect.isTrue (s1.continueRequested) "should hold"
+    Expect.isFalse (Decide.due s1) "should not hold" // owed, but the join is open
     let s2, e2 = Decide.decide s1 (ToolResolved(ToolCallId 1, Returned [ Text "ok" ]))
-    Expect.isFalse (hasCallModel e2) "should not hold"   // join still open
+    Expect.isEmpty (e2) "should be empty"
+    Expect.isFalse (Decide.due s2) "should not hold"   // join still open
     let s3, e3 = Decide.decide s2 (ToolResolved(ToolCallId 2, Refused "boom"))
-    Expect.isTrue (hasCallModel e3) "should hold"         // last tool outcome (even a Refused) discharges the join -> another CallModel
+    Expect.isEmpty (e3) "should be empty"
+    Expect.isTrue (Decide.due s3) "should hold"         // last tool outcome (even a Refused) completes the join -> the step is due
     Expect.equal (Set.count s3.pendingToolCalls) (0) "should be equal"
 
 let ``built-in tool calls dispatch like any other — decide never branches on the tool`` () =
     let calls = [ toolCallPart 1 "wake"; toolCallPart 2 "remember"; toolCallPart 3 "fetch" ]
-    let s1, e1 = Decide.decide modelCallInFlight (Reply(calls, None))
+    let s1, e1 = Decide.decide owed (Reply(calls, None))
     let called = callsOf e1 |> List.map (fun (_, ToolName t, _) -> t)
     Expect.equal (called) ([ "wake"; "remember"; "fetch" ]) "should be equal" // every call -> a CallTool, in order
     Expect.equal (Set.count s1.pendingToolCalls) (3) "should be equal"
@@ -75,16 +68,16 @@ let ``built-in tool calls dispatch like any other — decide never branches on t
 // --- honesty: the runtime never fabricates model output ---
 
 let ``a ModelError completes without model output`` () =
-    let s, cmds = Decide.decide modelCallInFlight (ModelError "unreachable")
+    let s, cmds = Decide.decide owed (ModelError "unreachable")
     Expect.isEmpty (cmds) "should be empty"   // no fabricated reply; the shell surfaces a Notice (not a command)
     Expect.isFalse (s.active) "should not hold"
 
-let ``a ModelError with no CallModel in flight is absorbed`` () =
+let ``a ModelError with no step due is absorbed`` () =
     let s, cmds = Decide.decide s0 (ModelError "spurious")
     Expect.isEmpty (cmds) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
-let ``a reply with no CallModel in flight is absorbed`` () =
+let ``a reply with no step due is absorbed`` () =
     let s, cmds = Decide.decide s0 (replyEvent "x" [])
     Expect.isEmpty (cmds) "should be empty"
     Expect.equal (s) (s0) "should be equal"
@@ -95,8 +88,8 @@ let ``a ToolResolved for an unknown call is absorbed without command`` () =
     Expect.equal (s) (s0) "should be equal"
 
 let ``decide ignores the reasoning string — same routing with or without it`` () =
-    let withR = Decide.decide modelCallInFlight (Reply([], Some "opaque reasoning"))
-    let without = Decide.decide modelCallInFlight (Reply([], None))
+    let withR = Decide.decide owed (Reply([], Some "opaque reasoning"))
+    let without = Decide.decide owed (Reply([], None))
     Expect.equal (withR) (without) "should be equal" // the runtime never reads the model's reasoning
 
 // --- scheduled wake: a wake comes due as an Input from the clock (the core never branches on who) ---
@@ -105,7 +98,7 @@ let ``the clock sender is input like any other — the core never branches on wh
     let sc, ec = Decide.decide s0 (Input(Sender "clock", [ Text "(an interval you set has elapsed)" ]))
     let sp, ep = Decide.decide s0 input
     Expect.equal (List.length ec) (List.length ep) "should be equal" // identical routing
-    Expect.isTrue (sc.modelCallInFlight && sp.modelCallInFlight) "should hold"
+    Expect.isTrue (Decide.due sc && Decide.due sp) "should hold"
 
 // --- assemble: a finite view ---
 
@@ -177,16 +170,15 @@ let ``adaptChars estimates the char budget from the returned usage (chars-per-to
 let tests =
     testList "Galatea.Core.UnitTests" [
         testList "unit" [
-            testCase "input when idle emits one CallModel and goes active" ``input when idle emits one CallModel and goes active``
-            testCase "input while busy schedules the next CallModel but emits nothing" ``input while busy schedules the next CallModel but emits nothing``
-            testCase "a reply with no calls and no pending CallModel rests" ``a reply with no calls and no pending CallModel rests``
-            testCase "a resting reply emits no command — speech is the shell's, not a command" ``a resting reply emits no command — speech is the shell's, not a command``
-            testCase "a reply with no calls but input arrived mid-call requests another CallModel" ``a reply with no calls but input arrived mid-call requests another CallModel``
-            testCase "calls are called, then the completed join calls the model again" ``calls are called, then the completed join calls the model again``
+            testCase "input owes a model step — due immediately when idle" ``input owes a model step — due immediately when idle``
+            testCase "input while the join is open keeps the step owed but not yet due" ``input while the join is open keeps the step owed but not yet due``
+            testCase "a reply with no calls rests — nothing due, no command" ``a reply with no calls rests — nothing due, no command``
+            testCase "after a resting reply, a fresh input owes the next step" ``after a resting reply, a fresh input owes the next step``
+            testCase "calls are called, then the completed join leaves the owed step due again" ``calls are called, then the completed join leaves the owed step due again``
             testCase "built-in tool calls dispatch like any other — decide never branches on the tool" ``built-in tool calls dispatch like any other — decide never branches on the tool``
             testCase "a ModelError completes without model output" ``a ModelError completes without model output``
-            testCase "a ModelError with no CallModel in flight is absorbed" ``a ModelError with no CallModel in flight is absorbed``
-            testCase "a reply with no CallModel in flight is absorbed" ``a reply with no CallModel in flight is absorbed``
+            testCase "a ModelError with no step due is absorbed" ``a ModelError with no step due is absorbed``
+            testCase "a reply with no step due is absorbed" ``a reply with no step due is absorbed``
             testCase "a ToolResolved for an unknown call is absorbed without command" ``a ToolResolved for an unknown call is absorbed without command``
             testCase "decide ignores the reasoning string — same routing with or without it" ``decide ignores the reasoning string — same routing with or without it``
             testCase "the clock sender is input like any other — the core never branches on who" ``the clock sender is input like any other — the core never branches on who``
