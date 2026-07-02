@@ -279,8 +279,6 @@ axioms permit either encoding, and these are the strictly smaller ones:
   composition becomes model-owned.
 - **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
   `ToolCallId`, so ids are neither minted nor stored.
-- **Enforced-only config dimensions:** reserved-but-unenforced fields such as
-  `allowedHosts` move from schema to documentation until the sandbox lands.
 
 ## Default Interpreter Policy
 
@@ -293,8 +291,8 @@ an override path that claims to be model-driven while contradicting the model.
 
 Tool reach is data in the interpreter table: tools behind `CallTool`,
 schema-checked and honest-failing. `ToolAccess` bounds enforceable external reach;
-today that is filesystem reach for `fs_*` and the enforced `timeout`, with
-`allowedHosts` carried for the coming sandbox backend.
+today that is filesystem reach for `fs_*` and the enforced `timeout`. Network
+confinement arrives with the OS sandbox backend, not before.
 
 `ToolAccess` does not gate inward tools. Memory, `recall`, `status`,
 `find_tool`, `wake`, and `skill` are built-ins; `spawn` is
@@ -344,10 +342,6 @@ A store contains:
   schema/metadata, and the snapshot's recovery watermark.
 - `memory/`: human-readable current memory items rebuilt from journaled memory edits.
   These files are transparent current projections, not a second source of truth.
-- `status/`: reserved for human-readable current-condition projections such as
-  in-flight commands, armed wakes, open sessions, tool access, and substrate
-  notices; currently created empty. These exports are inspectable views, never
-  authority.
 - `blobs/`: content-addressed media, large tool outputs, and oversized
   reasoning.
 - `logs/`: operational logs and optional prompt/provider request snapshots for

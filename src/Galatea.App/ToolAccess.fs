@@ -3,7 +3,6 @@ namespace Galatea.App
 open System
 open System.Diagnostics
 open System.IO
-open System.Net
 open System.Runtime.InteropServices
 open System.Text
 open System.Threading
@@ -11,22 +10,14 @@ open System.Threading.Tasks
 open Galatea.Core
 
 // The boundary between the runtime instance and external systems: one ToolAccess value bounds what a tool may reach.
-// It is not a judge of intent; it is a mechanism-enforced bound. The substrate is never exposed through fs tools; allowedHosts default-deny.
-type NetworkAccess =
-    | NoNetwork
-    | AllowedHosts of string list // exact host or "*.suffix"
-
+// It is not a judge of intent; it is a mechanism-enforced bound. The substrate is never exposed through fs tools.
 type ToolAccess =
     { reads: string list     // directories the tool may read
       writes: string list     // directories the tool may write (default: a fresh scratch dir)
-      allowedHosts: NetworkAccess
       timeout: TimeSpan }
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module ToolAccess =
-
-    let scratchOnly (scratch: string) : ToolAccess =
-        { reads = [ scratch ]; writes = [ scratch ]; allowedHosts = NoNetwork; timeout = TimeSpan.FromSeconds 30.0 }
 
     // A real path: resolve EVERY component's symlinks (not just the leaf), so a path through a symlinked
     // intermediate directory (e.g. work/peek → store) canonicalizes to its true target. Path.GetFullPath resolves
@@ -94,85 +85,9 @@ module ToolAccess =
         else
             Ok access
 
-// NetworkAccess policy: a default-deny allowlist + a pure IP classifier (ported from openclaw net-policy/ip.ts) so a
-// host that resolves into a private/loopback/metadata range can't be reached. Fail-closed on anything unparsed.
-// NOTE: no live caller today — `net.fetch` was folded into `run`, and the `mcp` HTTP transport connects to an
-// owner-configured (often localhost) endpoint, so it is trusted, not allowlist-vetted. Retained (and unit-tested)
-// for the allowedHosts backend that will confine `run`'s network once the OS sandbox lands; the `allowedHosts` field is likewise
-// carried but not yet consumed. Not dead-by-accident — kept on purpose for that seam.
-module NetPolicy =
-
-    type Decision =
-        | Allowed
-        | Denied of string
-
-    // True for non-global IPs we must never let a tool reach: loopback/private/link-local/CGNAT/benchmark/
-    // multicast/reserved (v4) and loopback/link-local/ULA/multicast (v6), incl. IPv4-mapped IPv6.
-    let rec isBlockedIp (s: string) : bool =
-        match IPAddress.TryParse s with
-        | false, _ -> true // unparseable → fail-closed
-        | true, ip ->
-            let b = ip.GetAddressBytes()
-            if b.Length = 4 then
-                let o0, o1 = int b.[0], int b.[1]
-                o0 = 0 // 0.0.0.0/8
-                || o0 = 10 // private
-                || o0 = 127 // loopback
-                || (o0 = 169 && o1 = 254) // link-local (incl. 169.254.169.254 metadata)
-                || (o0 = 172 && o1 >= 16 && o1 <= 31) // private
-                || (o0 = 192 && o1 = 168) // private
-                || (o0 = 100 && o1 >= 64 && o1 <= 127) // CGNAT 100.64/10 (incl. 100.100.100.200 metadata)
-                || (o0 = 198 && (o1 = 18 || o1 = 19)) // benchmark 198.18/15
-                || o0 >= 224 // multicast / reserved / broadcast
-            elif b.Length = 16 then
-                // IPv4-mapped ::ffff:a.b.c.d — classify the embedded v4.
-                let mappedV4 = (b.[0..9] |> Array.forall ((=) 0uy)) && b.[10] = 0xffuy && b.[11] = 0xffuy
-                if mappedV4 then
-                    isBlockedIp (IPAddress(b.[12..15]).ToString())
-                else
-                    let b0, b1 = int b.[0], int b.[1]
-                    // transition forms that tunnel a v4 — classify the embedded address (NAT64, 6to4) or block (Teredo)
-                    let nat64 = b0 = 0x00 && b1 = 0x64 && int b.[2] = 0xff && int b.[3] = 0x9b && (b.[4..11] |> Array.forall ((=) 0uy)) // 64:ff9b::/96
-                    let sixToFour = b0 = 0x20 && b1 = 0x02 // 2002::/16
-                    let teredo = b0 = 0x20 && b1 = 0x01 && b.[2] = 0uy && b.[3] = 0uy // 2001:0000::/32
-                    if nat64 then isBlockedIp (IPAddress(b.[12..15]).ToString())
-                    elif sixToFour then isBlockedIp (IPAddress(b.[2..5]).ToString())
-                    elif teredo then true
-                    else
-                        IPAddress.IsLoopback ip // ::1
-                        || (b |> Array.forall ((=) 0uy)) // ::
-                        || b0 = 0xff // multicast ff00::/8
-                        || (b0 = 0xfe && (b1 &&& 0xc0) = 0x80) // link-local fe80::/10
-                        || (b0 &&& 0xfe) = 0xfc // unique-local fc00::/7
-            else
-                true
-
-    let private hostAllowed (allow: string list) (host: string) =
-        allow
-        |> List.exists (fun a ->
-            if a.StartsWith "*." then
-                host.EndsWith(a.Substring 1, StringComparison.OrdinalIgnoreCase) // ".example.com"
-                || String.Equals(host, a.Substring 2, StringComparison.OrdinalIgnoreCase) // bare apex
-            else
-                String.Equals(host, a, StringComparison.OrdinalIgnoreCase))
-
-    // Pre-DNS check: http(s) only; host in the allowlist; a literal-IP host not in a blocked range.
-    let check (allow: string list) (uri: Uri) : Decision =
-        if uri.Scheme <> Uri.UriSchemeHttp && uri.Scheme <> Uri.UriSchemeHttps then
-            Denied("scheme not allowed: " + uri.Scheme)
-        else
-            let host = uri.Host
-            match IPAddress.TryParse host with
-            | true, _ when isBlockedIp host -> Denied("blocked address: " + host)
-            | _ -> if hostAllowed allow host then Allowed else Denied("host not in allowlist: " + host)
-
-    // The post-DNS rebind defense — re-resolving the host and connecting ONLY to a vetted global IP via `isBlockedIp`,
-    // pinning the connection so a host can't resolve public at check time and private at connect time — belongs in the
-    // allowedHosts backend (the `mcp` HTTP transport / OS sandbox) when it lands. There is no live HTTP caller today.
-
 // Runs an external program for the `run` tool. The OS sandbox (Seatbelt/bwrap) that would confine it to the
-// ToolAccess's reads/writes/allowedHosts is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
-// the program has this process's full privileges; the ToolAccess's fs/allowedHosts are advisory here, not enforced
+// ToolAccess's reads/writes is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
+// the program has this process's full privileges; the ToolAccess's fs bounds are advisory here, not enforced
 // (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
 // `backend wraps argv`, enforcing the ToolAccess — the seam is this module and the unchanged `ToolAccess` type.
 module Exec =
