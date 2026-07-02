@@ -359,19 +359,17 @@ let ``a tool slower than the model-call timeout still completes — the tool-cal
     // the tool returned (Returned) — it would be a Refused "no answer" if the model-call timeout had wrongly bound it
     Expect.isTrue (toolResults live.recent |> List.exists (fun (tr, o) -> tr = "run" && (match o with Returned _ -> true | _ -> false))) "the slow tool completed, attributed and successful"
 
-let ``a dispatched-but-unjournaled result is recovered and the message completes, not stranded`` () =
+let ``a crash before the reply commits leaves the model step owed — recovery re-derives the call, not stranded`` () =
     let dir = tmpDir ()
     let said, _, ui = recordingUi ()
     let e = env dir (modelReturning [ reply "back" [] ]) ui (tools "ok")
     let ev1 = Input(msg "hi")
-    let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
-    // crash window: the CallModel was dispatched (Started) but died before its ModelResponse was journaled
-    Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
+    let s1, c1 = Decide.decide s0 ev1
+    Persistence.commit dir 0 0L ev1 s1 c1 |> ignore
+    // crash window: the input committed (the step is owed) but the process died before the reply committed
     let wm, st = Persistence.recover dir (fun () -> s0)
-    Expect.isTrue (st.modelCallInFlight) "should hold" // the CallModel is in flight (parked)...
-    let redriven = (Loop.redrive e st wm).Result // re-runs the Started command (at-least-once)
-    let live = (Loop.drive e st wm redriven).Result
+    Expect.isTrue (Decide.due st) "should hold" // the owed step re-derives from state — nothing durable tracks it
+    let live = (Loop.drive e st wm []).Result   // drive runs the due step
     Expect.contains (said) ("back") "should contain" // ...and now resolves
     Expect.isFalse (live.state.active) "should not hold"
 
@@ -390,7 +388,7 @@ let ``a committed clock input disarms the now-due wakes (post-commit), leaving f
     let _, _, ui = recordingUi ()
     Store.armWake dir (Instant 1L)    // due at the clock's time (now0 = 1000)
     Store.armWake dir (Instant 9000L) // still in the future
-    let model = modelReturning [ reply "" [] ] // the silent response to the wake-triggered CallModel
+    let model = modelReturning [ reply "" [] ] // the silent response to the wake-triggered model step
     (Loop.drive (env dir model ui (tools "ok")) s0 0 [ Input(Sender "clock", [ Text "(a scheduled wake is due)" ]) ]).Result |> ignore
     Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // only the due occasion was discharged
 
@@ -441,7 +439,7 @@ let tests =
             testCase "a hung port times out into an honest inability — the runtime never freezes" ``a hung port times out into an honest inability — the runtime never freezes``
             testCase "a hung tool times out into an attributed refusal — the runtime never freezes" ``a hung tool times out into an attributed refusal — the runtime never freezes``
             testCase "a tool slower than the model-call timeout still completes — the tool-call backstop is separate and generous" ``a tool slower than the model-call timeout still completes — the tool-call backstop is separate and generous``
-            testCase "a dispatched-but-unjournaled result is recovered and the message completes, not stranded" ``a dispatched-but-unjournaled result is recovered and the message completes, not stranded``
+            testCase "a crash before the reply commits leaves the model step owed — recovery re-derives the call, not stranded" ``a crash before the reply commits leaves the model step owed — recovery re-derives the call, not stranded``
             testCase "run drives inbox messages to replies and shuts down cleanly on a closed inbox" ``run drives inbox messages to replies and shuts down cleanly on a closed inbox``
             testCase "a committed clock input disarms the now-due wakes (post-commit), leaving future ones armed" ``a committed clock input disarms the now-due wakes (post-commit), leaving future ones armed``
             testCase "run fires a due armed wake as a clock input (fire-late), then disarms it" ``run fires a due armed wake as a clock input (fire-late), then disarms it``

@@ -37,13 +37,12 @@ let ``an Input carrying an image Blob round-trips through the ledger JSON`` () =
 let ``a rich State round-trips through JSON — the pendingToolCalls set included`` () =
     let s =
         { s0 with
-            modelCallInFlight = true
-            continueRequested = true
+            callOwed = true
             pendingToolCalls = Set.ofList [ ToolCallId 1; ToolCallId 2 ] }
     Expect.equal (Json.deserialize<State>(Json.serialize s)) (s) "should be equal"
 
 let ``a stale snapshot carrying an unmapped 'active' field cannot override derived active`` () =
-    // `active` is a DERIVED member, never a stored field — it recomputes from `modelCallInFlight`/`pendingToolCalls`.
+    // `active` is a DERIVED member, never a stored field — it recomputes from `callOwed`/`pendingToolCalls`.
     // If a stale serialized value is present, the derived value must win. We inject a deliberately WRONG stored
     // value (false) while pendingToolCalls is non-empty (derived true), so the assert proves derivation, not echo.
     let s = { s0 with pendingToolCalls = Set.ofList [ ToolCallId 1 ] } // derived active = true
@@ -52,18 +51,18 @@ let ``a stale snapshot carrying an unmapped 'active' field cannot override deriv
     Expect.equal (recovered) (s) "should be equal"      // the unmapped field is ignored; every stored field round-trips intact
     Expect.isTrue (recovered.active) "should hold"       // active recomputes from the (non-empty) pendingToolCalls — not the stale stored false
     // the inverse, so the assert above isn't vacuous: a stored active=true with EMPTY pendingToolCalls must recover as derived-false.
-    let idle = { s0 with continueRequested = true } // pendingToolCalls empty + not modelCallInFlight → derived active = false
+    let idle = s0 // pendingToolCalls empty, nothing owed → derived active = false
     let unmappedIdle = "{\"active\":true," + (Json.serialize idle).Substring(1)
     Expect.isFalse ((Json.deserialize<State> unmappedIdle).active) "active recomputes from empty pendingToolCalls — not the stale stored true"
 
 let ``each Command kind round-trips through JSON`` () =
-    let commands = [ CallModel; CallTool(ToolCallId 2, ToolName "search", Args "cats") ]
+    let commands = [ CallTool(ToolCallId 2, ToolName "search", Args "cats") ]
     for e in commands do
         Expect.equal (Json.deserialize<Command>(Json.serialize e)) (e) "should be equal"
 
-let ``each OutboxStatus round-trips — Paced survives the durable form`` () =
-    for status in [ Queued; Paced; Started; Done ] do
-        let e = { id = "1:0"; command = CallModel; status = status }
+let ``each OutboxStatus round-trips through JSON`` () =
+    for status in [ Queued; Started; Done ] do
+        let e = { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = status }
         Expect.equal (Json.deserialize<OutboxEntry>(Json.serialize e)) (e) "should be equal"
 
 // ================= Store =================
@@ -76,6 +75,6 @@ let tests =
             testCase "a rich State round-trips through JSON — the pendingToolCalls set included" ``a rich State round-trips through JSON — the pendingToolCalls set included``
             testCase "a stale snapshot carrying an unmapped 'active' field cannot override derived active" ``a stale snapshot carrying an unmapped 'active' field cannot override derived active``
             testCase "each Command kind round-trips through JSON" ``each Command kind round-trips through JSON``
-            testCase "each OutboxStatus round-trips — Paced survives the durable form" ``each OutboxStatus round-trips — Paced survives the durable form``
+            testCase "each OutboxStatus round-trips through JSON" ``each OutboxStatus round-trips through JSON``
         ]
     ]

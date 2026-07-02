@@ -27,7 +27,7 @@ Use the most specific term available. The concrete parts are below.
 | memory set | Model-authored current memory items derived from journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
 | profile entry | The reserved model-authored profile item furnished to every model call. | `profile`, `revise` |
 | message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
-| command | A dispatch request emitted by the pure core. | `CallModel`, `CallTool` |
+| command | A dispatch request emitted by the pure core; the model step is cadence (`due`), never a command. | `CallTool` |
 | tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
 | inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, `skill` (reads configured skill documents), and `spawn`. | built-ins |
 | tool access | A mechanized bound on tool reach. It does not gate inward tools and cannot expose the store. | `ToolAccess` |
@@ -127,8 +127,8 @@ operational contracts.
 lossless ledger
   ^
   | single writer
-loop: input -> decide -> dispatch commands -> fold results
-  | assemble prompt -> CallModel -> model reply
+loop: input -> decide -> dispatch tool commands -> fold results
+  | due: assemble prompt -> model call -> reply
   | CallTool tools -> tool outcomes
   | continue while replies call tools; rest when they do not
   | pure core: decide + assemble
@@ -167,13 +167,13 @@ type Event =
     | Mark of string
 
 type Command =
-    | CallModel
     | CallTool of ToolCallId * ToolName * Args
 
 type Role = User of Sender | Agent | Tool
 type Message = { role: Role; content: Part list; reasoning: string option }
 
 val decide : State -> Event -> State * Command list
+val due : State -> bool
 val assemble :
     budget:Budget ->
     constitution:Part list ->
@@ -187,13 +187,16 @@ val assemble :
 ledger and read back on recovery. It is not a provider id; adapters map it at the
 provider boundary to provider-specific ids or names.
 
-`CallModel` is serial and has no id. `CallTool` is parallel-capable and correlated by
+The model step is not a command: `due` reads it off the folded state — owed by an
+input or by a reply's open join, due when the join is empty — so a crash before a
+reply commits simply leaves the step due again; nothing durable tracks it. The step
+is serial and needs no id. `CallTool` is parallel-capable and correlated by
 `ToolCallId`. Cadence is derived: calls mean continue after the join; no calls means
 rest.
 
-Naming runs one convention: commands are imperative, verb-first (`CallModel`,
-`CallTool`); parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part
-and the `CallTool` command are different things by design.
+Naming runs one convention: commands are imperative, verb-first (`CallTool`);
+parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the
+`CallTool` command are different things by design.
 
 The model-facing `Message` list is a projection of the event ledger. A `ModelError`
 event is not a message. Tool calls and tool results are re-paired by `ToolCallId` when
@@ -279,9 +282,6 @@ These are deliberate choices, not forced by model mechanics alone:
 Refinements the derivation reaches but the implementation has not adopted; the
 axioms permit either encoding, and these are the strictly smaller ones:
 
-- **Cadence as a pure function:** `CallModel` stops being a durable command;
-  `due : State -> Call | Rest` re-derives the model step on replay, and the
-  outbox tracks only external effects. Cost: pacing state stops being durable.
 - **Memory as one pinned map:** `remember`/`revise`/`retire` plus the reserved
   `profile` entry collapse into set/retire over one journaled map with a `pin`
   flag; `profile` becomes a convention over a pinned entry, and standing-frame
@@ -363,10 +363,10 @@ config, and `cwd/.galatea` store are fallback cases in that layout, not a
 separate source of truth.
 
 Recovery reads the last SQLite snapshot and re-folds the event tail past the
-watermark. In-flight commands are recovered from the durable outbox (each entry
-is `Queued`, `Paced` for a model call awaiting its pacing window, `Started`, or
-`Done`). `Queued` and `Paced` entries never ran and redrive. A crash-suspect
-`Started` model call or inward tool redrives at-least-once (idempotent; a
+watermark. In-flight tool commands are recovered from the durable outbox (each entry is
+`Queued`, `Started`, or `Done`); an owed model step is never staged — `due`
+re-derives it from the recovered state. `Queued` entries never ran and redrive.
+A crash-suspect `Started` inward tool redrives at-least-once (idempotent; a
 duplicate resolution is absorbed). A crash-suspect `Started` external tool call
 (or `spawn` — a re-run child would repeat its external work) is never re-run —
 the runtime cannot know whether the pre-crash attempt fired, so it resolves to

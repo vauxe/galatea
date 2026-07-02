@@ -5,13 +5,11 @@ open System.IO
 open Galatea.Core
 open Microsoft.Data.Sqlite
 
-// An in-flight command awaiting dispatch. `Queued` never ran; `Paced` is a `CallModel` waiting on the compute
-// budget; `Started` began executing (crash-suspect on redrive). All three redrive on recovery (at-least-once);
-// `Done` is settled. A result-bearing command's outcome is journaled as its `Reply` / `ToolResolved` / `ModelError` event,
-// not here.
+// An in-flight tool command awaiting dispatch. `Queued` never ran; `Started` began executing (crash-suspect on
+// redrive); `Done` is settled. A command's outcome is journaled as its `ToolResolved` event, not here. The model
+// step is never an outbox entry — `Decide.due` re-derives it from the folded state.
 type OutboxStatus =
     | Queued
-    | Paced
     | Started
     | Done
 
@@ -42,14 +40,12 @@ module Store =
     let private statusText =
         function
         | Queued -> "Queued"
-        | Paced -> "Paced"
         | Started -> "Started"
         | Done -> "Done"
 
     let private parseStatus =
         function
         | "Queued" -> Queued
-        | "Paced" -> Paced
         | "Started" -> Started
         | "Done" -> Done
         | other -> failwithf "unreadable outbox status %s (corruption or unknown schema)" other
@@ -231,7 +227,7 @@ module Store =
                     parameter cmd "@id" (int64 badId)
                     parameter cmd "@state_json" (Json.serialize State.initial))
 
-        for idx, status in [ 0, "Queued"; 1, "Paced"; 2, "Started"; 3, "Done" ] do
+        for idx, status in [ 0, "Queued"; 1, "Started"; 2, "Done" ] do
             expectSuccess
                 conn
                 "outbox.status allowed values"
@@ -239,10 +235,10 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize CallModel)
+                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args "")))
                     parameter cmd "@status" status)
 
-        for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done " ] do
+        for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done "; 14, "Held"; 15, "Paced" ] do
             expectCheckConstraint
                 conn
                 "outbox.status allowed values"
@@ -250,14 +246,14 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize CallModel)
+                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args "")))
                     parameter cmd "@status" status)
 
         expectCheckConstraint
             conn
             "outbox.status allowed values"
             "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @command_json, 'Bogus');"
-            (fun cmd -> parameter cmd "@command_json" (Json.serialize CallModel))
+            (fun cmd -> parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args ""))))
 
     let private validateSnapshotRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
@@ -342,7 +338,7 @@ module Store =
                     failwithf "state.sqlite table '%s' column '%s' must be NOT NULL (unsupported schema)" table column
 
         requireNormalizedSchema conn "snapshots" "check(id=1)"
-        requireNormalizedSchema conn "outbox" "check(statusin('queued','paced','started','done'))"
+        requireNormalizedSchema conn "outbox" "check(statusin('queued','started','done'))"
         validateConstraintBehavior conn
 
         use cmd = conn.CreateCommand()
@@ -398,7 +394,7 @@ module Store =
                 seq INTEGER NOT NULL,
                 idx INTEGER NOT NULL,
                 command_json TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('Queued', 'Paced', 'Started', 'Done'))
+                status TEXT NOT NULL CHECK (status IN ('Queued', 'Started', 'Done'))
             );
             """
 
