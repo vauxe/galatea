@@ -146,7 +146,7 @@ and UI surfaces.
 ## Core Algebra
 
 ```fsharp
-type ToolCallId = ToolCallId of int
+type ToolCallId = ToolCallId of int * int
 type Sender = Sender of string
 
 type Part =
@@ -183,9 +183,13 @@ val assemble :
     Prompt
 ```
 
-`ToolCallId` is minted by the shell when a reply event is formed. It is stored in the
-ledger and read back on recovery. It is not a provider id; adapters map it at the
-provider boundary to provider-specific ids or names.
+`ToolCallId` is a derived coordinate, never minted: the k-th call of the reply
+committing at ledger seq `s` is `ToolCallId(s, k)`. The single writer knows `s`
+at formation (the model step is serial, so nothing can slip between formation
+and commit), and seq strictly increases, so a fresh id can never collide with
+anything in flight or in view — no counter exists, and none is scanned at boot.
+It is not a provider id; adapters map it at the provider boundary to
+provider-specific ids or names.
 
 The model step is not a command: `due` reads it off the folded state — owed by an
 input or by a reply's open join, due when the join is empty — so a crash before a
@@ -265,8 +269,8 @@ only source of state.
 
 These are deliberate choices, not forced by model mechanics alone:
 
-- **Runtime-minted `ToolCallId`:** keeps one ledger provider-neutral across provider
-  swaps.
+- **Coordinate `ToolCallId`:** `(reply seq, index)` keeps one ledger
+  provider-neutral across provider swaps, with nothing minted or scanned.
 - **Event ledger plus projected messages:** separates what happened from what the
   model sees.
 - **`ToolOutcome = Returned | Refused`:** one honest tool outcome boundary is enough.
@@ -279,15 +283,13 @@ These are deliberate choices, not forced by model mechanics alone:
 - **No `Display` command:** words have no return event; the shell surfaces reply
   text from `Reply`.
 
-Refinements the derivation reaches but the implementation has not adopted; the
-axioms permit either encoding, and these are the strictly smaller ones:
+One refinement the derivation reaches but the implementation has not adopted;
+the axioms permit either encoding, and this is the strictly smaller one:
 
 - **Memory as one pinned map:** `remember`/`revise`/`retire` plus the reserved
   `profile` entry collapse into set/retire over one journaled map with a `pin`
   flag; `profile` becomes a convention over a pinned entry, and standing-frame
   composition becomes model-owned.
-- **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
-  `ToolCallId`, so ids are neither minted nor stored.
 
 ## Default Interpreter Policy
 

@@ -169,7 +169,7 @@ let ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered —
     // a ToolResolved for a ToolCallId not in flight — exactly what an at-least-once redrive produces after a crash where the
     // ToolResolved was committed but its outbox entry wasn't marked Done. decide absorbs it (no commands, no state change);
     // the loop must NOT re-commit it (a second copy in the ledger) nor add a phantom Tool message to the tail.
-    let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ ToolResolved(ToolCallId 99, Returned [ Text "dup" ]) ]).Result
+    let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ ToolResolved(ToolCallId(0, 99), Returned [ Text "dup" ]) ]).Result
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the ledger
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool message in the tail
 
@@ -204,18 +204,18 @@ let ``recovery never re-runs a crash-suspect external call — it resolves to an
         { call = (fun r -> (let (ToolName n) = r.tool in invoked.Add n); Task.FromResult(Returned [ Text "ran" ]))
           catalog = (fun () -> { tools = [] }) }
     Store.appendEvent dir 1 0L (Input(msg "go"))
-    Store.appendEvent dir 2 0L (Reply([ ToolCall(ToolCallId 1, ToolName "run", Args ""); ToolCall(ToolCallId 2, ToolName "remember", Args "") ], None))
-    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId 1, ToolName "run", Args ""); status = Started }
-    Store.putOutboxIfAbsent dir { id = "2:1"; command = CallTool(ToolCallId 2, ToolName "remember", Args ""); status = Started }
+    Store.appendEvent dir 2 0L (Reply([ ToolCall(ToolCallId(0, 1), ToolName "run", Args ""); ToolCall(ToolCallId(0, 2), ToolName "remember", Args "") ], None))
+    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId(0, 1), ToolName "run", Args ""); status = Started }
+    Store.putOutboxIfAbsent dir { id = "2:1"; command = CallTool(ToolCallId(0, 2), ToolName "remember", Args ""); status = Started }
     let e = { env dir (modelReturning []) ui recordingTools with externalTool = fun (ToolName n) -> n = "run" }
-    let st = { s0 with pendingToolCalls = Set.ofList [ ToolCallId 1; ToolCallId 2 ] }
+    let st = { s0 with pendingToolCalls = Set.ofList [ ToolCallId(0, 1); ToolCallId(0, 2) ] }
     let evs = (Loop.redrive e st 2).Result
     // the crash-suspect EXTERNAL call was NOT re-executed; its resolution is an honest unknown-outcome refusal
     Expect.isFalse (invoked.Contains "run") "should not hold"
-    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId 1, Refused r) -> r.Contains "outcome unknown" | _ -> false)) "should hold"
+    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId(0, 1), Refused r) -> r.Contains "outcome unknown" | _ -> false)) "should hold"
     // the crash-suspect INWARD call redrives at-least-once
     Expect.isTrue (invoked.Contains "remember") "should hold"
-    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId 2, Returned _) -> true | _ -> false)) "should hold"
+    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId(0, 2), Returned _) -> true | _ -> false)) "should hold"
 
 
 let ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath`` () =

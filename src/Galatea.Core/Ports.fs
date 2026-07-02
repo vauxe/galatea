@@ -13,7 +13,7 @@ type Notice = ModelUnavailable
 exception ContextWindowExceeded of string
 
 // The interfaces the core declares it needs. The shell uses them; the app's adapters implement them.
-// Model returns a ModelResponse (text + tool calls + reasoning); the shell mints a ToolCallId per call and folds it as a
+// Model returns a ModelResponse (text + tool calls + reasoning); the shell derives a ToolCallId per call and folds it as a
 // Reply event. The adapter is where each provider's native wire — and any opaque reasoning carry — lives.
 // The CancellationToken cancels a timed-out (or shutting-down) model call so the underlying request / SSE stream is TORN
 // DOWN, not just abandoned — without it a hung provider call leaks its socket + stream until its own backstop fires,
