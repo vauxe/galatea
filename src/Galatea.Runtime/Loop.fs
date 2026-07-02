@@ -32,6 +32,7 @@ type Env =
                                    // events between signals) and scopes the ToolCallId-resume scan. NOT the tail size — the tail is char-bounded to the budget.
       timeout: TimeSpan            // optional hard wall-clock cap on a single model call
       toolTimeout: TimeSpan        // the per-tool-call backstop, separate from the model timeout
+      externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools and model calls redrive at-least-once
       pace: unit -> Task<unit>     // compute pacing before a CallModel: slows, never forbids
       constitution: unit -> Part list // the seeded given (the standing frame), read fresh each model call — immutable
       profile: unit -> Part list // the reserved, model-authored profile, furnished unconditionally by name (the current profile entry)
@@ -48,8 +49,10 @@ type Live =
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Commands; the fold is committed;
 // the durable outbox is dispatched through the ports; each result-bearing command's resolution folds back as an event
-// (Reply / ToolResolved / ModelError), its outbox entry marked Done only once that event is journaled — so a crash-suspect
-// command is re-run on redrive (at-least-once) and a duplicate resolution is absorbed by `decide`.
+// (Reply / ToolResolved / ModelError), its outbox entry marked Done only once that event is journaled. A crash-suspect
+// model call or inward tool is re-run on redrive (at-least-once; a duplicate resolution is absorbed by `decide`); a
+// crash-suspect EXTERNAL call resolves to an explicit unknown-outcome refusal instead — the runtime cannot know
+// whether the pre-crash attempt fired, and re-running could repeat an irreversible effect the ledger would under-count.
 module Loop =
 
     [<Literal>]
@@ -193,6 +196,12 @@ module Loop =
             let toolTasks = List<string * Task<Event option>>()
             for e in Store.readOutbox env.dir |> List.filter eligible do
                 match e.command with
+                | CallTool (cid, tool, _) when e.status = Started && env.externalTool tool ->
+                    // A crash-suspect EXTERNAL call (Started is eligible only on redrive) is never re-run: the
+                    // runtime cannot know whether the pre-crash attempt fired, and re-executing could repeat an
+                    // irreversible effect the ledger would then under-count. The honest resolution states exactly
+                    // what is known — outcome unknown — and the model decides whether to re-issue.
+                    results.Add(e.id, ToolResolved(cid, Refused "outcome unknown — the process crashed while this call was in flight"))
                 | CallTool _ -> toolTasks.Add(e.id, dispatchOne env live nextId e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited below
                 | _ ->
                     let! ev = dispatchOne env live nextId e // a lone CallModel stays serial — its ToolCallId minting is the loop's alone
@@ -323,7 +332,8 @@ module Loop =
             }
         loop (rehydrate env state wm) (events |> List.map (fun e -> AckNone, e))
 
-    // Redrive a prior run's in-flight outbox (Queued/Paced/Started) — at-least-once recovery, exposed for tests.
+    // Redrive a prior run's in-flight outbox (Queued/Paced/Started) — recovery, exposed for tests. Model calls and
+    // inward tools re-run at-least-once; a crash-suspect external call resolves to an unknown-outcome refusal.
     let redrive (env: Env) (state: State) (wm: int) : Task<Event list> =
         task {
             let nextId = ref (nextCallId env state wm)

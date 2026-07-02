@@ -42,6 +42,7 @@ let env dir model ui tools : Env =
     { dir = dir; model = model; tools = tools; ui = ui; clock = clock
       budget = (fun () -> { chars = 8000 }); eventWindow = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
+      externalTool = (fun _ -> false) // tests treat tools as inward unless a test overrides
       constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore }
 
 let ``the loop lives: an input stimulus drives a full message to an expressed reply, then rest`` () =
@@ -171,6 +172,28 @@ let ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered —
     let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ ToolResolved(ToolCallId 99, Returned [ Text "dup" ]) ]).Result
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the ledger
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool message in the tail
+
+let ``recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal`` () =
+    let dir = tmpDir ()
+    let _, _, ui = recordingUi ()
+    // a prior run journaled the reply (one external call, one inward call) and crashed after starting both.
+    let invoked = ResizeArray<string>()
+    let recordingTools: Tools =
+        { call = (fun r -> (let (ToolName n) = r.tool in invoked.Add n); Task.FromResult(Returned [ Text "ran" ]))
+          catalog = (fun () -> { tools = [] }) }
+    Store.appendEvent dir 1 0L (Input(msg "go"))
+    Store.appendEvent dir 2 0L (Reply([ ToolCall(ToolCallId 1, ToolName "run", Args ""); ToolCall(ToolCallId 2, ToolName "remember", Args "") ], None))
+    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId 1, ToolName "run", Args ""); status = Started }
+    Store.putOutboxIfAbsent dir { id = "2:1"; command = CallTool(ToolCallId 2, ToolName "remember", Args ""); status = Started }
+    let e = { env dir (modelReturning []) ui recordingTools with externalTool = fun (ToolName n) -> n = "run" }
+    let st = { s0 with pendingToolCalls = Set.ofList [ ToolCallId 1; ToolCallId 2 ] }
+    let evs = (Loop.redrive e st 2).Result
+    // the crash-suspect EXTERNAL call was NOT re-executed; its resolution is an honest unknown-outcome refusal
+    Expect.isFalse (invoked.Contains "run") "should not hold"
+    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId 1, Refused r) -> r.Contains "outcome unknown" | _ -> false)) "should hold"
+    // the crash-suspect INWARD call redrives at-least-once
+    Expect.isTrue (invoked.Contains "remember") "should hold"
+    Expect.isTrue (evs |> List.exists (function ToolResolved(ToolCallId 2, Returned _) -> true | _ -> false)) "should hold"
 
 
 let ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath`` () =
@@ -384,6 +407,7 @@ let tests =
             testCase "one ModelResponse with several tool calls dispatches concurrently, not serially" ``one ModelResponse with several tool calls dispatches concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User message then an Agent message)" ``the recent tail carries the conversation just had (a User message then an Agent message)``
             testCase "an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
+            testCase "recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal" ``recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal``
             testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``
             testCase "the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap" ``the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap``
             testCase "the loop signals near-overflow once when the tail fills — a substrate Input the model may checkpoint" ``the loop signals near-overflow once when the tail fills — a substrate Input the model may checkpoint``

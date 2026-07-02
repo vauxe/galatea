@@ -268,7 +268,7 @@ These are deliberate choices, not forced by model mechanics alone:
   text from `Reply`.
 
 Refinements the derivation reaches but the implementation has not adopted. The
-first three are strictly smaller encodings; the last three are honesty
+first three are strictly smaller encodings; the last two are honesty
 obligations that an independent clean-room derivation from the same axioms
 argues S2 forces:
 
@@ -281,10 +281,6 @@ argues S2 forces:
   composition becomes model-owned.
 - **Coordinate tool-call ids:** `(reply event seq, index in reply)` derives
   `ToolCallId`, so ids are neither minted nor stored.
-- **Unknown-outcome recovery:** an in-flight external tool call found at
-  recovery resolves to an explicit `Refused` ("outcome unknown — crashed in
-  flight") surfaced to the model, which decides whether to re-issue. Today the
-  outbox redrives at-least-once, so a pre-crash firing can go unrecorded.
 - **Marked elision:** the assembled view marks where older verbatim was
   trimmed and that `recall` reaches it, so a partial view never presents
   itself as whole. Today trimming is unmarked.
@@ -368,8 +364,12 @@ separate source of truth.
 Recovery reads the last SQLite snapshot and re-folds the event tail past the
 watermark. In-flight commands are recovered from the durable outbox (each entry
 is `Queued`, `Paced` for a model call awaiting its pacing window, `Started`, or
-`Done`) and are at-least-once: idempotent memory writes are safe; non-idempotent
-tool actions may repeat. `run` sessions do not survive restart; writes to dead
+`Done`). `Queued` and `Paced` entries never ran and redrive. A crash-suspect
+`Started` model call or inward tool redrives at-least-once (idempotent; a
+duplicate resolution is absorbed). A crash-suspect `Started` external tool call
+is never re-run — the runtime cannot know whether the pre-crash attempt fired,
+so it resolves to an explicit `Refused` naming the unknown outcome, and the
+model decides whether to re-issue. `run` sessions do not survive restart; writes to dead
 sessions are refused. A wake remains armed until its fired `Input` commits, so
 crashes make wakes late, not silently lost.
 
