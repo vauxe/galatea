@@ -10,7 +10,7 @@ let private owed = { s0 with callOwed = true }   // a model step is owed — the
 
 let private input = Input(Sender "p", [ Text "hi" ])
 let private textParts (say: string) = if say = "" then [] else [ Text say ]
-let private toolCallPart id name = ToolCall(ToolCallId id, ToolName name, Args "")
+let private toolCallPart id name = ToolCall(ToolCallId(0, id), ToolName name, Args "")
 let private replyEvent say calls = Reply(textParts say @ calls, None)
 
 let private callsOf cmds = cmds |> List.map (function CallTool(id, t, a) -> (id, t, a))
@@ -50,10 +50,10 @@ let ``calls are called, then the completed join leaves the owed step due again``
     Expect.equal (Set.count s1.pendingToolCalls) (2) "should be equal"
     Expect.equal (List.length (callsOf e1)) (2) "should be equal"
     Expect.isFalse (Decide.due s1) "should not hold" // owed, but the join is open
-    let s2, e2 = Decide.decide s1 (ToolResolved(ToolCallId 1, Returned [ Text "ok" ]))
+    let s2, e2 = Decide.decide s1 (ToolResolved(ToolCallId(0, 1), Returned [ Text "ok" ]))
     Expect.isEmpty (e2) "should be empty"
     Expect.isFalse (Decide.due s2) "should not hold"   // join still open
-    let s3, e3 = Decide.decide s2 (ToolResolved(ToolCallId 2, Refused "boom"))
+    let s3, e3 = Decide.decide s2 (ToolResolved(ToolCallId(0, 2), Refused "boom"))
     Expect.isEmpty (e3) "should be empty"
     Expect.isTrue (Decide.due s3) "should hold"         // last tool outcome (even a Refused) completes the join -> the step is due
     Expect.equal (Set.count s3.pendingToolCalls) (0) "should be equal"
@@ -83,7 +83,7 @@ let ``a reply with no step due is absorbed`` () =
     Expect.equal (s) (s0) "should be equal"
 
 let ``a ToolResolved for an unknown call is absorbed without command`` () =
-    let s, cmds = Decide.decide s0 (ToolResolved(ToolCallId 999, Returned [ Text "ok" ]))
+    let s, cmds = Decide.decide s0 (ToolResolved(ToolCallId(0, 999), Returned [ Text "ok" ]))
     Expect.isEmpty (cmds) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
@@ -140,7 +140,7 @@ let ``assemble passes image content through the trim`` () =
 
 let ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model`` () =
     let img = Image { hash = "h"; mediaType = "image/png" }
-    let toolMessage: Message = { role = Tool; content = [ ToolResult(ToolCallId 1, ToolName "fetch", Returned [ Text "here it is: "; img ]) ]; reasoning = None }
+    let toolMessage: Message = { role = Tool; content = [ ToolResult(ToolCallId(0, 1), ToolName "fetch", Returned [ Text "here it is: "; img ]) ]; reasoning = None }
     let p = Assemble.assemble { chars = 1000 } [] [] [ toolMessage ] { tools = [] }
     Expect.equal (p.recent) ([ toolMessage ]) "should be equal" // the tool result (image included) flows through to the tail
 

@@ -14,7 +14,7 @@ module ModelCommon =
             new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0),
             Timeout = TimeSpan.FromSeconds 30.0)
 
-    let wireId (ToolCallId i) = "call_" + string i
+    let wireId (ToolCallId (s, k)) = sprintf "call_%d_%d" s k
 
     let tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then None

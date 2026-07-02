@@ -128,8 +128,8 @@ let ``recall with a limit returns only the most-recent N memories`` () =
 
 let private histEvents: (int64 * Event) list =
     [ 100L, Input(Sender "kai", [ Text "is it raining?" ])
-      150L, Reply([ Text "yes, since dawn"; ToolCall(ToolCallId 1, ToolName "weather", Args "{}") ], None)
-      200L, ToolResolved(ToolCallId 1, Returned [ Text "weather: rain" ]) // attributed to "weather" via the ToolCallId
+      150L, Reply([ Text "yes, since dawn"; ToolCall(ToolCallId(0, 1), ToolName "weather", Args "{}") ], None)
+      200L, ToolResolved(ToolCallId(0, 1), Returned [ Text "weather: rain" ]) // attributed to "weather" via the ToolCallId
       250L, Input(Sender "mara", [ Text "thanks" ])
       300L, ModelError "model unreachable" ]
 
@@ -204,8 +204,8 @@ let ``renderHistory: since/until bound the window (inclusive); honest-empty`` ()
 let ``renderHistory: a refused tool result renders honestly (noted channel); an empty-say reply makes no said line`` () =
     // a pure tool-call reply (no say) then a refused answer — the common cascade shapes, previously untested in renderHistory
     let events: (int64 * Event) list =
-        [ 100L, Reply([ ToolCall(ToolCallId 7, ToolName "fetch", Args "{}") ], None)
-          200L, ToolResolved(ToolCallId 7, Refused "no answer — timeout") ]
+        [ 100L, Reply([ ToolCall(ToolCallId(0, 7), ToolName "fetch", Args "{}") ], None)
+          200L, ToolResolved(ToolCallId(0, 7), Refused "no answer — timeout") ]
     match BuiltinTools.renderHistory events { histAll with scope = None } with
     | Returned p ->
         let t = Format.partsText p
@@ -219,10 +219,10 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
     // remember's ToolCall carries the content, and both surface in the `called` channel — so a retired (or revised) memory's
     // content stays reachable through recall scope:history, not just durable as raw ledger bytes.
     let events: (int64 * Event) list =
-        [ 100L, Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{\"content\":\"my cat is named Pixel\"}") ], None)
-          200L, ToolResolved(ToolCallId 1, Returned [ Text "remembered." ])
-          300L, Reply([ ToolCall(ToolCallId 2, ToolName "retire", Args "{\"id\":\"abc123\"}") ], None)
-          400L, ToolResolved(ToolCallId 2, Returned [ Text "retired." ]) ]
+        [ 100L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"content\":\"my cat is named Pixel\"}") ], None)
+          200L, ToolResolved(ToolCallId(0, 1), Returned [ Text "remembered." ])
+          300L, Reply([ ToolCall(ToolCallId(0, 2), ToolName "retire", Args "{\"id\":\"abc123\"}") ], None)
+          400L, ToolResolved(ToolCallId(0, 2), Returned [ Text "retired." ]) ]
     let render f = match BuiltinTools.renderHistory events f with Returned p -> Format.partsText p | Refused e -> failwith e
     let all = render histAll
     Expect.stringContains (all) ("called") "the called channel appears"

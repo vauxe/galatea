@@ -124,7 +124,7 @@ let ``init refuses snapshot payload corruption`` () =
 let ``init refuses outbox payload corruption`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     setOutboxCommandJson dir "1:0" "{\"Case\":\"Nonsense\"}"
     Expect.throws (fun () -> Store.init dir) "outbox payload corruption must fail at init"
 
@@ -240,7 +240,7 @@ let ``init accepts mixed-case equivalent schema identifiers`` () =
 let ``init refuses invalid stored outbox status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     do
         use conn = sqliteConnection dir
         use cmd = conn.CreateCommand()
@@ -261,26 +261,26 @@ let ``init refuses snapshot watermark corruption`` () =
 let ``init refuses outbox id and stored order mismatch`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Done }
+    Store.putOutboxIfAbsent dir { id = "2:0"; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Done }
     setOutboxStoredOrder dir "2:0" 1 0
     Expect.throws (fun () -> Store.init dir) "outbox id must match stored seq/index"
 
 let ``init refuses outbox rows whose event seq does not exist`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "2:0" 2 0 (Json.serialize (CallTool(ToolCallId 1, ToolName "t", Args ""))) "Queued"
+    insertRawOutbox dir "2:0" 2 0 (Json.serialize (CallTool(ToolCallId(0, 1), ToolName "t", Args ""))) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox seq beyond max event seq must fail at init"
 
 let ``init refuses non-canonical outbox ids`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    insertRawOutbox dir "01:0" 1 0 (Json.serialize (CallTool(ToolCallId 1, ToolName "t", Args ""))) "Queued"
+    insertRawOutbox dir "01:0" 1 0 (Json.serialize (CallTool(ToolCallId(0, 1), ToolName "t", Args ""))) "Queued"
     Expect.throws (fun () -> Store.init dir) "outbox ids must be canonical seq:index keys"
 
 let ``outbox insert is idempotent — never resets an existing entry's status`` () =
     let dir = tmpDir ()
     appendEvents dir 1
-    let e = { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+    let e = { id = "1:0"; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
@@ -291,14 +291,14 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
     appendEvents dir 10
     // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
     for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
-        Store.putOutboxIfAbsent dir { id = id; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+        Store.putOutboxIfAbsent dir { id = id; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0"; "1:1"; "2:0"; "10:0" ]) "should be equal"
 
 let ``structured store writes do not create file-backed authority artifacts`` () =
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Input(msg "x"))
     Store.writeSnapshot dir 1 s0
-    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+    Store.putOutboxIfAbsent dir { id = "1:0"; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     Store.armWake dir (Instant 1000L)
     Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
     Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
@@ -316,7 +316,7 @@ let ``structured store does not leave SQLite WAL sidecars as extra authority fil
 let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     let dir = tmpDir ()
     appendEvents dir 2
-    let mk id = { id = id; command = CallTool(ToolCallId 1, ToolName "t", Args ""); status = Queued }
+    let mk id = { id = id; command = CallTool(ToolCallId(0, 1), ToolName "t", Args ""); status = Queued }
     Store.putOutboxIfAbsent dir (mk "1:0")
     Store.putOutboxIfAbsent dir (mk "2:0")
     Store.updateOutbox dir { mk "1:0" with status = Done }
@@ -348,7 +348,7 @@ let private owed = { State.initial with callOwed = true } // a model step owed �
 
 let ``commit appends the event, snapshots state', and stages every command to the outbox`` () =
     let dir = tmpDir ()
-    let ev = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let ev = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
     let state', commands = Decide.decide owed ev // commands = [ its CallTool ]
     let seq = Persistence.commit dir 0 0L ev state' commands
     Expect.equal (seq) (1) "should be equal"
@@ -360,7 +360,7 @@ let ``commit stages a memory-tool call to the outbox like any other CallTool (at
     let dir = tmpDir ()
     // a reply that calls the `remember` memory tool: it stages as a CallTool, identical to any other tool — memory is a
     // tool behind CallTool, never a special command the fold commits with it.
-    let reply = Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{}") ], None)
+    let reply = Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{}") ], None)
     let s2, e2 = Decide.decide owed reply
     Persistence.commit dir 0 0L reply s2 e2 |> ignore
     let outbox = Store.readOutbox dir
@@ -392,7 +392,7 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
 
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
     let s1, e1 = Decide.decide owed ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Started }
@@ -402,7 +402,7 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
 
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
     let s1, e1 = Decide.decide owed ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
     Store.updateOutbox dir { (Store.readOutbox dir |> List.head) with status = Done } // the dispatcher ran it
@@ -412,7 +412,7 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
 
 let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId 1, ToolName "t", Args "") ], None)
+    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
     let s1, e1 = Decide.decide owed ev1
     Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (its CallTool)
     let before = Store.readOutbox dir |> List.length

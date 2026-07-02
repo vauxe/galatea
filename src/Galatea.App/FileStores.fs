@@ -165,7 +165,7 @@ module FileMemory =
 
     type private FoldState =
         { current: Map<string, MemoryItem>
-          pendingEdits: Map<int, MemoryEdit>  // edits whose ToolCall has folded but whose committing ToolResolved has not, keyed by ToolCallId
+          pendingEdits: Map<ToolCallId, MemoryEdit> // edits whose ToolCall has folded but whose committing ToolResolved has not, keyed by ToolCallId
           profileEdited: bool }
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
@@ -200,20 +200,20 @@ module FileMemory =
                         (state.pendingEdits, parts)
                         ||> List.fold (fun pending part ->
                             match part with
-                            | ToolCall(ToolCallId id, ToolName t, Args a) ->
+                            | ToolCall(cid, ToolName t, Args a) ->
                                 match editOf t a with
-                                | Some edit -> Map.add id edit pending
+                                | Some edit -> Map.add cid edit pending
                                 | None -> pending
                             | _ -> pending)
                     { state with pendingEdits = pending }
-                | ToolResolved(ToolCallId id, Returned _) ->
-                    let edit = Map.tryFind id state.pendingEdits
-                    let state = { state with pendingEdits = Map.remove id state.pendingEdits }
+                | ToolResolved(cid, Returned _) ->
+                    let edit = Map.tryFind cid state.pendingEdits
+                    let state = { state with pendingEdits = Map.remove cid state.pendingEdits }
                     match edit with
                     | Some edit -> applyCommit state ts edit
                     | None -> state
-                | ToolResolved(ToolCallId id, Refused _) ->
-                    { state with pendingEdits = Map.remove id state.pendingEdits }
+                | ToolResolved(cid, Refused _) ->
+                    { state with pendingEdits = Map.remove cid state.pendingEdits }
                 | _ -> state)
         sortedCurrent final.current, final.profileEdited
 
