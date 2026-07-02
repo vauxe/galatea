@@ -64,7 +64,7 @@ module Loop =
     // the tail) — never a structured form or a checkpoint practice. Not because a notice could compel a reply (it can't
     // — the model is free to ignore it; the default interpreter policy governs the OUTPUT, the runtime never gates the
     // reply), but because a form is behavior-shaping content. A checkpoint form, if an owner wants one, lives in the constitution seed
-    // (or the model's profile), not here. § The window.
+    // (or the model's profile), not here. § Derived Rules, bounded window.
     let private nearFullNotice =
         "(the attention window is nearly full — the oldest messages will soon drop from the model-visible view. "
         + "They remain in the ledger, reachable by recall. A reply written now stays in the recent tail.)"
@@ -94,7 +94,7 @@ module Loop =
     let private messagesOf (recent: Message list) (ev: Event) : Message list =
         match ev with
         | Input (s, parts) -> [ { role = User s; content = parts; reasoning = None } ]
-        | Reply (parts, reasoning) -> [ { role = Assistant; content = parts; reasoning = reasoning } ]
+        | Reply (parts, reasoning) -> [ { role = Agent; content = parts; reasoning = reasoning } ]
         | ToolCompleted (cid, outcome) -> [ { role = Tool; content = [ ToolResult(cid, toolNameOf cid recent, outcome) ]; reasoning = None } ]
         | ModelError _ -> []
 
@@ -135,7 +135,7 @@ module Loop =
                     // Refused (ModelError is reserved for model-call errors, which carry no tool), so its Tool message remains attributed to the tool.
                     return Some(ToolCompleted(cid, Refused("no answer — " + errorTextOf ex)))
             | CallModel ->
-                setStatus Held // committed; apply model-call pacing before marking the call started
+                setStatus Paced // committed; apply model-call pacing before marking the call started
                 do! env.pace ()
                 setStatus Started
                 // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the model is a port
@@ -176,7 +176,7 @@ module Loop =
                 return outcome
         }
 
-    // Dispatch the eligible outbox entries (Queued/Held always; Started only on redrive, at-least-once), returning each
+    // Dispatch the eligible outbox entries (Queued/Paced always; Started only on redrive, at-least-once), returning each
     // result-bearing command's `(id, event)`.
     //
     // One reply's several `CallTool`s are a parallel SET (joined by `pendingToolCalls`, which `decide` discharges
@@ -187,7 +187,7 @@ module Loop =
     let private dispatchEligible (env: Env) (live: Live) (nextId: int ref) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
-                e.status = Queued || e.status = Held || (includeStarted && e.status = Started)
+                e.status = Queued || e.status = Paced || (includeStarted && e.status = Started)
 
             let results = List<string * Event>()
             let toolTasks = List<string * Task<Event option>>()
@@ -292,7 +292,7 @@ module Loop =
 
             // near-overflow: when the tail crosses ~80% of that char budget, the model can still see most of what is about
             // to drop, so hand it a substrate Input noting so — its next reply MAY be a checkpoint that rides the tail
-            // (the runtime neither writes nor identifies it; § The window). Rate-limited by WATERMARK DISTANCE: at least
+            // (the runtime neither writes nor identifies it; § Derived Rules, bounded window). Rate-limited by WATERMARK DISTANCE: at least
             // eventWindow committed events between signals, so a tool cascade or an input flood — many active folds
             // over a tail that stays full — yields at most one notice per that many events, and the notice's own model call
             // cannot re-trigger it. Best-effort (recomputed, not recovered): a crash before it folds just re-evaluates
@@ -323,7 +323,7 @@ module Loop =
             }
         loop (rehydrate env state wm) (events |> List.map (fun e -> AckNone, e))
 
-    // Redrive a prior run's in-flight outbox (Queued/Held/Started) — at-least-once recovery, exposed for tests.
+    // Redrive a prior run's in-flight outbox (Queued/Paced/Started) — at-least-once recovery, exposed for tests.
     let redrive (env: Env) (state: State) (wm: int) : Task<Event list> =
         task {
             let nextId = ref (nextCallId env state wm)

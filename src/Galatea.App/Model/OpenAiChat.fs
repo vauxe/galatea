@@ -15,7 +15,7 @@ module OpenAiChat =
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
-                | Assistant ->
+                | Agent ->
                     let toolCalls = callsOf t.content
                     let tc =
                         toolCalls |> List.map (fun (id, name, a) -> box {| id = wireId id; ``type`` = "function"; ``function`` = {| name = name; arguments = a |} |})

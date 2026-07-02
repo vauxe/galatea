@@ -13,14 +13,14 @@ module Assemble =
         | ToolResult (_, ToolName t, outcome) ->
             t.Length + (match outcome with Returned parts -> List.sumBy partLen parts | Refused r -> r.Length)
 
-    // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § The window).
+    // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § Derived Rules, bounded window).
     let partsLength (parts: Part list) : int = List.sumBy partLen parts
     let messageLength (m: Message) : int = partsLength m.content + (match m.reasoning with Some r -> r.Length | None -> 0)
     let messagesLength (messages: Message list) : int = List.sumBy messageLength messages
 
     // Trim the recent tail to a char budget at message granularity: keep the newest messages (the list is oldest-first) whose
     // cumulative cost fits, always keeping at least the newest (the live working context). Older messages are dropped WHOLE
-    // by recency — lossless (they stay in the ledger, reached by recall / search; § The window), and the model can write
+    // by recency — lossless (they stay in the ledger, reached by recall / search; § Derived Rules, bounded window), and the model can write
     // a checkpoint message before the drop. This trim is the mechanical bound. Public so the loop bounds its in-memory tail
     // (and rehydrate restores it) to the SAME budget the prompt is trimmed to — one bound, not an arbitrary message count.
     let trimMessages (budget: int) (recent: Message list) : Message list =
@@ -40,7 +40,7 @@ module Assemble =
 
     // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
     // seeded required given) and the profile (model-authored, revisable by the model), each framed with its
-    // label. Exposed so the shell's near-overflow sizing (§ The window) measures against the SAME framed length assemble
+    // label. Exposed so the shell's near-overflow sizing (§ Derived Rules, bounded window) measures against the SAME framed length assemble
     // trims to (the labels + separators cost real chars, so sizing against the raw givens would mis-measure the bound).
     let frameSystem (constitution: Part list) (profile: Part list) : Part list =
         frame "Constitution — seeded required context:" constitution
@@ -70,7 +70,7 @@ module Assemble =
             max 2000 (min 2_000_000 damped)
 
     // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
-    // trims to (and the shell's near-overflow sizing measures against, § The window).
+    // trims to (and the shell's near-overflow sizing measures against, § Derived Rules, bounded window).
     let recentBudget (budget: Budget) (constitution: Part list) (profile: Part list) : int =
         max 0 (budget.chars - partsLength (frameSystem constitution profile))
 

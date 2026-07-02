@@ -71,13 +71,13 @@ let ``the profile is furnished into the frame, unconditionally, beside the const
     Expect.stringContains (systemText) ("I belong to no one.") "should contain"                 // the seeded constitution
     Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the model-authored profile
 
-let ``a reply's reasoning is carried onto its Assistant message in the recent tail`` () =
+let ``a reply's reasoning is carried onto its Agent message in the recent tail`` () =
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
     let model: Model = { respond = fun _ _ -> Task.FromResult { text = "done"; toolCalls = []; reasoning = Some "because X" } }
     let live = (Loop.drive (env dir model ui (tools "ok")) s0 0 [ Input(msg "hi") ]).Result
-    // the verbatim reasoning rides the Assistant message (so it can be replayed to the same model) — never folded by decide
-    Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Assistant && t.reasoning = Some "because X")) "should hold"
+    // the verbatim reasoning rides the Agent message (so it can be replayed to the same model) — never folded by decide
+    Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Agent && t.reasoning = Some "because X")) "should hold"
 
 let ``a ModelError: the model says nothing fabricated; the shell surfaces a system notice`` () =
     let dir = tmpDir ()
@@ -154,13 +154,13 @@ let ``one ModelResponse with several tool calls dispatches concurrently, not ser
     let latestStart, earliestEnd = w |> List.map fst |> List.max, w |> List.map snd |> List.min
     Expect.isTrue (latestStart < earliestEnd) (sprintf "expected overlapping execution (latest start %dms < earliest end %dms); windows %A" latestStart earliestEnd w)
 
-let ``the recent tail carries the conversation just had (a User message then an Assistant message)`` () =
+let ``the recent tail carries the conversation just had (a User message then an Agent message)`` () =
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
     let model = modelReturning [ reply "hi back" [] ]
     let live = (Loop.drive (env dir model ui (tools "ok")) s0 0 [ Input(msg "hi") ]).Result
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = User(Sender "ada") && t.content = [ Text "hi" ])) "should hold"
-    Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Assistant && t.content = [ Text "hi back" ])) "should hold"
+    Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Agent && t.content = [ Text "hi back" ])) "should hold"
 
 let ``an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger`` () =
     let dir = tmpDir ()
@@ -376,13 +376,13 @@ let tests =
         testList "integration" [
             testCase "the loop lives: an input stimulus drives a full message to an expressed reply, then rest" ``the loop lives: an input stimulus drives a full message to an expressed reply, then rest``
             testCase "the profile is furnished into the frame, unconditionally, beside the constitution" ``the profile is furnished into the frame, unconditionally, beside the constitution``
-            testCase "a reply's reasoning is carried onto its Assistant message in the recent tail" ``a reply's reasoning is carried onto its Assistant message in the recent tail``
+            testCase "a reply's reasoning is carried onto its Agent message in the recent tail" ``a reply's reasoning is carried onto its Agent message in the recent tail``
             testCase "a ModelError: the model says nothing fabricated; the shell surfaces a system notice" ``a ModelError: the model says nothing fabricated; the shell surfaces a system notice``
             testCase "a tool call round-trips: model call -> CallTool -> ToolCompleted -> re-model call -> reply, and the model sees the tool result" ``a tool call round-trips: model call -> CallTool -> ToolCompleted -> re-model call -> reply, and the model sees the tool result``
             testCase "a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the ToolResult)" ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the ToolResult)``
             testCase "a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)" ``a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)``
             testCase "one ModelResponse with several tool calls dispatches concurrently, not serially" ``one ModelResponse with several tool calls dispatches concurrently, not serially``
-            testCase "the recent tail carries the conversation just had (a User message then an Assistant message)" ``the recent tail carries the conversation just had (a User message then an Assistant message)``
+            testCase "the recent tail carries the conversation just had (a User message then an Agent message)" ``the recent tail carries the conversation just had (a User message then an Agent message)``
             testCase "an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
             testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``
             testCase "the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap" ``the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap``

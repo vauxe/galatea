@@ -16,7 +16,7 @@ module OpenAiResponses =
             let out = System.Collections.Generic.List<obj>()
             for t in prepare recent do
                 match t.role with
-                | Assistant ->
+                | Agent ->
                     for r in replayReasoning binding t do out.Add r
                     let text = textOf t.content
                     if text <> "" then out.Add(box {| ``type`` = "message"; role = "assistant"; content = [| box {| ``type`` = "output_text"; text = text |} |] |})

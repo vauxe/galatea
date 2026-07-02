@@ -38,7 +38,7 @@ module Anthropic =
             let entries = System.Collections.Generic.List<string * bool * obj[]>()
             for t in prepare recent do
                 match t.role with
-                | Assistant ->
+                | Agent ->
                     let! textParts = t.content |> List.choose (function Text _ as part -> Some part | _ -> None) |> List.map partOf |> List.toArray |> Task.WhenAll
                     let tus = callsOf t.content |> List.map (fun (id, name, a) -> box {| ``type`` = "tool_use"; id = wireId id; name = name; input = argsObj a |})
                     entries.Add("assistant", false, Array.concat [ replayReasoning binding t; Array.concat textParts; List.toArray tus ])

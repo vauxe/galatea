@@ -95,8 +95,8 @@ ToolAccess-enforced entries:
 
 - `fs`: bounded reads/writes.
 
-Dimensions include `reads`, `writes`, `allowedHosts`, `timeout`, `shell`,
-`command`, `args`, and `url` as applicable. Today `fs` enforces path bounds. `allowedHosts` is
+Dimensions include `reads`, `writes`, `allowedHosts`, `timeout` (in seconds),
+`shell`, `command`, `args`, and `url` as applicable. Today `fs` enforces path bounds. `allowedHosts` is
 reserved for the sandbox backend and does not constrain current `run` or MCP
 reach.
 
@@ -105,12 +105,9 @@ Unconfined entries:
 - `run`: shell/process reach; skipped unless `unconfined: true`. Reads, writes,
   and `allowedHosts` are not enforced until OS sandboxing lands.
 - `mcp`: stdio server command/args or MCP Streamable HTTP URL. Use exactly one of
-  `command` or `url`; `args` applies only to `command`. Stdio servers are local
-  unconfined processes with the Galatea process's privileges; they are not
-  constrained by `ToolAccess`, so the "store is never exposed through fs tools" rule does not
-  confine them. Streamable HTTP endpoints are trusted endpoints and are not
-  constrained by `allowedHosts`. MCP tools are not bounded by `fs`/`allowedHosts`
-  entries. Mount only trusted servers.
+  `command` or `url`; `args` applies only to `command`. Neither form is
+  constrained by `ToolAccess` bounds; see [tool-access.md](tool-access.md) for
+  the trust boundaries.
 
 Inward/delegation tools (`recall`, `status`, `find_tool`, memory tools,
 `wake`, `skill`, `spawn`) are not enabled through

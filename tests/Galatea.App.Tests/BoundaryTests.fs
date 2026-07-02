@@ -20,11 +20,11 @@ let ``ConsoleUi.render gives each system Notice a distinct, non-empty line`` () 
     for n in [ ModelUnavailable ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleUi.render n)) "should not hold"
 
-// ================= boundary: NetPolicy + ToolAccess + Sandbox =================
+// ================= boundary: NetPolicy + ToolAccess + Exec =================
 // DEFERRED — read this before trusting the green checks below. `NetPolicy` has NO production call site today
-// (grep `src/` for `NetPolicy.`): allowedHosts confinement is deferred until the OS-sandbox backend lands (see Sandbox.fs).
+// (grep `src/` for `NetPolicy.`): allowedHosts confinement is deferred until the OS-sandbox backend lands (see ToolAccess.fs).
 // `run` is unconfined and reaches the network unchecked. These tests pin the policy's logic so it is correct WHEN it
-// is wired — they do NOT mean the running product currently enforces an SSRF / allowedHosts guard. ToolAccess/Sandbox below
+// is wired — they do NOT mean the running product currently enforces an SSRF / allowedHosts guard. ToolAccess/Exec below
 // ARE live (the fs ToolAccess boundary + process execution).
 
 let ``NetPolicy.isBlockedIp flags non-global v4/v6 and IPv4-mapped, passes public`` () =
@@ -87,17 +87,17 @@ let ``ToolAccess.validate refuses a case-variant of the store on a case-insensit
         | Error _ -> () // same directory on macOS/Windows -> must be refused
         | Ok _ -> failwith "a case-variant of the store must be refused on a case-insensitive filesystem"
 
-let ``Sandbox.run runs the program and returns its output`` () =
+let ``Exec.run runs the program and returns its output`` () =
     let access = { ToolAccess.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromSeconds 10.0 }
-    match (Sandbox.run access "/bin/echo" [ "hello-world" ] "").Result with
+    match (Exec.run access "/bin/echo" [ "hello-world" ] "").Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) ("hello-world") "should contain"
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
-let ``Sandbox.run times out into an honest error (no answer), never hangs`` () =
+let ``Exec.run times out into an honest error (no answer), never hangs`` () =
     // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a ModelError —
     // never a fabricated Refused/Returned, never a hang.
     let access = { ToolAccess.scratchOnly (tmpDir ()) with timeout = TimeSpan.FromMilliseconds 200.0 }
-    let t = Sandbox.run access "/bin/sleep" [ "5" ] ""
+    let t = Exec.run access "/bin/sleep" [ "5" ] ""
     let ex =
         try
             t.Result |> ignore
@@ -118,7 +118,7 @@ let tests =
             directorySymlinkCase "ToolAccess.validate refuses a directory symlink into the store" ``ToolAccess.validate refuses a directory symlink into the store``
             directorySymlinkCase "ToolAccess.within fully resolves an intermediate symlink — a path through a link into the store is outside ToolAccess" ``ToolAccess.within fully resolves an intermediate symlink — a path through a link into the store is outside ToolAccess``
             testCase "ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem" ``ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem``
-            unixCase "Sandbox.run runs the program and returns its output" ``Sandbox.run runs the program and returns its output``
-            unixCase "Sandbox.run times out into an honest error (no answer), never hangs" ``Sandbox.run times out into an honest error (no answer), never hangs``
+            unixCase "Exec.run runs the program and returns its output" ``Exec.run runs the program and returns its output``
+            unixCase "Exec.run times out into an honest error (no answer), never hangs" ``Exec.run times out into an honest error (no answer), never hangs``
         ]
     ]

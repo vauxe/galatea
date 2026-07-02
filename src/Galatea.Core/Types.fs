@@ -1,6 +1,6 @@
 namespace Galatea.Core
 
-// The core algebra. The design and its rationale live in ARCHITECTURE.md § The algebra;
+// The core algebra. The design and its rationale live in ARCHITECTURE.md § Core Algebra;
 // this file is the types it specifies, nothing more.
 
 type Instant = Instant of int64          // epoch ms; the shell stamps it, the core only carries it
@@ -52,18 +52,18 @@ type Command =
 
 // The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
 // never folded by decide.
-type Role = User of Sender | Assistant | Tool   // the mainstream API's own roles — User carries the sender the API lacks
+type Role = User of Sender | Agent | Tool   // neutral projection roles — User carries the sender; adapters map Agent to each dialect's assistant/model role
 type Message =
     { role: Role
       content: Part list
-      reasoning: string option }          // assistant messages only: the model's verbatim reasoning STRING — opaque to the core, replayed to the same model where required, dropped on any model/credential change
+      reasoning: string option }          // Agent messages only: the model's verbatim reasoning STRING — opaque to the core, replayed to the same model where required, dropped on any model/credential change
 
 type Budget = { chars: int }
 // The view assemble furnishes for one model call. Structured, not a flattened text blob: the adapter renders `system`
 // verbatim into the provider's system field, `recent` into native multi-message requests (each ToolCall part to a native
 // tool-call, each ToolResult to its native tool-result, paired by the shared ToolCallId), and `catalog` into native tool
 // definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
-// is the derivation's "one interpreter table" (ARCHITECTURE § The standing frame) made faithful.
+// is the derivation's "one interpreter table" (ARCHITECTURE § Standing Frame) made faithful.
 type Prompt =
     { system: Part list     // the complete, already-framed standing frame (constitution + profile) — rendered verbatim into the system field
       recent: Message list      // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native messages

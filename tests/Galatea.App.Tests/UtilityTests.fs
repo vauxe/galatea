@@ -19,14 +19,14 @@ let ``Format.partsText renders text and marks images`` () =
     Expect.equal (Format.partsText [ Text "hello" ]) ("hello") "should be equal"
     Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image h image/png]") "the marker carries the hash so a recalled image remains addressable"
 
-let ``Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent`` () =
+let ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent`` () =
     // an explicit shell + flags win, verbatim
-    Expect.equal (Sandbox.resolveShell "/opt/fish" [ "-c" ]) (("/opt/fish", [ "-c" ])) "should be equal"
+    Expect.equal (Exec.resolveShell "/opt/fish" [ "-c" ]) (("/opt/fish", [ "-c" ])) "should be equal"
     // platform default: some shell + a command flag, and resolving the result again is a no-op (idempotent)
-    let prog, argv = Sandbox.resolveShell "" []
+    let prog, argv = Exec.resolveShell "" []
     Expect.isTrue (prog <> "") ("a default shell must be chosen")
     Expect.isNonEmpty (argv) "should be non-empty"
-    Expect.equal (Sandbox.resolveShell prog argv) ((prog, argv)) "should be equal"
+    Expect.equal (Exec.resolveShell prog argv) ((prog, argv)) "should be equal"
     // the suite runs on Unix → the default is a POSIX/bash-style shell invoked with -lc
     if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Windows) then
         Expect.equal (argv) ([ "-lc" ]) "should be equal"
@@ -95,7 +95,7 @@ let tests =
     testList "Galatea.App.UtilityTests" [
         testList "unit" [
             testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
-            testCase "Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent" ``Sandbox.resolveShell uses a shell override, else a platform default, and is idempotent``
+            testCase "Exec.resolveShell uses a shell override, else a platform default, and is idempotent" ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent``
             testCase "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces" ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
             testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
             testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``

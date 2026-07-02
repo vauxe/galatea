@@ -37,7 +37,7 @@ module ModelCommon =
     let private sameClass (a: Role) (b: Role) =
         match a, b with
         | User _, User _ -> true
-        | Assistant, Assistant -> true
+        | Agent, Agent -> true
         | Tool, Tool -> true
         | _ -> false
 
@@ -59,7 +59,7 @@ module ModelCommon =
         recent
         |> List.collect (fun t ->
             match t.role with
-            | Assistant ->
+            | Agent ->
                 if List.isEmpty t.content then []
                 else
                     let synth =
