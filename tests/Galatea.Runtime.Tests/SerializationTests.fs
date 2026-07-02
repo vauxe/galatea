@@ -18,12 +18,12 @@ open Galatea.Runtime.UnitTestSupport
 
 let ``each Event kind round-trips through JSON`` () =
     // every event the loop folds — Input (with a ToolCall part), Reply (carrying its verbatim reasoning string),
-    // ToolCompleted (Returned and Refused outcomes), and ModelError — survives the durable form intact.
+    // ToolResolved (Returned and Refused outcomes), and ModelError — survives the durable form intact.
     let evs =
         [ Input(Sender "ada", [ Text "hi" ])
           Reply([ Text "hello"; ToolCall(ToolCallId 1, ToolName "search", Args "cats") ], Some "my private reasoning")
-          ToolCompleted(ToolCallId 1, Returned [ Text "hit" ])
-          ToolCompleted(ToolCallId 2, Refused "no answer")
+          ToolResolved(ToolCallId 1, Returned [ Text "hit" ])
+          ToolResolved(ToolCallId 2, Refused "no answer")
           ModelError "model unreachable" ]
     for ev in evs do
         Expect.equal (Json.deserialize<Event>(Json.serialize ev)) (ev) "should be equal"

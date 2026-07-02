@@ -48,7 +48,7 @@ type Live =
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + Commands; the fold is committed;
 // the durable outbox is dispatched through the ports; each result-bearing command's resolution folds back as an event
-// (Reply / ToolCompleted / ModelError), its outbox entry marked Done only once that event is journaled — so a crash-suspect
+// (Reply / ToolResolved / ModelError), its outbox entry marked Done only once that event is journaled — so a crash-suspect
 // command is re-run on redrive (at-least-once) and a duplicate resolution is absorbed by `decide`.
 module Loop =
 
@@ -81,7 +81,7 @@ module Loop =
         | :? OperationCanceledException -> "timeout"
         | _ -> ex.Message
 
-    // The ToolName that issued a ToolCallId, looked up from the recent tail (its ToolCall precedes its ToolCompleted). The ToolCompleted
+    // The ToolName that issued a ToolCallId, looked up from the recent tail (its ToolCall precedes its ToolResolved). The ToolResolved
     // folds while the call is still AWAITED, and foldOnce keeps an awaited call's message in the tail past the char budget,
     // so the attribution is present when it is baked into the Tool message. Defensive default if the ToolCall is gone anyway.
     let private toolNameOf (cid: ToolCallId) (recent: Message list) : ToolName =
@@ -95,7 +95,7 @@ module Loop =
         match ev with
         | Input (s, parts) -> [ { role = User s; content = parts; reasoning = None } ]
         | Reply (parts, reasoning) -> [ { role = Agent; content = parts; reasoning = reasoning } ]
-        | ToolCompleted (cid, outcome) -> [ { role = Tool; content = [ ToolResult(cid, toolNameOf cid recent, outcome) ]; reasoning = None } ]
+        | ToolResolved (cid, outcome) -> [ { role = Tool; content = [ ToolResult(cid, toolNameOf cid recent, outcome) ]; reasoning = None } ]
         | ModelError _ -> []
 
     // ToolCallIds appearing in an event (the shell's mints), so recovery resumes the counter past the max — a fresh CallModel's
@@ -105,7 +105,7 @@ module Loop =
         match ev with
         | Reply (bs, _) -> fromParts bs
         | Input (_, bs) -> fromParts bs
-        | ToolCompleted (ToolCallId i, _) -> [ i ]
+        | ToolResolved (ToolCallId i, _) -> [ i ]
         | ModelError _ -> []
 
     // The text the model said this reply (its Text parts), for the shell to surface.
@@ -114,7 +114,7 @@ module Loop =
 
     // Dispatch one outbox command. Both commands are result-bearing and return the event they fold to (NOT marked Done
     // here — the loop does that once it's journaled). A throwing/timing-out port becomes an honest result (model →
-    // ModelError; tool → an attributed ToolCompleted Refused), never a hang. The CallModel branch is where the shell mints the
+    // ModelError; tool → an attributed ToolResolved Refused), never a hang. The CallModel branch is where the shell mints the
     // reply's ToolCallIds (serial — CallModel dispatches on the ordered path).
     let private dispatchOne (env: Env) (live: Live) (nextId: int ref) (e: OutboxEntry) : Task<Event option> =
         task {
@@ -129,11 +129,11 @@ module Loop =
                     // for a genuinely hung tool — the runtime never freezes — while a long sub-agent delegation is NOT
                     // refused at the (short) model-call timeout.
                     let! outcome = (env.tools.call { tool = tool; args = args }).WaitAsync env.toolTimeout
-                    return Some(ToolCompleted(cid, outcome))
+                    return Some(ToolResolved(cid, outcome))
                 with ex ->
-                    // a tool that gives no answer (tool-local timeout / throw) IS the tool refusing — an attributed ToolCompleted
+                    // a tool that gives no answer (tool-local timeout / throw) IS the tool refusing — an attributed ToolResolved
                     // Refused (ModelError is reserved for model-call errors, which carry no tool), so its Tool message remains attributed to the tool.
-                    return Some(ToolCompleted(cid, Refused("no answer — " + errorTextOf ex)))
+                    return Some(ToolResolved(cid, Refused("no answer — " + errorTextOf ex)))
             | CallModel ->
                 setStatus Paced // committed; apply model-call pacing before marking the call started
                 do! env.pace ()
@@ -162,7 +162,7 @@ module Loop =
 
                         let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
                         // form the reply event: text first, then the tool calls — the shell mints a ToolCallId for each
-                        // (the one handle the ledger's ToolCall, the CallTool, and its ToolCompleted all share).
+                        // (the one handle the ledger's ToolCall, the CallTool, and its ToolResolved all share).
                         let parts =
                             (if response.text <> "" then [ Text response.text ] else [])
                             @ (response.toolCalls |> List.map (fun c -> incr nextId; ToolCall(ToolCallId !nextId, c.tool, c.args)))
@@ -224,7 +224,7 @@ module Loop =
     // The ToolCallId counter's resume point: past the max ToolCallId BOTH in the recent ledger window AND in the still-open join
     // (`state.pendingToolCalls`). The pendingToolCalls set is restored verbatim from the snapshot and is NOT bounded by eventWindow, so a
     // long-outstanding call's id could sit outside the window; including it guarantees a fresh mint never collides with an
-    // in-flight call (which would mis-pair its ToolCompleted).
+    // in-flight call (which would mis-pair its ToolResolved).
     let private nextCallId (env: Env) (state: State) (wm: int) : int =
         let fromWindow = Store.readLedgerAfter env.dir (max 0 (wm - env.eventWindow)) |> List.collect (fun r -> cidsIn r.event)
         let fromAwaiting = state.pendingToolCalls |> Set.toList |> List.map (fun (ToolCallId i) -> i)
@@ -245,12 +245,12 @@ module Loop =
         task {
             let state', commands = Decide.decide live.state ev
             // a NO-OP fold is an ABSORBED duplicate resolution (decide returns the state unchanged with no commands) from
-            // at-least-once redrive: a Reply/ModelError with no CallModel out, or a ToolCompleted for an already-discharged call.
+            // at-least-once redrive: a Reply/ModelError with no CallModel out, or a ToolResolved for an already-discharged call.
             // Journaling it would append a second copy to the ledger; it is still settled (markDone), just not re-written.
             let noop =
                 match ev with
                 | Reply _ -> not live.state.modelCallInFlight
-                | ToolCompleted (id, _) -> not (Set.contains id live.state.pendingToolCalls)
+                | ToolResolved (id, _) -> not (Set.contains id live.state.pendingToolCalls)
                 | ModelError _ -> not live.state.modelCallInFlight
                 | Input _ -> false
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
@@ -283,7 +283,7 @@ module Loop =
             let combined = live.recent @ messages
             let trimmed = Assemble.trimMessages recentBudget combined
             // Keep alive any message whose ToolCall is still pending, even past the char budget, so the later
-            // ToolCompleted message can be attributed correctly.
+            // ToolResolved message can be attributed correctly.
             let recent' =
                 let awaitsResult (t: Message) = t.content |> List.exists (function ToolCall(c, _, _) -> Set.contains c state'.pendingToolCalls | _ -> false)
                 match combined |> List.filter (fun t -> awaitsResult t && not (List.contains t trimmed)) with

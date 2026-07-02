@@ -147,7 +147,7 @@ let ``an unreachable model — nothing fabricated is said; the runtime surfaces 
     Expect.contains (b.notices) (ModelUnavailable) "should contain"
     Expect.isFalse (live.state.active) "should not hold" // the loop comes to rest honestly, not frozen
 
-let ``a tool that gives no answer becomes an attributed ToolCompleted Refused, never a fabricated success`` () =
+let ``a tool that gives no answer becomes an attributed ToolResolved Refused, never a fabricated success`` () =
     let ws = tmp ()
     let b = mkHarness (modelScript [ callC "run" """{"command":"sleep 5"}"""; rest [ "the tool didn't answer" ] ]) [ runAccess ws 0.2 ] "" // 200ms cap, 5s command → times out
     let live = hears b "run the slow thing"
@@ -219,7 +219,7 @@ let tests =
             testCase "persistence — a memory and the conversation survive a restart" ``persistence — a memory and the conversation survive a restart``
             testCase "scheduled wake — the loop arms a wake and later calls the model on a clock input" ``scheduled wake — the loop arms a wake and later calls the model on a clock input``
             testCase "an unreachable model — nothing fabricated is said; the runtime surfaces a system notice" ``an unreachable model — nothing fabricated is said; the runtime surfaces a system notice``
-            unixCase "a tool that gives no answer becomes an attributed ToolCompleted Refused, never a fabricated success" ``a tool that gives no answer becomes an attributed ToolCompleted Refused, never a fabricated success``
+            unixCase "a tool that gives no answer becomes an attributed ToolResolved Refused, never a fabricated success" ``a tool that gives no answer becomes an attributed ToolResolved Refused, never a fabricated success``
             testCase "a path outside the allowed workspace is honestly refused" ``a path outside the allowed workspace is honestly refused``
             testCase "an unregistered tool is refused, never fabricated" ``an unregistered tool is refused, never fabricated``
             testCase "a multimodal input (an image) reaches the recent tail intact" ``a multimodal input (an image) reaches the recent tail intact``

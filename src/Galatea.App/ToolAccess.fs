@@ -225,7 +225,7 @@ module Exec =
         prog, argv
 
     // Run a program to completion, mapping its result to an honest ToolOutcome. A timeout is no honest answer (raises →
-    // the shell folds it to an attributed ToolCompleted Refused); a launch failure is a Refused; a nonzero exit is the tool's
+    // the shell folds it to an attributed ToolResolved Refused); a launch failure is a Refused; a nonzero exit is the tool's
     // own opaque failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
     let run (access: ToolAccess) (program: string) (argv: string list) (cwd: string) : Task<ToolOutcome> =
         task {
@@ -252,7 +252,7 @@ module Exec =
                     try
                         do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ -> ()
-                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to a ToolCompleted Refused.
+                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to a ToolResolved Refused.
                     return raise (TimeoutException(sprintf "timed out after %gs" access.timeout.TotalSeconds))
                 else
                     let! out = outT
@@ -261,7 +261,7 @@ module Exec =
                     elif looksDenied err then return Refused("not permitted: " + firstLine err)
                     else return Returned [ Text(bound (sprintf "exit %d: %s%s" proc.ExitCode out err)) ] // the tool's own failure, opaque
             with
-            | :? TimeoutException as ex -> return raise ex // no answer -> an attributed ToolCompleted Refused, never a fabricated Refused/Returned
+            | :? TimeoutException as ex -> return raise ex // no answer -> an attributed ToolResolved Refused, never a fabricated Refused/Returned
             | ex -> return Refused("could not run: " + ex.Message)
         }
 

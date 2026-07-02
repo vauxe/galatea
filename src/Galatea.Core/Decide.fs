@@ -32,7 +32,7 @@ module Decide =
 
     // a tool call resolved; its ToolCallId is removed from `pendingToolCalls`. The join is complete exactly when none remain — then
     // the cascade calls the model again over the folded results (the pending-model call flag was set when the reply called tools).
-    let private onToolCompleted (s: State) (id: ToolCallId) : State * Command list =
+    let private onToolResolved (s: State) (id: ToolCallId) : State * Command list =
         if not (Set.contains id s.pendingToolCalls) then s, []        // duplicate / late / abandoned — absorbed
         else
             let s = { s with pendingToolCalls = Set.remove id s.pendingToolCalls }
@@ -51,7 +51,7 @@ module Decide =
             if not state.modelCallInFlight then state, []               // spurious (no CallModel in flight) — absorbed
             else onReply state parts
 
-        | ToolCompleted (id, _outcome) -> onToolCompleted state id
+        | ToolResolved (id, _outcome) -> onToolResolved state id
 
         | ModelError _ ->
             // the model call gave no honest answer; the shell surfaces a system Notice, never fabricated model output.

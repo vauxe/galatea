@@ -87,7 +87,7 @@ let ``a ModelError: the model says nothing fabricated; the shell surfaces a syst
     Expect.isFalse (live.state.active) "should not hold"
     Expect.contains (notices) (ModelUnavailable) "should contain" // the runtime surfaced a not-the-model notice
 
-let ``a tool call round-trips: model call -> CallTool -> ToolCompleted -> re-model call -> reply, and the model sees the tool result`` () =
+let ``a tool call round-trips: model call -> CallTool -> ToolResolved -> re-model call -> reply, and the model sees the tool result`` () =
     let dir = tmpDir ()
     let said, _, ui = recordingUi ()
     let model = modelReturning [ reply "" [ call "search" ]; reply "found it" [] ]
@@ -106,7 +106,7 @@ let ``a resolved tool result survives a restart in the recent tail (rehydrate re
     // restart: recover State from disk, then drive nothing — rehydrate rebuilds the recent tail from the ledger.
     let wm, state = Persistence.recover dir (fun () -> s0)
     let after = (Loop.drive (env dir (modelReturning []) ui (tools "x")) state wm []).Result
-    // the result must STILL be there: the ToolCall precedes its ToolCompleted in the ledger, so the ToolName re-derives on rehydrate.
+    // the result must STILL be there: the ToolCall precedes its ToolResolved in the ledger, so the ToolName re-derives on rehydrate.
     Expect.contains (toolResults after.recent) (("search", Returned [ Text "a cat result" ])) "should contain"
 
 let ``a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)`` () =
@@ -162,13 +162,13 @@ let ``the recent tail carries the conversation just had (a User message then an 
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = User(Sender "ada") && t.content = [ Text "hi" ])) "should hold"
     Expect.isTrue (live.recent |> List.exists (fun t -> t.role = Agent && t.content = [ Text "hi back" ])) "should hold"
 
-let ``an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger`` () =
+let ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger`` () =
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
-    // a ToolCompleted for a ToolCallId not in flight — exactly what an at-least-once redrive produces after a crash where the
-    // ToolCompleted was committed but its outbox entry wasn't marked Done. decide absorbs it (no commands, no state change);
+    // a ToolResolved for a ToolCallId not in flight — exactly what an at-least-once redrive produces after a crash where the
+    // ToolResolved was committed but its outbox entry wasn't marked Done. decide absorbs it (no commands, no state change);
     // the loop must NOT re-commit it (a second copy in the ledger) nor add a phantom Tool message to the tail.
-    let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ ToolCompleted(ToolCallId 99, Returned [ Text "dup" ]) ]).Result
+    let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ ToolResolved(ToolCallId 99, Returned [ Text "dup" ]) ]).Result
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the ledger
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool message in the tail
 
@@ -257,7 +257,7 @@ let ``a message whose call is still awaited survives the char-trim, so a paralle
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
     // the first model call fans out two parallel calls; "big" returns a result far over the char budget, "small" a tiny one.
-    // The big result would char-trim the ToolCall-bearing reply out of the tail before "small"'s ToolCompleted folds — but the
+    // The big result would char-trim the ToolCall-bearing reply out of the tail before "small"'s ToolResolved folds — but the
     // reply is kept alive while ANY of its calls is still awaited, so "small"'s result is attributed to "small", not the
     // generic "tool" default a vanished ToolCall would force.
     let mutable n = 0
@@ -378,12 +378,12 @@ let tests =
             testCase "the profile is furnished into the frame, unconditionally, beside the constitution" ``the profile is furnished into the frame, unconditionally, beside the constitution``
             testCase "a reply's reasoning is carried onto its Agent message in the recent tail" ``a reply's reasoning is carried onto its Agent message in the recent tail``
             testCase "a ModelError: the model says nothing fabricated; the shell surfaces a system notice" ``a ModelError: the model says nothing fabricated; the shell surfaces a system notice``
-            testCase "a tool call round-trips: model call -> CallTool -> ToolCompleted -> re-model call -> reply, and the model sees the tool result" ``a tool call round-trips: model call -> CallTool -> ToolCompleted -> re-model call -> reply, and the model sees the tool result``
+            testCase "a tool call round-trips: model call -> CallTool -> ToolResolved -> re-model call -> reply, and the model sees the tool result" ``a tool call round-trips: model call -> CallTool -> ToolResolved -> re-model call -> reply, and the model sees the tool result``
             testCase "a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the ToolResult)" ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the ToolResult)``
             testCase "a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)" ``a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)``
             testCase "one ModelResponse with several tool calls dispatches concurrently, not serially" ``one ModelResponse with several tool calls dispatches concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User message then an Agent message)" ``the recent tail carries the conversation just had (a User message then an Agent message)``
-            testCase "an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolCompleted is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
+            testCase "an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
             testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``
             testCase "the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap" ``the view is char-bounded, not message-count-capped — a big budget holds far more than the old 64-message cap``
             testCase "the loop signals near-overflow once when the tail fills — a substrate Input the model may checkpoint" ``the loop signals near-overflow once when the tail fills — a substrate Input the model may checkpoint``

@@ -104,8 +104,8 @@ operational contracts.
   of history.
 - **The boundary is honest.** The ledger separates what happened from what the
   model claimed. Missing, refused, timed-out, or throwing tools return
-  `ToolCompleted(... Refused ...)`; a tool's own failed result remains
-  `ToolCompleted(... Returned ...)`. Only a model call that gives no honest answer
+  `ToolResolved(... Refused ...)`; a tool's own failed result remains
+  `ToolResolved(... Returned ...)`. Only a model call that gives no honest answer
   returns `ModelError`.
 - **Core is pure; shell is impure.** `decide` and `assemble` are pure and total.
   IO, time, persistence, providers, and tools live in the shell. Replay is
@@ -160,7 +160,7 @@ and ToolOutcome =
 type Event =
     | Input of Sender * Part list
     | Reply of Part list * string option
-    | ToolCompleted of ToolCallId * ToolOutcome
+    | ToolResolved of ToolCallId * ToolOutcome
     | ModelError of string
 
 type Command =
@@ -189,8 +189,8 @@ provider boundary to provider-specific ids or names.
 rest.
 
 Naming runs one convention: commands are imperative, verb-first (`CallModel`,
-`CallTool`); parts and events are nouns (`ToolCall`, `ToolResult`). The
-`ToolCall` part and the `CallTool` command are different things by design.
+`CallTool`); parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part
+and the `CallTool` command are different things by design.
 
 The model-facing `Message` list is a projection of the event ledger. A `ModelError`
 event is not a message. Tool calls and tool results are re-paired by `ToolCallId` when
@@ -362,11 +362,10 @@ separate source of truth.
 Recovery reads the last SQLite snapshot and re-folds the event tail past the
 watermark. In-flight commands are recovered from the durable outbox (each entry
 is `Queued`, `Paced` for a model call awaiting its pacing window, `Started`, or
-`Done`; the durable token for `Paced` remains `Held` until schema migration) and are
-at-least-once: idempotent memory writes are safe; non-idempotent tool actions
-may repeat. `run` sessions do not survive restart; writes to dead sessions are
-refused. A wake remains armed until its fired `Input` commits, so crashes
-make wakes late, not silently lost.
+`Done`) and are at-least-once: idempotent memory writes are safe; non-idempotent
+tool actions may repeat. `run` sessions do not survive restart; writes to dead
+sessions are refused. A wake remains armed until its fired `Input` commits, so
+crashes make wakes late, not silently lost.
 
 Point-in-time state is a fold over a ledger prefix. Going back means cloning a
 prefix to a new store, including the referenced blobs and copied seed, never
@@ -405,10 +404,12 @@ The runtime must state its real limits:
   Tiered archival storage is the agency-preserving answer; deliberate
   retirement must be model/owner directed and accounted for.
 - **Named substrate refinements remain:** bit-rot detection, event-schema
-  migration, better mid-run memory corruption surfacing, bounded replay
-  snapshots, per-projection watermarks (so memory/status rebuilds need not
-  replay from genesis), back-pressure for input floods, cancel-one for async
-  `run`, and durable handling of missed timers.
+  migration (a tolerant old-vocabulary reader, built when a long-lived store
+  must cross a rename; development stores are recreated instead), better
+  mid-run memory corruption surfacing, bounded replay snapshots,
+  per-projection watermarks (so memory/status rebuilds need not replay from
+  genesis), back-pressure for input floods, cancel-one for async `run`, and
+  durable handling of missed timers.
 
 ## Beyond The Core
 

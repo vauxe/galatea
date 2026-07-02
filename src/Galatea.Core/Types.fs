@@ -10,7 +10,7 @@ type Args = Args of string               // opaque, schema-checked at the bounda
 
 // The loop's handle for a TOOL call. The shell mints it (monotonic) when it forms the reply event; the core only reads
 // it. Stored in the events and the projected model view, so recovery just reads it back (the counter resumes past the max).
-// Pairs a CallTool with its ToolCompleted, and a ToolCall part with its ToolResult. Never a provider id; never carried for a CallModel
+// Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never carried for a CallModel
 // (one model call is in flight at a time, so it needs no handle).
 type ToolCallId = ToolCallId of int
 
@@ -41,13 +41,13 @@ type ModelResponse =
 type Event =
     | Input of Sender * Part list    // an external input reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
     | Reply of Part list * string option   // the in-flight CallModel returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
-    | ToolCompleted of ToolCallId * ToolOutcome        // a tool call (that ToolCallId) resolved — discharges the join
+    | ToolResolved of ToolCallId * ToolOutcome        // a tool call (that ToolCallId) resolved — discharges the join
     | ModelError of string                   // the CallModel gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
 
 type Command =
     | CallModel                               // call the model (serial — no id)
     | CallTool of ToolCallId * ToolName * Args   // run ONE tool through the tool outcome boundary, correlated by ToolCallId
-// A Command is a dispatch decide must correlate (CallModel -> Reply/ModelError, CallTool -> ToolCompleted). Speaking has no result to
+// A Command is a dispatch decide must correlate (CallModel -> Reply/ModelError, CallTool -> ToolResolved). Speaking has no result to
 // fold, so it is NOT a command — the shell surfaces the reply's text. Rest is the absence of another command.
 
 // The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
