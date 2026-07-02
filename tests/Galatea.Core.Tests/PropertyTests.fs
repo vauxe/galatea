@@ -22,7 +22,7 @@ let tests =
 
             testPropertyWithConfig fsConfig "a ToolResolved for an unknown ToolCallId is absorbed — no state change, no commands" (fun (n: int) (o: ToolOutcome) ->
                 // State.initial has an empty `pendingToolCalls`, so any ToolCallId is unknown → the completion is inert.
-                Decide.decide State.initial (ToolResolved(ToolCallId n, o)) = (State.initial, []))
+                Decide.decide State.initial (ToolResolved(ToolCallId(n, 0), o)) = (State.initial, []))
 
             testPropertyWithConfig fsConfig "assemble trims recent to the budget the givens leave, keeping the newest" (fun (recent: Message list) (chars: int) ->
                 // Message-granularity trim: the kept tail is a SUFFIX of recent (the newest messages), and it either fits

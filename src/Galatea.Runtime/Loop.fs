@@ -29,7 +29,7 @@ type Env =
       clock: Clock
       budget: unit -> Budget       // the attention window assemble trims to, read fresh each model call
       eventWindow: int             // a span of committed events: spaces the near-overflow signal (>= this many committed
-                                   // events between signals) and scopes the ToolCallId-resume scan. NOT the tail size — the tail is char-bounded to the budget.
+                                   // events between signals). NOT the tail size — the tail is char-bounded to the budget.
       timeout: TimeSpan            // optional hard wall-clock cap on a single model call
       toolTimeout: TimeSpan        // the per-tool-call backstop, separate from the model timeout
       externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools redrive at-least-once
@@ -112,17 +112,6 @@ module Loop =
         | Mark note -> [ { role = User(Sender substrateWho); content = [ Text note ]; reasoning = None } ]
         | ModelError _ -> []
 
-    // ToolCallIds appearing in an event (the shell's mints), so recovery resumes the counter past the max — a fresh model
-    // step's calls never collide with anything still in the recent window.
-    let private cidsIn (ev: Event) : int list =
-        let fromParts bs = bs |> List.choose (function ToolCall(ToolCallId i, _, _) -> Some i | _ -> None)
-        match ev with
-        | Reply (bs, _) -> fromParts bs
-        | Input (_, bs) -> fromParts bs
-        | ToolResolved (ToolCallId i, _) -> [ i ]
-        | Mark _ -> []
-        | ModelError _ -> []
-
     // The text the model said this reply (its Text parts), for the shell to surface.
     let private textOf (parts: Part list) : string =
         parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
@@ -148,8 +137,9 @@ module Loop =
 
     // The model step. NOT an outbox command: the loop runs this whenever `Decide.due` holds, and a crash before the
     // reply commits simply leaves the step due again (pacing is volatile; the ledger is untouched until the reply folds).
-    // This is where the shell mints the reply's ToolCallIds (the step is serial, so minting is race-free).
-    let private callModel (env: Env) (live: Live) (nextId: int ref) : Task<Event> =
+    // The reply's ToolCallIds are derived coordinates: the step is serial and the loop is the single writer, so the
+    // reply commits at live.wm + 1 and its k-th call is ToolCallId(wm + 1, k) — nothing is minted or scanned.
+    let private callModel (env: Env) (live: Live) : Task<Event> =
         task {
             do! env.pace () // compute pacing: slows scheduled wake model steps, never forbids them
             // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the model is a port
@@ -177,11 +167,11 @@ module Loop =
                     env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
 
                     let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
-                    // form the reply event: text first, then the tool calls — the shell mints a ToolCallId for each
+                    // form the reply event: text first, then the tool calls — each carries its derived coordinate id
                     // (the one handle the ledger's ToolCall, the CallTool, and its ToolResolved all share).
                     let parts =
                         (if response.text <> "" then [ Text response.text ] else [])
-                        @ (response.toolCalls |> List.map (fun c -> incr nextId; ToolCall(ToolCallId !nextId, c.tool, c.args)))
+                        @ (response.toolCalls |> List.mapi (fun k c -> ToolCall(ToolCallId(live.wm + 1, k), c.tool, c.args)))
                     outcome <- Some(Reply(parts, response.reasoning))
                 with
                 | ContextWindowExceeded _ when List.length recent > 1 ->
@@ -240,15 +230,6 @@ module Loop =
         let recent = Assemble.trimMessages recentBudget untrimmed
         { state = state; wm = wm; recent = recent; lastSignal = wm - env.eventWindow
           elided = wm > bootScan || List.length recent < List.length untrimmed }
-
-    // The ToolCallId counter's resume point: past the max ToolCallId BOTH in the recent ledger window AND in the still-open join
-    // (`state.pendingToolCalls`). The pendingToolCalls set is restored verbatim from the snapshot and is NOT bounded by eventWindow, so a
-    // long-outstanding call's id could sit outside the window; including it guarantees a fresh mint never collides with an
-    // in-flight call (which would mis-pair its ToolResolved).
-    let private nextCallId (env: Env) (state: State) (wm: int) : int =
-        let fromWindow = Store.readLedgerAfter env.dir (max 0 (wm - env.eventWindow)) |> List.collect (fun r -> cidsIn r.event)
-        let fromAwaiting = state.pendingToolCalls |> Set.toList |> List.map (fun (ToolCallId i) -> i)
-        match fromWindow @ fromAwaiting with [] -> 0 | xs -> List.max xs
 
     // The compact live snapshot the `status` built-in reads (only what the loop knows; the App adds sessions etc.).
     let private statusOf (live: Live) : RuntimeStatus =
@@ -335,7 +316,6 @@ module Loop =
     // queued event, the same priority discipline `run` keeps) — synchronous and deterministic, the testable core.
     // Rehydrates the live context first.
     let drive (env: Env) (state: State) (wm: int) (events: Event list) : Task<Live> =
-        let nextId = ref (nextCallId env state wm)
         let rec loop (live: Live) (cascade: (Ack * Event) list) (upcoming: Event list) =
             task {
                 match cascade with
@@ -343,7 +323,7 @@ module Loop =
                     let! live', results = foldOnce env live ack ev
                     return! loop live' (results @ rest) upcoming
                 | [] when Decide.due live.state ->
-                    let! ev = callModel env live nextId
+                    let! ev = callModel env live
                     return! loop live [ AckNone, ev ] upcoming
                 | [] ->
                     match upcoming with
@@ -370,7 +350,6 @@ module Loop =
         task {
             let work = Queue<Ack * Event>()
             let mutable live = rehydrate env state0 wm0
-            let nextId = ref (nextCallId env state0 wm0)
             env.report (statusOf live) // an initial snapshot, before the first fold or idle block
             let mutable alive = true
 
@@ -387,7 +366,7 @@ module Loop =
                     for r in results do work.Enqueue r
                 elif Decide.due live.state then
                     // the owed model step falls due (an input folded, or the join emptied) — run it and fold its reply.
-                    let! ev = callModel env live nextId
+                    let! ev = callModel env live
                     work.Enqueue(AckNone, ev)
                 else
                     // at rest — scheduled wakes are armed wakes (no imposed beat). Fire a due one as a clock

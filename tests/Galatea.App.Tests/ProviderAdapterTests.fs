@@ -30,25 +30,25 @@ let ``renderSystem renders the framed system verbatim`` () =
 let ``openAiMessages lays out native multi-message and pairs a ToolCall to its ToolResult by the shell's ToolCallId`` () =
     let recent =
         [ userMessage "ada" "look it up"
-          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId 7, ToolName "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
-          { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
+          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId(0, 7), ToolName "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
+          { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
     let body = ModelAdapter.openAiBody "m" "sys" ((ModelAdapter.openAiMessages (blobsTmp ()) recent).Result) (ModelAdapter.openAiTools { tools = [] }) (Some 1024)
     Expect.stringContains (body) ("\"role\":\"system\"") "should contain"    // the frame rides a system message
     Expect.stringContains (body) ("\"role\":\"assistant\"") "should contain"
     Expect.stringContains (body) ("\"role\":\"tool\"") "should contain"
     // the SAME ToolCallId pairs the assistant tool_call (id) and the tool result (tool_call_id) — a 1:1 native round-trip
-    Expect.equal (body.Split("call_7").Length - 1) (2) "the ToolCallId appears on both the tool_call and its tool result"
+    Expect.equal (body.Split("call_0_7").Length - 1) (2) "the ToolCallId appears on both the tool_call and its tool result"
 
 let ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by ToolCallId`` () =
     let recent =
         [ userMessage "ada" "look it up"
-          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]; reasoning = None }
-          { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
+          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId(0, 7), ToolName "search", Args "{}") ]; reasoning = None }
+          { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
     let body = ModelAdapter.anthropicBody "m" "the frame" ((ModelAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (body) ("\"system\":\"the frame\"") "should contain"
     Expect.stringContains (body) ("tool_use") "should contain"
     Expect.stringContains (body) ("tool_result") "should contain"
-    Expect.equal (body.Split("call_7").Length - 1) (2) "tool_use id and tool_result tool_use_id share the ToolCallId"
+    Expect.equal (body.Split("call_0_7").Length - 1) (2) "tool_use id and tool_result tool_use_id share the ToolCallId"
 
 let ``native tool definitions render every catalog tool (incl. built-in tools); tools omitted when empty`` () =
     let blobs = blobsTmp ()
@@ -174,8 +174,8 @@ let ``Anthropic merges a tool-result message adjacent to a user message into one
     // message arrived). Both render to wire role "user"; Anthropic rejects two consecutive user messages, so they merge.
     let recent =
         [ userMessage "ada" "look"
-          { role = Agent; content = [ ToolCall(ToolCallId 1, ToolName "search", Args "{}") ]; reasoning = None }
-          { role = Tool; content = [ ToolResult(ToolCallId 1, ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None }
+          { role = Agent; content = [ ToolCall(ToolCallId(0, 1), ToolName "search", Args "{}") ]; reasoning = None }
+          { role = Tool; content = [ ToolResult(ToolCallId(0, 1), ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None }
           userMessage "ada" "and now?" ]
     let msgs = (ModelAdapter.anthropicMessages blobs "m" recent).Result
     let roles = msgs |> List.map (fun m -> if (Json.serialize m).Contains "\"role\":\"assistant\"" then "a" else "u")
@@ -202,8 +202,8 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
     let b = (blobs.put "image/png" bytes).Result
     let recent =
         [ userMessage "ada" "look"
-          { role = Agent; content = [ ToolCall(ToolCallId 1, ToolName "pic", Args "{}") ]; reasoning = None }
-          { role = Tool; content = [ ToolResult(ToolCallId 1, ToolName "pic", Returned [ Text "here:"; Image b ]) ]; reasoning = None } ]
+          { role = Agent; content = [ ToolCall(ToolCallId(0, 1), ToolName "pic", Args "{}") ]; reasoning = None }
+          { role = Tool; content = [ ToolResult(ToolCallId(0, 1), ToolName "pic", Returned [ Text "here:"; Image b ]) ]; reasoning = None } ]
     // Anthropic: the tool_result content is a block array with a NATIVE image block (base64 bytes), not a flat text marker
     let an = ModelAdapter.anthropicBody "m" "sys" ((ModelAdapter.anthropicMessages blobs "m" recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (an) ("\"type\":\"image\"") "the tool-result image is sent as a native Anthropic image block"
@@ -218,7 +218,7 @@ let ``an orphaned tool result (its ToolCall trimmed out of the window) is droppe
     // providers' official APIs reject a dangling tool_result; like cc/codex, the orphan is dropped (recall keeps it).
     let blobs = blobsTmp ()
     let recent =
-        [ { role = Tool; content = [ ToolResult(ToolCallId 99, ToolName "search", Returned [ Text "ORPHANED-RESULT" ]) ]; reasoning = None }
+        [ { role = Tool; content = [ ToolResult(ToolCallId(0, 99), ToolName "search", Returned [ Text "ORPHANED-RESULT" ]) ]; reasoning = None }
           userMessage "ada" "continue" ]
     let oa = ModelAdapter.openAiBody "m" "sys" ((ModelAdapter.openAiMessages blobs recent).Result) (ModelAdapter.openAiTools { tools = [] }) (Some 1024)
     Expect.isFalse ((oa).Contains "\"role\":\"tool\"") "the orphan must not render as a tool message (no tool_call_id to pair)"
@@ -232,11 +232,11 @@ let ``an orphaned tool call (its ToolResult outside the window) keeps the call a
     let blobs = blobsTmp ()
     // an assistant tool_use whose ToolResult is not in the window — both providers reject an unanswered tool_use, so a
     // synthetic error result is appended (cc/codex), preserving the model's action.
-    let recent = [ userMessage "ada" "go"; { role = Agent; content = [ ToolCall(ToolCallId 5, ToolName "search", Args "{}") ]; reasoning = None } ]
+    let recent = [ userMessage "ada" "go"; { role = Agent; content = [ ToolCall(ToolCallId(0, 5), ToolName "search", Args "{}") ]; reasoning = None } ]
     let an = ModelAdapter.anthropicBody "m" "sys" ((ModelAdapter.anthropicMessages blobs "m" recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
     Expect.stringContains (an) ("tool_use") "the model's tool_use is kept (its action is preserved)"
     Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
-    Expect.equal (an.Split("call_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the ToolCallId"
+    Expect.equal (an.Split("call_0_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the ToolCallId"
 
 let ``anthropic reasoning is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
@@ -245,9 +245,9 @@ let ``anthropic reasoning is replayed only to the same model and credential`` ()
     // an assistant tool-use message carrying its binding-enveloped Anthropic thinking block (with a signature)
     let asst: Message =
         { role = Agent
-          content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
+          content = [ ToolCall(ToolCallId(0, 7), ToolName "search", Args "{}") ]
           reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" (System.Text.Json.JsonSerializer.Serialize binding)) }
-    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
     let bodyFor b = ModelAdapter.anthropicBody "m" "sys" ((ModelAdapter.anthropicMessages blobs b recent).Result) (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
     // same model + same credential → the Anthropic thinking block (signature included) is replayed verbatim
     Expect.stringContains (bodyFor binding) ("SIG123") "reasoning is replayed to the same model and credential"
@@ -274,7 +274,7 @@ let ``a window beginning on an assistant message is sent as-is (current models a
     | [] -> failwith "expected at least one message"
     // repairPairs CAN drop the whole window to empty (here a lone orphaned tool-result, whose ToolCall is outside the
     // window). The providers reject an empty messages array, so ensureNonEmpty guarantees at least one user message.
-    let orphan = [ { role = Tool; content = [ ToolResult(ToolCallId 9, ToolName "search", Returned [ Text "x" ]) ]; reasoning = None } ]
+    let orphan = [ { role = Tool; content = [ ToolResult(ToolCallId(0, 9), ToolName "search", Returned [ Text "x" ]) ]; reasoning = None } ]
     let anchored = (ModelAdapter.anthropicMessages blobs "m" orphan).Result
     Expect.isNonEmpty anchored "an emptied window is anchored to a non-empty payload"
     Expect.stringContains (Json.serialize (List.head anchored)) ("\"role\":\"user\"") "the anchor is a neutral user message"
@@ -358,7 +358,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
 
 let ``extractResponses reads assistant text from output_text, function_call, and captures the encrypted reasoning item`` () =
     // a Responses output: a reasoning item (summary + encrypted_content + a server id), an assistant message, a function_call
-    let r = ModelAdapter.extractResponses """{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"provider reasoning summary"}],"encrypted_content":"ENC123"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
+    let r = ModelAdapter.extractResponses """{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"provider reasoning summary"}],"encrypted_content":"ENC123"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_0_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
     Expect.equal (r.text) ("hi") "assistant text comes from the message item's output_text part"
     Expect.equal (r.toolCalls) ([ { tool = ToolName "run"; args = Args """{"command":"ls"}""" } ]) "function_call name + arguments (a JSON string) captured verbatim"
     // the reasoning item is captured WITH encrypted_content (for replay), as a re-emittable JSON array; the server id is DROPPED
@@ -369,7 +369,7 @@ let ``extractResponses reads assistant text from output_text, function_call, and
     let rNoEnc = ModelAdapter.extractResponses """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"x"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"""
     Expect.equal (rNoEnc.reasoning) (None) "no encrypted_content → nothing to replay → None"
     // only a tool call: no message, no reasoning
-    let r2 = ModelAdapter.extractResponses """{"output":[{"type":"function_call","call_id":"call_2","name":"run","arguments":"{}"}]}"""
+    let r2 = ModelAdapter.extractResponses """{"output":[{"type":"function_call","call_id":"call_0_2","name":"run","arguments":"{}"}]}"""
     Expect.equal (r2.text) ("") "no message item → no text"
     Expect.equal (r2.toolCalls |> List.map (fun c -> let (ToolName n) = c.tool in n)) ([ "run" ]) "should be equal"
     Expect.equal (r2.reasoning) (None) "no reasoning item → None"
@@ -379,8 +379,8 @@ let ``extractResponses reads assistant text from output_text, function_call, and
 let ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId`` () =
     let recent =
         [ userMessage "ada" "look it up"
-          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId 7, ToolName "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
-          { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
+          { role = Agent; content = [ Text "ok"; ToolCall(ToolCallId(0, 7), ToolName "search", Args "{\"q\":\"cats\"}") ]; reasoning = None }
+          { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "a cat" ]) ]; reasoning = None } ]
     let body = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput (blobsTmp ()) "m" recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) None
     // the system prompt rides the top-level `instructions`, NOT a message
     Expect.stringContains (body) ("\"instructions\":\"sys\"") "the frame is the top-level instructions string"
@@ -391,7 +391,7 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
     Expect.stringContains (body) ("output_text") "the assistant's words ride an output_text part"
     Expect.stringContains (body) ("input_text") "the user's words ride an input_text part"
     // the SAME ToolCallId pairs the function_call and its function_call_output (call_id on both)
-    Expect.equal (body.Split("call_7").Length - 1) (2) "the ToolCallId pairs the function_call and its function_call_output"
+    Expect.equal (body.Split("call_0_7").Length - 1) (2) "the ToolCallId pairs the function_call and its function_call_output"
     // stateless: store=false (full history is replayed each message, never chained by previous_response_id)
     Expect.stringContains (body) ("\"store\":false") "Responses is sent stateless (store:false)"
 
@@ -437,9 +437,9 @@ let ``responses reasoning item is replayed only to the same model and credential
     // an assistant tool-use message carrying its binding-enveloped reasoning item (with encrypted_content)
     let asst: Message =
         { role = Agent
-          content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
+          content = [ ToolCall(ToolCallId(0, 7), ToolName "search", Args "{}") ]
           reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"reasoning","summary":[],"encrypted_content":"ENC777"}]}""" (System.Text.Json.JsonSerializer.Serialize binding)) }
-    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
     let bodyFor b = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput blobs b recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
     // same model + same credential → the reasoning item (encrypted_content) is replayed, leading the message before the function_call
     Expect.stringContains (bodyFor binding) ("ENC777") "the encrypted reasoning is replayed to the same model and credential (a store:false continuation needs it)"
@@ -458,9 +458,9 @@ let ``reasoning is not replayed across wire dialects on a shared gateway (same m
     // reasoning produced under the Anthropic dialect (a thinking block with a signature)
     let asst: Message =
         { role = Agent
-          content = [ ToolCall(ToolCallId 7, ToolName "search", Args "{}") ]
+          content = [ ToolCall(ToolCallId(0, 7), ToolName "search", Args "{}") ]
           reasoning = Some(sprintf """{"id":%s,"entries":[{"type":"thinking","thinking":"deep","signature":"SIG123"}]}""" (System.Text.Json.JsonSerializer.Serialize anthropicBinding)) }
-    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId 7, ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
+    let recent = [ userMessage "ada" "look"; asst; { role = Tool; content = [ ToolResult(ToolCallId(0, 7), ToolName "search", Returned [ Text "ok" ]) ]; reasoning = None } ]
     // driving the OpenAI Responses dialect against the SAME model + credential: the Anthropic thinking block must NOT cross over
     let body = ModelAdapter.responsesBody "m" "sys" ((ModelAdapter.responsesInput blobs responsesBinding recent).Result) (ModelAdapter.responsesTools { tools = [] }) (Some 1024) (Some "high")
     Expect.isFalse ((body).Contains "SIG123") "an Anthropic thinking block must not be replayed into a Responses request even at the same model/credential"

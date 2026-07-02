@@ -143,8 +143,8 @@ let ``FileMemory.remember includes image mediaType in the content-addressed id``
         "both media types remain reachable"
 
 let private memorySucceeded callTs cid tool args answerTs =
-    [ callTs, Reply([ ToolCall(ToolCallId cid, ToolName tool, Args args) ], None)
-      answerTs, ToolResolved(ToolCallId cid, Returned [ Text "ok" ]) ]
+    [ callTs, Reply([ ToolCall(ToolCallId(0, cid), ToolName tool, Args args) ], None)
+      answerTs, ToolResolved(ToolCallId(0, cid), Returned [ Text "ok" ]) ]
 
 let ``FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)`` () =
     let events: (int64 * Event) list =
@@ -168,8 +168,8 @@ let ``FileMemory.foldEdits: a Retire removes the item from the current memory se
 
 let ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits`` () =
     let events =
-        [ 100L, Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{\"content\":\"not committed\"}") ], None)
-          200L, ToolResolved(ToolCallId 1, Refused "disk failed") ]
+        [ 100L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"content\":\"not committed\"}") ], None)
+          200L, ToolResolved(ToolCallId(0, 1), Refused "disk failed") ]
     Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
 
 let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
@@ -261,8 +261,8 @@ let ``FileMemory.reconcile ignores a refused profile revise and preserves the se
     let dir = tmpDir ()
     FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let events =
-        [ 200L, Reply([ ToolCall(ToolCallId 1, ToolName "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
-          250L, ToolResolved(ToolCallId 1, Refused "disk failed") ]
+        [ 200L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
+          250L, ToolResolved(ToolCallId(0, 1), Refused "disk failed") ]
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current profile"
     Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the current profile remains furnished until a successful profile edit"

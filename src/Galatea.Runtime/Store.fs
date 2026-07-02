@@ -235,7 +235,7 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args "")))
+                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
                     parameter cmd "@status" status)
 
         for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done "; 14, "Held"; 15, "Paced" ] do
@@ -246,14 +246,14 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args "")))
+                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
                     parameter cmd "@status" status)
 
         expectCheckConstraint
             conn
             "outbox.status allowed values"
             "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @command_json, 'Bogus');"
-            (fun cmd -> parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId 0, ToolName "probe", Args ""))))
+            (fun cmd -> parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args ""))))
 
     let private validateSnapshotRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn

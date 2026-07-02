@@ -8,11 +8,13 @@ type Sender = Sender of string           // who reached the loop: a person, a pe
 type ToolName = ToolName of string
 type Args = Args of string               // opaque, schema-checked at the boundary
 
-// The loop's handle for a TOOL call. The shell mints it (monotonic) when it forms the reply event; the core only reads
-// it. Stored in the events and the projected model view, so recovery just reads it back (the counter resumes past the max).
-// Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never carried
-// for the model step (serial — at most one at a time, so it needs no handle).
-type ToolCallId = ToolCallId of int
+// The loop's handle for a TOOL call: a derived coordinate, never minted. The k-th call of the reply committing at
+// ledger seq s is ToolCallId(s, k) — the single writer knows s when it forms the reply (the step is serial, so no
+// other event can slip between formation and commit), and seq strictly increases, so a fresh id can never collide
+// with anything in flight or in view. Stored in the events and the projected model view; recovery just reads them
+// back. Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never
+// carried for the model step itself (serial — needs no handle).
+type ToolCallId = ToolCallId of int * int
 
 type BlobRef = { hash: string; mediaType: string }   // a content-addressed reference; bytes live behind the BlobStore port
 
@@ -24,13 +26,13 @@ type ToolCatalog = { tools: ToolDefinition list }
 type Part =
     | Text of string
     | Image of BlobRef                                 // bytes behind the BlobStore port
-    | ToolCall of ToolCallId * ToolName * Args          // a tool the model requested (ToolCallId = the shell's mint)
+    | ToolCall of ToolCallId * ToolName * Args          // a tool the model requested (ToolCallId = a derived coordinate)
     | ToolResult of ToolCallId * ToolName * ToolOutcome // its result, correlated by the shared ToolCallId
 and ToolOutcome =
     | Returned of Part list                           // a tool ran (opaque, untrusted, possibly multimodal Text/Image)
     | Refused of string                                // the tool outcome boundary refused, or the tool gave no usable answer — never fabricated
 
-// The model call result before the shell mints ToolCallIds and forms the Reply event.
+// The model call result before the shell derives ToolCallIds and forms the Reply event.
 type ModelResponse =
     { text: string
       toolCalls: ToolRequest list
@@ -74,8 +76,8 @@ type Prompt =
 type State =
     { pendingToolCalls: Set<ToolCallId>       // tool calls in flight; the join is complete when this empties
       callOwed: bool }                        // a model step is owed (input arrived, or a reply called tools) — `Decide.due` reads it off this
-    // wall-clock is the shell's; decide never reads it, so it is not stored. The ToolCallId counter is the shell's (it mints
-    // when forming events), so it is not stored either. at-rest ⟺ nothing owed and nothing in flight — derived, never stored.
+    // wall-clock is the shell's; decide never reads it, so it is not stored. ToolCallIds are derived coordinates, so no
+    // counter exists to store. at-rest ⟺ nothing owed and nothing in flight — derived, never stored.
     member this.active = this.callOwed || not (Set.isEmpty this.pendingToolCalls)
 
 module State =
