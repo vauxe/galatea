@@ -10,11 +10,15 @@ type MemoryId = MemoryId of string
 type MemoryItem =
     { id: MemoryId
       content: Part list
-      createdAt: Instant } // the constitution is a separate seeded given, never a memory item
+      createdAt: Instant
+      pinned: bool } // pinned entries are furnished into every model call's standing frame — which entries ride the
+                     // frame is the model's decision, subject only to the mechanical budget. The constitution is a
+                     // separate seeded given, never a memory item.
 
 type MemoryEdit =
-    | Write of Part list                 // append a memory item
-    | Revise of Part list                // revise the reserved profile entry in place
+    | Set of MemoryId option * Part list * bool option // upsert: None id → a fresh content-addressed id; the bool pins
+                                                       // (None keeps the entry's current pin; false for a new entry).
+                                                       // The reserved id "profile" is the pinned self-entry by convention.
     | Retire of MemoryId
 
 type Memory =

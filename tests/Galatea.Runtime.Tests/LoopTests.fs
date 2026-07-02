@@ -43,7 +43,7 @@ let env dir model ui tools : Env =
       budget = (fun () -> { chars = 8000 }); eventWindow = 64
       timeout = TimeSpan.FromSeconds 5.0; toolTimeout = TimeSpan.FromSeconds 5.0; pace = (fun () -> Task.FromResult())
       externalTool = (fun _ -> false) // tests treat tools as inward unless a test overrides
-      constitution = (fun () -> []); profile = (fun () -> []); report = ignore; notePromptChars = ignore }
+      constitution = (fun () -> []); pinned = (fun () -> []); report = ignore; notePromptChars = ignore }
 
 let ``the loop lives: an input stimulus drives a full message to an expressed reply, then rest`` () =
     let dir = tmpDir ()
@@ -64,7 +64,7 @@ let ``the profile is furnished into the frame, unconditionally, beside the const
     let e =
         { env dir capturing ui (tools "ok") with
             constitution = (fun () -> [ Text "I belong to no one." ])
-            profile = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
+            pinned = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
     (Loop.drive e s0 0 [ Input(msg "hi") ]).Result |> ignore
     let systemText =
         seen.Value.system |> List.map (function Text t -> t | _ -> "") |> String.concat ""
@@ -228,7 +228,7 @@ let ``the loop drops the oldest from the view by recency — no runtime summary,
     // exceed 8000 chars, so the oldest drop FROM THE VIEW by recency while the newest ride the tail.
     let e = env dir model ui (tools "ok")
     let live = (Loop.drive e s0 0 msgs).Result
-    let recentBudget = Assemble.recentBudget (e.budget ()) (e.constitution ()) (e.profile ())
+    let recentBudget = Assemble.recentBudget (e.budget ()) (e.constitution ()) (e.pinned ())
     // char-bounded: the kept tail fits the budget, and far fewer than all 12 messages survive
     Expect.isTrue (Assemble.messagesLength live.recent <= recentBudget) "the view is char-bounded to the budget"
     Expect.isTrue (List.length live.recent < 12) "the oldest messages left the view"

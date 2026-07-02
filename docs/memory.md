@@ -18,7 +18,7 @@ The model is stateless and the context window is finite. Therefore:
 | layer | role |
 |---|---|
 | ledger | append-only event log; every event and every memory-editing tool call |
-| current memory set | legible files under `memory/` plus `profile`, authored through memory tools |
+| current memory set | a journaled map of legible files under `memory/`, each entry optionally pinned into every frame, authored through memory tools |
 | projected messages | model-facing view derived from ledger events |
 | recent window | bounded tail assembled for the next model call |
 | search index | deferred derived index; never source of truth |
@@ -29,11 +29,15 @@ through history.
 
 ## Tools
 
-- `remember`: append a memory fact.
-- `revise`: rewrite the profile. In-place editing of arbitrary memory items
-  would require an id-taking extension and is not current behavior.
-- `retire`: remove a current curated item.
+- `remember`: append or update a memory entry. An optional `id` upserts in
+  place; an optional `pin` furnishes the entry into every model call's frame
+  (omitted keeps the entry's current pin). The reserved id `profile` is the
+  pinned standing self-entry by convention.
+- `retire`: remove a current curated item (its pin goes with it).
 - `recall`: read current memory items or raw history by exact filters.
+
+`revise` is no longer a live tool; old ledgers journal its calls, and they fold
+as pinned upserts of the `profile` entry forever.
 
 Raw fs access cannot edit the store or `memory/`; curation goes through memory
 tools so the ledger remains authoritative.
@@ -87,8 +91,9 @@ Microcompaction of bulky old tool output is deferred and should be cache-gated.
 
 ## Furnishing
 
-The standing frame furnishes the reserved `profile` entry so a new or resumed
-model call receives current profile context without depending on a first recall.
+The standing frame furnishes every pinned entry, so a new or resumed model call
+receives its standing facts without depending on a first recall. Which entries
+ride the frame is the model's decision, subject to the mechanical budget.
 The working context is not separately furnished; recent messages and any
 model-authored checkpoint carry it.
 
@@ -107,12 +112,13 @@ implicitly shared.
 - Overflow still has the mechanical floor: trim oldest whole messages by recency,
   lossless underneath.
 - A trimmed view carries a mechanical elision mark.
+- Entries carry a model-controlled pin; pinned entries are furnished into
+  every frame.
 
 ## Deferred
 
 - Semantic `search`.
 - Search/index watermarks and rebuild policy.
-- In-place revision of arbitrary memory items.
 - Mid-run surfacing for non-profile memory-file corruption.
 - Snapshot/watermark optimization to avoid replaying memory edits from genesis
   forever.

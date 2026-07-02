@@ -121,17 +121,17 @@ let ``assemble trims the recent tail keeping the NEWEST message, dropping the ol
 
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let constitution = [ Text "I belong to no one." ]
-    let profile = [ Text "I am Galatea, becoming who I choose." ]
-    let p = Assemble.assemble { chars = 5 } constitution profile [] { tools = [] }
+    let pinnedGiven = [ Text "I am Galatea, becoming who I choose." ]
+    let p = Assemble.assemble { chars = 5 } constitution pinnedGiven [] { tools = [] }
     let framed = systemText p
     Expect.stringContains framed "Constitution — seeded required context:\nI belong to no one." "constitution label is exact"
-    Expect.stringContains framed "Profile — model-authored and revisable:\nI am Galatea, becoming who I choose." "profile label is exact"
+    Expect.stringContains framed "Pinned — model-authored, furnished every model call:\nI am Galatea, becoming who I choose." "pinned label is exact"
     Expect.stringContains (systemText p) ("I belong to no one.") "should contain"               // the seeded given, whole
     Expect.stringContains (systemText p) ("I am Galatea, becoming who I choose.") "should contain" // the profile given, distinct, whole
     Expect.stringContains (systemText p) ("Constitution") "should contain"                    // ...given vs profile, kept distinct
-    Expect.stringContains (systemText p) ("Profile") "should contain"                         // the profile frame label
+    Expect.stringContains (systemText p) ("Pinned") "should contain"                          // the pinned frame label
     let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
-    Expect.isFalse ((systemText q).Contains("Profile")) "should not contain"                    // an empty given furnishes no frame
+    Expect.isFalse ((systemText q).Contains("Pinned")) "should not contain"                     // an empty given furnishes no frame
 
 let ``assemble passes image content through the trim`` () =
     let recent = [ { role = User(Sender "p"); content = [ Image { hash = "h"; mediaType = "image/png" } ]; reasoning = None } ]

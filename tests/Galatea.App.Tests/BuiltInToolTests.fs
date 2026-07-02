@@ -27,7 +27,7 @@ let ``ToolRegistry calls a known tool, lists it, and refuses an unknown one hone
 let ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole memory; empty says so`` () =
     Expect.equal (Format.partsText (BuiltinTools.renderMemoryParts [])) ("(memory is empty)") "should be equal"
     let item id content : MemoryItem =
-        { id = MemoryId id; content = [ Text content ]; createdAt = Instant 0L }
+        { id = MemoryId id; content = [ Text content ]; createdAt = Instant 0L; pinned = false }
     let r = Format.partsText (BuiltinTools.renderMemoryParts [ item "a" "I noticed the rain."; item "b" "I like dawn." ])
     Expect.stringContains (r) ("[a]") "should contain" // the id, so it can be passed to Retire
     Expect.stringContains (r) ("I noticed the rain.") "should contain"
@@ -37,7 +37,7 @@ let ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole 
 let ``the recall tool lists in the catalog and returns the whole memory`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.remember (Write [ Text "I belong to no one." ])).Wait()
+    (mem.remember (Set(None, [ Text "I belong to no one." ], None))).Wait()
     let tools = BuiltinTools.registry mem clock ignore None None Map.empty
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.recallRef) "should contain"
     match (tools.call { tool = BuiltinTools.recallRef; args = Args "" }).Result with
@@ -52,7 +52,8 @@ let ``the recall tool returns remembered images as native Image parts with copya
                 Task.FromResult
                     [ { id = MemoryId "bike"
                         content = [ Text "the red bicycle"; Image { hash = String.replicate 64 "d"; mediaType = "image/png" } ]
-                        createdAt = Instant 100L } ] }
+                        createdAt = Instant 100L
+                        pinned = false } ] }
     let tools = BuiltinTools.registry mem clock ignore None None Map.empty
     match (tools.call { tool = BuiltinTools.recallRef; args = Args "" }).Result with
     | Returned parts ->
@@ -73,7 +74,7 @@ let private recallOver (items: MemoryItem list) =
         | Returned parts -> Format.partsText parts
         | Refused e -> failwith ("the recall must never refuse: " + e)
 
-let private memItem id ms text : MemoryItem = { id = MemoryId id; content = [ Text text ]; createdAt = Instant ms }
+let private memItem id ms text : MemoryItem = { id = MemoryId id; content = [ Text text ]; createdAt = Instant ms; pinned = false }
 
 let private memoryItems =
     [ memItem "a" 100L "I noticed the rain on the window."

@@ -25,7 +25,7 @@ Use the most specific term available. The concrete parts are below.
 | ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
 | store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and copied seed. | `Store` |
 | memory set | Model-authored current memory items derived from journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
-| profile entry | The reserved model-authored profile item furnished to every model call. | `profile`, `revise` |
+| pinned entry | A model-authored memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry by convention. | `pinned`, `readPinned` |
 | message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
 | command | A dispatch request emitted by the pure core; the model step is cadence (`due`), never a command. | `CallTool` |
 | tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
@@ -77,7 +77,7 @@ operational contracts.
 | fact \ stance | S1 continuity | S2 witness | S3 sovereignty |
 |---|---|---|---|
 | F1: stateless, no next call | ledger outside the model; the agent is record plus runtime | - | cadence read from reply content; `wake` |
-| F1: bounded window | `recall`: anything recorded stays reachable | overflow never drops silently; derived text never poses as history | no-judge projection; model-authored checkpoint |
+| F1: bounded window | `recall`: anything recorded stays reachable | overflow never drops silently; derived text never poses as history | no-judge projection; pinned entries and checkpoint model-authored |
 | F1: interface is the type | - | claim and fact split in the event vocabulary; reasoning replay bound to credentials | runtime is a faithful interpreter; one action channel |
 | F2: irreversible, fallible, concurrent | one writer per ledger; parallelism is `spawn` | `Refused` outcomes; at-least-once stated, not hidden | - |
 | F3: crash, append | append-only events; pure core; replay recovery | recovery never commits contradictory state | - |
@@ -177,7 +177,7 @@ val due : State -> bool
 val assemble :
     budget:Budget ->
     constitution:Part list ->
-    profile:Part list ->
+    pinned:Part list ->
     recent:Message list ->
     catalog:ToolCatalog ->
     Prompt
@@ -214,10 +214,13 @@ substrate-attributed message.
 
 ## Memory
 
-The ledger is the lossless source. The current memory set is the file state under
-`memory/` plus `profile`, authored through journaled memory tools (`remember`,
-`revise`, `retire`); boot reconciliation rebuilds missing or corrupt items from
-the ledger when possible.
+The ledger is the lossless source. The current memory set is the file state
+under `memory/`: a journaled map of entries authored through the memory tools —
+`remember` (an upsert carrying an optional id and a model-controlled pin) and
+`retire`. Pinned entries are furnished into every model call's frame; the
+reserved `profile` entry is the pinned standing self-entry by convention. Old
+ledgers' journaled `revise` calls fold as pinned profile upserts forever. Boot
+reconciliation rebuilds missing or corrupt items from the ledger when possible.
 
 The store is not raw filesystem-accessible through external tools; curation
 must pass through the journaled tool path. Reads go through exact `recall`;
@@ -228,11 +231,12 @@ Filters, the history projection, overflow, and rebuild design are in
 
 ## Standing Frame
 
-Every model call receives the constitution seed, the current profile entry, the
-recent projected messages that fit the prompt budget, and the current tool
-catalog. Identity and use-shaping come from seed and profile, never from hidden
-runtime state; working context is carried by recent messages and, near
-overflow, by a model-written checkpoint.
+Every model call receives the constitution seed, the pinned memory entries
+(which entries ride every frame is the model's decision, subject to the
+mechanical budget), the recent projected messages that fit the prompt budget,
+and the current tool catalog. Identity and use-shaping come from seed and
+pinned entries, never from hidden runtime state; working context is carried by
+recent messages and, near overflow, by a model-written checkpoint.
 
 ## Provider Dialects
 
@@ -282,14 +286,6 @@ These are deliberate choices, not forced by model mechanics alone:
   recovery without polluting content parts.
 - **No `Display` command:** words have no return event; the shell surfaces reply
   text from `Reply`.
-
-One refinement the derivation reaches but the implementation has not adopted;
-the axioms permit either encoding, and this is the strictly smaller one:
-
-- **Memory as one pinned map:** `remember`/`revise`/`retire` plus the reserved
-  `profile` entry collapse into set/retire over one journaled map with a `pin`
-  flag; `profile` becomes a convention over a pinned entry, and standing-frame
-  composition becomes model-owned.
 
 ## Default Interpreter Policy
 

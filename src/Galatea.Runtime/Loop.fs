@@ -35,7 +35,7 @@ type Env =
       externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools redrive at-least-once
       pace: unit -> Task<unit>     // compute pacing before a model step: slows, never forbids
       constitution: unit -> Part list // the seeded given (the standing frame), read fresh each model call — immutable
-      profile: unit -> Part list // the reserved, model-authored profile, furnished unconditionally by name (the current profile entry)
+      pinned: unit -> Part list // the model-authored pinned memory entries, furnished unconditionally into every frame (the reserved "profile" entry among them, by convention)
       report: RuntimeStatus -> unit // surface the live snapshot for the `status` built-in (no-op if unused)
       notePromptChars: int -> unit } // report the assembled input's char size after each assemble — the shell pairs it with the provider's returned token count to calibrate the budget toward a contextWindow (no-op if unused)
 
@@ -163,7 +163,7 @@ module Loop =
                 try
                     // mark the view as elided once anything has dropped from it (incl. an overflow halving this call)
                     let viewTail = if live.elided || List.length recent < List.length live.recent then elisionMark :: recent else recent
-                    let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.profile ()) viewTail (env.tools.catalog ())
+                    let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.pinned ()) viewTail (env.tools.catalog ())
                     env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
 
                     let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout
@@ -222,7 +222,7 @@ module Loop =
     // Rebuild the live context after a (re)start: re-project the recent tail from the ledger and CHAR-bound it to the same
     // budget the loop and assemble use, so a restart restores the whole window (not a fixed message count).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
-        let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
+        let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ())
         let tail = Store.readLedgerAfter env.dir (max 0 (wm - bootScan))
         // build newest-first (prepend the <=1 projected message) so the fold is O(n), not O(n^2) from repeated append; then
         // reverse to oldest-first. toolNameOf scans by ToolCallId, so acc order does not affect the attribution.
@@ -279,7 +279,7 @@ module Loop =
             // window, never an arbitrary message count (a 64-message cap would waste a 1M-token window). Lossless: the dropped
             // oldest messages stay in the ledger, reached by recall. (eventWindow does not bound the tail; it only
             // spaces the near-overflow signal and scopes the ToolCallId-resume scan.)
-            let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.profile ())
+            let recentBudget = Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ())
             let messages = if noop then [] else messagesOf live.recent ev
             let combined = live.recent @ messages
             let trimmed = Assemble.trimMessages recentBudget combined
