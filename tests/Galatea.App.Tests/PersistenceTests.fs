@@ -153,14 +153,14 @@ let ``FileMemory.foldEdits replays the ledger to the current memory set (content
         [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"alpha\"}" 100L
           yield! memorySucceeded 140L 2 "remember" "{\"content\":\"alpha\"}" 150L // identical → idempotent
           yield! memorySucceeded 190L 3 "remember" "{\"content\":\"beta\"}" 200L
-          yield! memorySucceeded 240L 4 "revise" "{\"content\":\"profile v1\"}" 250L
-          yield! memorySucceeded 290L 5 "revise" "{\"content\":\"profile v2\"}" 300L ]
+          yield! memorySucceeded 240L 4 "remember" "{\"id\":\"profile\",\"content\":\"profile v1\"}" 250L
+          yield! memorySucceeded 290L 5 "remember" "{\"id\":\"profile\",\"content\":\"profile v2\"}" 300L ]
     let items = FileMemory.foldEdits events
     Expect.equal (List.length items) (3) "two distinct memories + the profile"
     let alpha = items |> List.find (fun i -> Format.partsText i.content = "alpha")
     Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first by successful ToolResolved time, not attempted-call time"
     let prof = items |> List.find (fun i -> i.id = FileMemory.profileId)
-    Expect.equal (Format.partsText prof.content) ("profile v2") "Revise: the last write wins"
+    Expect.equal (Format.partsText prof.content) ("profile v2") "profile remember: the last write wins"
 
 let ``FileMemory.foldEdits: a Retire removes the item from the current memory set`` () =
     let one = memorySucceeded 90L 1 "remember" "{\"content\":\"ephemeral\"}" 100L
@@ -173,6 +173,17 @@ let ``FileMemory.foldEdits ignores refused memory calls because only a successfu
         [ 100L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"content\":\"not committed\"}") ], None)
           200L, ToolResolved(ToolCallId(0, 1), Refused "disk failed") ]
     Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
+
+let ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits`` () =
+    let events =
+        [ 100L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"id\":\"../outside\",\"content\":\"escape\"}") ], None)
+          110L, ToolResolved(ToolCallId(0, 1), Returned [ Text "(remember needs a valid id)" ])
+          yield! memorySucceeded 190L 2 "remember" "{\"content\":\"kept\"}" 200L
+          290L, Reply([ ToolCall(ToolCallId(0, 3), ToolName "retire", Args "{\"id\":\"../outside\"}") ], None)
+          300L, ToolResolved(ToolCallId(0, 3), Returned [ Text "(retire needs a valid id)" ]) ]
+    let items = FileMemory.foldEdits events
+    Expect.equal (List.length items) (1) "invalid attempts are validation responses, not replay-fatal schema corruption"
+    Expect.equal (Format.partsText items.[0].content) "kept" "the valid memory still replays"
 
 let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
     let dir = tmpDir ()
@@ -231,11 +242,11 @@ let ``FileMemory.reconcile removes a parseable ledger-orphan from the current me
     Expect.stringContains (String.concat "," unreconciled) (Path.GetFileName memFile) "a parseable file with no current ledger source is reported"
     Expect.isEmpty ((mem.readAll ()).Result) "the orphan is not kept as current memory after boot reconcile"
 
-let ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise`` () =
+let ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any successful profile edit`` () =
     let dir = tmpDir ()
     FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let _, unreconciled = FileMemory.reconcile dir []
-    Expect.isEmpty unreconciled "the reserved seed profile is current even before the model has revised it into the ledger"
+    Expect.isEmpty unreconciled "the reserved seed profile is current even before the model has updated it into the ledger"
     Expect.equal (FileMemory.readPinned dir) ([ Text "seeded profile" ]) "the seeded profile remains furnished"
 
 let ``FileMemory.reconcile keeps a parseable profile entry before any successful profile edit`` () =
@@ -259,11 +270,11 @@ let ``FileMemory.reconcile removes a stale profile once the ledger retired profi
     Expect.stringContains (String.concat "," unreconciled) ("profile.md") "a profile retired in the ledger is not protected by the pre-edit current-profile rule"
     Expect.equal (FileMemory.readPinned dir) ([]) "the retired profile is no longer furnished as current"
 
-let ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile`` () =
+let ``FileMemory.reconcile ignores a refused profile update and preserves the seeded profile`` () =
     let dir = tmpDir ()
     FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let events =
-        [ 200L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
+        [ 200L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"id\":\"profile\",\"content\":\"failed rewrite\"}") ], None)
           250L, ToolResolved(ToolCallId(0, 1), Refused "disk failed") ]
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current profile"
@@ -348,14 +359,27 @@ let ``readPinned returns the pinned profile entry, [] when nothing is pinned`` (
     (mem.remember (Set(Some FileMemory.profileId, [ Text "I belong to no one." ], Some true))).Wait()
     Expect.equal (FileMemory.readPinned dir) ([ Text "I belong to no one." ]) "should be equal"
 
-let ``seedProfile writes the initial profile once, never clobbering a later revision`` () =
+let ``profile id is pinned by invariant, not by a mutable frontmatter flag`` () =
+    let dir = tmpDir ()
+    Directory.CreateDirectory(Path.Combine(dir, "memory")) |> ignore
+    File.WriteAllText(Path.Combine(dir, "memory", "profile.md"), "---\nid: profile\ncreatedAt: 100\npinned: false\n---\ncurrent profile")
+    Expect.equal (FileMemory.readPinned dir) ([ Text "current profile" ]) "profile is the standing self-entry whenever it exists"
+
+let ``FileMemory refuses unsafe explicit ids before they can become projection paths`` () =
+    let dir = tmpDir ()
+    let mem = FileMemory.create dir clock
+    Expect.throws (fun () -> (mem.remember (Set(Some(MemoryId "../outside"), [ Text "escape" ], Some true))).GetAwaiter().GetResult()) "unsafe ids are invalid map keys"
+    Expect.isEmpty ((mem.readAll ()).Result) "the invalid id wrote no current memory"
+    Expect.isFalse (File.Exists(Path.Combine(dir, "outside.md"))) "the projection path cannot escape memory/"
+
+let ``seedProfile writes the initial profile once, never clobbering a later profile update`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     FileMemory.seedProfile dir clock "I am a fresh start."           // genesis seed (none existed) -> starting profile
     Expect.equal (FileMemory.readPinned dir) ([ Text "I am a fresh start." ]) "should be equal"
-    (mem.remember (Set(Some FileMemory.profileId, [ Text "I have grown since." ], Some true))).Wait()     // the model revises it at runtime
+    (mem.remember (Set(Some FileMemory.profileId, [ Text "I have grown since." ], Some true))).Wait()     // the model updates it at runtime
     FileMemory.seedProfile dir clock "I am a fresh start."           // a later genesis attempt must NOT overwrite
-    Expect.equal (FileMemory.readPinned dir) ([ Text "I have grown since." ]) "should be equal" // the revision stands
+    Expect.equal (FileMemory.readPinned dir) ([ Text "I have grown since." ]) "should be equal" // the update stands
     let blank = tmpDir ()
     FileMemory.seedProfile blank clock "   "                          // a blank seed writes nothing
     Expect.equal (FileMemory.readPinned blank) ([]) "should be equal"
@@ -383,14 +407,15 @@ let tests =
             testCase "FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)" ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)``
             testCase "FileMemory.foldEdits: a Retire removes the item from the current memory set" ``FileMemory.foldEdits: a Retire removes the item from the current memory set``
             testCase "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits" ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
+            testCase "FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits" ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits``
             testCase "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported" ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
             testCase "FileMemory.reconcile repairs a parseable but drifted current item from the ledger" ``FileMemory.reconcile repairs a parseable but drifted current item from the ledger``
             testCase "FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger" ``FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger``
             testCase "FileMemory.reconcile removes a parseable ledger-orphan from the current memory set" ``FileMemory.reconcile removes a parseable ledger-orphan from the current memory set``
-            testCase "FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise" ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any revise``
+            testCase "FileMemory.reconcile keeps the parseable genesis-seeded profile before any successful profile edit" ``FileMemory.reconcile keeps the parseable genesis-seeded profile before any successful profile edit``
             testCase "FileMemory.reconcile keeps a parseable profile entry before any successful profile edit" ``FileMemory.reconcile keeps a parseable profile entry before any successful profile edit``
             testCase "FileMemory.reconcile removes a stale profile once the ledger retired profile" ``FileMemory.reconcile removes a stale profile once the ledger retired profile``
-            testCase "FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile" ``FileMemory.reconcile ignores a refused profile revise and preserves the seeded profile``
+            testCase "FileMemory.reconcile ignores a refused profile update and preserves the seeded profile" ``FileMemory.reconcile ignores a refused profile update and preserves the seeded profile``
             testCase "FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one" ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one``
             testCase "readPinned surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty" ``readPinned surfaces a corrupt profile as a notice, not silent-empty; an absent profile is honestly empty``
             testCase "readPinned furnishes every pinned entry — profile bare, others with their bracketed id" ``readPinned furnishes every pinned entry — profile bare, others with their bracketed id``
@@ -398,6 +423,8 @@ let tests =
             testCase "a pinned profile Set writes then supersedes the single named entry in place — one entry, latest content" ``a pinned profile Set writes then supersedes the single named entry in place — one entry, latest content``
             testCase "an identical profile Set is idempotent — a redrive does not re-stamp createdAt" ``an identical profile Set is idempotent — a redrive does not re-stamp createdAt``
             testCase "readPinned returns the pinned profile entry, [] when nothing is pinned" ``readPinned returns the pinned profile entry, [] when nothing is pinned``
-            testCase "seedProfile writes the initial profile once, never clobbering a later revision" ``seedProfile writes the initial profile once, never clobbering a later revision``
+            testCase "profile id is pinned by invariant, not by a mutable frontmatter flag" ``profile id is pinned by invariant, not by a mutable frontmatter flag``
+            testCase "FileMemory refuses unsafe explicit ids before they can become projection paths" ``FileMemory refuses unsafe explicit ids before they can become projection paths``
+            testCase "seedProfile writes the initial profile once, never clobbering a later profile update" ``seedProfile writes the initial profile once, never clobbering a later profile update``
         ]
     ]

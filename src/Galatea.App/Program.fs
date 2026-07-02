@@ -375,7 +375,7 @@ let main argv =
     (task {
         // Genesis (first startup only = no snapshot yet): copy the constitution from the editable seed file into the
         // store, exactly once (loadConstitution then reads it as the standing frame). The profile is OPTIONALLY
-        // seeded once from seed/profile.md (the owner's starting profile entry); the model revises it freely
+        // seeded once from seed/profile.md (the owner's starting profile entry); the model updates it through remember
         // thereafter, and editing the seed later cannot rewrite it. Absent → the profile starts empty, grown at
         // runtime. Then anchor a genesis snapshot so later runs hydrate from snapshot + store and the seed is never re-read.
         if Store.readSnapshot dir |> Option.isNone then

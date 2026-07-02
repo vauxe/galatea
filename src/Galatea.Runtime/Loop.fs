@@ -35,7 +35,7 @@ type Env =
       externalTool: ToolName -> bool // recovery classification: a crash-suspect (Started) EXTERNAL call resolves to an explicit unknown-outcome refusal instead of re-running (the model decides whether to re-issue); inward tools redrive at-least-once
       pace: unit -> Task<unit>     // compute pacing before a model step: slows, never forbids
       constitution: unit -> Part list // the seeded given (the standing frame), read fresh each model call — immutable
-      pinned: unit -> Part list // the model-authored pinned memory entries, furnished unconditionally into every frame (the reserved "profile" entry among them, by convention)
+      pinned: unit -> Part list // the model-authored pinned memory entries, furnished unconditionally into every frame (the reserved "profile" entry among them, by invariant)
       report: RuntimeStatus -> unit // surface the live snapshot for the `status` built-in (no-op if unused)
       notePromptChars: int -> unit } // report the assembled input's char size after each assemble — the shell pairs it with the provider's returned token count to calibrate the budget toward a contextWindow (no-op if unused)
 
@@ -161,9 +161,11 @@ module Loop =
             let mutable outcome = None
             while Option.isNone outcome do
                 try
-                    // mark the view as elided once anything has dropped from it (incl. an overflow halving this call)
-                    let viewTail = if live.elided || List.length recent < List.length live.recent then elisionMark :: recent else recent
-                    let prompt = Assemble.assemble (env.budget ()) (env.constitution ()) (env.pinned ()) viewTail (env.tools.catalog ())
+                    // mark the view as elided once anything has dropped from it (incl. an overflow halving this call).
+                    // The mark is mandatory view metadata, not ordinary recent history, so assemble budgets it as a
+                    // prefix instead of letting newest-tail trimming drop it first.
+                    let viewPrefix = if live.elided || List.length recent < List.length live.recent then [ elisionMark ] else []
+                    let prompt = Assemble.assembleWithRecentPrefix (env.budget ()) (env.constitution ()) (env.pinned ()) viewPrefix recent (env.tools.catalog ())
                     env.notePromptChars (Assemble.inputChars prompt) // pair with the returned token count to calibrate the budget toward a contextWindow
 
                     let! response = (env.model.respond prompt cts.Token).WaitAsync env.timeout

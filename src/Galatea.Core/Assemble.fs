@@ -1,8 +1,9 @@
 namespace Galatea.Core
 
-// Pure: furnish a finite attention view from the two standing givens (the seeded constitution + the model-authored
-// profile) + the recent tail of projected messages + the catalog, trimmed to the real window. Reads no State; the shell
-// supplies the inputs (the shell projects the Event ledger into the recent Message list; assemble only frames and trims).
+// Pure: furnish a finite attention view from the standing givens (the seeded constitution + model-authored pinned
+// memory entries) + mandatory view metadata + the recent tail of projected messages + the catalog, trimmed to the
+// real window. Reads no State; the shell supplies the inputs (the shell projects the Event ledger into the recent
+// Message list; assemble only frames and trims).
 module Assemble =
 
     let rec private partLen (part: Part) : int =
@@ -75,10 +76,15 @@ module Assemble =
     let recentBudget (budget: Budget) (constitution: Part list) (pinned: Part list) : int =
         max 0 (budget.chars - partsLength (frameSystem constitution pinned))
 
-    // Recent (volatile) is trimmed to whatever char budget the framed givens leave. The catalog rides through to the
-    // adapter, which renders it as native tool definitions (not text in the frame).
-    let assemble (budget: Budget) (constitution: Part list) (pinned: Part list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
+    // Recent (volatile) is trimmed to whatever char budget the framed givens leave. Mandatory view metadata is a
+    // prefix: it is not ledger history and must not be the first thing trimmed when ordinary recent history fills the
+    // tail. The catalog rides through to the adapter, which renders it as native tool definitions (not text in the frame).
+    let assembleWithRecentPrefix (budget: Budget) (constitution: Part list) (pinned: Part list) (prefix: Message list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
         let system = frameSystem constitution pinned
+        let ordinaryBudget = max 0 (recentBudget budget constitution pinned - messagesLength prefix)
         { system = system
-          recent = trimMessages (recentBudget budget constitution pinned) recent
+          recent = prefix @ trimMessages ordinaryBudget recent
           catalog = catalog }
+
+    let assemble (budget: Budget) (constitution: Part list) (pinned: Part list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
+        assembleWithRecentPrefix budget constitution pinned [] recent catalog

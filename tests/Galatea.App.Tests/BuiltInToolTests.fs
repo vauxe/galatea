@@ -217,7 +217,7 @@ let ``renderHistory: a refused tool result renders honestly (noted channel); an 
 
 let ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)`` () =
     // the current memory set / ledger-history invariant made REACHABLE: a retire's ToolCall carries only the id, but the original
-    // remember's ToolCall carries the content, and both surface in the `called` channel — so a retired (or revised) memory's
+    // remember's ToolCall carries the content, and both surface in the `called` channel — so a retired memory's
     // content stays reachable through recall scope:history, not just durable as raw ledger bytes.
     let events: (int64 * Event) list =
         [ 100L, Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{\"content\":\"my cat is named Pixel\"}") ], None)

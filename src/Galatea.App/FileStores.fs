@@ -65,10 +65,34 @@ module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
 
-    // The reserved, well-known name of the standing self-entry — pinned by convention, furnished like any pinned
+    // The reserved, well-known name of the standing self-entry — pinned by invariant, furnished like any pinned
     // entry (never a scope tag, never a relevance guess). The writer and reader both go through this id so they
     // always agree.
     let profileId = MemoryId "profile"
+
+    let idMaxLength = 80
+    let idPattern = sprintf "^[A-Za-z0-9_-]{1,%d}$" idMaxLength
+    let idInvalidCharPattern = "[^A-Za-z0-9_-]"
+    let private validIdMessage = "memory id must match " + idPattern
+
+    let private validIdChar c =
+        ('A' <= c && c <= 'Z')
+        || ('a' <= c && c <= 'z')
+        || ('0' <= c && c <= '9')
+        || c = '_'
+        || c = '-'
+
+    let private validIdText (id: string) =
+        not (isNull id)
+        && id.Length >= 1
+        && id.Length <= idMaxLength
+        && (id |> Seq.forall validIdChar)
+
+    let private parseId (raw: string) : Result<MemoryId, string> =
+        if validIdText raw then Ok(MemoryId raw) else Error validIdMessage
+
+    let private requireId (MemoryId id) =
+        if validIdText id then id else invalidArg "id" validIdMessage
 
     let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
 
@@ -93,7 +117,7 @@ module FileMemory =
     // contain ---) is everything after the closing fence, so content is never mangled.
     let ofMarkdown (text: string) : MemoryItem =
         // Split on '\n' WITHOUT normalizing CRLF: any trailing '\r' stays on the line, so a body authored with \r\n
-        // round-trips VERBATIM (lossless, and Revise's identical-content no-op holds). Frontmatter values are .Trim()'d
+        // round-trips VERBATIM (lossless, and the identical-content no-op holds). Frontmatter values are .Trim()'d
         // below, and the fence match is CR-tolerant, so this only preserves the body — never mangles parsing.
         let lines = text.Split('\n')
         let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---" || l = "---\r")) // index of the closing fence
@@ -116,10 +140,14 @@ module FileMemory =
                     | [| h; mt |] when h <> "" -> Some(Image { hash = h; mediaType = mt })
                     | _ -> None)
             | _ -> []
-        { id = MemoryId(get "id")
+        let id =
+            match parseId (get "id") with
+            | Ok id -> id
+            | Error reason -> failwith reason
+        { id = id
           content = (if body = "" then [] else [ Text body ]) @ images
           createdAt = Instant(parseLong (get "createdAt"))
-          pinned = get "pinned" = "true" }
+          pinned = id = profileId || get "pinned" = "true" }
 
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
@@ -127,8 +155,7 @@ module FileMemory =
         let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ",")
         MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
 
-    let private safe (id: string) = id.Replace(Path.DirectorySeparatorChar, '_').Replace(':', '_')
-    let private fileOf (dir: string) (MemoryId id) = Path.Combine(memDir dir, safe id + ".md")
+    let private fileOf (dir: string) id = Path.Combine(memDir dir, requireId id + ".md")
 
     let private readItem (path: string) =
         try Some(ofMarkdown (File.ReadAllText path))
@@ -156,16 +183,29 @@ module FileMemory =
         fs.Write(bytes, 0, bytes.Length)
         fs.Flush true // a formed memory is durable before the referencing event is journaled
 
-    // Strict JSON-object field readers for remember's optional id/pin (bare args are content, never an id).
-    let private jsonStrOpt (name: string) (raw: string) : string option =
+    // Strict JSON-object field readers for current memory edits.
+    // Bare strings are not memory-edit schema; they stay a convention for other inward tools that explicitly use it.
+    let private jsonObjectStringOpt (name: string) (raw: string) : string option =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
             if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then None
             else
                 match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> (match v.GetString() with "" -> None | s -> Some s)
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> Some(v.GetString())
                 | _ -> None
         with _ -> None
+
+    let private jsonObjectIdOpt (raw: string) : Result<MemoryId option, string> =
+        try
+            use d = System.Text.Json.JsonDocument.Parse raw
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then Ok None
+            else
+                match d.RootElement.TryGetProperty "id" with
+                | false, _ -> Ok None
+                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String ->
+                    parseId (v.GetString()) |> Result.map Some
+                | _ -> Error validIdMessage
+        with _ -> Ok None
 
     let private jsonBoolOpt (name: string) (raw: string) : bool option =
         try
@@ -178,19 +218,25 @@ module FileMemory =
                 | _ -> None
         with _ -> None
 
-    // Parse a memory-edit tool call into a MemoryEdit — the ONE definition, shared by the live tool handlers
+    // Parse a current memory-edit tool call into a MemoryEdit — the ONE definition, shared by the live tool handlers
     // (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
-    // "revise" is no longer a live tool, but ledgers journal its calls forever, so its mapping (a pinned upsert of
-    // the reserved profile entry) folds forever too.
     // None = not a memory edit, or empty/invalid args (the handler messages that into its "(... needs ...)" message).
-    let editOf (tool: string) (rawArgs: string) : MemoryEdit option =
+    let parseEditOf (tool: string) (rawArgs: string) : Result<MemoryEdit, string> option =
         match tool with
         | "remember" ->
-            (match Format.jsonFieldOrBare "content" rawArgs with
-             | "" -> None
-             | c -> Some(Set(jsonStrOpt "id" rawArgs |> Option.map MemoryId, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
-        | "revise" -> (match Format.jsonFieldOrBare "content" rawArgs with "" -> None | c -> Some(Set(Some profileId, [ Text c ], Some true)))
-        | "retire" -> (match Format.jsonFieldOrBare "id" rawArgs with "" -> None | id -> Some(Retire(MemoryId id)))
+            match jsonObjectStringOpt "content" rawArgs with
+            | None
+            | Some "" -> None
+            | Some c ->
+                match jsonObjectIdOpt rawArgs with
+                | Error reason -> Some(Error reason)
+                | Ok(Some id) -> Some(Ok(Set(Some id, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
+                | Ok None -> Some(Ok(Set(None, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
+        | "retire" ->
+            match jsonObjectIdOpt rawArgs with
+            | Ok(Some id) -> Some(Ok(Retire id))
+            | Ok None -> None
+            | Error reason -> Some(Error reason)
         | _ -> None
 
     type private FoldState =
@@ -204,7 +250,9 @@ module FileMemory =
             let id = idOpt |> Option.defaultValue (idOf content)
             let (MemoryId key) = id
             let existing = Map.tryFind key state.current
-            let pin = pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+            let pin =
+                if id = profileId then true
+                else pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
             match idOpt, existing with
             | None, Some _ -> state // content-addressed duplicate → the first stamp stands (idempotent redrive)
             | _, Some e when e.content = content && e.pinned = pin -> state // identical upsert → no re-stamp
@@ -234,8 +282,9 @@ module FileMemory =
                         ||> List.fold (fun pending part ->
                             match part with
                             | ToolCall(cid, ToolName t, Args a) ->
-                                match editOf t a with
-                                | Some edit -> Map.add cid edit pending
+                                match parseEditOf t a with
+                                | Some(Ok edit) -> Map.add cid edit pending
+                                | Some(Error _) -> pending
                                 | None -> pending
                             | _ -> pending)
                     { state with pendingEdits = pending }
@@ -318,7 +367,7 @@ module FileMemory =
         repaired, unreconciled
 
     // Read every pinned entry as raw content parts, oldest-first — the furnisher's source ([] when none is pinned).
-    // The reserved "profile" entry renders without a header (the standing self-entry by convention); other pinned
+    // The reserved "profile" entry renders without a header (the standing self-entry by invariant); other pinned
     // entries carry their bracketed id. Loud, not silent-empty: a present-but-corrupt profile file must not read as
     // "no profile yet" (fabricated emptiness) — it surfaces a notice.
     let readPinned (dir: string) : Part list =
@@ -342,9 +391,9 @@ module FileMemory =
             |> List.concat
 
     // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
-    // attempt never clobbers a profile the model authored via Revise. Goes through the same toMarkdown format the
+    // attempt never clobbers a profile the model authored through remember. Goes through the same toMarkdown format the
     // reader expects, so seed and reader stay in lockstep. The model owns it thereafter (editing the seed cannot rewrite
-    // it). A blank seed writes nothing; an absent or empty starting profile is honestly empty until revised.
+    // it). A blank seed writes nothing; an absent or empty starting profile is honestly empty until updated.
     let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
         let path = fileOf dir profileId
         if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
@@ -368,7 +417,9 @@ module FileMemory =
                         let id = idOpt |> Option.defaultValue (idOf content)
                         let path = fileOf dir id
                         let existing = readItem path
-                        let pin = pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+                        let pin =
+                            if id = profileId then true
+                            else pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
                         let unchanged =
                             match idOpt, existing with
                             | None, Some _ -> true
