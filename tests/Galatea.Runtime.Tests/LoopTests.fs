@@ -173,6 +173,15 @@ let ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered —
     Expect.isEmpty (Store.readLedgerAfter dir 0) "should be empty" // the no-op fold was not journaled — no duplicate in the ledger
     Expect.isEmpty (toolResults live.recent) "should be empty"     // and no phantom Tool message in the tail
 
+let ``a Mark folds inertly — journaled and projected as a substrate fact, never a trigger`` () =
+    let dir = tmpDir ()
+    let _, _, ui = recordingUi ()
+    // modelReturning [] would throw if the loop called the model — a Mark must never trigger one.
+    let live = (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ Mark "(process started — model: test)" ]).Result
+    Expect.isFalse (live.state.active) "should not hold"
+    Expect.isTrue (live.recent |> List.exists (fun m -> m.role = User(Sender "substrate") && m.content = [ Text "(process started — model: test)" ])) "should hold"
+    Expect.equal ((Store.readLedgerAfter dir 0) |> List.map (fun r -> r.event)) ([ Mark "(process started — model: test)" ]) "should be equal"
+
 let ``the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole`` () =
     let dir = tmpDir ()
     let _, _, ui = recordingUi ()
@@ -420,6 +429,7 @@ let tests =
             testCase "one ModelResponse with several tool calls dispatches concurrently, not serially" ``one ModelResponse with several tool calls dispatches concurrently, not serially``
             testCase "the recent tail carries the conversation just had (a User message then an Agent message)" ``the recent tail carries the conversation just had (a User message then an Agent message)``
             testCase "an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger" ``an absorbed (duplicate) ToolResolved is neither journaled nor rendered — at-least-once redrive can't duplicate the ledger``
+            testCase "a Mark folds inertly — journaled and projected as a substrate fact, never a trigger" ``a Mark folds inertly — journaled and projected as a substrate fact, never a trigger``
             testCase "the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole" ``the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole``
             testCase "recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal" ``recovery never re-runs a crash-suspect external call — it resolves to an explicit unknown-outcome refusal``
             testCase "the loop drops the oldest from the view by recency — no runtime summary, lossless underneath" ``the loop drops the oldest from the view by recency — no runtime summary, lossless underneath``

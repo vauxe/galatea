@@ -53,6 +53,8 @@ module Decide =
 
         | ToolResolved (id, _outcome) -> onToolResolved state id
 
+        | Mark _ -> state, [] // a lifecycle fact: journaled and projected, never a trigger and never a command
+
         | ModelError _ ->
             // the model call gave no honest answer; the shell surfaces a system Notice, never fabricated model output.
             if not state.modelCallInFlight then state, [] else quiesce state

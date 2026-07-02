@@ -27,7 +27,7 @@ module BuiltinTools =
 
     // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default curated memories) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
-    // epoch-ms range; kind/source = history-only (heard|said|called|noted|model_error, and who); limit = the most-recent N. Provided
+    // epoch-ms range; kind/source = history-only (heard|said|called|noted|marked|model_error, and who); limit = the most-recent N. Provided
     // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
     type RecallFilter =
         { query: string option
@@ -182,6 +182,7 @@ module BuiltinTools =
                 | ToolResolved (cid, o) ->
                     let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
                     [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
+                | Mark note -> [ ts, "marked", "substrate", note ]
                 | ModelError d -> [ ts, "model_error", "-", "no answer — " + d ])
         let lc (s: string) = s.ToLowerInvariant()
         let kept =
@@ -213,8 +214,8 @@ module BuiltinTools =
         let (ToolName name) = recallRef
         let schema =
             { tool = recallRef
-              description = "Read this instance's memory or ledger transcript. No args -> curated memories. Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads the full transcript instead: heard messages / replies / tool calls (with their content) / tool results / model errors. With history scope, {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"model_error\", \"source\": source} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what the filter selects: the most-recent N selected, listed oldest-first."
-              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, or model_error"},"source":{"type":"string","description":"with scope=history: source name"}}}""" }
+              description = "Read this instance's memory or ledger transcript. No args -> curated memories. Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads the full transcript instead: heard messages / replies / tool calls (with their content) / tool results / model errors. With history scope, {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"marked\"|\"model_error\", \"source\": source} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what the filter selects: the most-recent N selected, listed oldest-first."
+              schema = Some """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, marked, or model_error"},"source":{"type":"string","description":"with scope=history: source name"}}}""" }
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {
