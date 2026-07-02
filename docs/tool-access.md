@@ -12,7 +12,7 @@ these entries.
 ## Files
 
 `fs` gives bounded file reads and writes. It cannot expose the store, including
-`state.sqlite`, `memory/`, `status/`, `blobs/`, or `logs/`.
+`state.sqlite`, `memory/`, `blobs/`, or `logs/`.
 
 ```jsonc
 {
@@ -38,7 +38,7 @@ arbitrary command execution is acceptable. `timeout` is in seconds.
 ## MCP
 
 Stdio MCP servers are local unconfined processes. MCP Streamable HTTP endpoints
-are trusted endpoints and are not constrained by `allowedHosts`. Mount only
+are trusted endpoints. Mount only
 servers you trust with the effective privileges of the Galatea process. Use
 exactly one of `command` or `url`; `args` applies only to stdio `command`.
 

@@ -88,8 +88,8 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
     let store = tmpDir ()
     let work = tmpDir ()
     let toolAccess: ToolAccessConfig list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
     let externalTools, _ = ExternalTools.provision store (blobsTmp ()) toolAccess
     let mem: Memory = { remember = (fun _ -> Task.FromResult()); readAll = (fun () -> Task.FromResult []) }
     let tools = BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "ok" ])) None externalTools

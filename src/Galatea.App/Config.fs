@@ -39,7 +39,6 @@ type ToolAccessConfig =
     { kind: string            // "fs" | "run" | "mcp"
       reads: string list      // directories the tool may read
       writes: string list     // directories the tool may write
-      allowedHosts: string list     // reserved allowlist for the future sandbox backend; not enforced for current run/MCP reach
       timeoutSec: float
       command: string         // mcp stdio only: the server command to spawn
       commandArgs: string list // mcp stdio only: its arguments
@@ -231,7 +230,7 @@ module Config =
     let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
     // The owner-provisioned external tool access entries (top-level `tools` array). Each entry's fields are the
-    // `ToolAccessConfig` record below (kind, reads?, writes?, allowedHosts?, timeout?, command?, args?, url?, prefix?, shell?,
+    // `ToolAccessConfig` record below (kind, reads?, writes?, timeout?, command?, args?, url?, prefix?, shell?,
     // shellArgs?, and the load-bearing `unconfined` that gates `run`). Absent/malformed → []; a non-object or kind-less entry
     // is dropped — never crashes the loop's startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolAccessConfig list =
@@ -264,7 +263,6 @@ module Config =
                             { kind = str "kind" ""
                               reads = strList "reads"
                               writes = strList "writes"
-                              allowedHosts = strList "allowedHosts"
                               // a non-positive timeout would make CancellationTokenSource throw / cancel instantly; a
                               // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
                               // anything outside (0, 24h] as invalid and fall back to the default.
