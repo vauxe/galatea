@@ -165,7 +165,7 @@ module FileMemory =
 
     type private FoldState =
         { current: Map<string, MemoryItem>
-          pendingEdits: Map<int, MemoryEdit>  // edits whose ToolCall has folded but whose committing ToolCompleted has not, keyed by ToolCallId
+          pendingEdits: Map<int, MemoryEdit>  // edits whose ToolCall has folded but whose committing ToolResolved has not, keyed by ToolCallId
           profileEdited: bool }
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
@@ -206,19 +206,19 @@ module FileMemory =
                                 | None -> pending
                             | _ -> pending)
                     { state with pendingEdits = pending }
-                | ToolCompleted(ToolCallId id, Returned _) ->
+                | ToolResolved(ToolCallId id, Returned _) ->
                     let edit = Map.tryFind id state.pendingEdits
                     let state = { state with pendingEdits = Map.remove id state.pendingEdits }
                     match edit with
                     | Some edit -> applyCommit state ts edit
                     | None -> state
-                | ToolCompleted(ToolCallId id, Refused _) ->
+                | ToolResolved(ToolCallId id, Refused _) ->
                     { state with pendingEdits = Map.remove id state.pendingEdits }
                 | _ -> state)
         sortedCurrent final.current, final.profileEdited
 
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
-    // the matching ToolCompleted(Returned ...), stamped by the ledger's commit time. Write remains content-addressed +
+    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. Write remains content-addressed +
     // idempotent-first; Revise overwrites the profile; Retire removes. Failed/refused calls never become current memory.
     let foldEdits (events: (int64 * Event) list) : MemoryItem list =
         foldEditState events |> fst

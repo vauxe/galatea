@@ -144,7 +144,7 @@ let ``FileMemory.remember includes image mediaType in the content-addressed id``
 
 let private memorySucceeded callTs cid tool args answerTs =
     [ callTs, Reply([ ToolCall(ToolCallId cid, ToolName tool, Args args) ], None)
-      answerTs, ToolCompleted(ToolCallId cid, Returned [ Text "ok" ]) ]
+      answerTs, ToolResolved(ToolCallId cid, Returned [ Text "ok" ]) ]
 
 let ``FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)`` () =
     let events: (int64 * Event) list =
@@ -156,7 +156,7 @@ let ``FileMemory.foldEdits replays the ledger to the current memory set (Write i
     let items = FileMemory.foldEdits events
     Expect.equal (List.length items) (3) "two distinct memories + the profile"
     let alpha = items |> List.find (fun i -> Format.partsText i.content = "alpha")
-    Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first by successful ToolCompleted time, not attempted-call time"
+    Expect.equal (alpha.createdAt) (Instant 100L) "Write is idempotent-first by successful ToolResolved time, not attempted-call time"
     let prof = items |> List.find (fun i -> i.id = FileMemory.profileId)
     Expect.equal (Format.partsText prof.content) ("profile v2") "Revise: the last write wins"
 
@@ -166,10 +166,10 @@ let ``FileMemory.foldEdits: a Retire removes the item from the current memory se
     let withRetire = one @ memorySucceeded 190L 2 "retire" (sprintf "{\"id\":\"%s\"}" eid) 200L
     Expect.isEmpty (FileMemory.foldEdits withRetire) "the retired memory is gone from the current memory set"
 
-let ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolCompleted commits`` () =
+let ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits`` () =
     let events =
         [ 100L, Reply([ ToolCall(ToolCallId 1, ToolName "remember", Args "{\"content\":\"not committed\"}") ], None)
-          200L, ToolCompleted(ToolCallId 1, Refused "disk failed") ]
+          200L, ToolResolved(ToolCallId 1, Refused "disk failed") ]
     Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
 
 let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported`` () =
@@ -262,7 +262,7 @@ let ``FileMemory.reconcile ignores a refused profile revise and preserves the se
     FileMemory.seedProfile dir (clockRef (ref 100L)) "seeded profile"
     let events =
         [ 200L, Reply([ ToolCall(ToolCallId 1, ToolName "revise", Args "{\"content\":\"failed rewrite\"}") ], None)
-          250L, ToolCompleted(ToolCallId 1, Refused "disk failed") ]
+          250L, ToolResolved(ToolCallId 1, Refused "disk failed") ]
     let _, unreconciled = FileMemory.reconcile dir events
     Expect.isEmpty unreconciled "a refused profile edit is not a ledger-authored current profile"
     Expect.equal (FileMemory.readProfile dir) ([ Text "seeded profile" ]) "the current profile remains furnished until a successful profile edit"
@@ -353,7 +353,7 @@ let tests =
             testCase "FileMemory.remember includes image mediaType in the content-addressed id" ``FileMemory.remember includes image mediaType in the content-addressed id``
             testCase "FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)" ``FileMemory.foldEdits replays the ledger to the current memory set (Write idempotent-first ts; Revise last-wins)``
             testCase "FileMemory.foldEdits: a Retire removes the item from the current memory set" ``FileMemory.foldEdits: a Retire removes the item from the current memory set``
-            testCase "FileMemory.foldEdits ignores refused memory calls because only a successful ToolCompleted commits" ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolCompleted commits``
+            testCase "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits" ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
             testCase "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported" ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
             testCase "FileMemory.reconcile repairs a parseable but drifted current item from the ledger" ``FileMemory.reconcile repairs a parseable but drifted current item from the ledger``
             testCase "FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger" ``FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger``

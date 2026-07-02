@@ -158,11 +158,11 @@ module BuiltinTools =
     // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
     // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `called` (a tool call the model made — who =
     // the tool, text = its args; so a memory edit's CONTENT is reachable here), `noted` (a tool result — who = the
-    // tool name the ToolCall carries), `model_error` (a model-call failure, who = "-"; a tool's no-answer is a ToolCompleted Refused,
+    // tool name the ToolCall carries), `model_error` (a model-call failure, who = "-"; a tool's no-answer is a ToolResolved Refused,
     // not this). `id` selects a memory, so it has no match here -> honestly empty. Pure; Program supplies the ledger.
     let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : ToolOutcome =
         let whoOf (Sender s) = s
-        // attribute a tool result by the ToolCall that issued its ToolCallId (the ToolCall always precedes its ToolCompleted in the ledger).
+        // attribute a tool result by the ToolCall that issued its ToolCallId (the ToolCall always precedes its ToolResolved in the ledger).
         let toolByCid =
             events
             |> List.collect (fun (_, ev) -> match ev with Reply (bs, _) -> bs |> List.choose (function ToolCall(c, ToolName t, _) -> Some(c, t) | _ -> None) | _ -> [])
@@ -179,7 +179,7 @@ module BuiltinTools =
                     // retire id) is reachable here: the verbatim past behind the current memory set.
                     let called = parts |> List.choose (function ToolCall(_, ToolName t, Args a) -> Some(ts, "called", t, a) | _ -> None)
                     said @ called
-                | ToolCompleted (cid, o) ->
+                | ToolResolved (cid, o) ->
                     let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
                     [ ts, "noted", tool, (match o with Returned ps -> Format.partsText ps | Refused why -> "refused — " + why) ]
                 | ModelError d -> [ ts, "model_error", "-", "no answer — " + d ])

@@ -3,7 +3,7 @@ module Galatea.Core.PropertyTests
 // Property-based tests for the pure core: the laws the algebra must hold for ALL inputs, not just the
 // hand-picked examples in UnitTests.fs. FsCheck generates States/Events/Messages and shrinks any counterexample to
 // its minimal form. These pin the derivation's load-bearing guarantees: decide is total and routes (never both
-// model calls and tool calls at once), an absorbed ToolCompleted is inert, and assemble respects the budget.
+// model calls and tool calls at once), an absorbed ToolResolved is inert, and assemble respects the budget.
 
 open Expecto
 open Galatea.TestSupport
@@ -23,9 +23,9 @@ let tests =
                 let _, cmds = Decide.decide s e
                 not (List.exists isCallModel cmds && List.exists isCallTool cmds))
 
-            testPropertyWithConfig fsConfig "a ToolCompleted for an unknown ToolCallId is absorbed — no state change, no commands" (fun (n: int) (o: ToolOutcome) ->
+            testPropertyWithConfig fsConfig "a ToolResolved for an unknown ToolCallId is absorbed — no state change, no commands" (fun (n: int) (o: ToolOutcome) ->
                 // State.initial has an empty `pendingToolCalls`, so any ToolCallId is unknown → the completion is inert.
-                Decide.decide State.initial (ToolCompleted(ToolCallId n, o)) = (State.initial, []))
+                Decide.decide State.initial (ToolResolved(ToolCallId n, o)) = (State.initial, []))
 
             testPropertyWithConfig fsConfig "assemble trims recent to the budget the givens leave, keeping the newest" (fun (recent: Message list) (chars: int) ->
                 // Message-granularity trim: the kept tail is a SUFFIX of recent (the newest messages), and it either fits

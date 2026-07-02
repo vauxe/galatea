@@ -59,9 +59,9 @@ let ``calls are called, then the completed join calls the model again`` () =
     Expect.isFalse (hasCallModel e1) "should not hold"
     Expect.equal (List.length (callsOf e1)) (2) "should be equal"
     Expect.isTrue (s1.continueRequested) "should hold"
-    let s2, e2 = Decide.decide s1 (ToolCompleted(ToolCallId 1, Returned [ Text "ok" ]))
+    let s2, e2 = Decide.decide s1 (ToolResolved(ToolCallId 1, Returned [ Text "ok" ]))
     Expect.isFalse (hasCallModel e2) "should not hold"   // join still open
-    let s3, e3 = Decide.decide s2 (ToolCompleted(ToolCallId 2, Refused "boom"))
+    let s3, e3 = Decide.decide s2 (ToolResolved(ToolCallId 2, Refused "boom"))
     Expect.isTrue (hasCallModel e3) "should hold"         // last tool outcome (even a Refused) discharges the join -> another CallModel
     Expect.equal (Set.count s3.pendingToolCalls) (0) "should be equal"
 
@@ -89,8 +89,8 @@ let ``a reply with no CallModel in flight is absorbed`` () =
     Expect.isEmpty (cmds) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
-let ``a ToolCompleted for an unknown call is absorbed without command`` () =
-    let s, cmds = Decide.decide s0 (ToolCompleted(ToolCallId 999, Returned [ Text "ok" ]))
+let ``a ToolResolved for an unknown call is absorbed without command`` () =
+    let s, cmds = Decide.decide s0 (ToolResolved(ToolCallId 999, Returned [ Text "ok" ]))
     Expect.isEmpty (cmds) "should be empty"
     Expect.equal (s) (s0) "should be equal"
 
@@ -187,7 +187,7 @@ let tests =
             testCase "a ModelError completes without model output" ``a ModelError completes without model output``
             testCase "a ModelError with no CallModel in flight is absorbed" ``a ModelError with no CallModel in flight is absorbed``
             testCase "a reply with no CallModel in flight is absorbed" ``a reply with no CallModel in flight is absorbed``
-            testCase "a ToolCompleted for an unknown call is absorbed without command" ``a ToolCompleted for an unknown call is absorbed without command``
+            testCase "a ToolResolved for an unknown call is absorbed without command" ``a ToolResolved for an unknown call is absorbed without command``
             testCase "decide ignores the reasoning string — same routing with or without it" ``decide ignores the reasoning string — same routing with or without it``
             testCase "the clock sender is input like any other — the core never branches on who" ``the clock sender is input like any other — the core never branches on who``
             testCase "assemble keeps the constitution frame whole and trims the recent tail to budget" ``assemble keeps the constitution frame whole and trims the recent tail to budget``
