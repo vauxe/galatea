@@ -24,7 +24,7 @@ type LedgerRecord = { seq: int; ts: int64; event: Event } // ts = epoch-ms the e
 type Snapshot = { watermark: int; state: State }
 
 // The instance store. `state.sqlite` is the authoritative structured store for events, the current snapshot,
-// the command outbox, and armed wakes. Human-readable memory/status/log projections live beside it, not inside the
+// the command outbox, and armed wakes. Human-readable memory projections and logs live beside it, not inside the
 // model of the fold. Writes are idempotent so tail-replay re-applies a fold's outbox without disturbing commands that
 // already progressed.
 module Store =
@@ -460,7 +460,7 @@ module Store =
         useRollbackJournal conn
         if creating then ensureSchema conn else validateSchema conn
 
-        for child in [ "memory"; "status"; "blobs"; "logs" ] do
+        for child in [ "memory"; "blobs"; "logs" ] do
             Directory.CreateDirectory(Path.Combine(dir, child)) |> ignore
 
     // ---- store lock: one process per store (single-writer safety) ----

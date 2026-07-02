@@ -20,7 +20,7 @@ This note records the role, project, config, seed, and store layout wired throug
 | artifact | purpose |
 |---|---|
 | code | the cloned repo |
-| role | reusable seed material under `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md`, `skills/`, and future `ui/` assets |
+| role | reusable seed material under `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md` and `skills/` |
 | store | per-instance state: `state.sqlite` authority/control data, human-readable memory/status projections, blobs, logs, lock, and copied seed |
 | config | owner wiring: provider, tool access, paths, and key env var names; no raw secrets |
 
@@ -34,12 +34,10 @@ This note records the role, project, config, seed, and store layout wired throug
     constitution.md
     profile.md
     skills/
-    ui/           # reserved for future UI assets
 
 ~/.local/state/galatea/<role>/<sanitized-project>/
   state.sqlite
   memory/
-  status/
   blobs/
   logs/
   constitution.md
@@ -95,15 +93,13 @@ ToolAccess-enforced entries:
 
 - `fs`: bounded reads/writes.
 
-Dimensions include `reads`, `writes`, `allowedHosts`, `timeout` (in seconds),
-`shell`, `command`, `args`, and `url` as applicable. Today `fs` enforces path bounds. `allowedHosts` is
-reserved for the sandbox backend and does not constrain current `run` or MCP
-reach.
+Dimensions include `reads`, `writes`, `timeout` (in seconds), `shell`,
+`command`, `args`, and `url` as applicable. Today `fs` enforces path bounds.
 
 Unconfined entries:
 
-- `run`: shell/process reach; skipped unless `unconfined: true`. Reads, writes,
-  and `allowedHosts` are not enforced until OS sandboxing lands.
+- `run`: shell/process reach; skipped unless `unconfined: true`. Reads and
+  writes are not enforced until OS sandboxing lands.
 - `mcp`: stdio server command/args or MCP Streamable HTTP URL. Use exactly one of
   `command` or `url`; `args` applies only to `command`. Neither form is
   constrained by `ToolAccess` bounds; see [tool-access.md](tool-access.md) for

@@ -92,11 +92,11 @@ let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAcc
         Store.init parentStore
         let blobs = FileBlobStore.create parentStore
         let toolAccess =
-            [ { kind = "fs"; reads = [ tempRoot ]; writes = [ tempRoot ]; allowedHosts = []; timeoutSec = 10.0
+            [ { kind = "fs"; reads = [ tempRoot ]; writes = [ tempRoot ]; timeoutSec = 10.0
                 command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
-              { kind = "fs"; reads = [ parentStore ]; writes = [ parentStore ]; allowedHosts = []; timeoutSec = 10.0
+              { kind = "fs"; reads = [ parentStore ]; writes = [ parentStore ]; timeoutSec = 10.0
                 command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
-              { kind = "run"; reads = [ tempRoot ]; writes = [ tempRoot ]; allowedHosts = []; timeoutSec = 10.0
+              { kind = "run"; reads = [ tempRoot ]; writes = [ tempRoot ]; timeoutSec = 10.0
                 command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
         let provisioned, warnings = ExternalTools.provision parentStore blobs toolAccess
         Expect.contains (provisioned |> Map.toList |> List.map fst) "fs_read" "the parent store is outside the temp ToolAccess entry, so fs is available to the parent"
@@ -135,7 +135,7 @@ let ``spawn writes child tool-output blobs into the parent blob store before del
     File.WriteAllBytes(imagePath, imageBytes)
     let blobs = FileBlobStore.create parentStore
     let toolAccess =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0
             command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let provisioned, warnings = ExternalTools.provision parentStore blobs toolAccess
     Expect.isEmpty warnings "the parent ToolAccess entry should validate"

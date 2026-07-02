@@ -27,10 +27,10 @@ let ``ExternalTools.provision builds the fs + run external tool set, refuses an 
     let store = storeDir ()
     let work = tmpDir ()
     let toolAccess: ToolAccessConfig list =
-        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
-          { kind = "run"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
-          { kind = "fs"; reads = [ store ]; writes = []; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } // touches the store → rejected
-          { kind = "frobnicate"; reads = []; writes = []; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ] // unknown → warned
+        [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
+          { kind = "run"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
+          { kind = "fs"; reads = [ store ]; writes = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } // touches the store → rejected
+          { kind = "frobnicate"; reads = []; writes = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ] // unknown → warned
     let tools, warnings = ExternalTools.provision store (blobsIn ()) toolAccess
     // the complete local external tool set: structured / multimodal file I/O + the shell. (search / net / sequencing are run.)
     for name in [ "fs_read"; "fs_write"; "fs_edit"; "run" ] do
@@ -43,7 +43,7 @@ let ``ExternalTools.provision builds the fs + run external tool set, refuses an 
 
 let ``fs tools round-trip within the allowed workspace, refuse a path outside it, and read an image as an Image part`` () =
     let work = tmpDir ()
-    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
+    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let call name (args: string) = (reg.call { tool = ToolName name; args = Args args }).Result
     // write then read back, within ToolAccess
@@ -66,7 +66,7 @@ let ``fs tools round-trip within the allowed workspace, refuse a path outside it
 
 let ``fs_edit replaces a unique snippet; refuses outside ToolAccess; honest on not-found and non-unique`` () =
     let work = tmpDir ()
-    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
+    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let call name (args: string) = (reg.call { tool = ToolName name; args = Args args }).Result
     let f = Path.Combine(work, "code.txt")
@@ -93,7 +93,7 @@ let ``fs_edit replaces a unique snippet; refuses outside ToolAccess; honest on n
 
 let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole file`` () =
     let work = tmpDir ()
-    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
+    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let call name (args: string) = (reg.call { tool = ToolName name; args = Args args }).Result
     let f = Path.Combine(work, "lines.txt")
@@ -126,7 +126,7 @@ let ``fs_read offset/limit returns a 1-based line slice; absent reads the whole 
 let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips through fs_edit`` () =
     // regression guard: normalizing CRLF→LF in a slice would make a read snippet fail to match on disk.
     let work = tmpDir ()
-    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
+    let tools, _ = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "fs"; reads = [ work ]; writes = [ work ]; timeoutSec = 10.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     let reg = ToolRegistry.create tools
     let call name (args: string) = (reg.call { tool = ToolName name; args = Args args }).Result
     let f = Path.Combine(work, "crlf.txt")
@@ -142,7 +142,7 @@ let ``fs_read slice preserves CRLF so a multi-line snippet still round-trips thr
 
 let ``run executes a shell command via bash -lc (unconfined — sandbox set aside), sequences, and refuses bad args; provisioning warns it is unconfined`` () =
     let work = tmpDir ()
-    let tools, warnings = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 5.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
+    let tools, warnings = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; timeoutSec = 5.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] } ]
     Expect.isTrue (warnings |> List.exists (fun w -> w.Contains "UNCONFINED")) ("the owner must be warned run is unconfined")
     let reg = ToolRegistry.create tools
     // a shell command runs, with sequencing (a && b) in ONE call
@@ -158,7 +158,7 @@ let ``run executes a shell command via bash -lc (unconfined — sandbox set asid
 
 let ``run is NOT registered without the unconfined opt-in`` () =
     let work = tmpDir ()
-    let tools, warnings = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; allowedHosts = []; timeoutSec = 5.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
+    let tools, warnings = ExternalTools.provision (storeDir ()) (blobsIn ()) [ { kind = "run"; reads = [ work ]; writes = [ work ]; timeoutSec = 5.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] } ]
     Expect.isFalse (Map.containsKey "run" tools) ("run must not register without unconfined: true")
     Expect.isTrue (warnings |> List.exists (fun w -> w.Contains "skipped")) ("the owner must be told run was skipped")
 

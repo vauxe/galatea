@@ -46,9 +46,9 @@ let internal modelFn (f: Prompt -> ModelResponse) : Model = { respond = fun p _ 
 let internal modelFault: Model = { respond = fun _ _ -> Task.FromException<ModelResponse>(Exception "the model is unreachable") }
 
 let internal fsAccess ws : ToolAccessConfig =
-    { kind = "fs"; reads = [ ws ]; writes = [ ws ]; allowedHosts = []; timeoutSec = 30.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
+    { kind = "fs"; reads = [ ws ]; writes = [ ws ]; timeoutSec = 30.0; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = false; shell = ""; shellArgs = [] }
 let internal runAccess ws sec : ToolAccessConfig =
-    { kind = "run"; reads = [ ws ]; writes = [ ws ]; allowedHosts = []; timeoutSec = sec; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
+    { kind = "run"; reads = [ ws ]; writes = [ ws ]; timeoutSec = sec; command = ""; commandArgs = []; url = ""; prefix = ""; unconfined = true; shell = ""; shellArgs = [] }
 
 type Harness =
     { dir: string

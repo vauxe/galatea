@@ -17,13 +17,10 @@ open Galatea.Core
 // (Search / network / sequencing are `run` — `a && b | c` via the resolved shell; an external service is `mcp`.)
 module ExternalTools =
 
-    let private toNetworkAccess hosts = if List.isEmpty hosts then NoNetwork else AllowedHosts hosts
-
     let validForStore (storeDir: string) (g: ToolAccessConfig) : bool =
         let access: ToolAccess =
             { reads = g.reads
               writes = g.writes
-              allowedHosts = toNetworkAccess g.allowedHosts
               timeout = TimeSpan.FromSeconds g.timeoutSec }
         match ToolAccess.validate storeDir access with Ok _ -> true | Error _ -> false
 
@@ -229,7 +226,6 @@ module ExternalTools =
             let access: ToolAccess =
                 { reads = g.reads
                   writes = g.writes
-                  allowedHosts = toNetworkAccess g.allowedHosts
                   timeout = TimeSpan.FromSeconds g.timeoutSec }
             match ToolAccess.validate storeDir access with
             | Error e ->
@@ -250,7 +246,7 @@ module ExternalTools =
                         warnings.Add "tool 'run' skipped — it cannot be confined in-process (no OS sandbox yet); set \"unconfined\": true to register it anyway, only on a machine where you accept arbitrary code execution that can reach the store"
                         []
                     else
-                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes/allowedHosts are NOT enforced; a command it runs has this process's full privileges and can reach the store"
+                        warnings.Add "tool 'run' registered UNCONFINED (you opted in) — its reads/writes are NOT enforced; a command it runs has this process's full privileges and can reach the store"
                         [ entry "run" "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} waits and returns the bounded output. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and streams output as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory." (Some """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""") (run access g.shell g.shellArgs) ]
                 | other ->
                     warnings.Add(sprintf "unknown tool kind '%s' — skipped" other)
