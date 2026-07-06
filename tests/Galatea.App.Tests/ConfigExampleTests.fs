@@ -29,6 +29,12 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
             let provider = Map.find name cfg.providers
             Expect.equal provider.kind name "the example uses explicit provider kind"
             Expect.isTrue (provider.keyEnv.StartsWith "REPLACE_WITH_") "the example uses placeholder key env names until filled in"
+        // the subscription kind is keyless (authenticates from the codex session), so it is guarded separately
+        Expect.isTrue (cfg.providers.ContainsKey "openai-chatgpt") "the example's ChatGPT-subscription provider parses"
+        let sub = Map.find "openai-chatgpt" cfg.providers
+        Expect.equal sub.kind "openai-chatgpt" "the subscription kind is explicit"
+        Expect.equal sub.keyEnv "" "the subscription kind carries no keyEnv (it uses the codex login session, not an API key)"
+        Expect.isSome sub.contextWindow "the example sets the required contextWindow for the subscription kind"
         Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no external tools"
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
 

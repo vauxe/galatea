@@ -46,6 +46,18 @@ let ``Config.parse reads a float-written maxTokens as an int (a config typo is n
     let cfg = Config.parse """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
     Expect.equal (cfg.providers.["anthropic"].maxTokens) (Some 8000) "a float maxTokens (8000.0) truncates to Some 8000, not None (which would demote Anthropic to the stub)"
 
+let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override`` () =
+    // the subscription kind carries no keyEnv (it authenticates from ~/.codex/auth.json); kind+model are still required
+    let cfg = Config.parse """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"/tmp/a.json"}}}}"""
+    Expect.isTrue (cfg.providers.ContainsKey "sub") "a kind+model provider is kept even without keyEnv"
+    Expect.equal (cfg.providers.["sub"].kind) ("openai-chatgpt") "the subscription kind is parsed"
+    Expect.equal (cfg.providers.["sub"].keyEnv) ("") "no keyEnv is fine for the subscription kind (defaults to empty)"
+    Expect.equal (cfg.providers.["sub"].authFile) (Some "/tmp/a.json") "the authFile override is parsed"
+    Expect.equal (cfg.providers.["sub"].contextWindow) (Some 256000) "contextWindow is parsed (required for this kind)"
+    // authFile is optional — absent → None
+    let cfg2 = Config.parse """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000}}}}"""
+    Expect.equal (cfg2.providers.["sub"].authFile) (None) "authFile absent → None (defaults to ~/.codex/auth.json)"
+
 let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)`` () =
     // each of these would have crashed the unguarded parser; now they degrade to { active=""; providers=empty } → stub
     for bad in [ "{ not json"; "{}"; """{"model":{}}"""; """{"model":{"active":"x"}}"""; """{"model":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
@@ -59,8 +71,8 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
 
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
-    Expect.equal (Config.resolveKey { kind = "openai"; model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (Some "sk-test") "should be equal"
-    Expect.equal (Config.resolveKey { kind = "openai"; model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; contextWindow = None }) (None) "should be equal"
+    Expect.equal (Config.resolveKey { kind = "openai"; model = "m"; baseUrl = None; keyEnv = "GALATEA_TEST_KEY_1"; maxTokens = None; reasoningEffort = None; contextWindow = None; authFile = None }) (Some "sk-test") "should be equal"
+    Expect.equal (Config.resolveKey { kind = "openai"; model = "m"; baseUrl = None; keyEnv = "GALATEA_DEFINITELY_UNSET_9z"; maxTokens = None; reasoningEffort = None; contextWindow = None; authFile = None }) (None) "should be equal"
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
 let ``Config.parse skips a non-object provider entry without losing the whole config`` () =
@@ -243,6 +255,7 @@ let tests =
         testList "unit" [
             testCase "Config parses active + providers; null baseUrl is None; key lives only as an env var name" ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
             testCase "Config.parse requires explicit provider kind so profile names do not select the wire dialect" ``Config.parse requires explicit provider kind so profile names do not select the wire dialect``
+            testCase "Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override" ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override``
             testCase "Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)" ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)``
             testCase "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)" ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)``
             testCase "Config.resolveKey reads the key from the named env var, None when unset" ``Config.resolveKey reads the key from the named env var, None when unset``

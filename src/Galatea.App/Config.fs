@@ -21,11 +21,14 @@ type ProviderConfig =
                                      // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
                                      // which the API requires). None → reasoning is not requested (the runtime never guesses a model's
                                      // support). A resource knob, never a disposition; needs a model that supports the chosen effort.
-      contextWindow: int option } // owner-provisioned TARGET for input tokens per model call. When None it is DISCOVERED from the
+      contextWindow: int option // owner-provisioned TARGET for input tokens per model call. When None it is DISCOVERED from the
                                   // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
                                   // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
                                   // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
                                   // the runtime fills toward it and compacts near it. The runtime never guesses, it reads or asks.
+      authFile: string option } // openai-chatgpt kind ONLY: override for the codex auth.json path (default ~/.codex/auth.json,
+                                // honoring $CODEX_HOME). That file is the owner's `codex login` (Sign in with ChatGPT) session;
+                                // it is READ, never written by config. Ignored by every keyEnv-based kind.
 
 // The model configuration: a set of named provider entries, with exactly one `active` at a time.
 type ModelConfig =
@@ -96,9 +99,13 @@ module Config =
                                     | true, d when System.Double.IsFinite d && d >= 0.0 && d <= float System.Int32.MaxValue -> Some(int d)
                                     | _ -> None
                             | _ -> None
-                        match str "kind", str "model", str "keyEnv" with
-                        | Some kind, Some model, Some keyEnv -> providers <- Map.add p.Name { kind = kind; model = model; baseUrl = baseUrl; keyEnv = keyEnv; maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow" } providers
-                        | _ -> () // a provider missing kind/model/keyEnv is skipped, never fatal
+                        match str "kind", str "model" with
+                        // keyEnv is OPTIONAL: the openai-chatgpt kind authenticates from ~/.codex/auth.json (Sign in with
+                        // ChatGPT) and carries no keyEnv; a key-requiring kind left without a resolvable key simply falls to
+                        // the stub downstream (same end state as before, now with a clearer "key unset" message). kind+model
+                        // remain required — a provider missing either is skipped, never fatal.
+                        | Some kind, Some model -> providers <- Map.add p.Name { kind = kind; model = model; baseUrl = baseUrl; keyEnv = (str "keyEnv" |> Option.defaultValue ""); maxTokens = num "maxTokens"; reasoningEffort = str "reasoningEffort"; contextWindow = num "contextWindow"; authFile = str "authFile" } providers
+                        | _ -> ()
                 | _ -> ()
                 { active = active; providers = providers }
             | _ -> empty

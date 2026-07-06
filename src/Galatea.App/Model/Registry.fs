@@ -14,12 +14,14 @@ module ModelRegistry =
         | OpenAiChatKind
         | OpenAiResponsesKind
         | AnthropicKind
+        | OpenAiChatGptKind // OpenAI Responses over a ChatGPT subscription (Sign in with ChatGPT), not an API key
 
     let private parseKind =
         function
         | "openai" -> Some OpenAiChatKind
         | "openai-responses" -> Some OpenAiResponsesKind
         | "anthropic" -> Some AnthropicKind
+        | "openai-chatgpt" -> Some OpenAiChatGptKind
         | _ -> None
 
     let kindName =
@@ -27,9 +29,24 @@ module ModelRegistry =
         | OpenAiChatKind -> "openai"
         | OpenAiResponsesKind -> "openai-responses"
         | AnthropicKind -> "anthropic"
+        | OpenAiChatGptKind -> "openai-chatgpt"
 
     let providerKind (p: ProviderConfig) : ProviderKind option =
         parseKind p.kind
+
+    // Where a provider's ChatGPT-subscription credential lives (openai-chatgpt only). `authFile` overrides the default
+    // ~/.codex/auth.json (honoring $CODEX_HOME). The owner creates this file with `codex login`; Galatea only reads it.
+    let private codexAuthPath (p: ProviderConfig) : string =
+        match p.authFile with
+        | Some f when f <> "" -> f
+        | _ -> CodexAuth.defaultAuthPath ()
+
+    // Is the active provider's credential resolvable? The env keyEnv for keyed kinds; a readable ChatGPT session
+    // (auth.json) for the subscription kind. Gates stub-vs-provider exactly like a present key.
+    let private authAvailable (p: ProviderConfig) : bool =
+        match parseKind p.kind with
+        | Some OpenAiChatGptKind -> CodexAuth.available (codexAuthPath p)
+        | _ -> Config.resolveKey p |> Option.isSome
 
     let activeKind (cfg: ModelConfig) : ProviderKind option =
         Config.activeProvider cfg |> Option.bind providerKind
@@ -44,6 +61,7 @@ module ModelRegistry =
         function
         | "openai" | "openai-responses" -> "https://api.openai.com/v1"
         | "anthropic" -> "https://api.anthropic.com"
+        | "openai-chatgpt" -> "https://chatgpt.com/backend-api/codex"
         | _ -> ""
 
     let defaultBaseUrlForKind (kind: ProviderKind) : string =
@@ -53,7 +71,7 @@ module ModelRegistry =
         p.contextWindow.IsSome
         && match kind with
            | Some AnthropicKind -> p.maxTokens.IsSome
-           | Some OpenAiChatKind | Some OpenAiResponsesKind -> true
+           | Some OpenAiChatKind | Some OpenAiResponsesKind | Some OpenAiChatGptKind -> true
            | None -> false
 
     let discoverModel (kind: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
@@ -64,6 +82,7 @@ module ModelRegistry =
                     match parseKind kind with
                     | Some AnthropicKind -> Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, Anthropic.anthropicAuth baseUrl key)
                     | Some OpenAiChatKind | Some OpenAiResponsesKind -> Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
+                    | Some OpenAiChatGptKind -> None // the ChatGPT backend serves no models endpoint — contextWindow must be configured
                     | None -> None
                 match target with
                 | None -> return (None, None)
@@ -97,7 +116,7 @@ module ModelRegistry =
     let resolve (cfg: ModelConfig) : ModelResolution =
         let activeProviderKind = activeKind cfg
         let known = Option.isSome activeProviderKind
-        let keyed = Config.activeProvider cfg |> Option.bind Config.resolveKey |> Option.isSome
+        let keyed = Config.activeProvider cfg |> Option.map authAvailable |> Option.defaultValue false
         let effectiveCfg, contextTarget =
             if known && keyed then
                 match Config.activeProvider cfg with
@@ -143,7 +162,7 @@ module ModelRegistry =
 
     let internal fromResolvedConfig (blobs: BlobStore) (stream: string -> unit) (reportUsage: string -> unit) (cfg: ModelConfig) : Model =
         match Config.activeProvider cfg with
-        | Some p when Option.isSome (Config.resolveKey p) ->
+        | Some p when authAvailable p ->
             match providerKind p with
             | Some kind ->
                 let key () = Config.resolveKey p |> Option.defaultValue ""
@@ -154,6 +173,16 @@ module ModelRegistry =
                 | AnthropicKind ->
                     match p.maxTokens with
                     | Some mt -> Anthropic.create p.model baseUrl key blobs mt p.reasoningEffort stream reportUsage
+                    | None -> stub
+                | OpenAiChatGptKind ->
+                    // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json), refreshing as
+                    // needed (src.onUnauthorized recovers a 401). Same Responses wire as OpenAiResponses, pointed at the
+                    // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire). Reasoning
+                    // defaults to the HIGHEST effort ("xhigh") unless the owner set one — these are reasoning models.
+                    match CodexAuth.createSource (codexAuthPath p) "galatea" with
+                    | Some src ->
+                        let effort = p.reasoningEffort |> Option.orElse (Some "xhigh")
+                        OpenAiResponses.createWithAuth "openai-chatgpt" p.model baseUrl src.headers src.bindingKey src.sessionId src.onUnauthorized blobs None effort stream reportUsage
                     | None -> stub
             | None -> stub
         | _ -> stub

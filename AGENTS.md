@@ -67,4 +67,4 @@ Test kinds:
 
 The .NET SDK is pinned by `global.json`; `Directory.Build.props` treats compiler warnings as errors.
 
-Provider keys are read only from environment variables named by `keyEnv`. Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.
+Provider API keys are read only from environment variables named by `keyEnv`. The one non-key auth modality is the `openai-chatgpt` provider kind, which reuses the owner's `codex login` session (`~/.codex/auth.json`) to run the OpenAI Responses wire over a ChatGPT subscription — the runtime reads and refreshes that session, never logging in or impersonating (see ARCHITECTURE.md § Provider Dialects). Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.
