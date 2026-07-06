@@ -456,9 +456,418 @@ let ``real adapter, fake provider: Responses refusal streams are surfaced as mod
         Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
 
 
+// A minimal (unsigned) JWT carrying just the claims CodexAuth reads — a valid, non-expired ChatGPT session, so
+// createSource never calls auth.openai.com (this test stays offline except for the local fake Responses server).
+let private jwtWithExp (exp: int64) (acct: string) =
+    let b64 (s: string) = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes s).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    sprintf "%s.%s.sig" (b64 """{"alg":"none"}""") (b64 (sprintf """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"%s"}}""" exp acct))
+
+let ``real adapter, fake provider: fromConfig wires openai-chatgpt to the Responses wire via the codex session (not the stub)`` () =
+    withFakeResponses [ responsesSay "hello over the subscription" ] (fun baseUrl ->
+        let dir = tmp ()
+        let authPath = Path.Combine(dir, "auth.json")
+        let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_E2E"
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct_E2E"}}""" jwt)
+        // active openai-chatgpt, baseUrl pointed at the fake Responses server, session from the on-disk auth.json
+        let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr baseUrl) (jstr authPath))
+        let b = mkHarnessF (fun blobs stream usage -> ModelAdapter.fromConfig blobs stream usage cfg) [] ""
+        hears b "hi" |> ignore
+        Expect.contains (b.said) ("hello over the subscription") "fromConfig built a REAL openai-chatgpt model (not the stub) and drove the Responses wire against the configured backend using the codex session")
+
+// Run `f` against a one-shot local HTTP server that answers a single request with the given status + body.
+let private withOneShotServer (status: int) (body: string) (f: string -> 'a) : 'a =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let serve () =
+        try
+            let ctx = listener.GetContext()
+            (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+            ctx.Response.StatusCode <- status
+            let bytes = Text.Encoding.UTF8.GetBytes body
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/'))
+    finally listener.Stop()
+
+let ``real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed`` () =
+    let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_R"
+    // 200 with a valid rotated token → adopted; the sent token is the fallback, but the response rotates it
+    match withOneShotServer 200 (sprintf """{"access_token":"%s","refresh_token":"rt-A"}""" jwt) (fun url -> (CodexAuth.refreshAt url "rt-old").Result) with
+    | Some t ->
+        Expect.equal (t.accessToken) (jwt) "the rotated access token is read from the 200 body"
+        Expect.equal (t.refreshToken) ("rt-A") "the rotated refresh token is read"
+        Expect.equal (t.accountId) ("acct_R") "the account id is decoded from the new access token"
+    | None -> failwith "expected Some on a 200 refresh"
+    // non-2xx → None (the status is gated before parsing)
+    Expect.isNone (withOneShotServer 400 """{"error":"invalid_grant"}""" (fun url -> (CodexAuth.refreshAt url "rt-old").Result)) "a non-2xx refresh yields None"
+    // 200 but malformed body → None (never fabricate a session)
+    Expect.isNone (withOneShotServer 200 "{ not json" (fun url -> (CodexAuth.refreshAt url "rt-old").Result)) "a malformed 200 body yields None"
+
+let ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)`` () =
+    // the secondary would return a VALID token — so if refreshAt followed the redirect it would return Some. Asserting
+    // None proves the token endpoint's redirects are disabled (the refresh_token rides the POST body and must not be re-sent).
+    let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_R"
+    withOneShotServer 200 (sprintf """{"access_token":"%s","refresh_token":"rt-A"}""" jwt) (fun secondaryUrl ->
+        let port = freePort ()
+        let prefix = sprintf "http://localhost:%d/" port
+        let listener = new System.Net.HttpListener()
+        listener.Prefixes.Add prefix
+        listener.Start()
+        let serve () =
+            try
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                ctx.Response.StatusCode <- 307
+                ctx.Response.RedirectLocation <- secondaryUrl
+                ctx.Response.OutputStream.Close()
+            with _ -> ()
+        System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+        try
+            Expect.isNone ((CodexAuth.refreshAt (prefix.TrimEnd('/')) "rt-old").Result) "a 307 from the token endpoint is a failed refresh, not a follow — the refresh_token is never forwarded"
+        finally
+            listener.Stop())
+
+let ``real adapter: the openai-chatgpt request carries the subscription auth headers on the wire`` () =
+    // The header CONTENT is unit-tested on `src.headers ()`; this proves the FORWARDING seam (makeModel → responsesStreamReply)
+    // actually puts them on the request — a regression that dropped them would 401 every real call while unit tests stayed green.
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let captured = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                for k in [ "Authorization"; "chatgpt-account-id"; "originator"; "User-Agent"; "session-id"; "OpenAI-Beta" ] do
+                    match ctx.Request.Headers.[k] with
+                    | null -> ()
+                    | v -> captured.[k] <- v
+                let resp = ctx.Response
+                resp.ContentType <- "text/event-stream"
+                let bytes = Text.Encoding.UTF8.GetBytes(responsesSay "ok")
+                resp.OutputStream.Write(bytes, 0, bytes.Length)
+                resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let dir = tmp ()
+        let authPath = Path.Combine(dir, "auth.json")
+        let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_HDR"
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct_HDR"}}""" jwt)
+        let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr (prefix.TrimEnd('/'))) (jstr authPath))
+        let b = mkHarnessF (fun blobs stream usage -> ModelAdapter.fromConfig blobs stream usage cfg) [] ""
+        hears b "hi" |> ignore
+        let cap k = match captured.TryGetValue k with true, v -> v | _ -> ""
+        Expect.equal (cap "Authorization") ("Bearer " + jwt) "the ChatGPT access token is sent as the bearer on the wire"
+        Expect.equal (cap "chatgpt-account-id") ("acct_HDR") "the account id header reaches the wire"
+        Expect.equal (cap "originator") ("galatea") "the honest originator reaches the wire"
+        Expect.isTrue ((cap "User-Agent").StartsWith "galatea/") "a name/version User-Agent reaches the wire"
+        Expect.notEqual (cap "session-id") ("") "a session-id reaches the wire"
+        Expect.equal (cap "OpenAI-Beta") ("") "OpenAI-Beta is NOT sent on the HTTP path"
+    finally
+        listener.Stop()
+
+let ``real adapter: the openai-chatgpt request body is zstd-compressed and decompresses to the Responses JSON`` () =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let mutable contentEncoding = ""
+    let mutable sessionIdHeader = ""
+    let raw = ResizeArray<byte>()
+    let serve () =
+        try
+            let ctx = listener.GetContext()
+            (match ctx.Request.Headers.["Content-Encoding"] with null -> () | v -> contentEncoding <- v)
+            (match ctx.Request.Headers.["session-id"] with null -> () | v -> sessionIdHeader <- v)
+            use ms = new IO.MemoryStream()
+            ctx.Request.InputStream.CopyTo ms // HttpListener does NOT decompress the request body, so these are the raw sent bytes
+            raw.AddRange(ms.ToArray())
+            ctx.Response.ContentType <- "text/event-stream"
+            let b = Text.Encoding.UTF8.GetBytes(responsesSay "ok")
+            ctx.Response.OutputStream.Write(b, 0, b.Length)
+            ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let dir = tmp ()
+        let authPath = Path.Combine(dir, "auth.json")
+        let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_Z"
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct_Z"}}""" jwt)
+        let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr (prefix.TrimEnd('/'))) (jstr authPath))
+        let b = mkHarnessF (fun blobs stream usage -> ModelAdapter.fromConfig blobs stream usage cfg) [] ""
+        hears b "hi" |> ignore
+        Expect.equal (contentEncoding) ("zstd") "the request body is sent with Content-Encoding: zstd"
+        // decompress the captured bytes and confirm they are the real stateless Responses request (proves it round-trips)
+        use d = new ZstdSharp.Decompressor()
+        let plain = System.Text.Encoding.UTF8.GetString((d.Unwrap(System.ReadOnlySpan<byte>(raw.ToArray()))).ToArray())
+        Expect.stringContains (plain) ("\"store\":false") "the decompressed body is the stateless Responses request"
+        Expect.stringContains (plain) ("\"model\":\"gpt-5.5\"") "…for the configured model"
+        // no reasoningEffort in the config → the openai-chatgpt kind DEFAULTS to the highest effort ("xhigh") and requests
+        // encrypted reasoning (these are reasoning models)
+        Expect.stringContains (plain) ("\"effort\":\"xhigh\"") "reasoning defaults to the highest effort (xhigh) when unconfigured"
+        Expect.stringContains (plain) ("reasoning.encrypted_content") "…and encrypted reasoning is requested so it can be replayed across tool calls"
+        // the cache-routing key is the per-session id (matches the session-id header) — so parallel instances route apart
+        use doc = System.Text.Json.JsonDocument.Parse plain
+        Expect.notEqual (sessionIdHeader) ("") "a session-id header was sent"
+        Expect.equal (doc.RootElement.GetProperty("prompt_cache_key").GetString()) (sessionIdHeader) "prompt_cache_key is the per-session id (same value as the session-id header)"
+    finally
+        listener.Stop()
+
+let private chatgptPrompt: Prompt =
+    { system = []; recent = [ { role = User(Sender "x"); content = [ Text "hi" ]; reasoning = None } ]; catalog = { tools = [] } }
+
+let ``real adapter: a 401 triggers a token refresh and exactly one retry (reactive recovery)`` () =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let reqCount = ref 0
+    let auths = ResizeArray<string>()
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let n = System.Threading.Interlocked.Increment reqCount
+                (match ctx.Request.Headers.["Authorization"] with null -> () | v -> auths.Add v)
+                let resp = ctx.Response
+                if n = 1 then // first call: reject as unauthorized
+                    resp.StatusCode <- 401
+                    let b = Text.Encoding.UTF8.GetBytes """{"error":"token expired"}"""
+                    resp.OutputStream.Write(b, 0, b.Length)
+                    resp.OutputStream.Close()
+                else // after refresh: succeed
+                    resp.ContentType <- "text/event-stream"
+                    let b = Text.Encoding.UTF8.GetBytes(responsesSay "recovered after refresh")
+                    resp.OutputStream.Write(b, 0, b.Length)
+                    resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let dir = tmp ()
+        let authPath = Path.Combine(dir, "auth.json")
+        let far = DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()
+        let stale = jwtWithExp far "acct_401"
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt-old","account_id":"acct_401"}}""" stale)
+        let fresh = jwtWithExp (far + 99L) "acct_401" // a DISTINCT token so we can see the retry used it
+        let refreshed = ref false
+        let fakeRefresh (_: string) =
+            refreshed.Value <- true
+            Task.FromResult(Some({ accessToken = fresh; refreshToken = "rt-new"; accountId = "acct_401"; expiresAt = DateTimeOffset.UtcNow.AddHours 1.0 }: CodexAuth.Tokens))
+        let src = CodexAuth.createSourceWith fakeRefresh authPath "galatea" |> Option.get
+        let m = OpenAiResponses.createWithAuth "openai-chatgpt" "gpt-5.5" (prefix.TrimEnd('/')) src.headers src.bindingKey src.sessionId src.onUnauthorized (FileBlobStore.create (tmp ())) None (Some "xhigh") ignore ignore
+        let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+        Expect.stringContains (reply.text) ("recovered after refresh") "the 401 was recovered: refresh + one retry produced the reply"
+        Expect.isTrue (refreshed.Value) "the token was refreshed on the 401"
+        Expect.equal (reqCount.Value) (2) "exactly one retry (401, then success) — not a retry storm"
+        Expect.notEqual (auths.[0]) (auths.[1]) "the retry used the REFRESHED bearer, not the stale one"
+        Expect.equal (auths.[1]) ("Bearer " + fresh) "the retry carried the new access token"
+    finally
+        listener.Stop()
+
+let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the limit`` () =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let reqCount = ref 0
+    let resetsAt = DateTimeOffset.UtcNow.AddMinutes(60.0).ToUnixTimeSeconds()
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                System.Threading.Interlocked.Increment reqCount |> ignore
+                let resp = ctx.Response
+                resp.StatusCode <- 429
+                let b = Text.Encoding.UTF8.GetBytes(sprintf """{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit","plan_type":"pro","resets_at":%d}}""" resetsAt)
+                resp.OutputStream.Write(b, 0, b.Length)
+                resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let dir = tmp ()
+        let authPath = Path.Combine(dir, "auth.json")
+        let jwt = jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_429"
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct_429"}}""" jwt)
+        let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr (prefix.TrimEnd('/'))) (jstr authPath))
+        let m = ModelAdapter.fromConfig (FileBlobStore.create (tmp ())) ignore ignore cfg
+        let err =
+            try (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result |> ignore; ""
+            with ex -> (if isNull ex.InnerException then ex else ex.InnerException).Message
+        Expect.equal (reqCount.Value) (1) "a terminal usage-limit 429 is NOT retried (retrying a hard limit is pointless)"
+        Expect.stringContains (err) ("usage limit") "the surfaced error names the usage limit"
+        Expect.stringContains (err) ("pro plan") "…with the plan"
+        Expect.stringContains (err) ("resets in") "…and a reset-time hint"
+    finally
+        listener.Stop()
+
+// A local server that answers each request per a status→body script, counting requests; the last entry repeats.
+let private withScriptedListener (script: (int * string) list) (f: string -> int ref -> 'a) : 'a =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let reqCount = ref 0
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let n = System.Threading.Interlocked.Increment reqCount
+                let status, body = script.[min (n - 1) (script.Length - 1)]
+                let resp = ctx.Response
+                resp.StatusCode <- status
+                if status < 300 then resp.ContentType <- "text/event-stream"
+                let bytes = Text.Encoding.UTF8.GetBytes body
+                resp.OutputStream.Write(bytes, 0, bytes.Length)
+                resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try f (prefix.TrimEnd('/')) reqCount
+    finally listener.Stop()
+
+let private chatgptModel (baseUrl: string) (authPath: string) =
+    let far = DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()
+    File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct"}}""" (jwtWithExp far "acct"))
+    let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr baseUrl) (jstr authPath))
+    ModelAdapter.fromConfig (FileBlobStore.create (tmp ())) ignore ignore cfg
+
+let ``real adapter: a transient (non-terminal) 429 is retried within budget, then succeeds`` () =
+    withScriptedListener [ (429, """{"error":"rate limited, please slow down"}"""); (200, responsesSay "ok after backoff") ] (fun baseUrl reqCount ->
+        let m = chatgptModel baseUrl (Path.Combine(tmp (), "auth.json"))
+        let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+        Expect.stringContains (reply.text) ("ok after backoff") "a transient 429 (no hard-limit markers) is retried within budget and then succeeds"
+        Expect.isTrue (reqCount.Value >= 2) "the transient 429 was retried (server saw >= 2 requests)")
+
+let ``real adapter: a 401 on the api-key path surfaces honestly and is not retried`` () =
+    withScriptedListener [ (401, """{"error":"unauthorized"}""") ] (fun baseUrl reqCount ->
+        // the api-key Responses path has no refresh hook (onUnauthorized = None) → a 401 must propagate, not retry/loop
+        let b = mkHarnessF (responsesModel baseUrl) [] ""
+        let live = hears b "hi"
+        Expect.isEmpty (b.said) "no reply is fabricated on a 401"
+        Expect.contains (b.notices) (ModelUnavailable) "a 401 on the api-key path surfaces as the honest unreachable notice"
+        Expect.isFalse (live.state.active) "the loop comes to rest, not looping"
+        Expect.equal (reqCount.Value) (1) "the api-key path does not retry a 401 (no refresh hook)")
+
+let ``real adapter: a persistent 401 on the subscription path retries exactly once, then surfaces an error`` () =
+    withScriptedListener [ (401, """{"error":"token expired"}""") ] (fun baseUrl reqCount ->
+        let authPath = Path.Combine(tmp (), "auth.json")
+        let far = DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()
+        File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct"}}""" (jwtWithExp far "acct"))
+        let fakeRefresh (_: string) = Task.FromResult(Some({ accessToken = jwtWithExp (far + 1L) "acct"; refreshToken = "rt2"; accountId = "acct"; expiresAt = DateTimeOffset.UtcNow.AddHours 1.0 }: CodexAuth.Tokens))
+        let src = CodexAuth.createSourceWith fakeRefresh authPath "galatea" |> Option.get
+        let m = OpenAiResponses.createWithAuth "openai-chatgpt" "gpt-5.5" baseUrl src.headers src.bindingKey src.sessionId src.onUnauthorized (FileBlobStore.create (tmp ())) None (Some "xhigh") ignore ignore
+        let threw = try (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result |> ignore; false with _ -> true
+        Expect.isTrue (threw) "a persistent 401 (refresh didn't help) surfaces an error"
+        Expect.equal (reqCount.Value) (2) "exactly ONE retry after refresh (2 requests) — it does not loop")
+
+let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-disk token (full wiring, offline)`` () =
+    // Exercises the PRODUCTION path fromConfig → createSource → createWithAuth → src.onUnauthorized (a regression that
+    // dropped that wiring or passed `ignore` would compile and pass every other test). Offline: the "peer" writes a
+    // strictly-newer usable token to disk, so refreshNow adopts it with NO network refresh.
+    let authPath = Path.Combine(tmp (), "auth.json")
+    let far = DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()
+    let older = jwtWithExp far "acct"
+    let newer = jwtWithExp (far + 1000000L) "acct"
+    File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct"}}""" older)
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let reqCount = ref 0
+    let auths = ResizeArray<string>()
+    let serve () =
+        try
+            while listener.IsListening do
+                let ctx = listener.GetContext()
+                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                let n = System.Threading.Interlocked.Increment reqCount
+                (match ctx.Request.Headers.["Authorization"] with null -> () | v -> auths.Add v)
+                let resp = ctx.Response
+                if n = 1 then
+                    File.WriteAllText(authPath, sprintf """{"auth_mode":"chatgpt","tokens":{"access_token":"%s","refresh_token":"rt2","account_id":"acct"}}""" newer) // a peer refreshed
+                    resp.StatusCode <- 401
+                    let b = Text.Encoding.UTF8.GetBytes """{"error":"expired"}"""
+                    resp.OutputStream.Write(b, 0, b.Length)
+                    resp.OutputStream.Close()
+                else
+                    resp.ContentType <- "text/event-stream"
+                    let b = Text.Encoding.UTF8.GetBytes(responsesSay "recovered via disk")
+                    resp.OutputStream.Write(b, 0, b.Length)
+                    resp.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        let cfg = Config.parse (sprintf """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}""" (jstr (prefix.TrimEnd('/'))) (jstr authPath))
+        let m = ModelAdapter.fromConfig (FileBlobStore.create (tmp ())) ignore ignore cfg
+        let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+        Expect.stringContains (reply.text) ("recovered via disk") "fromConfig's 401 hook recovered by adopting the peer-refreshed on-disk token"
+        Expect.equal (reqCount.Value) (2) "exactly one retry"
+        Expect.equal (auths.[1]) ("Bearer " + newer) "the retry carried the newer on-disk token (adopted with NO network refresh)"
+    finally
+        listener.Stop()
+
+let ``real adapter: the api-key Responses path sends PLAIN JSON (only the subscription path compresses)`` () =
+    let port = freePort ()
+    let prefix = sprintf "http://localhost:%d/" port
+    let listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let mutable contentEncoding = "absent"
+    let raw = ResizeArray<byte>()
+    let serve () =
+        try
+            let ctx = listener.GetContext()
+            use ms = new IO.MemoryStream()
+            ctx.Request.InputStream.CopyTo ms
+            raw.AddRange(ms.ToArray())
+            (match ctx.Request.Headers.["Content-Encoding"] with null -> () | v -> contentEncoding <- v)
+            ctx.Response.ContentType <- "text/event-stream"
+            let b = Text.Encoding.UTF8.GetBytes(responsesSay "ok")
+            ctx.Response.OutputStream.Write(b, 0, b.Length)
+            ctx.Response.OutputStream.Close()
+        with _ -> ()
+    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    try
+        // the api-key Responses provider (dialect "openai-responses") must NOT compress — OpenAI rejects Content-Encoding:
+        // zstd on api.openai.com; only the ChatGPT-subscription backend accepts it
+        let b = mkHarnessF (responsesModel (prefix.TrimEnd('/'))) [] ""
+        hears b "hi" |> ignore
+        Expect.equal (contentEncoding) ("absent") "the api-key Responses path sends plain JSON (no Content-Encoding: zstd)"
+        Expect.stringContains (System.Text.Encoding.UTF8.GetString(raw.ToArray())) ("\"store\":false") "…and the body is the plain Responses request"
+    finally
+        listener.Stop()
+
 let tests =
     testList "Galatea.App.ProviderEndToEndTests" [
         testList "e2e" [
+            testCase "real adapter: the openai-chatgpt request body is zstd-compressed and decompresses to the Responses JSON" ``real adapter: the openai-chatgpt request body is zstd-compressed and decompresses to the Responses JSON``
+            testCase "real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-disk token (full wiring, offline)" ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-disk token (full wiring, offline)``
+            testCase "real adapter: the api-key Responses path sends PLAIN JSON (only the subscription path compresses)" ``real adapter: the api-key Responses path sends PLAIN JSON (only the subscription path compresses)``
+            testCase "real adapter: a 401 triggers a token refresh and exactly one retry (reactive recovery)" ``real adapter: a 401 triggers a token refresh and exactly one retry (reactive recovery)``
+            testCase "real adapter: a terminal usage-limit 429 is NOT retried and surfaces the limit" ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the limit``
+            testCase "real adapter: a transient (non-terminal) 429 is retried within budget, then succeeds" ``real adapter: a transient (non-terminal) 429 is retried within budget, then succeeds``
+            testCase "real adapter: a 401 on the api-key path surfaces honestly and is not retried" ``real adapter: a 401 on the api-key path surfaces honestly and is not retried``
+            testCase "real adapter: a persistent 401 on the subscription path retries exactly once, then surfaces an error" ``real adapter: a persistent 401 on the subscription path retries exactly once, then surfaces an error``
+            testCase "real adapter, fake provider: fromConfig wires openai-chatgpt to the Responses wire via the codex session (not the stub)" ``real adapter, fake provider: fromConfig wires openai-chatgpt to the Responses wire via the codex session (not the stub)``
+            testCase "real adapter: the openai-chatgpt request carries the subscription auth headers on the wire" ``real adapter: the openai-chatgpt request carries the subscription auth headers on the wire``
+            testCase "real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed" ``real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed``
+            testCase "real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)" ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)``
             testCase "real adapter, fake provider: the model greets back through the actual request/response path" ``real adapter, fake provider: the model greets back through the actual request/response path``
             testCase "real adapter, fake provider: the model calls a tool natively, then replies with its result" ``real adapter, fake provider: the model calls a tool natively, then replies with its result``
             testCase "real adapter: a transient 503 is retried with backoff, then succeeds" ``real adapter: a transient 503 is retried with backoff, then succeeds``

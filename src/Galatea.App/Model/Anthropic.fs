@@ -135,7 +135,7 @@ module Anthropic =
                     let why = match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with Some m when m.ValueKind = JsonValueKind.String -> m.GetString() | _ -> "stream error"
                     failure <- Some why
                 | _ -> ()
-            do! readSse url headers body onData ct
+            do! readSse url headers body false onData ct
             match failure with
             | Some why -> return failwithf "anthropic stream failed: %s" why
             | None when not completed -> return failwith "anthropic stream ended before message_stop"

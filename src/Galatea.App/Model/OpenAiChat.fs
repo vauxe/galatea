@@ -87,7 +87,7 @@ module OpenAiChat =
                                 | None -> ()
                         | None -> ()
                     | [] -> ()
-            do! readSse url headers body onData ct
+            do! readSse url headers body false onData ct
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why
             | None when not completed -> return failwith "openai stream ended before [DONE]"

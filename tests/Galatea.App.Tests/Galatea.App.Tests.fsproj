@@ -37,6 +37,7 @@
     <PackageReference Include="Expecto" />
     <PackageReference Include="Expecto.FsCheck" />
     <PackageReference Include="FsCheck" />
+    <PackageReference Include="ZstdSharp.Port" /> <!-- to decompress and verify the compressed request body in tests -->
   </ItemGroup>
 
   <ItemGroup>

@@ -171,7 +171,13 @@ let main argv =
         match resolvedModel with
         | Some r ->
             let model () = Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?"
-            if not r.keyed then (log (sprintf "model — stub (provider '%s' is configured but its key env var is unset)" (providerLabel ())); ModelAdapter.stub)
+            if not r.keyed then
+                // the subscription kind has no key env var — its credential is the codex login session, so point there
+                let why =
+                    if activeKindName = Some "openai-chatgpt" then "no ChatGPT session found — run `codex login` (or set authFile)"
+                    else "its key env var is unset"
+                log (sprintf "model — stub (provider '%s' is configured but %s)" (providerLabel ()) why)
+                ModelAdapter.stub
             elif not r.known then (log (sprintf "model — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); ModelAdapter.stub)
             elif Option.isNone contextTarget then
                 log (sprintf "model — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider)" (model ()) (providerLabel ()))

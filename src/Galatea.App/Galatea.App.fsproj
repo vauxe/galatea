@@ -18,6 +18,7 @@
     <Compile Include="ExternalTools.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Model/Common.fs" />
+    <Compile Include="Model/CodexAuth.fs" />
     <Compile Include="Model/OpenAiChat.fs" />
     <Compile Include="Model/OpenAiResponses.fs" />
     <Compile Include="Model/Anthropic.fs" />
@@ -27,6 +28,11 @@
     <Compile Include="Spawn.fs" />
     <Compile Include="Wiring.fs" />
     <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- pure-managed zstd (no native deps): compresses the ChatGPT-subscription request body the backend accepts -->
+    <PackageReference Include="ZstdSharp.Port" />
   </ItemGroup>
 
   <ItemGroup>
