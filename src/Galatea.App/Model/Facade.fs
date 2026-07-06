@@ -22,6 +22,7 @@ module ModelAdapter =
     let responsesInput = OpenAiResponses.responsesInput
     let responsesTools = OpenAiResponses.responsesTools
     let responsesBody = OpenAiResponses.responsesBody
+    let responsesBodyWith = OpenAiResponses.responsesBodyWith
     let extractResponses = OpenAiResponses.extractResponses
     let responsesStreamReply = OpenAiResponses.responsesStreamReply
     let responses = OpenAiResponses.create

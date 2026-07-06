@@ -274,6 +274,17 @@ Provider state is not authoritative. OpenAI Responses is used with
 `store:false`; other wired APIs are message-based. The neutral ledger remains the
 only source of state.
 
+A provider adapter authenticates by one of two modalities, never invented by the
+runtime. API-key kinds read a secret from the environment variable named by
+`keyEnv`. The `openai-chatgpt` kind instead reuses a ChatGPT subscription: it
+speaks the OpenAI Responses wire against the ChatGPT Codex backend, reading the
+owner's `codex login` session (`~/.codex/auth.json`) and refreshing that token as
+it nears expiry. The runtime does not log in or impersonate — the owner creates
+the session out of band, exactly as the codex/claude tool shims run whatever CLI
+the owner is logged into. The bearer token rotates on refresh, so reasoning replay
+is bound to the stable account id rather than the token. Reusing a subscription in
+a third-party harness is governed by the provider's terms; that is the owner's call.
+
 ## Engineering Judgments
 
 These are deliberate choices, not forced by model mechanics alone:

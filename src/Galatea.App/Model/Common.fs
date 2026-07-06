@@ -9,9 +9,14 @@ open Galatea.Core
 
 module ModelCommon =
 
+    // Redirects are DISABLED: a provider POST never legitimately redirects, and following a 3xx would forward the request
+    // body + custom auth headers (e.g. a ChatGPT subscription's account id) to the redirect target — so a 3xx surfaces as
+    // a failed call instead. (.NET already strips Authorization cross-origin, so a followed redirect could only ever fail.)
+    // AutomaticDecompression is on so the client sends `Accept-Encoding` and transparently inflates responses, like a
+    // normal HTTP client (a request with no Accept-Encoding is a minor fingerprint oddity).
     let http =
         new HttpClient(
-            new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0),
+            new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0, AllowAutoRedirect = false, AutomaticDecompression = System.Net.DecompressionMethods.All),
             Timeout = TimeSpan.FromSeconds 30.0)
 
     let wireId (ToolCallId (s, k)) = sprintf "call_%d_%d" s k
@@ -169,7 +174,58 @@ module ModelCommon =
             let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
             exp * (0.75 + 0.5 * Random.Shared.NextDouble())
 
-    let sendWithRetry (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<HttpResponseMessage> =
+    // Raised on a 401 so a caller holding a refreshable credential (the openai-chatgpt path) can refresh + retry once.
+    // Uncaught elsewhere it propagates as a normal model error, exactly as a provider HTTP failure did before.
+    exception ProviderUnauthorized of string
+
+    // A 429 that is a HARD usage/quota limit (not a transient rate spike) — retrying is pointless, so don't. Keyed on the
+    // specific hard-limit signals only; deliberately NOT on generic words like "billing"/"plan_type" that a transient
+    // rate-limit body can also carry (which would wrongly suppress a legitimate retry).
+    let private isTerminalRateLimit (body: string) : bool =
+        let b = body.ToLowerInvariant()
+        [ "usage_limit_reached"; "usage_not_included"; "usage limit reached"; "insufficient_quota"; "quota_exceeded"; "quota exceeded"; "out of budget"; "available balance" ]
+        |> List.exists b.Contains
+
+    // A clearer message for a usage-limit 429: the backend's error.message + plan + a "resets in ~N min" hint when present.
+    let private usageLimitMessage (body: string) : string =
+        let short () = if body.Length > 300 then body.Substring(0, 300) else body
+        try
+            use d = JsonDocument.Parse body
+            match tryProp d.RootElement "error" with
+            | Some e ->
+                let m = strProp e "message" ""
+                let plan = strProp e "plan_type" ""
+                let resets =
+                    match tryProp e "resets_at" with
+                    | Some v when v.ValueKind = JsonValueKind.Number ->
+                        match v.TryGetInt64() with
+                        | true, s -> let mins = (DateTimeOffset.FromUnixTimeSeconds s - DateTimeOffset.UtcNow).TotalMinutes in (if mins > 0.0 then sprintf " (resets in ~%.0f min)" mins else "")
+                        | _ -> ""
+                    | _ -> ""
+                (if m <> "" then m else "usage limit reached") + (if plan <> "" then sprintf " [%s plan]" plan else "") + resets
+            | None -> short ()
+        with _ -> short ()
+
+    // zstd-compress a UTF-8 string; None if compression fails, so the caller falls back to sending it uncompressed.
+    let zstdCompress (s: string) : byte[] option =
+        try
+            use c = new ZstdSharp.Compressor(3)
+            // Wrap returns a Span into a pooled buffer; ToArray copies it out before the Compressor is disposed.
+            Some((c.Wrap(System.ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray())
+        with _ -> None
+
+    let sendWithRetry (url: string) (headers: (string * string) list) (body: string) (compress: bool) (ct: System.Threading.CancellationToken) : Task<HttpResponseMessage> =
+        // Optionally zstd-compress the request body (Content-Encoding: zstd) — a backend that accepts it (the ChatGPT Codex
+        // endpoint) then decompresses; fall back to plain JSON if compression is unavailable, so it never blocks the call.
+        let compressed = if compress then zstdCompress body else None
+        let makeContent () : HttpContent =
+            match compressed with
+            | Some bytes ->
+                let c = new ByteArrayContent(bytes)
+                c.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                c.Headers.ContentEncoding.Add "zstd"
+                c
+            | None -> new StringContent(body, Encoding.UTF8, "application/json")
         let elapsed = System.Diagnostics.Stopwatch.StartNew()
         let rec attempt (n: int) : Task<HttpResponseMessage> =
             task {
@@ -178,7 +234,7 @@ module ModelCommon =
                         try
                             let req = new HttpRequestMessage(HttpMethod.Post, url)
                             for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
-                            req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
+                            req.Content <- makeContent ()
                             let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
                             if resp.IsSuccessStatusCode then
                                 return Ok resp
@@ -192,7 +248,12 @@ module ModelCommon =
                                     | ra when ra.Date.HasValue -> Some(ra.Date.Value - DateTimeOffset.UtcNow)
                                     | _ -> None
                                 resp.Dispose()
-                                return Error(code, code = 408 || code = 429 || code >= 500, after, (if txt.Length > 300 then txt.Substring(0, 300) else txt))
+                                // A hard usage/plan-limit 429 is NOT retried (retrying a hard limit is pointless); a
+                                // transient 429 still is, within the budget. Terminal 429s get a clearer surfaced message.
+                                let terminal429 = code = 429 && isTerminalRateLimit txt
+                                let retryable = code = 408 || code >= 500 || (code = 429 && not terminal429)
+                                let msg = if terminal429 then usageLimitMessage txt else (if txt.Length > 300 then txt.Substring(0, 300) else txt)
+                                return Error(code, retryable, after, msg)
                         with
                         | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message)
                         | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message)
@@ -210,14 +271,16 @@ module ModelCommon =
                         return failwithf "provider unavailable (no success within %.0fs): %s" elapsed.Elapsed.TotalSeconds msg
                     elif isContextOverflow code msg then
                         return raise (ContextWindowExceeded msg)
+                    elif code = 401 then
+                        return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" msg))
                     else
                         return failwithf "provider HTTP %d: %s" code msg
             }
         attempt 1
 
-    let readSse (url: string) (headers: (string * string) list) (body: string) (onData: string -> unit) (ct: System.Threading.CancellationToken) : Task<unit> =
+    let readSse (url: string) (headers: (string * string) list) (body: string) (compress: bool) (onData: string -> unit) (ct: System.Threading.CancellationToken) : Task<unit> =
         task {
-            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body ct
+            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body compress ct
             use! stream = resp.Content.ReadAsStreamAsync ct
             use reader = new System.IO.StreamReader(stream)
             use idle = System.Threading.CancellationTokenSource.CreateLinkedTokenSource ct

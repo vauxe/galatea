@@ -36,18 +36,25 @@ module OpenAiResponses =
         |> List.map (fun s -> let (ToolName n) = s.tool in box {| ``type`` = "function"; name = n; description = s.description; parameters = schemaObj s; strict = false |})
         |> List.toArray
 
-    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
+    // Build the body with an EXPLICIT prompt_cache_key. The key is a cache-ROUTING hint: requests sharing it route together
+    // for better cache locality. The api-key path derives it from the frame (see responsesBody); the openai-chatgpt path
+    // passes a per-session id, so heavily-parallel instances get DISTINCT keys and don't contend on one routing key.
+    let responsesBodyWith (cacheKey: string) (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
         [ "model", box model
           "input", box (List.toArray input)
           "store", box false
           "stream", box true
-          "prompt_cache_key", box (cacheKeyOf instructions) ]
+          "prompt_cache_key", box cacheKey ]
         @ (if instructions <> "" then [ "instructions", box instructions ] else [])
         @ (match maxTokens with Some n -> [ "max_output_tokens", box n ] | None -> [])
         @ (match reasoningEffort with Some effort -> [ "reasoning", box {| effort = effort; summary = "auto" |}; "include", box [| "reasoning.encrypted_content" |] ] | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
         |> Map.ofList
         |> Json.serialize
+
+    // The default: a stable prompt_cache_key derived from the standing frame (used by the api-key Responses path).
+    let responsesBody (model: string) (instructions: string) (input: obj list) (tools: obj[]) (maxTokens: int option) (reasoningEffort: string option) : string =
+        responsesBodyWith (cacheKeyOf instructions) model instructions input tools maxTokens reasoningEffort
 
     let extractResponses (txt: string) : ModelResponse =
         use doc = JsonDocument.Parse txt
@@ -82,7 +89,7 @@ module OpenAiResponses =
             |> function [] -> None | xs -> Some("[" + String.concat "," xs + "]")
         { text = text; toolCalls = toolCalls; reasoning = reasoning }
 
-    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
+    let responsesStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (compress: bool) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
         task {
             let items = System.Collections.Generic.List<string>()
             let outputText = StringBuilder()
@@ -172,7 +179,7 @@ module OpenAiResponses =
                         |> Option.bind (fun v -> if v.ValueKind = JsonValueKind.String then Some(v.GetString()) else None)
                     failure <- Some([ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ] |> List.tryPick strAt |> Option.defaultValue (strProp root "type" "stream failed"))
                 | _ -> ()
-            do! readSse url headers body onData ct
+            do! readSse url headers body compress onData ct
             match failure with
             | Some why -> return failwithf "responses stream failed: %s" why
             | None when pendingFunctionCall -> return failwith "responses stream ended with an incomplete function_call"
@@ -188,14 +195,45 @@ module OpenAiResponses =
                 return extractResponses (sprintf "{\"output\":[%s]}" (String.concat "," finalItems))
         }
 
-    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+    // The Responses respond loop, parameterized by its auth: `authHeaders` is evaluated per call (so a rotating token is
+    // picked up), `bindingKey` supplies the credential fingerprint for reasoning replay, and `dialect` names the wire so
+    // reasoning is never replayed across dialects. Shared by the static-key `create` and the dynamic `createWithAuth`.
+    // `promptCacheKey`: None → derive a stable key from the frame (api-key path); Some k → use k as the cache-routing key
+    // (the openai-chatgpt path passes its per-session id, so parallel instances route independently). `onUnauthorized`:
+    // Some f → on a 401 the credential is refreshable, so refresh (f) and retry the request once with fresh headers.
+    let private makeModel (dialect: string) (model: string) (baseUrl: string) (authHeaders: unit -> (string * string) list) (bindingKey: unit -> string) (promptCacheKey: string option) (onUnauthorized: (unit -> unit) option) (blobs: BlobStore) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
         { respond =
             fun prompt ct ->
                 task {
-                    let k = key ()
-                    let binding = reasoningBinding "openai-responses" model baseUrl k
+                    let binding = reasoningBinding dialect model baseUrl (bindingKey ())
                     let! input = responsesInput blobs binding prompt.recent
-                    let body = responsesBody model (renderSystem prompt) input (responsesTools prompt.catalog) maxTokens reasoningEffort
-                    let! reply = responsesStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/responses") [ "Authorization", "Bearer " + k ] body ct
+                    let instructions = renderSystem prompt
+                    let cacheKey = promptCacheKey |> Option.defaultValue (cacheKeyOf instructions)
+                    let body = responsesBodyWith cacheKey model instructions input (responsesTools prompt.catalog) maxTokens reasoningEffort
+                    // zstd-compress the request body only for the ChatGPT-subscription backend (which accepts it); the
+                    // api.openai.com Responses path sends plain JSON.
+                    let compress = dialect = "openai-chatgpt"
+                    let url = baseUrl.TrimEnd('/') + "/responses"
+                    // authHeaders () is re-evaluated per send, so the 401 retry (after onUnauthorized refreshes) uses the
+                    // fresh token; input/body/binding are reused (only the credential changed).
+                    let send () = responsesStreamReply stream reportUsage url (authHeaders ()) body compress ct
+                    let! reply =
+                        task {
+                            try
+                                return! send ()
+                            with ProviderUnauthorized _ when onUnauthorized.IsSome ->
+                                onUnauthorized.Value () // reload/refresh the token, then retry once
+                                return! send ()
+                        }
                     return envelopeReasoning binding reply
                 } }
+
+    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+        makeModel "openai-responses" model baseUrl (fun () -> [ "Authorization", "Bearer " + key () ]) key None None blobs maxTokens reasoningEffort stream reportUsage
+
+    // As `create`, but authenticated by a caller-supplied dynamic header set (evaluated per call) under an explicit wire
+    // dialect, a STABLE binding key, a per-session `promptCacheKey`, and an `onUnauthorized` refresh hook. Used by the
+    // openai-chatgpt provider kind, whose ChatGPT-subscription access token rotates (so the per-call headers change) while
+    // its account id — the binding key — stays fixed; the session id keys cache routing; onUnauthorized recovers a 401.
+    let createWithAuth (dialect: string) (model: string) (baseUrl: string) (authHeaders: unit -> (string * string) list) (bindingKey: string) (promptCacheKey: string) (onUnauthorized: unit -> unit) (blobs: BlobStore) (maxTokens: int option) (reasoningEffort: string option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+        makeModel dialect model baseUrl authHeaders (fun () -> bindingKey) (Some promptCacheKey) (Some onUnauthorized) blobs maxTokens reasoningEffort stream reportUsage

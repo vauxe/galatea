@@ -71,17 +71,17 @@ let ``LIVE (opt-in): the model keeps the conversation thread across messages`` (
 let ``LIVE (opt-in): prompt caching is wired — a later message READS the cached prefix`` () =
     match liveCfg () with
     | None -> noteSkipped ()
-    | Some cfg when ModelAdapter.activeKindName cfg <> Some "anthropic" ->
-        // A cache READ hit is deterministic only on Anthropic, whose cache_control breakpoints Galatea sets EXPLICITLY
-        // (the thing under test). OpenAI prefix caching is automatic + best-effort and won't reliably hit on a short run,
-        // so asserting it here would be flaky — the OpenAI request correctness (prompt_cache_key) is covered elsewhere.
-        skiptest "prompt-cache READ hit is verified on Anthropic (explicit cache_control breakpoints); OpenAI prefix caching is automatic/best-effort"
     | Some cfg ->
-        // Two messages over a STABLE prefix (tools + system frame, byte-identical each message): message 1 writes the cache, a
-        // later message reads it. Proves the cache_control breakpoints actually produce hits on the real wire — not just
-        // that the field is on the request. The real tool catalog + frame clears the model's minimum cacheable size.
+        // Two messages over a STABLE prefix: message 1 writes the cache, a later message READS it (cache_read in usage).
+        // Anthropic caches via explicit cache_control breakpoints (the real frame clears its minimum). OpenAI/ChatGPT prefix
+        // caching is AUTOMATIC and only engages above ~1024 prefix tokens, so we pad the first message with a large stable
+        // block to clear that threshold deterministically (a short prefix would not hit — that is a threshold, not a bug).
+        let anthropic = ModelAdapter.activeKindName cfg = Some "anthropic"
+        let firstMsg =
+            if anthropic then "Hello. Please reply in one short sentence."
+            else "Please reply in one short sentence. Stable context: " + String.replicate 500 "alpha beta gamma delta "
         let b = liveHarness cfg [] ""
-        hears b "Hello. Please reply in one short sentence." |> ignore
+        hears b firstMsg |> ignore
         hears b "Thanks. Please reply in one short sentence." |> ignore
         let usage = String.concat " | " (List.ofSeq b.usage)
         Expect.stringContains usage "cache_read=" (sprintf "a later message must READ the cached prefix (prompt caching wired) — usage seen: [%s]" usage)
