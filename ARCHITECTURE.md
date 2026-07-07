@@ -4,6 +4,12 @@ This document is the design contract for Galatea's core and runtime. It explains
 the terms, invariants, and trade-offs that the F# types implement. For commands,
 see [README.md](README.md). For contributor workflow, see [AGENTS.md](AGENTS.md).
 
+Read it in layers, and stop at the depth you need: [Summary](#summary) and
+[Terminology](#terminology) give the working model; [Axioms](#axioms) and the
+[Derivation Matrix](#derivation-matrix) show why each mechanism exists;
+[Derived Rules](#derived-rules) onward is the operational contract to hold code
+to.
+
 ## Summary
 
 Galatea wraps a stateless model in a runtime that provides continuity: a
@@ -92,15 +98,15 @@ operational contracts.
 - **The loop owns time.** The model has no next call. The loop runs when
   input arrives or when a scheduled wake is due. There is no imposed
   heartbeat.
-- **No default ceiling.** More work means another model call. A reply with
-  tool calls continues after the join; a reply with no tool calls rests. Step
-  caps are deployment knobs, not substrate defaults.
+- **Work continues by re-calling the model.** A reply with tool calls continues
+  after the join; a reply with no tool calls rests. Step caps are deployment
+  knobs, not substrate defaults, so the substrate imposes no ceiling.
 - **The window is bounded mechanically.** `assemble` provides the standing frame,
-  current tool catalog, and a recent tail within one prompt budget; the runtime
-  never summarizes, templates, or ranks importance. Near overflow the model is
+  current tool catalog, and a recent tail within one prompt budget — no
+  summarizing, templating, or importance ranking. Near overflow the model is
   signaled and may write a checkpoint as ordinary reply text; dropped verbatim
   stays reachable through exact `recall`, and the trimmed view carries a
-  mechanical elision mark — a partial view never presents itself as whole.
+  mechanical elision mark, so a partial view never presents itself as whole.
 - **The ledger is append-only.** A stateless model cannot recover deleted
   experience. Corrections are journaled edits to the current memory set, never erasure
   of history.
@@ -118,8 +124,9 @@ operational contracts.
   the shell; it is not a command.
 - **One ledger has one writer.** Parallel work is delegated through `spawn`; a
   child has a separate ledger and joins like any other tool.
-- **No disposition slot.** Persona, care, goals, and presentation belong to
-  the model plus constitution/profile seed, not to runtime machinery.
+- **Disposition lives in the model and seed.** Persona, care, goals, and
+  presentation come from the model plus the constitution/profile seed; runtime
+  machinery carries none.
 
 ## Runtime Shape
 
@@ -183,34 +190,30 @@ val assemble :
     Prompt
 ```
 
-`ToolCallId` is a derived coordinate, never minted: the k-th call of the reply
-committing at ledger seq `s` is `ToolCallId(s, k)`. The single writer knows `s`
-at formation (the model step is serial, so nothing can slip between formation
-and commit), and seq strictly increases, so a fresh id can never collide with
-anything in flight or in view — no counter exists, and none is scanned at boot.
-It is not a provider id; adapters map it at the provider boundary to
-provider-specific ids or names.
+`ToolCallId` is a derived coordinate: the k-th call of the reply committing at
+ledger seq `s` is `ToolCallId(s, k)`. The single writer knows `s` at formation,
+the model step is serial, and seq strictly increases, so a fresh id collides with
+nothing in flight or in view — no counter is kept or scanned at boot. Adapters
+map it to provider-specific ids at the boundary; it is not itself a provider id.
 
-The model step is not a command: `due` reads it off the folded state — owed by an
-input or by a reply's open join, due when the join is empty — so a crash before a
-reply commits simply leaves the step due again; nothing durable tracks it. The step
-is serial and needs no id. `CallTool` is parallel-capable and correlated by
-`ToolCallId`. Cadence is derived: calls mean continue after the join; no calls means
-rest.
+The model step is cadence, read off the folded state by `due`: owed by an input
+or a reply's open join, due once the join is empty. A crash before a reply commits
+leaves the step due again, tracked by nothing durable. The step is serial and needs
+no id; `CallTool` is parallel and correlated by `ToolCallId`. Cadence follows from
+the reply — tool calls continue after the join, no tool calls rests.
 
-Naming runs one convention: commands are imperative, verb-first (`CallTool`);
-parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the
-`CallTool` command are different things by design.
+One naming convention: commands are imperative and verb-first (`CallTool`); parts
+are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the `CallTool`
+command are deliberately distinct.
 
-The model-facing `Message` list is a projection of the event ledger. A `ModelError`
-event is not a message. Tool calls and tool results are re-paired by `ToolCallId` when
-rendering provider-native requests.
+The model-facing `Message` list is a projection of the ledger (a `ModelError`
+event projects to none); tool calls and results re-pair by `ToolCallId` when
+rendered as provider-native requests.
 
-`Mark` records a runtime-attributed lifecycle fact: each process start journals
-the active model identity, so a reply's producer is the identity in the latest
-preceding mark and a model swap is evident where consecutive marks differ. It
-folds inertly — never a trigger, never a command — and projects as a
-substrate-attributed message.
+`Mark` records a runtime lifecycle fact: each process start journals the active
+model identity, so a reply's producer is the identity in the latest preceding mark,
+and consecutive differing marks show a model swap. It folds inertly and projects as
+a substrate-attributed message.
 
 ## Memory
 
@@ -235,14 +238,14 @@ Filters, the history projection, overflow, and rebuild design are in
 
 ## Standing Frame
 
-Every model call receives the constitution seed, the pinned memory entries
-(which entries ride every frame is the model's decision, subject to the
-mechanical budget), the current tool catalog, and the recent projected messages
-that fit the remaining prompt budget. Identity and use-shaping come from seed and
-pinned entries, never from hidden runtime state; working context is carried by
-recent messages and, near overflow, by a model-written checkpoint. Mechanical
-view metadata such as the elision mark is mandatory prompt metadata, not
-ordinary recent history, so newest-tail trimming cannot remove it first.
+Every model call receives the constitution seed, the pinned memory entries, the
+current tool catalog, and the recent projected messages that fit the remaining
+prompt budget. Which pinned entries ride the frame is the model's decision, within
+the mechanical budget. Identity and use-shaping come from the seed and pinned
+entries; working context rides the recent messages and, near overflow, a
+model-written checkpoint. The elision mark and similar view metadata are mandatory
+prompt metadata, not ordinary recent history, so newest-tail trimming cannot drop
+them first.
 
 ## Provider Dialects
 
@@ -378,18 +381,18 @@ The role, project, config, seed, and store layout is specified in
 config, and `cwd/.galatea` store are fallback cases in that layout, not a
 separate source of truth.
 
-Recovery reads the last SQLite snapshot and re-folds the event tail past the
-watermark. In-flight tool commands are recovered from the durable outbox (each entry is
-`Queued`, `Started`, or `Done`); an owed model step is never staged — `due`
-re-derives it from the recovered state. `Queued` entries never ran and redrive.
-A crash-suspect `Started` inward tool redrives at-least-once (idempotent; a
-duplicate resolution is absorbed). A crash-suspect `Started` external tool call
-(or `spawn` — a re-run child would repeat its external work) is never re-run —
-the runtime cannot know whether the pre-crash attempt fired, so it resolves to
-an explicit `Refused` naming the unknown outcome, and the model decides whether
-to re-issue. `run` sessions do not survive restart; writes to dead
-sessions are refused. A wake remains armed until its fired `Input` commits, so
-crashes make wakes late, not silently lost.
+Recovery reads the last SQLite snapshot and re-folds the event tail past its
+watermark. In-flight tool commands come from the durable outbox (each entry
+`Queued`, `Started`, or `Done`); an owed model step is re-derived by `due` from
+the recovered state, never staged. `Queued` entries never ran, so they redrive.
+A crash-suspect `Started` inward tool redrives at-least-once — it is idempotent
+and a duplicate resolution is absorbed. A crash-suspect `Started` external call
+(or a `spawn`, whose re-run child would repeat external work) is left alone: the
+runtime cannot know whether the pre-crash attempt fired, so it resolves to an
+explicit `Refused` naming the unknown outcome, and the model decides whether to
+re-issue. `run` sessions do not survive restart, and writes to a dead session are
+refused. A wake stays armed until its fired `Input` commits, so a crash makes a
+wake late, never lost.
 
 Point-in-time state is a fold over a ledger prefix. Going back means cloning a
 prefix to a new store, including the referenced blobs and copied seed, never
