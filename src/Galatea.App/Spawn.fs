@@ -51,7 +51,7 @@ module Spawn =
     let private str (name: string) (Args a) : string =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use doc = JsonDocument.Parse a
 
@@ -68,7 +68,7 @@ module Spawn =
     let private isTrue (name: string) (Args a) : bool =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use doc = JsonDocument.Parse a
 

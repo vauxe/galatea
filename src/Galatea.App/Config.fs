@@ -369,7 +369,10 @@ module Layout =
     let expandHome (p: string) : string =
         if p = "~" then
             home ()
-        elif p.StartsWith "~/" || p.StartsWith("~" + string Path.DirectorySeparatorChar) then
+        elif
+            p.StartsWith("~/", StringComparison.Ordinal)
+            || p.StartsWith("~" + string Path.DirectorySeparatorChar, StringComparison.Ordinal)
+        then
             Path.Combine(home (), p.Substring 2)
         else
             p
@@ -402,8 +405,8 @@ module Layout =
     let looksLikePath (s: string) =
         s.Contains(string Path.DirectorySeparatorChar)
         || s.Contains "/"
-        || s.StartsWith "~"
-        || s.StartsWith "."
+        || s.StartsWith("~", StringComparison.Ordinal)
+        || s.StartsWith(".", StringComparison.Ordinal)
 
     // An absolute project path → one safe directory token: separators and the Windows drive colon become '-' (cc's
     // scheme, e.g. /Users/x/proj → -Users-x-proj). Lossy like cc's: two paths differing ONLY in separator-vs-dash

@@ -165,9 +165,18 @@ module Mcp =
                                 go <- false
                             elif ln = "" then
                                 dispatch ()
-                            elif ln.StartsWith "data:" then
+                            elif ln.StartsWith("data:", StringComparison.Ordinal) then
                                 let v = ln.Substring 5
-                                sb.Append(if v.StartsWith " " then v.Substring 1 else v).Append('\n') |> ignore
+
+                                sb
+                                    .Append(
+                                        if v.StartsWith(" ", StringComparison.Ordinal) then
+                                            v.Substring 1
+                                        else
+                                            v
+                                    )
+                                    .Append('\n')
+                                |> ignore
                             else
                                 () // ignore event: / id: / retry: / comments
 
@@ -365,7 +374,7 @@ module Mcp =
 
         let a = if isNull argsJson then "" else argsJson.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 JsonDocument.Parse(a).RootElement.Clone()
             with _ ->
@@ -479,7 +488,7 @@ module Mcp =
     let private strArg (name: string) (Args a) : string =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use d = JsonDocument.Parse a
 
@@ -497,7 +506,7 @@ module Mcp =
     let private subObj (name: string) (Args a) : obj =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use d = JsonDocument.Parse a
 
@@ -573,7 +582,10 @@ module Mcp =
                             else
                                 let bytes = Convert.FromBase64String s
 
-                                if (mt.GetString()).StartsWith "image/" && bytes.Length <= maxImageBytes then
+                                if
+                                    (mt.GetString()).StartsWith("image/", StringComparison.Ordinal)
+                                    && bytes.Length <= maxImageBytes
+                                then
                                     let! ref = blobs.put (mt.GetString()) bytes
                                     parts.Add(Image ref)
                                 else

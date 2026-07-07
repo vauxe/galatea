@@ -472,7 +472,7 @@ module ModelCommon =
 
                 match line with
                 | null -> go <- false
-                | l when l.StartsWith "data:" ->
+                | l when l.StartsWith("data:", StringComparison.Ordinal) ->
                     let payload = l.Substring(5).Trim()
 
                     if payload <> "" then
