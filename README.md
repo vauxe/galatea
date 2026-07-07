@@ -100,3 +100,7 @@ enabling filesystem, shell, or MCP reach.
 runtime and should stay first-person. An owner may provide a richer role seed or
 optional `seed/profile.md`; the runtime seeds the pinned `profile` entry from it
 once, and the model curates its pinned entries after that.
+
+## License
+
+Galatea is released under the [MIT License](LICENSE).
