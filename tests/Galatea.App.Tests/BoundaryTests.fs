@@ -99,11 +99,10 @@ let ``ToolAccess.within fully resolves an intermediate symlink — a path throug
 
 let ``ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem`` () =
     if
-        not (
-            System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform
-                System.Runtime.InteropServices.OSPlatform.Linux
-        )
+        System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux
     then
+        skiptest "case-insensitive filesystem check requires macOS/Windows"
+    else
         let dir = tmpDir ()
         let store = Path.Combine(dir, "store")
         Directory.CreateDirectory store |> ignore

@@ -6,7 +6,7 @@ open Galatea.TestSupport
 [<EntryPoint>]
 let main argv =
     // Sequenced: the suite shares process-global state (the Sessions registry + emitter, the spawn emitter) and one
-    // test measures wall-clock, so it runs serially within the process. Cross-project parallelism is the three runners.
+    // test measures wall-clock, so it runs serially within the process.
     match validateKnownTestFilter argv with
     | Some code -> code
     | None ->

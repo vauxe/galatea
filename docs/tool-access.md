@@ -38,9 +38,10 @@ arbitrary command execution is acceptable. `timeout` is in seconds.
 ## MCP
 
 Stdio MCP servers are local unconfined processes. MCP Streamable HTTP endpoints
-are trusted endpoints. Mount only
-servers you trust with the effective privileges of the Galatea process. Use
-exactly one of `command` or `url`; `args` applies only to stdio `command`.
+are trusted endpoints. Mount only servers you trust with the effective
+privileges of the Galatea process. Use exactly one of `command` or `url`; `args`
+applies only to stdio `command`. Project-owned MCP servers are documented in
+[../mcp/README.md](../mcp/README.md).
 
 ```jsonc
 {
@@ -48,24 +49,6 @@ exactly one of `command` or `url`; `args` applies only to stdio `command`.
   "command": "npx",
   "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
   "prefix": "files"
-}
-```
-
-```jsonc
-{
-  "kind": "mcp",
-  "command": "dotnet",
-  "args": ["run", "--project", "mcp/Galatea.Mcp.ClaudeCode", "-c", "Release"],
-  "prefix": "claude"
-}
-```
-
-```jsonc
-{
-  "kind": "mcp",
-  "command": "codex",
-  "args": ["mcp-server"],
-  "prefix": "codex"
 }
 ```
 

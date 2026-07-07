@@ -273,7 +273,7 @@ module Loop =
     // budget the loop and assemble use, so a restart restores the whole window (not a fixed message count).
     let private rehydrate (env: Env) (state: State) (wm: int) : Live =
         let recentBudget =
-            Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ())
+            Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ()) (env.tools.catalog ())
 
         let tail = Store.readLedgerAfter env.dir (max 0 (wm - bootScan))
         // build newest-first (prepend the <=1 projected message) so the fold is O(n), not O(n^2) from repeated append; then
@@ -353,7 +353,7 @@ module Loop =
             // oldest messages stay in the ledger, reached by recall. (eventWindow does not bound the tail; it only
             // spaces the near-overflow signal and scopes the ToolCallId-resume scan.)
             let recentBudget =
-                Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ())
+                Assemble.recentBudget (env.budget ()) (env.constitution ()) (env.pinned ()) (env.tools.catalog ())
 
             let messages = if noop then [] else messagesOf live.recent ev
             let combined = live.recent @ messages

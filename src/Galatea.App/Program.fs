@@ -1,6 +1,7 @@
 module Galatea.App.Program
 
 open System
+open System.Globalization
 open System.IO
 open System.Threading.Channels
 open Galatea.Core
@@ -433,7 +434,8 @@ let main argv =
 
         let wakes =
             (try
-                Store.readWakes dir |> List.map (fun (Instant w) -> string w)
+                Store.readWakes dir
+                |> List.map (fun (Instant w) -> w.ToString(CultureInfo.InvariantCulture))
              with _ ->
                  [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
 
@@ -481,13 +483,9 @@ let main argv =
     let recallHistory (f: BuiltinTools.RecallFilter) : ToolOutcome =
         BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
 
-    // The full tool surface: spawn / skill on the merged external tool set, every output bounded by Oversized ONCE, the inward
-    // built-ins (recall / status / find_tool) on top — including `recall`, whose large scope:history dump folds in as
-    // a preview + ref like any tool. Mounted MCP tools are the long tail: deferred from the always-rendered catalog,
-    // still callable + found via `find_tool` (dozens of tools cost one round-trip, not every frame). Resident set:
-    // run / fs / spawn / skill + inward. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
-    let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
-
+    // The full tool surface: spawn / skill on the merged external tool set, every output bounded by Oversized ONCE, the
+    // inward built-ins (recall / status / find_tool) on top — including `recall`, whose large scope:history dump folds in
+    // as a preview + ref like any tool. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
     let tools =
         Wiring.buildTools
             { blobs = blobs
@@ -502,12 +500,11 @@ let main argv =
               externalTools = externalEntries
               toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
               parentStore = dir
-              deferred = mcpDeferred
               skillsDir = skillsDir
               status = Some renderStatus
               recall = Some recallHistory }
 
-    let externalToolCount = Map.count provisioned + List.length mcpEntries
+    let externalToolCount = Map.count externalEntries
 
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)

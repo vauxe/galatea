@@ -44,6 +44,14 @@ let private fakeMcpServer () : Mcp.Transport =
                         | true, m -> m.GetString()
                         | _ -> ""
 
+                    let cursor =
+                        match root.TryGetProperty "params" with
+                        | true, p when p.ValueKind = JsonValueKind.Object ->
+                            (match p.TryGetProperty "cursor" with
+                             | true, c when c.ValueKind = JsonValueKind.String -> c.GetString()
+                             | _ -> "")
+                        | _ -> ""
+
                     let respond (resultJson: string) =
                         match idOpt with
                         | Some id ->
@@ -57,8 +65,12 @@ let private fakeMcpServer () : Mcp.Transport =
                             """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
                     | "tools/list" ->
-                        respond
-                            """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"},{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"}]}"""
+                        if cursor = "tools-2" then
+                            respond
+                                """{"tools":[{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"}]}"""
+                        else
+                            respond
+                                """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}],"nextCursor":"tools-2"}"""
                     | "tools/call" ->
                         let p = root.GetProperty "params"
                         let name = p.GetProperty("name").GetString()
@@ -93,9 +105,18 @@ let private fakeMcpServer () : Mcp.Transport =
                                 """{"content":[{"type":"text","text":"OK"}],"structuredContent":{"threadId":"T-123","content":"OK"}}""" // a codex-style result: machine-readable id only in structuredContent
                         else
                             respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
-                    | "resources/list" -> respond """{"resources":[{"uri":"file:///a","name":"A"}]}"""
+                    | "resources/list" ->
+                        if cursor = "resources-2" then
+                            respond """{"resources":[{"uri":"file:///b","name":"B"}]}"""
+                        else
+                            respond """{"resources":[{"uri":"file:///a","name":"A"}],"nextCursor":"resources-2"}"""
                     | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
-                    | "prompts/list" -> respond """{"prompts":[{"name":"greet","description":"a greeting"}]}"""
+                    | "prompts/list" ->
+                        if cursor = "prompts-2" then
+                            respond """{"prompts":[{"name":"bye","description":"a farewell"}]}"""
+                        else
+                            respond
+                                """{"prompts":[{"name":"greet","description":"a greeting"}],"nextCursor":"prompts-2"}"""
                     | "prompts/get" ->
                         respond
                             """{"messages":[{"role":"user","content":{"type":"text","text":"hello from prompt"}}]}"""
@@ -132,6 +153,148 @@ let private mountFake prefix =
     | Some r -> r
     | None -> failwith "mount should succeed against the fake server"
 
+let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
+    let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let serve () =
+        task {
+            let mutable go = true
+
+            while go do
+                let! ok = toServer.Reader.WaitToReadAsync().AsTask()
+
+                if not ok then
+                    go <- false
+                else
+                    let! line = toServer.Reader.ReadAsync().AsTask()
+                    use doc = JsonDocument.Parse line
+                    let root = doc.RootElement
+
+                    let idOpt =
+                        match root.TryGetProperty "id" with
+                        | true, v when v.ValueKind = JsonValueKind.Number -> Some(v.GetInt32())
+                        | _ -> None
+
+                    let method =
+                        match root.TryGetProperty "method" with
+                        | true, m -> m.GetString()
+                        | _ -> ""
+
+                    let respond (resultJson: string) =
+                        match idOpt with
+                        | Some id ->
+                            toClient.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":%s}""" id resultJson)
+                            |> ignore
+                        | None -> ()
+
+                    match method with
+                    | "initialize" ->
+                        respond
+                            """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"loop","version":"1"}}"""
+                    | "notifications/initialized" -> ()
+                    | "tools/list" ->
+                        System.Threading.Interlocked.Increment listCalls |> ignore
+                        respond """{"tools":[{"name":"echo","description":"echoes"}],"nextCursor":"same"}"""
+                    | _ -> ()
+        }
+
+    serve () |> ignore
+
+    { send =
+        (fun line ->
+            toServer.Writer.TryWrite line |> ignore
+            Task.FromResult())
+      receive =
+        (fun () ->
+            task {
+                let! ok = toClient.Reader.WaitToReadAsync().AsTask()
+
+                if not ok then
+                    return None
+                else
+                    let! l = toClient.Reader.ReadAsync().AsTask()
+                    return Some l
+            })
+      dispose =
+        (fun () ->
+            toServer.Writer.TryComplete() |> ignore
+            toClient.Writer.TryComplete() |> ignore) }
+
+let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
+    let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let serve () =
+        task {
+            let mutable go = true
+
+            while go do
+                let! ok = toServer.Reader.WaitToReadAsync().AsTask()
+
+                if not ok then
+                    go <- false
+                else
+                    let! line = toServer.Reader.ReadAsync().AsTask()
+                    use doc = JsonDocument.Parse line
+                    let root = doc.RootElement
+
+                    let idOpt =
+                        match root.TryGetProperty "id" with
+                        | true, v when v.ValueKind = JsonValueKind.Number -> Some(v.GetInt32())
+                        | _ -> None
+
+                    let method =
+                        match root.TryGetProperty "method" with
+                        | true, m -> m.GetString()
+                        | _ -> ""
+
+                    let respond (resultJson: string) =
+                        match idOpt with
+                        | Some id ->
+                            toClient.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":%s}""" id resultJson)
+                            |> ignore
+                        | None -> ()
+
+                    match method with
+                    | "initialize" ->
+                        respond
+                            """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"endless","version":"1"}}"""
+                    | "notifications/initialized" -> ()
+                    | "tools/list" ->
+                        let n = System.Threading.Interlocked.Increment listCalls
+
+                        respond (
+                            sprintf
+                                """{"tools":[{"name":"echo%d","description":"echoes"}],"nextCursor":"page-%d"}"""
+                                n
+                                n
+                        )
+                    | _ -> ()
+        }
+
+    serve () |> ignore
+
+    { send =
+        (fun line ->
+            toServer.Writer.TryWrite line |> ignore
+            Task.FromResult())
+      receive =
+        (fun () ->
+            task {
+                let! ok = toClient.Reader.WaitToReadAsync().AsTask()
+
+                if not ok then
+                    return None
+                else
+                    let! l = toClient.Reader.ReadAsync().AsTask()
+                    return Some l
+            })
+      dispose =
+        (fun () ->
+            toServer.Writer.TryComplete() |> ignore
+            toClient.Writer.TryComplete() |> ignore) }
+
 let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)``
     ()
     =
@@ -140,6 +303,7 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
     Expect.contains (names) (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
     Expect.contains (names) (ToolName "test.pic") "should contain"
+    Expect.contains (names) (ToolName "test.thread") "tools/list pagination should mount later pages"
 
     match
         (reg.call
@@ -302,6 +466,36 @@ let ``Mcp.mount returns None (no hang) when the server never answers within the 
 
     Expect.isTrue (Option.isNone r) ("a silent server must time out to None, never hang or mount")
 
+let ``Mcp.mount refuses repeated pagination cursors without spinning until timeout`` () =
+    let listCalls = ref 0
+
+    let r =
+        (Mcp.mount
+            (blobsIn ())
+            "x"
+            (TimeSpan.FromSeconds 5.0)
+            (TimeSpan.FromSeconds 5.0)
+            (cursorLoopMcpServer listCalls))
+            .Result
+
+    Expect.isTrue (Option.isNone r) "a cursor cycle is a malformed list response, not a partial mount"
+    Expect.isLessThanOrEqual listCalls.Value 2 "the client should detect the repeated cursor instead of spinning"
+
+let ``Mcp.mount refuses too many pagination pages without waiting for timeout`` () =
+    let listCalls = ref 0
+
+    let r =
+        (Mcp.mount
+            (blobsIn ())
+            "x"
+            (TimeSpan.FromSeconds 5.0)
+            (TimeSpan.FromSeconds 5.0)
+            (endlessCursorMcpServer listCalls))
+            .Result
+
+    Expect.isTrue (Option.isNone r) "an endless list is malformed, not an unbounded mount"
+    Expect.isLessThan listCalls.Value 10000 "the client should enforce its own page limit"
+
 let ``MCP call fails fast (does not hang) once the transport is closed`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
@@ -339,9 +533,13 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
         | Returned p -> Format.partsText p
         | Refused e -> failwith e
 
-    Expect.stringContains (txt "test.resource" "") ("file:///a") "should contain" // no arg → list
+    let resourceList = txt "test.resource" ""
+    Expect.stringContains (resourceList) ("file:///a") "should contain" // no arg → list
+    Expect.stringContains (resourceList) ("file:///b") "resources/list pagination should include later pages"
     Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") ("resource body") "should contain" // uri → read
-    Expect.stringContains (txt "test.prompt" "") ("greet") "should contain" // no arg → list
+    let promptList = txt "test.prompt" ""
+    Expect.stringContains (promptList) ("greet") "should contain" // no arg → list
+    Expect.stringContains (promptList) ("bye") "prompts/list pagination should include later pages"
     Expect.stringContains (txt "test.prompt" "{\"name\":\"greet\"}") ("hello from prompt") "should contain" // name → get
     client.dispose ()
 
@@ -596,7 +794,7 @@ let ``find_tool searches the external tool catalog by keyword — exact substrin
     Expect.isFalse ((find "{\"query\":\"file\"}").Contains("weather")) "should not contain" // only the match
     Expect.stringContains (find "{\"query\":\"zzzznope\"}") ("no tool matches") "should contain" // honest-empty
 
-let ``deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)`` () =
+let ``mounted tools stay in the frame catalog and remain callable`` () =
     let h (tag: string) : ToolRegistry.Handler =
         fun _ -> Task.FromResult(Returned [ Text tag ])
 
@@ -613,15 +811,14 @@ let ``deferred tools stay out of the frame catalog yet remain callable and finda
                  schema = None },
                h "MCP-READ") ]
 
-    let deferred = Set.ofList [ "files.read" ] // the mounted MCP tool — held out of every frame
-    let tools = ToolRegistry.createDeferring deferred handlers
+    let tools = ToolRegistry.create handlers
 
     let inFrame =
         (tools.catalog ()).tools |> List.map (fun s -> let (ToolName t) = s.tool in t)
 
     Expect.contains (inFrame) ("run") "should contain" // resident — in every frame
-    Expect.isFalse (Seq.contains "files.read" inFrame) "should not contain" // deferred — NOT taxing the frame catalog
-    // ...but still callable by exact name (the deferral is a frame economy, never a gate)
+    Expect.contains (inFrame) ("files.read") "should contain" // mounted tools are visible for native tool calling
+
     match
         (tools.call
             { tool = ToolName "files.read"
@@ -630,22 +827,6 @@ let ``deferred tools stay out of the frame catalog yet remain callable and finda
     with
     | Returned p -> Expect.stringContains (Format.partsText p) ("MCP-READ") "should contain"
     | Refused e -> failwith e
-    // …and discoverable via find_tool through the same catalog (so the long tail stays reachable)
-    let mem = FileMemory.create (tmpDir ()) clock
-
-    let found =
-        let reg = BuiltinTools.registry mem clock ignore None None handlers
-
-        match
-            (reg.call
-                { tool = BuiltinTools.findToolRef
-                  args = Args "{\"query\":\"mcp\"}" })
-                .Result
-        with
-        | Returned p -> Format.partsText p
-        | Refused e -> failwith e
-
-    Expect.stringContains (found) ("files.read") "should contain"
 
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
@@ -714,6 +895,12 @@ let tests =
                     "Mcp.mount returns None (no hang) when the server never answers within the timeout"
                     ``Mcp.mount returns None (no hang) when the server never answers within the timeout``
                 testCase
+                    "Mcp.mount refuses repeated pagination cursors without spinning until timeout"
+                    ``Mcp.mount refuses repeated pagination cursors without spinning until timeout``
+                testCase
+                    "Mcp.mount refuses too many pagination pages without waiting for timeout"
+                    ``Mcp.mount refuses too many pagination pages without waiting for timeout``
+                testCase
                     "Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call"
                     ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call``
                 testCase
@@ -729,8 +916,8 @@ let tests =
                     "find_tool searches the external tool catalog by keyword — exact substring, honest-empty"
                     ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty``
                 testCase
-                    "deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)"
-                    ``deferred tools stay out of the frame catalog yet remain callable and findable (the MCP long tail)``
+                    "mounted tools stay in the frame catalog and remain callable"
+                    ``mounted tools stay in the frame catalog and remain callable``
                 testCase
                     "Oversized.bound preserves a too-large output in a blob, returning preview + ref + an honest signal"
                     ``Oversized.bound preserves a too-large output in a blob, returning preview + ref + an honest signal``

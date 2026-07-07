@@ -373,12 +373,11 @@ module BuiltinTools =
         // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
         // sessions / clock / substrate the App holds).
         let withRecall = Map.add name (schema, handler) extra
-        // find_tool: an exact-match search over deferred external tools, so the long tail of mounted MCP schemas
-        // needn't sit in every frame. Resident catalog tools and inward built-ins are already visible.
+        // find_tool: an exact-match search over external tools. It is a search aid, not a permission gate.
         let findSchema =
             { tool = findToolRef
               description =
-                "Find a deferred external tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names and descriptions; exact substring, no ranking. Tools already shown in the current catalog do not need find_tool."
+                "Find an external tool by keyword when many are mounted (e.g. MCP servers): args {\"query\": \"...\"} (or a bare keyword). Returns matching tool names and descriptions; exact substring, no ranking."
               schema =
                 Some
                     """{"type":"object","properties":{"query":{"type":"string","description":"keyword to match against mounted tool names and descriptions"}},"required":["query"]}""" }

@@ -167,7 +167,7 @@ let tests =
                         "LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-message), and fails honestly"
                         ``LIVE (opt-in): the real Claude Code agent answers, resumes a session (multi-message), and fails honestly``)
                 testSequencedGroup
-                    "claude-mcp"
+                    "codex-mcp"
                     (testCase
                         "LIVE (opt-in): the real Codex agent answers and continues a thread (multi-message)"
                         ``LIVE (opt-in): the real Codex agent answers and continues a thread (multi-message)``) ] ]

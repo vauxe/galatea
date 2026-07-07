@@ -131,6 +131,10 @@ module Store =
     let private validateSnapshotWatermark (conn: SqliteConnection) tx watermark =
         validateSnapshotWatermarkAgainst conn.DataSource (validateEventSequenceTx conn tx) watermark
 
+    let private validateState source (state: State) =
+        if (not state.callOwed) && not (Set.isEmpty state.pendingToolCalls) then
+            failwithf "snapshot state in %s has pending tool calls but no owed model step (corruption)" source
+
     let private requireNextEventSeq conn tx seq =
         if seq < 1 then
             failwithf "event seq %d is invalid; ledger events start at 1" seq
@@ -331,7 +335,8 @@ module Store =
             let stateJson = reader.GetString 2
 
             try
-                Json.deserialize<State> stateJson |> ignore
+                let state = Json.deserialize<State> stateJson
+                validateState conn.DataSource state
             with ex ->
                 failwithf
                     "unreadable snapshot payload at id=%d in %s (corruption or unknown schema): %s"
@@ -647,6 +652,7 @@ module Store =
 
     let private writeSnapshotTx (conn: SqliteConnection) (tx: SqliteTransaction) watermark state =
         validateSnapshotWatermark conn (Some tx) watermark
+        validateState conn.DataSource state
         use cmd = conn.CreateCommand()
         cmd.Transaction <- tx
 
@@ -691,9 +697,10 @@ module Store =
                 validateSnapshotWatermark conn None watermark
 
                 try
-                    Some
-                        { watermark = watermark
-                          state = Json.deserialize<State> stateJson }
+                    let state = Json.deserialize<State> stateJson
+                    validateState (statePath dir) state
+
+                    Some { watermark = watermark; state = state }
                 with ex ->
                     failwithf
                         "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned commands: %s"

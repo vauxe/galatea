@@ -1310,6 +1310,39 @@ let ``CodexAuth.createSource adopts a fresher on-disk token per call (rotation p
             "the reasoning binding key stays the stable account id across the token swap"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
+let ``CodexAuth.createSource does not adopt a fresher on-disk token from a different account`` () =
+    let dir = tmpDir ()
+    let path = Path.Combine(dir, "auth.json")
+    let stale = fakeJwt (nearUnix ()) "acct_A"
+
+    File.WriteAllText(
+        path,
+        sprintf """{"tokens":{"access_token":"%s","refresh_token":"rt-old","account_id":"acct_A"}}""" stale
+    )
+
+    let calls = ref 0
+    let refreshed = fakeJwt (farUnix ()) "acct_A"
+
+    let fakeRefresh (_: string) =
+        System.Threading.Interlocked.Increment calls |> ignore
+        Task.FromResult(CodexAuth.Refreshed(mkTokens refreshed "rt-new" "acct_A"))
+
+    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
+    | Some src ->
+        let other = fakeJwt (farUnix ()) "acct_B"
+
+        File.WriteAllText(
+            path,
+            sprintf """{"tokens":{"access_token":"%s","refresh_token":"rt-other","account_id":"acct_B"}}""" other
+        )
+
+        let hs = src.headers () |> Map.ofList
+        Expect.equal (Map.tryFind "Authorization" hs) (Some("Bearer " + refreshed)) "same-account refresh wins"
+        Expect.equal (Map.tryFind "chatgpt-account-id" hs) (Some "acct_A") "the header stays on the source account"
+        Expect.equal (src.bindingKey) "acct_A" "the reasoning binding stays aligned with the header account"
+        Expect.equal (calls.Value) 1 "different-account disk token is not adopted"
+    | None -> failwith "expected a source from a valid ChatGPT session"
+
 let ``resolve: an openai-chatgpt session without a contextWindow falls to the stub (no models endpoint to discover one)``
     ()
     =
@@ -1444,6 +1477,8 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
                         (bearer)
                         (Some("Bearer " + fresh))
                         "the refresh still happened best-effort without the lock"
+                else
+                    skiptest "directory permissions do not deny writes in this process"
             finally
                 File.SetUnixFileMode(dir, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
         | None -> failwith "expected a source from a valid ChatGPT session"
@@ -1940,6 +1975,9 @@ let tests =
                 testCase
                     "CodexAuth.createSource adopts a fresher on-disk token per call (rotation pickup) while the binding key stays stable"
                     ``CodexAuth.createSource adopts a fresher on-disk token per call (rotation pickup) while the binding key stays stable``
+                testCase
+                    "CodexAuth.createSource does not adopt a fresher on-disk token from a different account"
+                    ``CodexAuth.createSource does not adopt a fresher on-disk token from a different account``
                 testCase
                     "CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)"
                     ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)``
