@@ -7,7 +7,8 @@ This note records the role, project, config, seed, and store layout wired throug
 
 - One store is one agent instance and has one writer.
 - A store is self-contained and lossless. Bounded `fs_*` tools never expose it;
-  unconfined `run` and MCP remain owner-trusted process reach until sandboxing exists.
+  the `run`/MCP trust boundary is stated authoritatively in
+  [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
 - A role is a reusable seed, not an instance.
 - A role is model-agnostic: no provider, key, or machine-specific setting belongs
   there.
