@@ -21,8 +21,8 @@ execution, and honest failure reporting. Prefer precise terms such as
 ## Quick Start
 
 ```sh
-dotnet restore galatea.slnx --locked-mode -m:1
-dotnet build galatea.slnx --no-restore -v quiet -m:1
+dotnet restore galatea.slnx --locked-mode
+dotnet build galatea.slnx --no-restore -v quiet
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
 ```
@@ -69,8 +69,9 @@ Implemented:
 - Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
   `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
   `status`, `find_tool`, memory tools, `wake`, `skill`, and `spawn`.
-- Native provider adapters for OpenAI Chat Completions, Anthropic Messages, and
-  OpenAI Responses.
+- Native provider adapters for OpenAI Chat Completions, Anthropic Messages,
+  OpenAI Responses, and OpenAI ChatGPT-over-Responses (a ChatGPT subscription
+  via `codex login`, no API key).
 
 Deferred:
 
