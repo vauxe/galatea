@@ -54,6 +54,15 @@ module ModelRegistry =
 
     let isRecognized (cfg: ModelConfig) : bool = activeKind cfg |> Option.isSome
 
+    // Human label for the active provider: "profile (kind)" when the profile name differs from its wire kind, the bare
+    // kind name when they match, or the profile name when the kind is unrecognized. One definition, so the boot log,
+    // the `status` label, and the stub-reason text can never phrase the same provider differently.
+    let providerLabel (activeName: string) (kindName: string option) : string =
+        match kindName with
+        | Some kind when kind <> activeName -> sprintf "%s (%s)" activeName kind
+        | Some kind -> kind
+        | None -> activeName
+
     let defaultBaseUrl =
         function
         | "openai"
@@ -126,6 +135,7 @@ module ModelRegistry =
           keyed: bool
           activeKindName: string option
           effMaxTokens: int option
+          stubReason: string option // None iff the provider is usable; otherwise the human-facing reason the stub runs
           canUseProvider: bool }
 
     let resolve (cfg: ModelConfig) : ModelResolution =
@@ -179,11 +189,48 @@ module ModelRegistry =
         let effMaxTokens =
             Config.activeProvider effectiveCfg |> Option.bind (fun p -> p.maxTokens)
 
-        let canUseProvider =
-            known
-            && keyed
-            && Option.isSome contextTarget
-            && (kindName <> Some "anthropic" || Option.isSome effMaxTokens)
+        // The ONE stub-vs-provider decision, computed together with the reason it was made, so the boot log, the
+        // `status` model label, and the adapter selection can never disagree. A provider is usable iff it is
+        // credentialed, recognized, and has a known context window, plus — for Anthropic, whose API requires it — an
+        // output cap. `stubReason = None` is exactly that conjunction; each branch names why the stub runs instead.
+        let label = providerLabel effectiveCfg.active kindName
+
+        let modelName =
+            Config.activeProvider effectiveCfg
+            |> Option.map (fun p -> p.model)
+            |> Option.defaultValue "?"
+
+        let stubReason =
+            if not keyed then
+                // the subscription kind has no key env var — its credential is the codex login session, so point there.
+                let why =
+                    if kindName = Some "openai-chatgpt" then
+                        "no ChatGPT session found — run `codex login` (or set authFile)"
+                    else
+                        "its key env var is unset"
+
+                Some(sprintf "provider '%s' is configured but %s" label why)
+            elif not known then
+                Some(
+                    sprintf
+                        "provider '%s' is configured with a key but is not a recognized provider"
+                        effectiveCfg.active
+                )
+            elif Option.isNone contextTarget then
+                Some(
+                    sprintf
+                        "could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider"
+                        modelName
+                        label
+                )
+            elif kindName = Some "anthropic" && Option.isNone effMaxTokens then
+                Some(
+                    sprintf
+                        "could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider"
+                        modelName
+                )
+            else
+                None
 
         { effectiveCfg = effectiveCfg
           contextTarget = contextTarget
@@ -191,7 +238,8 @@ module ModelRegistry =
           keyed = keyed
           activeKindName = kindName
           effMaxTokens = effMaxTokens
-          canUseProvider = canUseProvider }
+          stubReason = stubReason
+          canUseProvider = Option.isNone stubReason }
 
     let stub: Model =
         { respond =
