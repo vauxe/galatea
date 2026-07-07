@@ -6,8 +6,8 @@ This note records the role, project, config, seed, and store layout wired throug
 ## Invariants
 
 - One store is one agent instance and has one writer.
-- A store is self-contained, lossless, and never exposed as external filesystem
-  reach.
+- A store is self-contained and lossless. Bounded `fs_*` tools never expose it;
+  unconfined `run` and MCP remain owner-trusted process reach until sandboxing exists.
 - A role is a reusable seed, not an instance.
 - A role is model-agnostic: no provider, key, or machine-specific setting belongs
   there.
@@ -21,7 +21,7 @@ This note records the role, project, config, seed, and store layout wired throug
 |---|---|
 | code | the cloned repo |
 | role | reusable seed material under `~/.config/galatea/roles/<name>/`, containing `constitution.md` plus optional `profile.md` and `skills/` |
-| store | per-instance state: `state.sqlite` authority/control data, human-readable memory/status projections, blobs, logs, lock, and copied seed |
+| store | per-instance state: `state.sqlite` authority/control data, human-readable memory projection, blobs, logs, lock, and copied seed |
 | config | owner wiring: provider, tool access, paths, and key env var names; no raw secrets |
 
 ## Default Layout

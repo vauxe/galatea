@@ -1,7 +1,6 @@
 <Project>
-  <!-- Build settings shared by every project (src, tests, mcp). The .NET SDK is pinned in global.json, and compiler
-       warnings are errors so exhaustive-match and unused/shadowed-binding slips cannot silently accumulate. -->
   <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 </Project>

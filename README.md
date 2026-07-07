@@ -21,7 +21,8 @@ execution, and honest failure reporting. Prefer precise terms such as
 ## Quick Start
 
 ```sh
-dotnet build galatea.slnx -v quiet -m:1
+dotnet restore galatea.slnx --locked-mode -m:1
+dotnet build galatea.slnx --no-restore -v quiet -m:1
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
 ```
@@ -53,19 +54,8 @@ append-only event ledger -> assemble prompt -> model
 tool results <- CallTool tools <- model reply
 ```
 
-Core rules, each derived in [ARCHITECTURE.md](ARCHITECTURE.md)'s axioms and
-derivation matrix:
-
-- **Durable ledger, pure core:** every committed event is kept append-only;
-  `decide` and `assemble` are pure and total, IO stays in the shell.
-- **One command:** `CallTool` runs every tool; the model step is the loop's
-  cadence (`due`), never a command.
-- **Model-owned cadence, single writer:** tool calls continue after the join,
-  no tool calls rest; one loop owns one store, parallel work goes through
-  `spawn`.
-- **Honest boundary, policy outside core:** failing tools report refusal and
-  the runtime never fabricates success; approval or override policy belongs
-  outside the pure core.
+Core invariants are derived in [ARCHITECTURE.md](ARCHITECTURE.md). Contributor
+guardrails live in [AGENTS.md](AGENTS.md).
 
 ## Current Status
 

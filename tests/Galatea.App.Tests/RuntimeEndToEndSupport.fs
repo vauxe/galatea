@@ -177,7 +177,6 @@ let internal mkHarnessF
               externalTools = provisioned
               toolAccess = toolAccess
               parentStore = dir
-              deferred = Set.empty
               skillsDir = skillsDir
               status = Some renderStatus
               recall = Some recallHistory }
@@ -565,7 +564,7 @@ let internal anthropicModel baseUrl : BlobStore -> (string -> unit) -> (string -
         ModelAdapter.anthropic "test-model" baseUrl (fun () -> "test-key") blobs 1024 None stream usage
 
 let internal liveCfg () : ModelConfig option =
-    if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable "GALATEA_E2E_LLM") then
+    if Environment.GetEnvironmentVariable "GALATEA_E2E_LLM" <> "1" then
         None
     else
         let path =

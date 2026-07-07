@@ -457,7 +457,7 @@ let ``the loop drops the oldest from the view by recency — no runtime summary,
     let live = (Loop.drive e s0 0 msgs).Result
 
     let recentBudget =
-        Assemble.recentBudget (e.budget ()) (e.constitution ()) (e.pinned ())
+        Assemble.recentBudget (e.budget ()) (e.constitution ()) (e.pinned ()) (e.tools.catalog ())
     // char-bounded: the kept tail fits the budget, and far fewer than all 12 messages survive
     Expect.isTrue (Assemble.messagesLength live.recent <= recentBudget) "the view is char-bounded to the budget"
     Expect.isTrue (List.length live.recent < 12) "the oldest messages left the view"

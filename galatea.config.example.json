@@ -69,8 +69,8 @@
       // both concurrently, point one at a dedicated copy via `authFile` (or a separate $CODEX_HOME).
       "openai-chatgpt": {
         "kind": "openai-chatgpt",
-        // A model your ChatGPT plan's Codex backend serves. Known-served ids: gpt-5.5, gpt-5.4, gpt-5.4-mini,
-        // gpt-5.3-codex-spark. A model the backend does not serve returns an error, not a stub.
+        // A model your ChatGPT plan's Codex backend currently serves. A model the backend does not serve returns an
+        // error, not a stub.
         "model": "replace-with-a-chatgpt-codex-model-id",
         "baseUrl": null, // null = https://chatgpt.com/backend-api/codex
         // OPTIONAL: override the codex auth.json path (default ~/.codex/auth.json, honoring $CODEX_HOME).

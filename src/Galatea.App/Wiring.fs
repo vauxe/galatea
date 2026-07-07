@@ -7,10 +7,10 @@ open Galatea.Runtime
 
 // The ONE assembly of the tool surface — Program and the test harness both call this, so the wiring can't drift
 // between them. Given the owner's provisioned external tools (+ any mounted MCP, already merged by the caller), it
-// layers `spawn` and `skill` on, bounds every external-tool output exactly once, defers the MCP long tail from the
-// always-rendered frame, and puts the inward built-ins (recall / status / find_tool) on top. The caller-supplied
-// boundaries — the ui, the model source, the status / recall readers, the Env record itself — stay with each caller
-// (and the Env's fields are compiler-checked, so they can't silently drift the way the assembly logic below could).
+// layers `spawn` and `skill` on, bounds every external-tool output exactly once, and puts the inward built-ins
+// (recall / status / find_tool) on top. The caller-supplied boundaries — the ui, the model source, the status / recall
+// readers, the Env record itself — stay with each caller (and the Env's fields are compiler-checked, so they can't
+// silently drift the way the assembly logic below could).
 module Wiring =
 
     type Tooling =
@@ -26,7 +26,6 @@ module Wiring =
           externalTools: Map<string, ToolDefinition * ToolRegistry.Handler> // provisioned fs / run (+ mcp), merged by the caller
           toolAccess: ToolAccessConfig list // ToolAccess entries, revalidated for each child store
           parentStore: string // store that ToolAccess must not expose before any child revalidation
-          deferred: Set<string> // MCP tool names kept out of the always-rendered frame
           skillsDir: string // "" = no skill tool
           status: (unit -> ToolOutcome) option // the live-situation reader (the status built-in)
           recall: (BuiltinTools.RecallFilter -> ToolOutcome) option } // the ledger-history reader (recall scope:history)
@@ -34,10 +33,7 @@ module Wiring =
     let private toolAccessToolNames =
         Set.ofList [ "fs_read"; "fs_write"; "fs_edit"; "run" ]
 
-    // `spawn` is always available — a fresh child runtime instance, given the same owner tool access so it can act and
-    // itself spawn (recursion, depth-bounded in Spawn). `skill` only when a skills dir is configured. The UNWRAPPED
-    // `we` feeds the loop's own Oversized.wrap below, so each parent handler is bounded EXACTLY once — wrapping twice
-    // would re-blob an already-bounded result behind a truncated ref. A child re-provisions ToolAccess tools against
+    // `spawn` is always available. Parent handlers are wrapped once below; a child re-provisions ToolAccess tools against
     // its own store before wrapping them.
     let buildTools (t: Tooling) : Tools =
         let spawnSharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref =
@@ -73,4 +69,4 @@ module Wiring =
 
         BuiltinTools.handlers t.memory t.clock t.armWake t.status t.recall withSkill
         |> Map.map (fun _ (s, h) -> s, Oversized.wrap t.blobs h)
-        |> ToolRegistry.createDeferring t.deferred
+        |> ToolRegistry.create

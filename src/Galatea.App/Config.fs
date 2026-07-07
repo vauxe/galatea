@@ -62,8 +62,8 @@ module Config =
     let private parseConfig (json: string) : JsonDocument = JsonDocument.Parse(json, jsoncOptions)
 
     // Parse a model config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
-    // missing model/active, or a provider lacking model/keyEnv degrades to the empty (stub) config, never throws — a bad
-    // config costs the model CONFIG, never the loop's startup.
+    // missing model/active, or an incomplete provider degrades to the empty (stub) config, never throws — a bad config
+    // costs the model CONFIG, never the loop's startup.
     let parse (json: string) : ModelConfig =
         let empty = { active = ""; providers = Map.empty }
 
@@ -95,17 +95,17 @@ module Config =
                                 | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
                                 | _ -> None
                             // tolerant of a float-written number (e.g. 8000.0) and out-of-int-range: an integer parses
-                            // directly, else a finite non-negative double in int range is truncated (so a config typo like
+                            // directly, else a finite positive double in int range is truncated (so a config typo like
                             // "maxTokens": 8000.0 is NOT silently dropped, which for Anthropic would demote it to the stub).
                             let num (name: string) =
                                 match v.TryGetProperty name with
                                 | true, n when n.ValueKind = JsonValueKind.Number ->
                                     match n.TryGetInt32() with
-                                    | true, x -> Some x
+                                    | true, x when x > 0 -> Some x
                                     | _ ->
                                         match n.TryGetDouble() with
                                         | true, d when
-                                            System.Double.IsFinite d && d >= 0.0 && d <= float System.Int32.MaxValue
+                                            System.Double.IsFinite d && d > 0.0 && d <= float System.Int32.MaxValue
                                             ->
                                             Some(int d)
                                         | _ -> None
@@ -227,9 +227,6 @@ module Config =
     let mergeFiles (paths: string list) : string =
         mergeLayers (paths |> List.map readOrEmpty)
 
-    // Note: a top-level `embedder` JSON block is tolerated but ignored — the embedding stack was retired; recall is
-    // now an exact-match (keyword / id / time) reader over the memory and the ledger, never a relevance ranking.
-
     // The active provider entry (None if `active` names no configured provider).
     let activeProvider (cfg: ModelConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
 
@@ -251,8 +248,6 @@ module Config =
             | _ -> 0L
         with _ ->
             0L
-
-    let loadPaceMs (path: string) : int64 = parsePaceMs (readOrEmpty path)
 
     // The MCP per-call eviction deadline (seconds): how long the client waits for a mounted server's tool result before
     // evicting the call (transport hygiene — an unresponsive server must not orphan a pending entry forever). DISTINCT
@@ -277,8 +272,6 @@ module Config =
         with _ ->
             600.0
 
-    let loadMcpTimeoutSec (path: string) : float = parseMcpTimeoutSec (readOrEmpty path)
-
     // An optional top-level `skills` directory holding the procedure-documents (one file each). "" = none.
     let parseSkillsDir (json: string) : string =
         try
@@ -289,8 +282,6 @@ module Config =
             | _ -> ""
         with _ ->
             ""
-
-    let loadSkillsDir (path: string) : string = parseSkillsDir (readOrEmpty path)
 
     // The owner-provisioned external tool access entries (top-level `tools` array). Each entry's fields are the
     // `ToolAccessConfig` record below (kind, reads?, writes?, timeout?, command?, args?, url?, prefix?, shell?,
@@ -354,13 +345,13 @@ module Config =
         with _ ->
             []
 
-    let loadTools (path: string) : ToolAccessConfig list = parseTools (readOrEmpty path)
-
 // The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the
 // caller decides what exists. Uses XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
 // ~/.local/state. Path separators are platform-native (Path.Combine).
 module Layout =
+
+    let private dirSep = Path.DirectorySeparatorChar.ToString()
 
     let private home () =
         Environment.GetFolderPath Environment.SpecialFolder.UserProfile
@@ -371,7 +362,7 @@ module Layout =
             home ()
         elif
             p.StartsWith("~/", StringComparison.Ordinal)
-            || p.StartsWith("~" + string Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || p.StartsWith("~" + dirSep, StringComparison.Ordinal)
         then
             Path.Combine(home (), p.Substring 2)
         else
@@ -403,7 +394,7 @@ module Layout =
     // addressable; a path is the escape hatch (a role kept anywhere). Forward-slash counts as a separator on every
     // platform (the config is hand-written and a user may type "/" on Windows).
     let looksLikePath (s: string) =
-        s.Contains(string Path.DirectorySeparatorChar)
+        s.Contains(dirSep)
         || s.Contains "/"
         || s.StartsWith("~", StringComparison.Ordinal)
         || s.StartsWith(".", StringComparison.Ordinal)
