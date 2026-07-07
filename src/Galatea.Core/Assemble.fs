@@ -96,10 +96,13 @@ module Assemble =
             let damped = max (current / 2) (min (current + current / 2) desired) // at most ±50% per model call
             max 2000 (min 2_000_000 damped)
 
-    // The char budget left for the recent tail once the framed standing frame is accounted for — the exact bound assemble
-    // trims to (and the shell's near-overflow sizing measures against, § Derived Rules, bounded window).
-    let recentBudget (budget: Budget) (constitution: Part list) (pinned: Part list) : int =
-        max 0 (budget.chars - partsLength (frameSystem constitution pinned))
+    // The char budget left for the recent tail once the framed standing frame and tool catalog are accounted for.
+    let recentBudget (budget: Budget) (constitution: Part list) (pinned: Part list) (catalog: ToolCatalog) : int =
+        max
+            0
+            (budget.chars
+             - partsLength (frameSystem constitution pinned)
+             - catalogLength catalog)
 
     // Recent (volatile) is trimmed to whatever char budget the framed givens leave. Mandatory view metadata is a
     // prefix: it is not ledger history and must not be the first thing trimmed when ordinary recent history fills the
@@ -115,7 +118,7 @@ module Assemble =
         let system = frameSystem constitution pinned
 
         let ordinaryBudget =
-            max 0 (recentBudget budget constitution pinned - messagesLength prefix)
+            max 0 (recentBudget budget constitution pinned catalog - messagesLength prefix)
 
         { system = system
           recent = prefix @ trimMessages ordinaryBudget recent

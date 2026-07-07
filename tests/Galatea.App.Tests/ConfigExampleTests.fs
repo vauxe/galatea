@@ -52,7 +52,7 @@ let tests =
     testList
         "Galatea.App.ConfigExampleTests"
         [ testList
-              "e2e"
+              "unit"
               [ testCase
                     "the shipped galatea.config.example.json parses as JSONC"
                     ``the shipped galatea.config.example.json parses as JSONC`` ] ]

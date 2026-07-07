@@ -429,11 +429,16 @@ module Mcp =
                             d.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String
                             ->
                             try
-                                let bytes = Convert.FromBase64String(d.GetString())
+                                let s = d.GetString()
 
-                                if bytes.Length <= maxImageBytes then
-                                    let! ref = blobs.put (mt.GetString()) bytes
-                                    parts.Add(Image ref)
+                                if s.Length <= maxImageBytes / 3 * 4 + 8 then
+                                    let bytes = Convert.FromBase64String s
+
+                                    if bytes.Length <= maxImageBytes then
+                                        let! ref = blobs.put (mt.GetString()) bytes
+                                        parts.Add(Image ref)
+                                else
+                                    ()
                             with _ ->
                                 () // undecodable image → drop it, never fabricate
                         | _ -> ()
@@ -524,12 +529,7 @@ module Mcp =
         | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
         | _ -> ""
 
-    let private listOutcome (res: JsonElement) (arrName: string) (fmt: JsonElement -> string) : ToolOutcome =
-        let items =
-            match res.TryGetProperty arrName with
-            | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ]
-            | _ -> []
-
+    let private listItemsOutcome (items: JsonElement list) (fmt: JsonElement -> string) : ToolOutcome =
         Returned
             [ Text(
                   if List.isEmpty items then
@@ -537,6 +537,67 @@ module Mcp =
                   else
                       items |> List.map fmt |> String.concat "\n"
               ) ]
+
+    let private nextCursor (res: JsonElement) =
+        match res.TryGetProperty "nextCursor" with
+        | true, c when c.ValueKind = JsonValueKind.String && c.GetString() <> "" -> Some(c.GetString())
+        | _ -> None
+
+    [<Literal>]
+    let private maxListPages = 256
+
+    [<Literal>]
+    let private maxListItems = 4096
+
+    let private cursorForError (cursor: string) =
+        if cursor.Length > 80 then
+            cursor.Substring(0, 80) + "..."
+        else
+            cursor
+
+    let private listAll (c: Client) (methodName: string) (arrName: string) : Task<JsonElement list> =
+        task {
+            let items = ResizeArray<JsonElement>()
+            let mutable cursor = None
+            let mutable seenCursors = Set.empty<string>
+            let mutable pages = 0
+            let mutable go = true
+
+            while go do
+                if pages >= maxListPages then
+                    failwithf "mcp %s pagination exceeded %d pages" methodName maxListPages
+
+                let params' =
+                    match cursor with
+                    | None -> emptyObj
+                    | Some cur ->
+                        if Set.contains cur seenCursors then
+                            failwithf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError cur)
+
+                        seenCursors <- Set.add cur seenCursors
+                        box {| cursor = cur |}
+
+                pages <- pages + 1
+
+                let! res = c.call methodName params'
+
+                match res.TryGetProperty arrName with
+                | true, arr when arr.ValueKind = JsonValueKind.Array ->
+                    for x in arr.EnumerateArray() do
+                        if items.Count >= maxListItems then
+                            failwithf "mcp %s pagination exceeded %d items" methodName maxListItems
+
+                        items.Add(x.Clone())
+                | _ -> ()
+
+                match nextCursor res with
+                | Some cur when Set.contains cur seenCursors ->
+                    failwithf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError cur)
+                | Some cur -> cursor <- Some cur
+                | None -> go <- false
+
+            return List.ofSeq items
+        }
 
     // resources/read → its `contents` items (text, or a base64 blob → a native Image, else an honest marker), bounded.
     let private contentsToOutcome (blobs: BlobStore) (res: JsonElement) : Task<ToolOutcome> =
@@ -640,10 +701,10 @@ module Mcp =
             task {
                 match strArg "uri" args with
                 | "" ->
-                    let! res = c.call "resources/list" emptyObj
+                    let! items = listAll c "resources/list" "resources"
 
                     return
-                        listOutcome res "resources" (fun r ->
+                        listItemsOutcome items (fun r ->
                             strElem r "uri"
                             + (match strElem r "name" with
                                | "" -> ""
@@ -659,10 +720,10 @@ module Mcp =
             task {
                 match strArg "name" args with
                 | "" ->
-                    let! res = c.call "prompts/list" emptyObj
+                    let! items = listAll c "prompts/list" "prompts"
 
                     return
-                        listOutcome res "prompts" (fun p ->
+                        listItemsOutcome items (fun p ->
                             strElem p "name"
                             + (match strElem p "description" with
                                | "" -> ""
@@ -712,12 +773,7 @@ module Mcp =
                              | _ -> false)
                         | _ -> false
 
-                    let! toolsRes = c.call "tools/list" emptyObj
-
-                    let toolEls =
-                        match toolsRes.TryGetProperty "tools" with
-                        | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for el in arr.EnumerateArray() -> el ]
-                        | _ -> []
+                    let! toolEls = listAll c "tools/list" "tools"
 
                     let toolEntries =
                         toolEls

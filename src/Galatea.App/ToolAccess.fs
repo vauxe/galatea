@@ -72,7 +72,7 @@ module ToolAccess =
     // `p` is strictly under `root` (root's subtree, not root itself). Don't double the separator when root is the
     // filesystem root "/" (else the prefix "//" matches nothing and a "/" access entry would be silently accepted-but-inert).
     let private under (root: string) (p: string) =
-        let sep = string Path.DirectorySeparatorChar
+        let sep = Path.DirectorySeparatorChar.ToString()
         let prefix = if root.EndsWith(sep, pathCmp) then root else root + sep
         p.StartsWith(prefix, pathCmp)
 

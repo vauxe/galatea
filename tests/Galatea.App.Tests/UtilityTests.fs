@@ -31,7 +31,7 @@ let ``Exec.resolveShell uses a shell override, else a platform default, and is i
     Expect.isTrue (prog <> "") ("a default shell must be chosen")
     Expect.isNonEmpty (argv) "should be non-empty"
     Expect.equal (Exec.resolveShell prog argv) ((prog, argv)) "should be equal"
-    // the suite runs on Unix → the default is a POSIX/bash-style shell invoked with -lc
+    // non-Windows default: a POSIX/bash-style shell invoked with -lc
     if
         not (
             System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform

@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
 open System.IO
 open System.Threading.Tasks
 open Galatea.Core
@@ -41,19 +42,73 @@ module FileBlobStore =
 
     let private hashOf (bytes: byte[]) = Format.hex bytes
 
+    let private sameBytes (path: string) (bytes: byte[]) =
+        if not (File.Exists path) then
+            false
+        else
+            try
+                let info = FileInfo path
+
+                if info.Length <> int64 bytes.Length then
+                    false
+                else
+                    use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                    let buffer = Array.zeroCreate<byte> 81920
+                    let mutable offset = 0
+                    let mutable same = true
+
+                    while same && offset < bytes.Length do
+                        let wanted = min buffer.Length (bytes.Length - offset)
+                        let read = fs.Read(buffer, 0, wanted)
+
+                        if read <> wanted then
+                            same <- false
+                        else
+                            let mutable i = 0
+
+                            while same && i < read do
+                                if buffer.[i] <> bytes.[offset + i] then
+                                    same <- false
+
+                                i <- i + 1
+
+                            offset <- offset + read
+
+                    same && offset = bytes.Length
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException -> false
+
+    let private writeDurable (dir: string) (path: string) (bytes: byte[]) =
+        let tmp =
+            Path.Combine(dir, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp")
+
+        try
+            use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+            fs.Write(bytes, 0, bytes.Length)
+            fs.Flush true
+            File.Move(tmp, path, true)
+        with _ ->
+            if File.Exists tmp then
+                try
+                    File.Delete tmp
+                with _ ->
+                    ()
+
+            reraise ()
+
     let create (dir: string) : BlobStore =
-        Directory.CreateDirectory(blobDir dir) |> ignore
+        let blobs = blobDir dir
+        Directory.CreateDirectory(blobs) |> ignore
 
         { put =
             fun mediaType bytes ->
                 task {
                     let hash = hashOf bytes
-                    let path = Path.Combine(blobDir dir, hash)
+                    let path = Path.Combine(blobs, hash)
 
-                    if not (File.Exists path) then // identical bytes already on disk → keep it (idempotent)
-                        use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
-                        fs.Write(bytes, 0, bytes.Length)
-                        fs.Flush true // durable before the referencing Input is committed
+                    if not (sameBytes path bytes) then
+                        writeDurable blobs path bytes
 
                     return { hash = hash; mediaType = mediaType }
                 }
@@ -62,7 +117,7 @@ module FileBlobStore =
                 if not (Format.isBlobHash hash) then
                     Task.FromResult None
                 else
-                    let path = Path.Combine(blobDir dir, hash)
+                    let path = Path.Combine(blobs, hash)
 
                     Task.FromResult(
                         if File.Exists path then
@@ -139,7 +194,7 @@ module FileMemory =
 
         String.concat
             "\n"
-            ([ "---"; "id: " + id; "createdAt: " + string c ]
+            ([ "---"; "id: " + id; "createdAt: " + c.ToString(CultureInfo.InvariantCulture) ]
              @ (if it.pinned then [ "pinned: true" ] else [])
              @ (if List.isEmpty images then
                     []

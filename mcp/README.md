@@ -2,7 +2,7 @@
 
 This directory contains MCP servers shipped with Galatea. They are external adapters: mounted through an `mcp` tool access entry and outside the core runtime.
 
-An `mcp` access entry mounts either a stdio command or an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies only to stdio `command`. A stdio server is a local unconfined process with full process privileges and store reach. A Streamable HTTP endpoint is owner-trusted and is not constrained by `allowedHosts`. In both cases, tool results are untrusted input. Mount only servers, commands, and endpoints you trust.
+An `mcp` access entry mounts either a stdio command or an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies only to stdio `command`. A stdio server is a local unconfined process with full process privileges and store reach. A Streamable HTTP endpoint is owner-trusted and outside Galatea's current `ToolAccess` bounds. In both cases, tool results are untrusted input. Mount only servers, commands, and endpoints you trust.
 
 ## Protocol
 

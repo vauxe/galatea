@@ -7,18 +7,6 @@ open Galatea.Core
 // re-folding the event tail past the watermark and re-applying the outbox idempotently.
 module Persistence =
 
-    // Stage a fold's tool commands in the durable outbox (idempotent on `id` = "seq:index"). Every command goes here —
-    // CallTool is the whole algebra — so dispatch survives a crash. Does NOT append
-    // the ledger or write the snapshot; the caller frames those.
-    let private stage (dir: string) (seq: int) (commands: Command list) =
-        commands
-        |> List.iteri (fun i command ->
-            Store.putOutboxIfAbsent
-                dir
-                { id = sprintf "%d:%d" seq i
-                  command = command
-                  status = Queued })
-
     // Commit one fold: event + emitted outbox entries + snapshot watermark move together.
     let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (commands: Command list) : int =
         let seq = watermark + 1
@@ -40,7 +28,15 @@ module Persistence =
 
         for r in tail do
             let state', commands = Decide.decide state r.event
-            stage dir r.seq commands
+
+            commands
+            |> List.iteri (fun i command ->
+                Store.putOutboxIfAbsent
+                    dir
+                    { id = sprintf "%d:%d" r.seq i
+                      command = command
+                      status = Queued })
+
             state <- state'
             wm <- r.seq
 

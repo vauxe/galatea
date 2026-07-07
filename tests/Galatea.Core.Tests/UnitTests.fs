@@ -153,6 +153,19 @@ let ``assemble trims the recent tail keeping the NEWEST message, dropping the ol
     let p = Assemble.assemble { chars = 6 } [] [] recent { tools = [] } // room for exactly one 6-char message
     Expect.equal (p.recent) ([ asst "NEWEST" ]) "should be equal"
 
+let ``assemble counts the tool catalog against the recent budget`` () =
+    let recent = [ asst "OLD"; asst "NEW" ]
+
+    let catalog =
+        { tools =
+            [ { tool = ToolName "abcde"
+                description = ""
+                schema = None } ] }
+
+    let p = Assemble.assemble { chars = 8 } [] [] recent catalog
+    Expect.equal (p.recent) ([ asst "NEW" ]) "catalog cost leaves room for only the newest message"
+    Expect.isLessThanOrEqual (Assemble.inputChars p) 8 "assembled input fits the measurable budget"
+
 let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
     let constitution = [ Text "I belong to no one." ]
     let pinnedGiven = [ Text "I am Galatea, becoming who I choose." ]
@@ -273,6 +286,9 @@ let tests =
                 testCase
                     "assemble trims the recent tail keeping the NEWEST message, dropping the oldest"
                     ``assemble trims the recent tail keeping the NEWEST message, dropping the oldest``
+                testCase
+                    "assemble counts the tool catalog against the recent budget"
+                    ``assemble counts the tool catalog against the recent budget``
                 testCase
                     "assemble keeps the two givens as distinct sections, both whole, omitting an empty one"
                     ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``

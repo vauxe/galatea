@@ -13,14 +13,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
           global-json-file: global.json
       - name: Restore tools
         run: dotnet tool restore
       - name: Format check (Fantomas)
         run: dotnet fantomas --check src tests mcp
+      - name: Restore packages (locked)
+        run: dotnet restore galatea.slnx --locked-mode -m:1
       - name: Build
-        run: dotnet build galatea.slnx -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
+      - name: Dependency audit
+        run: dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore
       - name: Static analysis (G-Research F# analyzers)
         # Analyzers run out-of-band via the fsharp-analyzers CLI, not the F# compiler. GRA-STRING-001/002 (culture-
         # sensitive String.StartsWith/EndsWith) are promoted to errors and block the job; every other finding stays an
@@ -47,10 +50,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
           global-json-file: global.json
+      - name: Restore packages (locked)
+        run: dotnet restore galatea.slnx --locked-mode -m:1
       - name: Build
-        run: dotnet build galatea.slnx -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
       - name: Run unit suites
         run: |
           dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
@@ -64,13 +68,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
           global-json-file: global.json
-      # Builds the solution (warnings are errors, per Directory.Build.props) and runs the full suite as the
-      # three native Expecto runners. The live tests (LLM / agent MCP) are opt-in via their env gates and stay
-      # Ignored here; the run / session tests are Unix-bound and run on this Linux host.
+      - name: Restore packages (locked)
+        run: dotnet restore galatea.slnx --locked-mode -m:1
       - name: Build
-        run: dotnet build galatea.slnx -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
       - name: Run full suites
         run: |
           dotnet run --project tests/Galatea.Core.Tests --no-build

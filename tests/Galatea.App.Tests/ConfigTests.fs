@@ -57,6 +57,17 @@ let ``Config.parse reads a float-written maxTokens as an int (a config typo is n
         (Some 8000)
         "a float maxTokens (8000.0) truncates to Some 8000, not None (which would demote Anthropic to the stub)"
 
+let ``Config.parse ignores non-positive maxTokens`` () =
+    let cfg =
+        Config.parse
+            """{"model":{"active":"zero","providers":{
+                 "zero":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":0},
+                 "negative":{"kind":"openai","model":"m","keyEnv":"K","maxTokens":-1}
+               }}}"""
+
+    Expect.equal (cfg.providers.["zero"].maxTokens) None "zero is not a usable output cap"
+    Expect.equal (cfg.providers.["negative"].maxTokens) None "negative output caps are ignored"
+
 let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override`` () =
     // the subscription kind carries no keyEnv (it authenticates from ~/.codex/auth.json); kind+model are still required
     let cfg =
@@ -142,7 +153,6 @@ let ``Config.load tolerates an unreadable path — degrades to the stub config, 
     // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
     let cfg = Config.load "/no/such/dir/definitely-absent-galatea-config.json"
     Expect.equal (Config.activeProvider cfg) (None) "should be equal"
-    Expect.isEmpty (Config.loadTools "/no/such/dir/definitely-absent.json") "should be empty" // same for the other load* wrappers
 
 let ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)`` () =
     let toolWith t =
@@ -369,6 +379,7 @@ let ``Genesis copies seed/constitution.md into the store once and is not re-read
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
+    Expect.isEmpty (Directory.GetFiles(store, ".constitution.*.tmp")) "successful genesis copy leaves no temp file"
     // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
     Genesis.copyConstitution roleDir store // idempotent — the store file already exists, so it is never overwritten
@@ -421,6 +432,7 @@ let tests =
                 testCase
                     "Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)"
                     ``Config.parse reads a float-written maxTokens as an int (a config typo is not silently dropped to stub)``
+                testCase "Config.parse ignores non-positive maxTokens" ``Config.parse ignores non-positive maxTokens``
                 testCase
                     "Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)"
                     ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)``

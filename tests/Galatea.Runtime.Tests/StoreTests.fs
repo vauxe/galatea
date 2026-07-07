@@ -97,6 +97,23 @@ let ``a present-but-corrupt snapshot fails loudly — never a silent None that w
         (threw)
         ("a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned command)")
 
+let ``snapshot state with pending calls but no owed model step fails loudly`` () =
+    let dir = tmpDir ()
+    Store.appendEvent dir 1 0L (Input(msg "hi"))
+    Store.writeSnapshot dir 1 s0
+
+    let impossible =
+        { callOwed = false
+          pendingToolCalls = Set.ofList [ ToolCallId(1, 0) ] }
+
+    setSnapshotJson dir (Json.serialize impossible)
+
+    Expect.throws
+        (fun () -> Store.readSnapshot dir |> ignore)
+        "a snapshot that would strand a completed tool join must fail loudly"
+
+    Expect.throws (fun () -> Store.writeSnapshot dir 1 impossible) "the writer should reject the same impossible state"
+
 let ``readLedgerAfter fails loudly on a missing event seq`` () =
     let dir = tmpDir ()
 
@@ -593,6 +610,9 @@ let tests =
                 testCase
                     "a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero"
                     ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero``
+                testCase
+                    "snapshot state with pending calls but no owed model step fails loudly"
+                    ``snapshot state with pending calls but no owed model step fails loudly``
                 testCase
                     "readLedgerAfter fails loudly on a missing event seq"
                     ``readLedgerAfter fails loudly on a missing event seq``

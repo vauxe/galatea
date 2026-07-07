@@ -5,6 +5,7 @@ open Galatea.TestSupport
 
 open System
 open System.IO
+open System.Runtime.InteropServices
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
@@ -28,6 +29,42 @@ let ``FileBlobStore is content-addressed: same bytes dedup to one hash, round-tr
     | None -> failwith "blob should round-trip"
 
     Expect.equal ((blobs.get "deadbeefnotpresent").Result) (None) "should be equal"
+
+let ``FileBlobStore repairs a corrupt file at the addressed hash`` () =
+    let dir = tmpDir ()
+    let blobs = FileBlobStore.create dir
+    let bytes = [| 1uy; 2uy; 3uy; 4uy |]
+    let b = (blobs.put "image/png" bytes).Result
+    let path = Path.Combine(dir, "blobs", b.hash)
+
+    File.WriteAllBytes(path, [| 9uy |])
+    let b2 = (blobs.put "image/png" bytes).Result
+
+    Expect.equal (b2.hash) (b.hash) "the content address should not change"
+
+    match (blobs.get b.hash).Result with
+    | Some got -> Expect.equal (got) (bytes) "the addressed blob should be repaired"
+    | None -> failwith "blob should be repaired"
+
+let ``FileBlobStore repairs an unreadable mismatched file without reading it`` () =
+    if RuntimeInformation.IsOSPlatform OSPlatform.Windows then
+        skiptest "Unix file mode semantics are required"
+    else
+        let dir = tmpDir ()
+        let blobs = FileBlobStore.create dir
+        let bytes = [| 1uy; 2uy; 3uy; 4uy |]
+        let b = (blobs.put "image/png" bytes).Result
+        let path = Path.Combine(dir, "blobs", b.hash)
+
+        File.WriteAllBytes(path, [| 9uy; 9uy; 9uy; 9uy; 9uy |])
+        File.SetUnixFileMode(path, UnixFileMode.UserWrite)
+
+        let b2 = (blobs.put "image/png" bytes).Result
+        Expect.equal (b2.hash) (b.hash) "the content address should not change"
+
+        match (blobs.get b.hash).Result with
+        | Some got -> Expect.equal (got) (bytes) "the unreadable mismatched blob should be replaced"
+        | None -> failwith "blob should be repaired"
 
 let ``anthropicImg / openAiImg render an image natively; a missing blob degrades to an honest marker`` () =
     let blobs = FileBlobStore.create (tmpDir ())
@@ -581,6 +618,12 @@ let tests =
               [ testCase
                     "FileBlobStore is content-addressed: same bytes dedup to one hash, round-trips, missing -> None"
                     ``FileBlobStore is content-addressed: same bytes dedup to one hash, round-trips, missing -> None``
+                testCase
+                    "FileBlobStore repairs a corrupt file at the addressed hash"
+                    ``FileBlobStore repairs a corrupt file at the addressed hash``
+                testCase
+                    "FileBlobStore repairs an unreadable mismatched file without reading it"
+                    ``FileBlobStore repairs an unreadable mismatched file without reading it``
                 testCase
                     "anthropicImg / openAiImg render an image natively; a missing blob degrades to an honest marker"
                     ``anthropicImg / openAiImg render an image natively; a missing blob degrades to an honest marker``

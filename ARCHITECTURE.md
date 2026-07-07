@@ -95,12 +95,12 @@ operational contracts.
 - **No default ceiling.** More work means another model call. A reply with
   tool calls continues after the join; a reply with no tool calls rests. Step
   caps are deployment knobs, not substrate defaults.
-- **The window is bounded mechanically.** `assemble` provides the standing frame
-  plus a recent tail; the runtime never summarizes, templates, or ranks
-  importance. Near overflow the model is signaled and may write a checkpoint as
-  ordinary reply text; dropped verbatim stays reachable through exact `recall`,
-  and the trimmed view carries a mechanical elision mark — a partial view never
-  presents itself as whole.
+- **The window is bounded mechanically.** `assemble` provides the standing frame,
+  current tool catalog, and a recent tail within one prompt budget; the runtime
+  never summarizes, templates, or ranks importance. Near overflow the model is
+  signaled and may write a checkpoint as ordinary reply text; dropped verbatim
+  stays reachable through exact `recall`, and the trimmed view carries a
+  mechanical elision mark — a partial view never presents itself as whole.
 - **The ledger is append-only.** A stateless model cannot recover deleted
   experience. Corrections are journaled edits to the current memory set, never erasure
   of history.
@@ -225,9 +225,10 @@ self-entry whenever it exists, so a `pin:false` argument can unpin only
 non-profile entries. Boot reconciliation rebuilds missing or corrupt items from
 the ledger when possible.
 
-The store is not raw filesystem-accessible through external tools; curation
-must pass through the journaled tool path. Reads go through exact `recall`;
-semantic `search` is a planned derived index, never the source.
+Bounded `fs_*` tools never expose the store, including `memory/`; curation must
+pass through the journaled tool path. Unconfined `run` and MCP are
+owner-trusted process reach until OS sandboxing exists. Reads go through exact
+`recall`; semantic `search` is a planned derived index, never the source.
 
 Filters, the history projection, overflow, and rebuild design are in
 [docs/memory.md](docs/memory.md).
@@ -236,8 +237,8 @@ Filters, the history projection, overflow, and rebuild design are in
 
 Every model call receives the constitution seed, the pinned memory entries
 (which entries ride every frame is the model's decision, subject to the
-mechanical budget), the recent projected messages that fit the prompt budget,
-and the current tool catalog. Identity and use-shaping come from seed and
+mechanical budget), the current tool catalog, and the recent projected messages
+that fit the remaining prompt budget. Identity and use-shaping come from seed and
 pinned entries, never from hidden runtime state; working context is carried by
 recent messages and, near overflow, by a model-written checkpoint. Mechanical
 view metadata such as the elision mark is mandatory prompt metadata, not
@@ -247,7 +248,10 @@ ordinary recent history, so newest-tail trimming cannot remove it first.
 
 The ledger is neutral. Adapters render it to native APIs:
 
-| neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses | Gemini / Bedrock shape |
+Only OpenAI Chat, Anthropic Messages, OpenAI Responses, and
+OpenAI ChatGPT-over-Responses are wired today.
+
+| neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses | future provider shape |
 |---|---|---|---|---|
 | assistant text | assistant content | assistant text block | output text | model/assistant content |
 | tool call | `tool_calls[].function` | `tool_use` | function/tool call item | function/tool use |
@@ -329,8 +333,8 @@ are in [docs/tool-access.md](docs/tool-access.md)):
 - **Structured `fs` tools:** `fs_read`, `fs_write`, and `fs_edit` for bounded IO
   where shell text is too noisy or unsafe to escape.
 - **MCP mounts:** external tools/resources/prompts over stdio or Streamable
-  HTTP. Mount sparingly: tool schemas consume frame budget; long-tail tools go
-  through `find_tool`.
+  HTTP. Mount sparingly: tool schemas consume frame budget. `find_tool` searches
+  mounted tool names and descriptions; it does not change the catalog.
 
 A `run` session opens a process and streams output back as tagged `Input`
 events. Interactive peers, REPLs, debuggers, and another instance are all
@@ -345,10 +349,8 @@ once and is not an interactive session).
 `recall` reads the past. `status` reads the present: model/store identity, time,
 cadence, in-flight commands, sessions, wakes, watermark, and substrate notices. It
 is current-instance condition only; detailed system queries go through `run`.
-The same current condition should also be exportable as human-readable status projections; those
-exports are transparent views, not authority. `find_tool` and `skill` keep
-large catalogs and skill documents out of the standing frame
-until requested.
+`find_tool` searches mounted tools by name/description; `skill` keeps skill
+documents out of the standing frame until requested.
 
 ## Persistence And Recovery
 

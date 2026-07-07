@@ -19,7 +19,7 @@ Before changing design-sensitive code, preserve these guardrails:
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
 - Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`.
-- `ToolAccess` gates explicit external reach only. The store, including `memory/`, is not raw filesystem-accessible through external tools.
+- `ToolAccess` gates explicit external reach only. Bounded `fs_*` tools never expose the store; unconfined `run` and MCP are owner-trusted process reach until OS sandboxing exists.
 - Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
 - The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.
 - Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
@@ -45,7 +45,8 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Build, Test, Run
 
 ```sh
-dotnet build galatea.slnx -v quiet -m:1
+dotnet restore galatea.slnx --locked-mode -m:1
+dotnet build galatea.slnx --no-restore -v quiet -m:1
 dotnet run --project tests/Galatea.Core.Tests --no-build
 dotnet run --project tests/Galatea.Runtime.Tests --no-build
 dotnet run --project tests/Galatea.App.Tests --no-build
@@ -58,17 +59,19 @@ dotnet run --project src/Galatea.App -- <store-dir>  # positional explicit store
 
 Test kinds:
 
-- `unit`: pure, fast, CI-suitable.
+- `unit`: fast and CI-suitable; App unit tests may use temp files, env vars, and local process state.
 - `integration`: real filesystem/process/local HTTP.
 - `e2e`: whole wired runtime with scripted or fake model adapter.
 - `live`: ignored unless explicitly enabled, and spends real provider usage. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
 
 `run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.
+Full App tests bind loopback fake servers; rerun them outside restricted sandboxes if `TcpListener` reports `SocketException (13)`.
 
 The .NET SDK is pinned by `global.json`; `Directory.Build.props` treats compiler warnings as errors.
+NuGet restore uses committed `packages.lock.json`; CI verifies locked restore and audits packages with `dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore`.
 
 Formatting is Fantomas, pinned in `.config/dotnet-tools.json` and configured by `.editorconfig`. Run `dotnet tool restore` once after cloning, then `dotnet fantomas src tests mcp` to format or `dotnet fantomas --check src tests mcp` to verify without writing.
 
 Static analysis is the G-Research F# analyzers, run out-of-band by the `fsharp-analyzers` CLI (also pinned in the tool manifest) — they are not the F# compiler and do not run at build time. The analyzer DLLs come from an analyzers-only `PackageReference` on each production project. Run them with the CLI, pointing `--analyzers-path` at the restored package (`~/.nuget/packages/g-research.fsharp.analyzers/*/analyzers/dotnet/fs`); CI does this in the `lint` job. The `lint` job promotes `GRA-STRING-001`/`GRA-STRING-002` (culture-sensitive `String.StartsWith`/`EndsWith`) to blocking errors via `--treat-as-error`; every other finding stays an advisory warning. The `lint` job also runs the Fantomas check.
 
-Provider API keys are read only from environment variables named by `keyEnv`. The one non-key auth modality is the `openai-chatgpt` provider kind, which reuses the owner's `codex login` session (`~/.codex/auth.json`) to run the OpenAI Responses wire over a ChatGPT subscription — the runtime reads and refreshes that session, never logging in or impersonating (see ARCHITECTURE.md § Provider Dialects). Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.
+Provider API keys are read only from environment variables named by `keyEnv`. The `openai-chatgpt` provider kind is the non-key auth modality; see ARCHITECTURE.md § Provider Dialects. Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.

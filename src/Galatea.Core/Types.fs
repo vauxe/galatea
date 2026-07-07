@@ -8,12 +8,7 @@ type Sender = Sender of string // who reached the loop: a person, a peer instanc
 type ToolName = ToolName of string
 type Args = Args of string // opaque, schema-checked at the boundary
 
-// The loop's handle for a TOOL call: a derived coordinate, never minted. The k-th call of the reply committing at
-// ledger seq s is ToolCallId(s, k) — the single writer knows s when it forms the reply (the step is serial, so no
-// other event can slip between formation and commit), and seq strictly increases, so a fresh id can never collide
-// with anything in flight or in view. Stored in the events and the projected model view; recovery just reads them
-// back. Pairs a CallTool with its ToolResolved, and a ToolCall part with its ToolResult. Never a provider id; never
-// carried for the model step itself (serial — needs no handle).
+// Derived coordinate for a tool call: the k-th call of the reply committed at ledger seq s is ToolCallId(s, k).
 type ToolCallId = ToolCallId of int * int
 
 type BlobRef = { hash: string; mediaType: string } // a content-addressed reference; bytes live behind the BlobStore port
@@ -23,7 +18,7 @@ type ToolRequest = { tool: ToolName; args: Args }
 type ToolDefinition =
     { tool: ToolName
       description: string
-      schema: string option } // schema = the tool's parameter JSON Schema (raw JSON), rendered to the provider's native tool-parameter field; None → accept-any (the model leans on the description). The catalog is the current tool set, fetched live, never folded into the ledger.
+      schema: string option } // raw JSON Schema for provider-native tool parameters; None means accept-any
 
 type ToolCatalog = { tools: ToolDefinition list }
 
@@ -42,7 +37,7 @@ and ToolOutcome =
 type ModelResponse =
     { text: string
       toolCalls: ToolRequest list
-      reasoning: string option } // the model's verbatim reasoning (opaque; None where the provider returns none)
+      reasoning: string option } // opaque provider-returned reasoning; None where the provider returns none
 
 // The core events decide folds. Each result-bearing return is its own case; only a tool call carries a ToolCallId
 // (parallel correlation). The serial model step's Reply and ModelError carry none.
@@ -54,10 +49,7 @@ type Event =
     | Mark of string // a runtime-attributed lifecycle fact (process start + active model identity) — folds inertly, projects as a substrate message, never a trigger
 
 type Command = CallTool of ToolCallId * ToolName * Args // run ONE tool through the tool outcome boundary, correlated by ToolCallId
-// The command algebra is CallTool alone: an act the loop must dispatch and correlate (CallTool -> ToolResolved). The
-// model step is NOT a command — it is the loop's cadence, `Decide.due`, re-derived from the folded state, so a crash
-// before a reply commits simply leaves the step due again; nothing durable tracks it. Speaking has no result to fold,
-// so it is not a command either — the shell surfaces the reply's text. Rest is the absence of a due step.
+// The model step is loop cadence (`Decide.due`), not a command; speaking is surfaced from Reply text.
 
 // The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
 // never folded by decide.
@@ -72,11 +64,7 @@ type Message =
       reasoning: string option } // Agent messages only: the model's verbatim reasoning STRING — opaque to the core, replayed to the same model where required, dropped on any model/credential change
 
 type Budget = { chars: int }
-// The view assemble furnishes for one model call. Structured, not a flattened text blob: the adapter renders `system`
-// verbatim into the provider's system field, `recent` into native multi-message requests (each ToolCall part to a native
-// tool-call, each ToolResult to its native tool-result, paired by the shared ToolCallId), and `catalog` into native tool
-// definitions. Drawing the boundary at the model's native (messages + tools) interface — not a re-invented text wire —
-// is the derivation's "one interpreter table" (ARCHITECTURE § Standing Frame) made faithful.
+// Structured view for one model call; adapters render it to the provider's native messages and tool definitions.
 type Prompt =
     { system: Part list // the complete, already-framed standing frame (constitution + pinned entries) — rendered verbatim into the system field
       recent: Message list // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native messages

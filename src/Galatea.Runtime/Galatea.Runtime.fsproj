@@ -20,11 +20,9 @@
     <PackageReference Include="FSharp.SystemTextJson" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
-    <PackageReference Include="SQLitePCLRaw.core" />
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Analyzers-only asset: loaded by the fsharp-analyzers CLI, never a compile/runtime dependency. -->
     <PackageReference Include="G-Research.FSharp.Analyzers">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>analyzers</IncludeAssets>

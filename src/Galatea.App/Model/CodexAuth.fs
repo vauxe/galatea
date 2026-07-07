@@ -45,7 +45,7 @@ module CodexAuth =
             try
                 (match System.Reflection.Assembly.GetExecutingAssembly().GetName().Version with
                  | null -> "0"
-                 | v -> string v)
+                 | v -> v.ToString())
             with _ ->
                 "0"
 
@@ -61,11 +61,11 @@ module CodexAuth =
 
         let release =
             try
-                string Environment.OSVersion.Version
+                Environment.OSVersion.Version.ToString()
             with _ ->
                 "0"
         // lower-case arch ("x64"/"arm64"), as Node (os.arch()) and codex (os_info) report — not .NET's "X64"
-        let arch = (string RuntimeInformation.OSArchitecture).ToLowerInvariant()
+        let arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()
         sprintf "galatea/%s (%s %s; %s)" ver os release arch // e.g. "galatea/1.0.0.0 (linux 6.6.0.0; x64)"
 
     type Tokens =
@@ -389,6 +389,8 @@ module CodexAuth =
 
             let usable (t: Tokens) =
                 t.expiresAt - DateTimeOffset.UtcNow > refreshWindow
+
+            let sameAccount (t: Tokens) = t.accountId = initial.accountId
             // Refresh with the IN-MEMORY refresh token — NEVER the on-disk one: it is always at least as new (a fresher disk
             // token would carry a usable access token and be adopted before we get here), so after a silent writeBack failure
             // we must not fall back to the already-rotated, revoked token still on disk and brick the session.
@@ -458,10 +460,11 @@ module CodexAuth =
                     | _ -> None
 
                 go 300 // ~30s backstop under genuine contention; the holder keeps it for one refresh, so a peer normally waits ~1s
-            // Adopt a usable on-disk token if codex (or a peer) already refreshed it — so we don't spend a refresh needlessly.
+            // Adopt a usable on-disk token for the same account if codex (or a peer) already refreshed it — so we don't
+            // spend a refresh needlessly and don't mix this source's reasoning binding with another ChatGPT account.
             let adoptFreshDisk () =
                 match read path with
-                | Some disk when usable disk ->
+                | Some disk when usable disk && sameAccount disk ->
                     current <- disk
                     refreshGate <- Clear
                     true // a newer credential clears any Dead/Backoff
@@ -493,7 +496,7 @@ module CodexAuth =
             let refreshNow () =
                 lock gate (fun () ->
                     match read path with
-                    | Some disk when disk.expiresAt > current.expiresAt ->
+                    | Some disk when sameAccount disk && disk.expiresAt > current.expiresAt ->
                         current <- disk
                         refreshGate <- Clear
                     | _ ->
@@ -502,7 +505,7 @@ module CodexAuth =
                             use _lock = fl
 
                             match read path with
-                            | Some disk when disk.expiresAt > current.expiresAt ->
+                            | Some disk when sameAccount disk && disk.expiresAt > current.expiresAt ->
                                 current <- disk
                                 refreshGate <- Clear
                             | _ -> refreshAndAdopt () |> ignore
@@ -515,9 +518,9 @@ module CodexAuth =
                 // If the refresh_token has been permanently repudiated (Dead) AND the access token is no longer usable,
                 // there is no valid request left to make: surface an ACTIONABLE error rather than send a token that can only
                 // 401 (which would also pointlessly hammer the backend). ensure() adopts a peer/codex re-login's newer token
-                // and clears the gate, so this fires only when the session is genuinely dead — the model call then rests
-                // with a message that names the fix. While the access token is still usable we keep serving it (a dead
-                // refresh_token doesn't invalidate a not-yet-expired access token).
+                // for the same account and clears the gate, so this fires only when the session is genuinely dead — the
+                // model call then rests with a message that names the fix. While the access token is still usable we keep
+                // serving it (a dead refresh_token doesn't invalidate a not-yet-expired access token).
                 match refreshGate with
                 | Dead rt when rt = t.refreshToken && not (usable t) ->
                     raise (

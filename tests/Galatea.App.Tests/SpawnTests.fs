@@ -237,7 +237,6 @@ let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAcc
                   externalTools = provisioned
                   toolAccess = toolAccess
                   parentStore = parentStore
-                  deferred = Set.empty
                   skillsDir = ""
                   status = None
                   recall = None }
@@ -332,7 +331,6 @@ let ``spawn writes child tool-output blobs into the parent blob store before del
               externalTools = provisioned
               toolAccess = toolAccess
               parentStore = parentStore
-              deferred = Set.empty
               skillsDir = ""
               status = None
               recall = None }

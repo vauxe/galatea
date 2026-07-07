@@ -3,9 +3,7 @@
 Long-form design notes live here so the repository root can stay focused on
 quick start, project status, and contributor policy.
 
-Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear. In
-new prose, prefer concrete terms such as runtime, loop, ledger, store, provider
-adapter, tool access, or deployment policy.
+Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear.
 
 ## Notes
 
