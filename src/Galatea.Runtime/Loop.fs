@@ -53,13 +53,12 @@ type Live =
       elided: bool } // older content has ever dropped from the VIEW (boot under-restore, char trim, overflow halving) — once true, stays true, and every assembled view carries a mechanical elision mark (view-only, never journaled)
 
 // The shell's interpreter + single-writer loop. `decide` folds an event into State + tool Commands; the fold is
-// committed; the durable outbox (tool effects only) is dispatched through the ports, each resolution folding back as a
-// ToolResolved whose outbox entry is marked Done only once that event is journaled. The model step is NOT an outbox
-// entry: `Decide.due` re-derives it from the folded state, the loop runs it whenever it holds, and a crash before the
-// reply commits simply leaves the step due again. A crash-suspect (Started) inward tool is re-run on redrive
-// (at-least-once; a duplicate resolution is absorbed by `decide`); a crash-suspect EXTERNAL call resolves to an
-// explicit unknown-outcome refusal instead — the runtime cannot know whether the pre-crash attempt fired, and
-// re-running could repeat an irreversible effect the ledger would under-count.
+// committed; the durable outbox (tool effects only) dispatches through the ports, each resolution folding back as a
+// ToolResolved whose outbox entry is marked Done once that event is journaled. The model step is not an outbox entry —
+// `Decide.due` re-derives it from the folded state, so a crash before the reply commits just leaves it due again. On
+// redrive a crash-suspect (Started) inward tool re-runs at-least-once (duplicate resolutions are absorbed by `decide`),
+// while a crash-suspect external call resolves to an unknown-outcome refusal: the runtime cannot know whether the
+// pre-crash attempt fired, and re-running could repeat an irreversible effect.
 module Loop =
 
     [<Literal>]
@@ -68,13 +67,11 @@ module Loop =
     [<Literal>]
     let private substrateWho = "substrate"
 
-    // A neutral substrate notice (an Input — the same inbound path a person or the clock uses): the model cannot see
-    // the token budget, so the runtime, which can, states the bare fact as the window nears full. It carries ONLY the
-    // situation and the runtime mechanics (window filling, the dropped stay recall-able, a reply written now rides
-    // the tail) — never a structured form or a checkpoint practice. Not because a notice could compel a reply (it can't
-    // — the model is free to ignore it; the default interpreter policy governs the OUTPUT, the runtime never gates the
-    // reply), but because a form is behavior-shaping content. A checkpoint form, if an owner wants one, lives in the constitution seed
-    // (or the model's profile), not here. § Derived Rules, bounded window.
+    // A neutral substrate notice (an Input — the same inbound path a person or the clock uses): the model cannot see the
+    // token budget, so the runtime states the bare fact as the window nears full. It carries only the situation and the
+    // mechanics (window filling, the dropped stay recall-able, a reply written now rides the tail), never a structured
+    // form or checkpoint practice — a form would be behavior-shaping content, which lives in the seed or profile if an
+    // owner wants it. The model is free to ignore the notice. § Derived Rules, bounded window.
     let private nearFullNotice =
         "(the attention window is nearly full — the oldest messages will soon drop from the model-visible view. "
         + "They remain in the ledger, reachable by recall. A reply written now stays in the recent tail.)"
@@ -167,21 +164,19 @@ module Loop =
     let private callModel (env: Env) (live: Live) : Task<Event> =
         task {
             do! env.pace () // compute pacing: slows scheduled wake model steps, never forbids them
-            // Assemble is PURE and awaits no port (read in-memory), so it needs no deadline. Only the model is a port
-            // that can hang. The never-freezes guarantee is the adapter's stream-idle backstop: a stalled SSE stream
-            // tears the read down → the model step returns ModelError, while a long-but-ACTIVE model call (extended reasoning) is
-            // never cut. env.timeout is the OPTIONAL hard wall-clock cap on top (Infinite = none, the default); the
-            // token (cancelled at that cap) threads through so a real adapter tears the stream down. WaitAsync mirrors
-            // the cap so the await returns even if a model ignores the token. A hung model → ModelError.
+            // Assemble is pure and awaits no port, so only the model can hang. The never-freezes guarantee is the
+            // adapter's stream-idle backstop: a stalled stream tears the read down → ModelError, while a long-but-active
+            // call (extended reasoning) is never cut. env.timeout is an optional hard wall-clock cap on top (Infinite =
+            // none, the default); its token threads through so the adapter tears the stream down, and WaitAsync mirrors
+            // it so the await returns even if the model ignores the token.
             use cts = new CancellationTokenSource()
             cts.CancelAfter env.timeout
-            // Close the loop on the provider's context-window limit. The runtime keeps no tokenizer, so its char budget
-            // can only APPROXIMATE the limit (blind to image payloads, the tool catalog, char-vs-token density) — an
-            // open-loop estimate can overshoot → a ContextWindowExceeded. On that signal the runtime drops the OLDEST
-            // messages (by RECENCY — reaching the image / dense messages the char budget can't see) and calls the model again, halving
-            // the tail until it fits or only the newest message remains. So a mis-sized window cannot leave the runtime
-            // stuck; if even the newest message overflows, an honest ModelError. The dropped messages stay in the ledger (recall
-            // reaches them) — lossless underneath, as ever.
+            // Close the loop on the provider's context-window limit. With no tokenizer the char budget only approximates
+            // the limit (blind to images, the catalog, char-vs-token density), so an estimate can overshoot into a
+            // ContextWindowExceeded. On that signal, drop the oldest messages by recency (reaching the dense/image
+            // messages the char budget can't see) and re-call, halving the tail until it fits or only the newest remains
+            // — a mis-sized window never wedges the loop; if even the newest overflows, an honest ModelError. Dropped
+            // messages stay in the ledger, recall-reachable.
             let mutable recent = live.recent // shrunk (oldest-first) on each overflow; an imperative loop (a nested let-rec task is not statically compilable)
             let mutable outcome = None
 
@@ -226,13 +221,11 @@ module Loop =
             return Option.get outcome
         }
 
-    // Dispatch the eligible outbox entries (Queued always; Started only on redrive), returning each entry's `(id, event)`.
+    // Dispatch the eligible outbox entries (Queued always; Started only on redrive), returning each `(id, event)`.
     //
-    // One reply's several `CallTool`s are a parallel SET (joined by `pendingToolCalls`, which `decide` discharges
-    // order-independently), so they dispatch CONCURRENTLY — the tool calls overlap in wall-clock instead of serializing,
-    // while the runtime instance stays one continuous ledger: only the slow IO overlaps; State and the event ledger are the loop's
-    // alone to write, and the results fold back one event at a time. Concurrency is safe at the store: the single-writer
-    // loop alone mutates outbox state.
+    // One reply's several `CallTool`s are a parallel set (joined by `pendingToolCalls`, which `decide` discharges
+    // order-independently), so they dispatch concurrently: only the slow tool IO overlaps. State and the ledger stay the
+    // loop's alone to write, results fold back one event at a time, and the single-writer loop alone mutates outbox state.
     let private dispatchEligible (env: Env) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
@@ -304,17 +297,12 @@ module Loop =
     let private foldOnce (env: Env) (live: Live) (ack: Ack) (ev: Event) : Task<Live * (Ack * Event) list> =
         task {
             let state', commands = Decide.decide live.state ev
-            // a NO-OP fold is an ABSORBED duplicate resolution (decide returns the state unchanged with no commands):
-            // a Reply/ModelError when no model step was due, or a ToolResolved for an already-discharged call
-            // (exactly what an at-least-once redrive produces). Journaling it would append a second copy to the
-            // ledger; it is still settled (markDone), just not re-written.
-            let noop =
-                match ev with
-                | Reply _
-                | ModelError _ -> not (Decide.due live.state)
-                | ToolResolved(id, _) -> not (Set.contains id live.state.pendingToolCalls)
-                | Input _
-                | Mark _ -> false
+            // a NO-OP fold is an ABSORBED duplicate resolution (a Reply/ModelError when no model step was due, or a
+            // ToolResolved for an already-discharged call — exactly what an at-least-once redrive produces). The
+            // absorption test is `Decide.absorbs`, the SAME predicate `decide` uses to return an unchanged state, so
+            // the "never re-append an absorbed duplicate" rule has one definition. Journaling it would append a second
+            // copy to the ledger; it is still settled (markDone), just not re-written.
+            let noop = Decide.absorbs live.state ev
 
             let ts = let (Instant ms) = env.clock.now () in ms // stamp each committed event (time-ranged recall / point-in-time)
 
