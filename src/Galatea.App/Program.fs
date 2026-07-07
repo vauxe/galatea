@@ -185,17 +185,13 @@ let main argv =
         | Some t -> int (min (int64 t * 3L) (int64 System.Int32.MaxValue))
         | None -> 24000
 
-    // The SINGLE stub-vs-provider decision, mirroring fromConfig's own (recognized + keyed + a known window, and — for
-    // Anthropic, whose API requires it — an output cap). The log line, the `status` model label, and the adapter all
-    // derive from this, so they can never disagree (no "model — anthropic" while fromConfig in fact ran the stub).
-    let effMaxTokens = resolvedModel |> Option.bind (fun r -> r.effMaxTokens)
+    // The stub-vs-provider decision and its reason are made ONCE in ModelAdapter.resolve (r.canUseProvider / r.stubReason).
+    // The log line, the `status` model label, and the adapter selection all read that one result, so they can never
+    // disagree (no "model — anthropic" while resolve in fact chose the stub).
     let activeKindName = resolvedModel |> Option.bind (fun r -> r.activeKindName)
 
     let providerLabel () =
-        match activeKindName with
-        | Some kind when kind <> effectiveCfg.active -> sprintf "%s (%s)" effectiveCfg.active kind
-        | Some kind -> kind
-        | None -> effectiveCfg.active
+        ModelAdapter.providerLabel effectiveCfg.active activeKindName
 
     let canUseProvider =
         match resolvedModel with
@@ -217,47 +213,11 @@ let main argv =
     let model =
         match resolvedModel with
         | Some r ->
-            let model () =
-                Config.activeProvider effectiveCfg
-                |> Option.map (fun p -> p.model)
-                |> Option.defaultValue "?"
-
-            if not r.keyed then
-                // the subscription kind has no key env var — its credential is the codex login session, so point there
-                let why =
-                    if activeKindName = Some "openai-chatgpt" then
-                        "no ChatGPT session found — run `codex login` (or set authFile)"
-                    else
-                        "its key env var is unset"
-
-                log (sprintf "model — stub (provider '%s' is configured but %s)" (providerLabel ()) why)
+            match r.stubReason with
+            | Some why ->
+                log (sprintf "model — stub (%s)" why)
                 ModelAdapter.stub
-            elif not r.known then
-                (log (
-                    sprintf
-                        "model — stub (provider '%s' is configured with a key but is not a recognized provider)"
-                        effectiveCfg.active
-                 )
-
-                 ModelAdapter.stub)
-            elif Option.isNone contextTarget then
-                log (
-                    sprintf
-                        "model — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider)"
-                        (model ())
-                        (providerLabel ())
-                )
-
-                ModelAdapter.stub
-            elif activeKindName = Some "anthropic" && Option.isNone effMaxTokens then
-                log (
-                    sprintf
-                        "model — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider)"
-                        (model ())
-                )
-
-                ModelAdapter.stub
-            else
+            | None ->
                 log ("model — " + providerLabel ())
 
                 ModelAdapter.fromResolvedConfig
