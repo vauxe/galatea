@@ -15,15 +15,21 @@ open Galatea.Runtime
 // / project / config layer) is unit-tested through this.
 let parseArgs (argv: string[]) : Map<string, string> * string list =
     let rec go i flags pos =
-        if i >= argv.Length then (flags, List.rev pos)
-        elif argv.[i].StartsWith "--" && i + 1 < argv.Length then go (i + 2) (Map.add (argv.[i].Substring 2) argv.[i + 1] flags) pos
-        elif argv.[i].StartsWith "--" then go (i + 1) flags pos // a valueless trailing flag — ignored
-        else go (i + 1) flags (argv.[i] :: pos)
+        if i >= argv.Length then
+            (flags, List.rev pos)
+        elif argv.[i].StartsWith "--" && i + 1 < argv.Length then
+            go (i + 2) (Map.add (argv.[i].Substring 2) argv.[i + 1] flags) pos
+        elif argv.[i].StartsWith "--" then
+            go (i + 1) flags pos // a valueless trailing flag — ignored
+        else
+            go (i + 1) flags (argv.[i] :: pos)
+
     go 0 Map.empty []
 
 // Parse an `@image <path> [caption]` console line into (path, caption). A quoted path may contain spaces. Pure.
 let parseImageCommand (line: string) : string * string =
     let rest = line.Substring("@image ".Length).Trim()
+
     if rest.StartsWith "\"" then
         match rest.IndexOf('"', 1) with
         | i when i > 0 -> rest.Substring(1, i - 1), rest.Substring(i + 1).Trim()
@@ -36,16 +42,20 @@ let parseImageCommand (line: string) : string * string =
 // A console input line, classified. Pure — extracted from the read loop so the branching (EOF / blank / image /
 // speech) is testable without a console; the loop does the per-line IO for an ImageCmd.
 type InputLine =
-    | Eof                           // null = Ctrl-D / end of piped input
-    | Blank                         // whitespace-only → ignored
-    | ImageCmd of string * string   // @image <path> [caption]
-    | Say of string                 // a spoken line
+    | Eof // null = Ctrl-D / end of piped input
+    | Blank // whitespace-only → ignored
+    | ImageCmd of string * string // @image <path> [caption]
+    | Say of string // a spoken line
 
 let classifyInput (line: string) : InputLine =
-    if isNull line then Eof
-    elif String.IsNullOrWhiteSpace line then Blank
-    elif line.StartsWith "@image " then ImageCmd(parseImageCommand line)
-    else Say line
+    if isNull line then
+        Eof
+    elif String.IsNullOrWhiteSpace line then
+        Blank
+    elif line.StartsWith "@image " then
+        ImageCmd(parseImageCommand line)
+    else
+        Say line
 
 // Operational logging is the shell's, not the model's: stderr, so the expressed output (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
@@ -58,7 +68,10 @@ let main argv =
 
     // The PROJECT this instance works for: --project, else the cwd. It locates the per-project config layer and, by
     // convention, keys the store — so two projects under one role stay distinct instances.
-    let project = match flag "project" with Some p when p <> "" -> Path.GetFullPath p | _ -> cwd
+    let project =
+        match flag "project" with
+        | Some p when p <> "" -> Path.GetFullPath p
+        | _ -> cwd
 
     // The ROLE (the model-agnostic seed: constitution + optional profile/skills): --role names one (a bare name under
     // <configHome>/roles/, a path used verbatim). Absent: auto-pick a LONE role under <configHome>/roles/, else
@@ -72,12 +85,26 @@ let main argv =
             let rolesDir = Layout.rolesDir ()
             // a real role is a dir holding constitution.md — so a stray dir (.git, an editor backup, a tmp) under
             // roles/ can't hijack the lone-pick and make a no-role run crash at genesis on a missing constitution.
-            let isRole d = File.Exists(Path.Combine(d, "constitution.md"))
-            let entries = try (if Directory.Exists rolesDir then Directory.GetDirectories rolesDir |> Array.filter isRole else [||]) with _ -> [||]
+            let isRole d =
+                File.Exists(Path.Combine(d, "constitution.md"))
+
+            let entries =
+                try
+                    (if Directory.Exists rolesDir then
+                         Directory.GetDirectories rolesDir |> Array.filter isRole
+                     else
+                         [||])
+                with _ ->
+                    [||]
+
             let defaultRole = Path.Combine(rolesDir, "default")
-            if entries.Length = 1 then (Some(Path.GetFileName(entries.[0].TrimEnd(Path.DirectorySeparatorChar, '/'))), entries.[0])
-            elif isRole defaultRole then (Some "default", defaultRole)
-            else (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
+
+            if entries.Length = 1 then
+                (Some(Path.GetFileName(entries.[0].TrimEnd(Path.DirectorySeparatorChar, '/'))), entries.[0])
+            elif isRole defaultRole then
+                (Some "default", defaultRole)
+            else
+                (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
 
     // The STORE (this instance's whole durable state): --store, else a positional arg, else the
     // convention-derived per-(role, project) path under <stateHome>, else today's <cwd>/.galatea.
@@ -85,7 +112,10 @@ let main argv =
         match flag "store", List.tryHead positionals with
         | Some s, _ when s <> "" -> Path.GetFullPath s
         | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // a bare positional arg is the store
-        | _ -> match roleNameOpt with Some roleName -> Layout.derivedStore roleName project | None -> Path.Combine(cwd, ".galatea")
+        | _ ->
+            match roleNameOpt with
+            | Some roleName -> Layout.derivedStore roleName project
+            | None -> Path.Combine(cwd, ".galatea")
 
     // The config STACK (docs/layout-and-config.md § Merge Stack; later overrides earlier): the shared user config, the per-project
     // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
@@ -95,7 +125,10 @@ let main argv =
           Path.Combine(project, "galatea.config.json")
           Layout.configLocalFile ()
           Path.Combine(project, "galatea.config.local.json") ]
-        @ (match flag "config" with Some c when c <> "" -> [ Path.GetFullPath c ] | _ -> [])
+        @ (match flag "config" with
+           | Some c when c <> "" -> [ Path.GetFullPath c ]
+           | _ -> [])
+
     let anyConfig = configLayers |> List.exists File.Exists // any layer present → a real config (else the no-config stub)
     let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
 
@@ -112,7 +145,9 @@ let main argv =
     let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
     // The resolved layout (helps when running several instances): which role seeds this store and which project it
     // serves. Only when a role is in play — the degenerate single-instance case (no role, store = <cwd>/.galatea) logs nothing.
-    (match roleNameOpt with Some rn -> log (sprintf "role — %s (%s); project %s" rn roleDir project) | None -> ())
+    (match roleNameOpt with
+     | Some rn -> log (sprintf "role — %s (%s); project %s" rn roleDir project)
+     | None -> ())
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
     let storeLock =
@@ -144,18 +179,23 @@ let main argv =
     // refines it from the provider's RETURNED usage each model call, and the reactive recovery catches any first-call overshoot).
     // No target (the stub) -> a small default, since the stub does not consume a provider context window.
     // int64 then clamp, so a huge (hostile-gateway) window cannot overflow int32 into a negative budget.
-    effectiveChars.Value <- match contextTarget with Some t -> int (min (int64 t * 3L) (int64 System.Int32.MaxValue)) | None -> 24000
+    effectiveChars.Value <-
+        match contextTarget with
+        | Some t -> int (min (int64 t * 3L) (int64 System.Int32.MaxValue))
+        | None -> 24000
 
     // The SINGLE stub-vs-provider decision, mirroring fromConfig's own (recognized + keyed + a known window, and — for
     // Anthropic, whose API requires it — an output cap). The log line, the `status` model label, and the adapter all
     // derive from this, so they can never disagree (no "model — anthropic" while fromConfig in fact ran the stub).
     let effMaxTokens = resolvedModel |> Option.bind (fun r -> r.effMaxTokens)
     let activeKindName = resolvedModel |> Option.bind (fun r -> r.activeKindName)
+
     let providerLabel () =
         match activeKindName with
         | Some kind when kind <> effectiveCfg.active -> sprintf "%s (%s)" effectiveCfg.active kind
         | Some kind -> kind
         | None -> effectiveCfg.active
+
     let canUseProvider =
         match resolvedModel with
         | Some r -> r.canUseProvider
@@ -164,30 +204,64 @@ let main argv =
     // The active model identity for the boot provenance mark: provider label + model name, or the stub.
     let modelIdentity =
         if canUseProvider then
-            sprintf "%s %s" (providerLabel ()) (Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?")
-        else "stub"
+            sprintf
+                "%s %s"
+                (providerLabel ())
+                (Config.activeProvider effectiveCfg
+                 |> Option.map (fun p -> p.model)
+                 |> Option.defaultValue "?")
+        else
+            "stub"
 
     let model =
         match resolvedModel with
         | Some r ->
-            let model () = Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "?"
+            let model () =
+                Config.activeProvider effectiveCfg
+                |> Option.map (fun p -> p.model)
+                |> Option.defaultValue "?"
+
             if not r.keyed then
                 // the subscription kind has no key env var — its credential is the codex login session, so point there
                 let why =
-                    if activeKindName = Some "openai-chatgpt" then "no ChatGPT session found — run `codex login` (or set authFile)"
-                    else "its key env var is unset"
+                    if activeKindName = Some "openai-chatgpt" then
+                        "no ChatGPT session found — run `codex login` (or set authFile)"
+                    else
+                        "its key env var is unset"
+
                 log (sprintf "model — stub (provider '%s' is configured but %s)" (providerLabel ()) why)
                 ModelAdapter.stub
-            elif not r.known then (log (sprintf "model — stub (provider '%s' is configured with a key but is not a recognized provider)" effectiveCfg.active); ModelAdapter.stub)
+            elif not r.known then
+                (log (
+                    sprintf
+                        "model — stub (provider '%s' is configured with a key but is not a recognized provider)"
+                        effectiveCfg.active
+                 )
+
+                 ModelAdapter.stub)
             elif Option.isNone contextTarget then
-                log (sprintf "model — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider)" (model ()) (providerLabel ()))
+                log (
+                    sprintf
+                        "model — stub (could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider)"
+                        (model ())
+                        (providerLabel ())
+                )
+
                 ModelAdapter.stub
             elif activeKindName = Some "anthropic" && Option.isNone effMaxTokens then
-                log (sprintf "model — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider)" (model ()))
+                log (
+                    sprintf
+                        "model — stub (could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider)"
+                        (model ())
+                )
+
                 ModelAdapter.stub
             else
                 log ("model — " + providerLabel ())
-                ModelAdapter.fromResolvedConfig blobs ui.stream
+
+                ModelAdapter.fromResolvedConfig
+                    blobs
+                    ui.stream
                     (fun u ->
                         lastUsage.Value <- u
                         // cc-style context management: parse the RETURNED input-token count ("in=N", our own usage format)
@@ -195,12 +269,19 @@ let main argv =
                         // never a local tokenizer.
                         match contextTarget with
                         | Some target ->
-                            let inTokens = match System.Text.RegularExpressions.Regex.Match(u, "in=(\\d+)") with m when m.Success -> int m.Groups.[1].Value | _ -> 0
-                            effectiveChars.Value <- Assemble.adaptChars effectiveChars.Value target lastPromptChars.Value inTokens
+                            let inTokens =
+                                match System.Text.RegularExpressions.Regex.Match(u, "in=(\\d+)") with
+                                | m when m.Success -> int m.Groups.[1].Value
+                                | _ -> 0
+
+                            effectiveChars.Value <-
+                                Assemble.adaptChars effectiveChars.Value target lastPromptChars.Value inTokens
                         | None -> ())
                     effectiveCfg
         | None ->
-            log "model — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to use a real provider)"
+            log
+                "model — stub (no galatea.config.json; copy galatea.config.example.json and set the key env var to use a real provider)"
+
             ModelAdapter.stub
 
     // Inward recall/status tools + any external tools the owner provisioned in galatea.config.json's `tools`
@@ -211,8 +292,12 @@ let main argv =
         match Config.parseSkillsDir mergedCfg with
         | "" -> let rs = Path.Combine(roleDir, "skills") in if Directory.Exists rs then rs else ""
         | s -> s
-    let provisioned, toolWarnings = ExternalTools.provision dir blobs (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
-    for w in toolWarnings do log w
+
+    let provisioned, toolWarnings =
+        ExternalTools.provision dir blobs (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
+
+    for w in toolWarnings do
+        log w
 
     // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). modelCallHardCap is
     // the OPTIONAL hard wall-clock cap on a single Model (LLM) call — none by default (ARCHITECTURE: no ceiling; the loop
@@ -227,7 +312,14 @@ let main argv =
     // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
     // configured tool timeout (independent of the model call cap, which is unbounded by default).
     let toolTimeout =
-        let maxRunSec = toolAccess |> List.filter (fun g -> g.kind = "run") |> List.map (fun g -> g.timeoutSec) |> function [] -> 0.0 | xs -> List.max xs
+        let maxRunSec =
+            toolAccess
+            |> List.filter (fun g -> g.kind = "run")
+            |> List.map (fun g -> g.timeoutSec)
+            |> function
+                | [] -> 0.0
+                | xs -> List.max xs
+
         TimeSpan.FromSeconds(max mcpTimeoutSec maxRunSec + 60.0)
 
     // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
@@ -235,18 +327,22 @@ let main argv =
     // swept out from under it.
     (try
         let cutoff = DateTime.UtcNow.AddHours(-24.0)
+
         for d in Directory.GetDirectories(Path.GetTempPath(), "galatea-spawn-*") do
             try
                 if Directory.GetLastWriteTimeUtc d < cutoff then
                     Directory.Delete(d, true)
                     log (sprintf "swept a stale spawn store: %s" d)
-            with _ -> ()
-     with _ -> ())
+            with _ ->
+                ()
+     with _ ->
+         ())
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
     // the catalog as data — covering the open universe of MCP tools (and other agents) with no core change.
     let mcpClients = ResizeArray<Mcp.Client>()
+
     let mcpEntries =
         toolAccess
         |> List.filter (fun g -> g.kind = "mcp" && (g.command <> "" || g.url <> ""))
@@ -254,6 +350,7 @@ let main argv =
             let prefix = if g.prefix <> "" then g.prefix else "mcp"
             let hasCommand = g.command <> ""
             let hasUrl = g.url <> ""
+
             if hasCommand && hasUrl then
                 log (sprintf "mcp — skipped ambiguous tool access entry with both command and url (prefix %s)" prefix)
                 []
@@ -265,17 +362,33 @@ let main argv =
                 // a long-running sub-agent tool isn't evicted mid-work, while a truly stuck call can't orphan a pending entry.
                 try
                     let label = if hasUrl then g.url else g.command
-                    let transport = if hasUrl then Mcp.httpTransport g.url else Mcp.stdioTransport g.command g.commandArgs
+
+                    let transport =
+                        if hasUrl then
+                            Mcp.httpTransport g.url
+                        else
+                            Mcp.stdioTransport g.command g.commandArgs
+
                     match (Mcp.mount blobs prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport).Result with
                     | Some(es, c) ->
                         mcpClients.Add c
                         log (sprintf "mcp — mounted %d tools from '%s' (prefix %s)" (List.length es) label prefix)
+
                         if hasUrl then
-                            log (sprintf "mcp — endpoint '%s' is owner-trusted and its results are untrusted input; mount only endpoints you trust" g.url)
+                            log (
+                                sprintf
+                                    "mcp — endpoint '%s' is owner-trusted and its results are untrusted input; mount only endpoints you trust"
+                                    g.url
+                            )
                         else
                             // Symmetric honesty with `run`: a mounted stdio server is an external process with this
                             // process's full privileges and can reach the store; its results are untrusted input.
-                            log (sprintf "mcp — command '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust" g.command)
+                            log (
+                                sprintf
+                                    "mcp — command '%s' runs UNCONFINED (full process privileges, can reach the store) and its results are untrusted input; mount only servers you trust"
+                                    g.command
+                            )
+
                         es
                     | None ->
                         log (sprintf "mcp — failed to mount '%s' (timed out or errored)" label)
@@ -306,31 +419,62 @@ let main argv =
     let modelDesc =
         match resolvedModel with
         | None -> "stub (no config)"
-        | Some _ -> if canUseProvider then Config.activeProvider effectiveCfg |> Option.map (fun p -> p.model) |> Option.defaultValue "stub" else "stub"
+        | Some _ ->
+            if canUseProvider then
+                Config.activeProvider effectiveCfg
+                |> Option.map (fun p -> p.model)
+                |> Option.defaultValue "stub"
+            else
+                "stub"
+
     let renderStatus () : ToolOutcome =
         let rs = statusSnapshot.Value
         let (Instant nowMs) = clock.now ()
-        let wakes = (try Store.readWakes dir |> List.map (fun (Instant w) -> string w) with _ -> [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
+
+        let wakes =
+            (try
+                Store.readWakes dir |> List.map (fun (Instant w) -> string w)
+             with _ ->
+                 [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
+
         let sessions = Sessions.openSessions ()
+
         let disk =
             try
                 let root = Path.GetPathRoot(Path.GetFullPath dir)
                 let di = DriveInfo(if String.IsNullOrEmpty root then "/" else root)
                 sprintf "%d MB free" (di.AvailableFreeSpace / 1_000_000L)
-            with _ -> "unknown"
+            with _ ->
+                "unknown"
+
         Returned
             [ Text(
-                String.concat "\n"
-                    [ "store: " + dir
-                      "model: " + modelDesc
-                      sprintf "now: %d (epoch ms)" nowMs
-                      "cadence: " + (if rs.idle then "at rest" else "active")
-                      sprintf "in-flight commands: %d (awaiting tool results: %d)" rs.inFlight rs.openToolCalls
-                      "open sessions: " + (if List.isEmpty sessions then "none" else sessions |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)")) |> String.concat ", ")
-                      "armed wakes: " + (if List.isEmpty wakes then "none" else String.concat ", " wakes)
-                      sprintf "watermark: %d" rs.watermark
-                      "tokens (last model call): " + (match lastUsage.Value with "" -> "n/a" | u -> u) // the provider's own count, observability only
-                      "substrate: disk " + disk ]) ]
+                  String.concat
+                      "\n"
+                      [ "store: " + dir
+                        "model: " + modelDesc
+                        sprintf "now: %d (epoch ms)" nowMs
+                        "cadence: " + (if rs.idle then "at rest" else "active")
+                        sprintf "in-flight commands: %d (awaiting tool results: %d)" rs.inFlight rs.openToolCalls
+                        "open sessions: "
+                        + (if List.isEmpty sessions then
+                               "none"
+                           else
+                               sessions
+                               |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)"))
+                               |> String.concat ", ")
+                        "armed wakes: "
+                        + (if List.isEmpty wakes then
+                               "none"
+                           else
+                               String.concat ", " wakes)
+                        sprintf "watermark: %d" rs.watermark
+                        "tokens (last model call): "
+                        + (match lastUsage.Value with
+                           | "" -> "n/a"
+                           | u -> u) // the provider's own count, observability only
+                        "substrate: disk " + disk ]
+              ) ]
 
     // recall scope:history — the event transcript (what was heard / the model said / tool results), by recency + the exact
     // filter the model directs. A linear event scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
@@ -343,13 +487,28 @@ let main argv =
     // still callable + found via `find_tool` (dozens of tools cost one round-trip, not every frame). Resident set:
     // run / fs / spawn / skill + inward. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
     let mcpDeferred = mcpEntries |> List.map fst |> Set.ofList
+
     let tools =
         Wiring.buildTools
-            { blobs = blobs; memory = memory; spawnModel = model; clock = clock; armWake = Store.armWake dir; budget = budget
-              eventWindow = eventWindow; timeout = modelCallHardCap; toolTimeout = toolTimeout
-              externalTools = externalEntries; toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp")); parentStore = dir; deferred = mcpDeferred; skillsDir = skillsDir
-              status = Some renderStatus; recall = Some recallHistory }
+            { blobs = blobs
+              memory = memory
+              spawnModel = model
+              clock = clock
+              armWake = Store.armWake dir
+              budget = budget
+              eventWindow = eventWindow
+              timeout = modelCallHardCap
+              toolTimeout = toolTimeout
+              externalTools = externalEntries
+              toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
+              parentStore = dir
+              deferred = mcpDeferred
+              skillsDir = skillsDir
+              status = Some renderStatus
+              recall = Some recallHistory }
+
     let externalToolCount = Map.count provisioned + List.length mcpEntries
+
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
@@ -366,7 +525,7 @@ let main argv =
           ui = ui
           clock = clock
           budget = budget
-          eventWindow = eventWindow  // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
+          eventWindow = eventWindow // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
           timeout = modelCallHardCap
           toolTimeout = toolTimeout
           externalTool = (fun (ToolName n) -> Set.contains n externalToolNames)
@@ -388,8 +547,20 @@ let main argv =
             Genesis.copyConstitution roleDir dir // constitution required (from the resolved role dir) — fails loud if absent
             let standingSeed = Path.Combine(roleDir, "profile.md")
             let seeded = File.Exists standingSeed
-            if seeded then FileMemory.seedProfile dir clock (File.ReadAllText standingSeed)
-            log (sprintf "genesis — constitution copied from %s; profile %s" roleDir (if seeded then "seeded from the role's profile.md" else "starts empty"))
+
+            if seeded then
+                FileMemory.seedProfile dir clock (File.ReadAllText standingSeed)
+
+            log (
+                sprintf
+                    "genesis — constitution copied from %s; profile %s"
+                    roleDir
+                    (if seeded then
+                         "seeded from the role's profile.md"
+                     else
+                         "starts empty")
+            )
+
             Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now read once and never again
 
         // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
@@ -398,7 +569,12 @@ let main argv =
         // Journal the boot as a ledger fact carrying the active model identity: a reply's producer is the identity in
         // the latest preceding boot mark, and a model swap is evident where consecutive marks differ (S2 provenance).
         // The mark folds inertly — it never triggers a model call.
-        Store.appendEvent dir (wm + 1) (let (Instant ms) = clock.now () in ms) (Mark(sprintf "(process started — model: %s)" modelIdentity))
+        Store.appendEvent
+            dir
+            (wm + 1)
+            (let (Instant ms) = clock.now () in ms)
+            (Mark(sprintf "(process started — model: %s)" modelIdentity))
+
         let wm = wm + 1
         log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
 
@@ -406,11 +582,22 @@ let main argv =
         // that is MISSING, unreadable, or drifted, and move extra files out of the current set. Anything the event history can't
         // prove current is surfaced LOUDLY, never silently current. Runs every boot and only WRITES on a discrepancy; it replays from
         // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
-        let repaired, unreconciled = FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
+        let repaired, unreconciled =
+            FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
+
         if not (List.isEmpty repaired) then
-            log (sprintf "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s" (List.length repaired) (String.concat ", " repaired))
+            log (
+                sprintf
+                    "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s"
+                    (List.length repaired)
+                    (String.concat ", " repaired)
+            )
+
         if not (List.isEmpty unreconciled) then
-            eprintfn "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds the edit ledger" (List.length unreconciled) (String.concat ", " unreconciled)
+            eprintfn
+                "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds the edit ledger"
+                (List.length unreconciled)
+                (String.concat ", " unreconciled)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
@@ -420,6 +607,7 @@ let main argv =
         Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite(Sender("session " + id), [ Text burst ]) |> ignore)
         // a backgrounded spawn's result likewise returns as an Input through the same inbox.
         Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite(Sender id, [ Text result ]) |> ignore)
+
         let who =
             let u = Environment.UserName
             Sender(if String.IsNullOrWhiteSpace u then "you" else u)
@@ -427,6 +615,7 @@ let main argv =
         let readLoop () =
             try
                 let mutable go = true
+
                 while go do
                     match classifyInput (Console.ReadLine()) with
                     | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
@@ -445,8 +634,11 @@ let main argv =
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
                                     inbox.Writer.TryWrite(who, parts) |> ignore
-                                with ex -> log ("could not read image " + path + ": " + ex.Message)
-            with ex -> log ("input error: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
+                                with ex ->
+                                    log ("could not read image " + path + ": " + ex.Message)
+            with ex ->
+                log ("input error: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
+
             inbox.Writer.Complete() // EOF or a stdin error always closes the inbox — never an orphaned loop
 
         // a background thread, so a blocking read can never keep the process alive after the loop rests.
@@ -456,7 +648,10 @@ let main argv =
         // scheduled wake); the process lifecycle is the runner's.
         let loop = Loop.run env inbox.Reader state wm
         do! loop
-        for c in mcpClients do c.dispose () // kill the mounted MCP server processes — they don't outlive the loop
+
+        for c in mcpClients do
+            c.dispose () // kill the mounted MCP server processes — they don't outlive the loop
+
         Sessions.shutdownAll () // kill any surviving run session — a session never outlives the loop either
         log "at rest." // EOF closed the inbox (via the read thread), which ended the loop
     })

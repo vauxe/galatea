@@ -25,23 +25,34 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
         let cfg = Config.parse json
         Expect.equal cfg.active "anthropic" "the example's active provider parses (JSONC comments tolerated)"
         Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
+
         for name in [ "anthropic"; "openai"; "openai-responses" ] do
             let provider = Map.find name cfg.providers
             Expect.equal provider.kind name "the example uses explicit provider kind"
-            Expect.isTrue (provider.keyEnv.StartsWith "REPLACE_WITH_") "the example uses placeholder key env names until filled in"
+
+            Expect.isTrue
+                (provider.keyEnv.StartsWith "REPLACE_WITH_")
+                "the example uses placeholder key env names until filled in"
         // the subscription kind is keyless (authenticates from the codex session), so it is guarded separately
         Expect.isTrue (cfg.providers.ContainsKey "openai-chatgpt") "the example's ChatGPT-subscription provider parses"
         let sub = Map.find "openai-chatgpt" cfg.providers
         Expect.equal sub.kind "openai-chatgpt" "the subscription kind is explicit"
-        Expect.equal sub.keyEnv "" "the subscription kind carries no keyEnv (it uses the codex login session, not an API key)"
+
+        Expect.equal
+            sub.keyEnv
+            ""
+            "the subscription kind carries no keyEnv (it uses the codex login session, not an API key)"
+
         Expect.isSome sub.contextWindow "the example sets the required contextWindow for the subscription kind"
         Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no external tools"
         Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
 
 
 let tests =
-    testList "Galatea.App.ConfigExampleTests" [
-        testList "e2e" [
-            testCase "the shipped galatea.config.example.json parses as JSONC" ``the shipped galatea.config.example.json parses as JSONC``
-        ]
-    ]
+    testList
+        "Galatea.App.ConfigExampleTests"
+        [ testList
+              "e2e"
+              [ testCase
+                    "the shipped galatea.config.example.json parses as JSONC"
+                    ``the shipped galatea.config.example.json parses as JSONC`` ] ]

@@ -17,4 +17,6 @@ module Json =
         o
 
     let serialize (x: 'T) : string = JsonSerializer.Serialize(x, options)
-    let deserialize<'T> (s: string) : 'T = JsonSerializer.Deserialize<'T>(s, options)
+
+    let deserialize<'T> (s: string) : 'T =
+        JsonSerializer.Deserialize<'T>(s, options)

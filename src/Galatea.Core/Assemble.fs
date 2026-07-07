@@ -10,13 +10,22 @@ module Assemble =
         match part with
         | Text t -> t.Length
         | Image _ -> 0
-        | ToolCall (_, ToolName t, Args a) -> t.Length + a.Length
-        | ToolResult (_, ToolName t, outcome) ->
-            t.Length + (match outcome with Returned parts -> List.sumBy partLen parts | Refused r -> r.Length)
+        | ToolCall(_, ToolName t, Args a) -> t.Length + a.Length
+        | ToolResult(_, ToolName t, outcome) ->
+            t.Length
+            + (match outcome with
+               | Returned parts -> List.sumBy partLen parts
+               | Refused r -> r.Length)
 
     // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § Derived Rules, bounded window).
     let partsLength (parts: Part list) : int = List.sumBy partLen parts
-    let messageLength (m: Message) : int = partsLength m.content + (match m.reasoning with Some r -> r.Length | None -> 0)
+
+    let messageLength (m: Message) : int =
+        partsLength m.content
+        + (match m.reasoning with
+           | Some r -> r.Length
+           | None -> 0)
+
     let messagesLength (messages: Message list) : int = List.sumBy messageLength messages
 
     // Trim the recent tail to a char budget at message granularity: keep the newest messages (the list is oldest-first) whose
@@ -29,8 +38,13 @@ module Assemble =
             function
             | m :: older ->
                 let l = messageLength m
-                if List.isEmpty acc || used + l <= budget then take (m :: acc) (used + l) older else acc
+
+                if List.isEmpty acc || used + l <= budget then
+                    take (m :: acc) (used + l) older
+                else
+                    acc
             | [] -> acc
+
         take [] 0 (List.rev recent)
 
     // Frame one standing given as a labeled block. An empty given contributes nothing.
@@ -53,8 +67,18 @@ module Assemble =
     // chars↔tokens ratio for THIS content. Images count 0 (their bytes ride the wire but the runtime has no char measure for
     // them — the residual blind spot the ratio absorbs directionally + the overflow recovery backstops).
     let private catalogLength (c: ToolCatalog) : int =
-        c.tools |> List.sumBy (fun s -> let (ToolName n) = s.tool in n.Length + s.description.Length + (match s.schema with Some j -> j.Length | None -> 0))
-    let inputChars (p: Prompt) : int = partsLength p.system + messagesLength p.recent + catalogLength p.catalog
+        c.tools
+        |> List.sumBy (fun s ->
+            let (ToolName n) = s.tool in
+
+            n.Length
+            + s.description.Length
+            + (match s.schema with
+               | Some j -> j.Length
+               | None -> 0))
+
+    let inputChars (p: Prompt) : int =
+        partsLength p.system + messagesLength p.recent + catalogLength p.catalog
 
     // Estimate the char budget toward a TOKEN target using the provider's RETURNED usage — closing the loop on the real
     // context limit WITHOUT a local tokenizer (the runtime never tokenizes; it reads the count the provider returns). DIRECT
@@ -65,7 +89,8 @@ module Assemble =
     // recovery backstops any overshoot. `observed`/`inputChars` <= 0 (no usage yet, e.g. the first model call) leaves it
     // unchanged — the static config bootstraps it. Result floored/capped to sane bounds.
     let adaptChars (current: int) (target: int) (inputChars: int) (observed: int) : int =
-        if observed <= 0 || inputChars <= 0 || target <= 0 then current
+        if observed <= 0 || inputChars <= 0 || target <= 0 then
+            current
         else
             let desired = int (float target * float inputChars / float observed)
             let damped = max (current / 2) (min (current + current / 2) desired) // at most ±50% per model call
@@ -79,12 +104,28 @@ module Assemble =
     // Recent (volatile) is trimmed to whatever char budget the framed givens leave. Mandatory view metadata is a
     // prefix: it is not ledger history and must not be the first thing trimmed when ordinary recent history fills the
     // tail. The catalog rides through to the adapter, which renders it as native tool definitions (not text in the frame).
-    let assembleWithRecentPrefix (budget: Budget) (constitution: Part list) (pinned: Part list) (prefix: Message list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
+    let assembleWithRecentPrefix
+        (budget: Budget)
+        (constitution: Part list)
+        (pinned: Part list)
+        (prefix: Message list)
+        (recent: Message list)
+        (catalog: ToolCatalog)
+        : Prompt =
         let system = frameSystem constitution pinned
-        let ordinaryBudget = max 0 (recentBudget budget constitution pinned - messagesLength prefix)
+
+        let ordinaryBudget =
+            max 0 (recentBudget budget constitution pinned - messagesLength prefix)
+
         { system = system
           recent = prefix @ trimMessages ordinaryBudget recent
           catalog = catalog }
 
-    let assemble (budget: Budget) (constitution: Part list) (pinned: Part list) (recent: Message list) (catalog: ToolCatalog) : Prompt =
+    let assemble
+        (budget: Budget)
+        (constitution: Part list)
+        (pinned: Part list)
+        (recent: Message list)
+        (catalog: ToolCatalog)
+        : Prompt =
         assembleWithRecentPrefix budget constitution pinned [] recent catalog

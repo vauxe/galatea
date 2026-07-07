@@ -11,15 +11,19 @@ open Galatea.Runtime
 open System.Threading.Tasks
 
 let tests =
-    testList "Galatea.Runtime.PropertyTests" [
-        testList "unit" [
-            testPropertyWithConfig fsConfig "an Event round-trips through the ledger JSON" (fun (e: Event) ->
-                Json.deserialize<Event> (Json.serialize e) = e)
+    testList
+        "Galatea.Runtime.PropertyTests"
+        [ testList
+              "unit"
+              [ testPropertyWithConfig fsConfig "an Event round-trips through the ledger JSON" (fun (e: Event) ->
+                    Json.deserialize<Event> (Json.serialize e) = e)
 
-            testPropertyWithConfig fsConfig "the core State round-trips through the snapshot JSON" (fun (s: State) ->
-                Json.deserialize<State> (Json.serialize s) = s)
+                testPropertyWithConfig
+                    fsConfig
+                    "the core State round-trips through the snapshot JSON"
+                    (fun (s: State) -> Json.deserialize<State> (Json.serialize s) = s)
 
-            testPropertyWithConfig fsConfig "a Command round-trips through the outbox JSON" (fun (command: Command) ->
-                Json.deserialize<Command> (Json.serialize command) = command)
-        ]
-    ]
+                testPropertyWithConfig
+                    fsConfig
+                    "a Command round-trips through the outbox JSON"
+                    (fun (command: Command) -> Json.deserialize<Command> (Json.serialize command) = command) ] ]

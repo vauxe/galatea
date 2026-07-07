@@ -13,4 +13,8 @@ let main argv =
         runTestsWithCLIArgs
             expectoDefaults
             argv
-            (testList "Galatea.App" [ Galatea.App.TestSuites.tests; Galatea.App.PropertyTests.tests; Galatea.App.RuntimeEndToEndTests.tests ])
+            (testList
+                "Galatea.App"
+                [ Galatea.App.TestSuites.tests
+                  Galatea.App.PropertyTests.tests
+                  Galatea.App.RuntimeEndToEndTests.tests ])

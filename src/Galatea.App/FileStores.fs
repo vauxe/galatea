@@ -19,11 +19,15 @@ module Pace =
             fun () -> Task.FromResult()
         else
             let last = ref 0L
+
             fun () ->
                 task {
                     let (Instant now) = clock.now ()
                     let wait = last.Value + ms - now
-                    if wait > 0L then do! Task.Delay(int (min wait (int64 Int32.MaxValue)))
+
+                    if wait > 0L then
+                        do! Task.Delay(int (min wait (int64 Int32.MaxValue)))
+
                     let (Instant t) = clock.now ()
                     last.Value <- t
                 }
@@ -39,15 +43,18 @@ module FileBlobStore =
 
     let create (dir: string) : BlobStore =
         Directory.CreateDirectory(blobDir dir) |> ignore
+
         { put =
             fun mediaType bytes ->
                 task {
                     let hash = hashOf bytes
                     let path = Path.Combine(blobDir dir, hash)
+
                     if not (File.Exists path) then // identical bytes already on disk → keep it (idempotent)
                         use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
                         fs.Write(bytes, 0, bytes.Length)
                         fs.Flush true // durable before the referencing Input is committed
+
                     return { hash = hash; mediaType = mediaType }
                 }
           get =
@@ -56,7 +63,13 @@ module FileBlobStore =
                     Task.FromResult None
                 else
                     let path = Path.Combine(blobDir dir, hash)
-                    Task.FromResult(if File.Exists path then Some(File.ReadAllBytes path) else None) }
+
+                    Task.FromResult(
+                        if File.Exists path then
+                            Some(File.ReadAllBytes path)
+                        else
+                            None
+                    ) }
 
 // File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the runtime NEVER evicts;
 // Retire removes the active item; the ledger keeps the history. readAll provides full memory visibility, and the
@@ -89,28 +102,50 @@ module FileMemory =
         && (id |> Seq.forall validIdChar)
 
     let private parseId (raw: string) : Result<MemoryId, string> =
-        if validIdText raw then Ok(MemoryId raw) else Error validIdMessage
+        if validIdText raw then
+            Ok(MemoryId raw)
+        else
+            Error validIdMessage
 
     let private requireId (MemoryId id) =
-        if validIdText id then id else invalidArg "id" validIdMessage
+        if validIdText id then
+            id
+        else
+            invalidArg "id" validIdMessage
 
-    let private parseLong s = match Int64.TryParse(s: string) with | true, v -> v | _ -> 0L
+    let private parseLong s =
+        match Int64.TryParse(s: string) with
+        | true, v -> v
+        | _ -> 0L
 
-    let private bodyOf (parts: Part list) = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat "\n"
-    let private imagesOf (parts: Part list) = parts |> List.choose (function Image b -> Some b | _ -> None)
+    let private bodyOf (parts: Part list) =
+        parts
+        |> List.choose (function
+            | Text t -> Some t
+            | _ -> None)
+        |> String.concat "\n"
+
+    let private imagesOf (parts: Part list) =
+        parts
+        |> List.choose (function
+            | Image b -> Some b
+            | _ -> None)
 
     // Serialize an item to markdown: a scalar frontmatter block (+ optional images:) + the text as the body.
     let toMarkdown (it: MemoryItem) : string =
         let (MemoryId id) = it.id
         let (Instant c) = it.createdAt
         let images = imagesOf it.content
-        String.concat "\n"
-            ([ "---"
-               "id: " + id
-               "createdAt: " + string c ]
+
+        String.concat
+            "\n"
+            ([ "---"; "id: " + id; "createdAt: " + string c ]
              @ (if it.pinned then [ "pinned: true" ] else [])
-             @ (if List.isEmpty images then []
-                else [ "images: " + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
+             @ (if List.isEmpty images then
+                    []
+                else
+                    [ "images: "
+                      + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
              @ [ "---"; bodyOf it.content ])
 
     // Parse a markdown item back. Frontmatter is between the first two --- fences; the body (which may itself
@@ -121,6 +156,7 @@ module FileMemory =
         // below, and the fence match is CR-tolerant, so this only preserves the body — never mangles parsing.
         let lines = text.Split('\n')
         let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---" || l = "---\r")) // index of the closing fence
+
         let front =
             lines.[1 .. close - 1]
             |> Array.choose (fun l ->
@@ -128,8 +164,12 @@ module FileMemory =
                 | i when i > 0 -> Some(l.Substring(0, i).Trim(), l.Substring(i + 1).Trim())
                 | _ -> None)
             |> Map.ofArray
-        let get k = Map.tryFind k front |> Option.defaultValue ""
+
+        let get k =
+            Map.tryFind k front |> Option.defaultValue ""
+
         let body = lines.[close + 1 ..] |> String.concat "\n"
+
         let images =
             match Map.tryFind "images" front with
             | Some s when s <> "" ->
@@ -140,10 +180,12 @@ module FileMemory =
                     | [| h; mt |] when h <> "" -> Some(Image { hash = h; mediaType = mt })
                     | _ -> None)
             | _ -> []
+
         let id =
             match parseId (get "id") with
             | Ok id -> id
             | Error reason -> failwith reason
+
         { id = id
           content = (if body = "" then [] else [ Text body ]) @ images
           createdAt = Instant(parseLong (get "createdAt"))
@@ -152,29 +194,43 @@ module FileMemory =
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
     let private idOf (content: Part list) : MemoryId =
-        let material = bodyOf content + "\n" + (imagesOf content |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ",")
+        let material =
+            bodyOf content
+            + "\n"
+            + (imagesOf content
+               |> List.map (fun b -> b.hash + " " + b.mediaType)
+               |> String.concat ",")
+
         MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
 
-    let private fileOf (dir: string) id = Path.Combine(memDir dir, requireId id + ".md")
+    let private fileOf (dir: string) id =
+        Path.Combine(memDir dir, requireId id + ".md")
 
     let private readItem (path: string) =
-        try Some(ofMarkdown (File.ReadAllText path))
-        with _ -> None
+        try
+            Some(ofMarkdown (File.ReadAllText path))
+        with _ ->
+            None
 
     // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not hide
     // the rest.
     let private items (dir: string) : MemoryItem list =
         let d = memDir dir
+
         if not (Directory.Exists d) then
             []
         else
             Directory.GetFiles(d, "*.md")
             |> Array.choose (fun f ->
-                try Some(ofMarkdown (File.ReadAllText f))
+                try
+                    Some(ofMarkdown (File.ReadAllText f))
                 with ex ->
                     eprintfn "galatea: skipping unreadable memory %s (%s)" (Path.GetFileName f) ex.Message
                     None)
-            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id)) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
+            |> Array.sortBy (fun i ->
+                let (Instant c) = i.createdAt in
+                let (MemoryId id) = i.id in
+                (c, id)) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
             |> List.ofArray
 
     let private writeDurable (path: string) (text: string) =
@@ -188,35 +244,44 @@ module FileMemory =
     let private jsonObjectStringOpt (name: string) (raw: string) : string option =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then None
+
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+                None
             else
                 match d.RootElement.TryGetProperty name with
                 | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> Some(v.GetString())
                 | _ -> None
-        with _ -> None
+        with _ ->
+            None
 
     let private jsonObjectIdOpt (raw: string) : Result<MemoryId option, string> =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then Ok None
+
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+                Ok None
             else
                 match d.RootElement.TryGetProperty "id" with
                 | false, _ -> Ok None
                 | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String ->
                     parseId (v.GetString()) |> Result.map Some
                 | _ -> Error validIdMessage
-        with _ -> Ok None
+        with _ ->
+            Ok None
 
     let private jsonBoolOpt (name: string) (raw: string) : bool option =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then None
+
+            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+                None
             else
                 match d.RootElement.TryGetProperty name with
                 | true, v when v.ValueKind = System.Text.Json.JsonValueKind.True -> Some true
                 | true, v when v.ValueKind = System.Text.Json.JsonValueKind.False -> Some false
                 | _ -> None
-        with _ -> None
+        with _ ->
+            None
 
     // Parse a current memory-edit tool call into a MemoryEdit — the ONE definition, shared by the live tool handlers
     // (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
@@ -246,37 +311,59 @@ module FileMemory =
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
         match edit with
-        | Set (idOpt, content, pinOpt) ->
+        | Set(idOpt, content, pinOpt) ->
             let id = idOpt |> Option.defaultValue (idOf content)
             let (MemoryId key) = id
             let existing = Map.tryFind key state.current
+
             let pin =
-                if id = profileId then true
-                else pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+                if id = profileId then
+                    true
+                else
+                    pinOpt
+                    |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+
             match idOpt, existing with
             | None, Some _ -> state // content-addressed duplicate → the first stamp stands (idempotent redrive)
             | _, Some e when e.content = content && e.pinned = pin -> state // identical upsert → no re-stamp
             | _ ->
                 { state with
-                    current = Map.add key { id = id; content = content; createdAt = Instant ts; pinned = pin } state.current
+                    current =
+                        Map.add
+                            key
+                            { id = id
+                              content = content
+                              createdAt = Instant ts
+                              pinned = pin }
+                            state.current
                     profileEdited = state.profileEdited || id = profileId }
         | Retire id ->
             let (MemoryId key) = id
-            { state with current = Map.remove key state.current; profileEdited = state.profileEdited || id = profileId }
+
+            { state with
+                current = Map.remove key state.current
+                profileEdited = state.profileEdited || id = profileId }
 
     let private sortedCurrent (current: Map<string, MemoryItem>) : MemoryItem list =
         current
         |> Map.toList
         |> List.map snd
-        |> List.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
+        |> List.sortBy (fun i ->
+            let (Instant c) = i.createdAt in
+            let (MemoryId id) = i.id in
+            (c, id))
 
     let private foldEditState (events: (int64 * Event) list) : MemoryItem list * bool =
-        let initial = { current = Map.empty; pendingEdits = Map.empty; profileEdited = false }
+        let initial =
+            { current = Map.empty
+              pendingEdits = Map.empty
+              profileEdited = false }
+
         let final =
             (initial, events)
             ||> List.fold (fun state (ts, ev) ->
                 match ev with
-                | Reply (parts, _) ->
+                | Reply(parts, _) ->
                     let pending =
                         (state.pendingEdits, parts)
                         ||> List.fold (fun pending part ->
@@ -287,23 +374,29 @@ module FileMemory =
                                 | Some(Error _) -> pending
                                 | None -> pending
                             | _ -> pending)
+
                     { state with pendingEdits = pending }
                 | ToolResolved(cid, Returned _) ->
                     let edit = Map.tryFind cid state.pendingEdits
-                    let state = { state with pendingEdits = Map.remove cid state.pendingEdits }
+
+                    let state =
+                        { state with
+                            pendingEdits = Map.remove cid state.pendingEdits }
+
                     match edit with
                     | Some edit -> applyCommit state ts edit
                     | None -> state
                 | ToolResolved(cid, Refused _) ->
-                    { state with pendingEdits = Map.remove cid state.pendingEdits }
+                    { state with
+                        pendingEdits = Map.remove cid state.pendingEdits }
                 | _ -> state)
+
         sortedCurrent final.current, final.profileEdited
 
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
     // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Set remains
     // idempotent-first; an id-carrying Set upserts in place; Retire removes. Failed/refused calls never become current memory.
-    let foldEdits (events: (int64 * Event) list) : MemoryItem list =
-        foldEditState events |> fst
+    let foldEdits (events: (int64 * Event) list) : MemoryItem list = foldEditState events |> fst
 
     let private quarantineMemoryFile (dir: string) (path: string) : string =
         let qdir = Path.Combine(memDir dir, "unreconciled")
@@ -311,11 +404,16 @@ module FileMemory =
         let name = Path.GetFileName path
         let stem = Path.GetFileNameWithoutExtension name
         let ext = Path.GetExtension name
+
         let rec target n =
             let candidate =
-                if n = 0 then Path.Combine(qdir, name)
-                else Path.Combine(qdir, sprintf "%s.%d%s" stem n ext)
+                if n = 0 then
+                    Path.Combine(qdir, name)
+                else
+                    Path.Combine(qdir, sprintf "%s.%d%s" stem n ext)
+
             if File.Exists candidate then target (n + 1) else candidate
+
         File.Move(path, target 0)
         name
 
@@ -329,6 +427,7 @@ module FileMemory =
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
     let reconcile (dir: string) (events: (int64 * Event) list) : string list * string list =
         let expected, profileEditedInLedger = foldEditState events
+
         let currentProfile =
             if profileEditedInLedger then
                 None
@@ -336,34 +435,50 @@ module FileMemory =
                 match readItem (fileOf dir profileId) with
                 | Some item when item.id = profileId -> Some item
                 | _ -> None
+
         let expectedHeads =
             match currentProfile with
             | Some profile -> expected @ [ profile ]
             | None -> expected
+
         let expectedFiles =
             expectedHeads
             |> List.map (fun it -> Path.GetFileName(fileOf dir it.id))
             |> Set.ofList
+
         let agreesWith (expected: MemoryItem) (path: string) =
             match readItem path with
-            | Some current -> current.id = expected.id && current.content = expected.content && current.createdAt = expected.createdAt && current.pinned = expected.pinned
+            | Some current ->
+                current.id = expected.id
+                && current.content = expected.content
+                && current.createdAt = expected.createdAt
+                && current.pinned = expected.pinned
             | None -> false
+
         let repaired =
             [ for it in expectedHeads do
-                let path = fileOf dir it.id
-                if not (agreesWith it path) then
-                    writeDurable path (toMarkdown it)
-                    yield (let (MemoryId id) = it.id in id) ]
+                  let path = fileOf dir it.id
+
+                  if not (agreesWith it path) then
+                      writeDurable path (toMarkdown it)
+                      yield (let (MemoryId id) = it.id in id) ]
+
         let unreconciled =
             let d = memDir dir
+
             if not (Directory.Exists d) then
                 []
             else
                 Directory.GetFiles(d, "*.md")
                 |> Array.choose (fun f ->
                     let name = Path.GetFileName f
-                    if expectedFiles.Contains name then None else Some(quarantineMemoryFile dir f))
+
+                    if expectedFiles.Contains name then
+                        None
+                    else
+                        Some(quarantineMemoryFile dir f))
                 |> List.ofArray
+
         repaired, unreconciled
 
     // Read every pinned entry as raw content parts, oldest-first — the furnisher's source ([] when none is pinned).
@@ -372,7 +487,9 @@ module FileMemory =
     // "no profile yet" (fabricated emptiness) — it surfaces a notice.
     let readPinned (dir: string) : Part list =
         let d = memDir dir
-        if not (Directory.Exists d) then []
+
+        if not (Directory.Exists d) then
+            []
         else
             Directory.GetFiles(d, "*.md")
             |> Array.choose (fun f ->
@@ -381,12 +498,27 @@ module FileMemory =
                     if it.pinned then Some it else None
                 with _ ->
                     if Path.GetFileName f = "profile.md" then
-                        Some { id = profileId; content = [ Text "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]; createdAt = Instant 0L; pinned = true }
-                    else None)
-            |> Array.sortBy (fun i -> let (Instant c) = i.createdAt in let (MemoryId id) = i.id in (c, id))
+                        Some
+                            { id = profileId
+                              content =
+                                [ Text
+                                      "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]
+                              createdAt = Instant 0L
+                              pinned = true }
+                    else
+                        None)
+            |> Array.sortBy (fun i ->
+                let (Instant c) = i.createdAt in
+                let (MemoryId id) = i.id in
+                (c, id))
             |> Array.toList
             |> List.mapi (fun i it ->
-                let header = if it.id = profileId then [] else [ Text(sprintf "[%s] " (let (MemoryId id) = it.id in id)) ]
+                let header =
+                    if it.id = profileId then
+                        []
+                    else
+                        [ Text(sprintf "[%s] " (let (MemoryId id) = it.id in id)) ]
+
                 (if i = 0 then [] else [ Text "\n" ]) @ header @ it.content)
             |> List.concat
 
@@ -396,10 +528,17 @@ module FileMemory =
     // it). A blank seed writes nothing; an absent or empty starting profile is honestly empty until updated.
     let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
         let path = fileOf dir profileId
+
         if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
             Directory.CreateDirectory(memDir dir) |> ignore
             let (Instant ms) = clock.now ()
-            let item = { id = profileId; content = [ Text text ]; createdAt = Instant ms; pinned = true }
+
+            let item =
+                { id = profileId
+                  content = [ Text text ]
+                  createdAt = Instant ms
+                  pinned = true }
+
             writeDurable path (toMarkdown item)
 
     let create (dir: string) (clock: Clock) : Memory =
@@ -409,7 +548,7 @@ module FileMemory =
             fun edit ->
                 task {
                     match edit with
-                    | Set (idOpt, content, pinOpt) ->
+                    | Set(idOpt, content, pinOpt) ->
                         // upsert, mirroring applyCommit exactly (live writer and ledger replay must agree).
                         // Content-addressed (no id): identical content already kept → a redrive is a no-op; the
                         // lossless ledger still records every occurrence. Id-carrying: SUPERSEDED IN PLACE, idempotent
@@ -417,18 +556,34 @@ module FileMemory =
                         let id = idOpt |> Option.defaultValue (idOf content)
                         let path = fileOf dir id
                         let existing = readItem path
+
                         let pin =
-                            if id = profileId then true
-                            else pinOpt |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
+                            if id = profileId then
+                                true
+                            else
+                                pinOpt
+                                |> Option.defaultValue (
+                                    existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false
+                                )
+
                         let unchanged =
                             match idOpt, existing with
                             | None, Some _ -> true
                             | _, Some e -> e.content = content && e.pinned = pin
                             | _ -> false
-                        if unchanged then ()
+
+                        if unchanged then
+                            ()
                         else
                             let (Instant ms) = clock.now ()
-                            writeDurable path (toMarkdown { id = id; content = content; createdAt = Instant ms; pinned = pin })
+
+                            writeDurable
+                                path
+                                (toMarkdown
+                                    { id = id
+                                      content = content
+                                      createdAt = Instant ms
+                                      pinned = pin })
                     | Retire id ->
                         // Retire removes the active item (and its pin with it). The ledger keeps the history.
                         File.Delete(fileOf dir id)

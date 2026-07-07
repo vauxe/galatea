@@ -31,8 +31,7 @@ module ModelRegistry =
         | AnthropicKind -> "anthropic"
         | OpenAiChatGptKind -> "openai-chatgpt"
 
-    let providerKind (p: ProviderConfig) : ProviderKind option =
-        parseKind p.kind
+    let providerKind (p: ProviderConfig) : ProviderKind option = parseKind p.kind
 
     // Where a provider's ChatGPT-subscription credential lives (openai-chatgpt only). `authFile` overrides the default
     // ~/.codex/auth.json (honoring $CODEX_HOME). The owner creates this file with `codex login`; Galatea only reads it.
@@ -51,57 +50,73 @@ module ModelRegistry =
     let activeKind (cfg: ModelConfig) : ProviderKind option =
         Config.activeProvider cfg |> Option.bind providerKind
 
-    let activeKindName (cfg: ModelConfig) : string option =
-        activeKind cfg |> Option.map kindName
+    let activeKindName (cfg: ModelConfig) : string option = activeKind cfg |> Option.map kindName
 
-    let isRecognized (cfg: ModelConfig) : bool =
-        activeKind cfg |> Option.isSome
+    let isRecognized (cfg: ModelConfig) : bool = activeKind cfg |> Option.isSome
 
     let defaultBaseUrl =
         function
-        | "openai" | "openai-responses" -> "https://api.openai.com/v1"
+        | "openai"
+        | "openai-responses" -> "https://api.openai.com/v1"
         | "anthropic" -> "https://api.anthropic.com"
         | "openai-chatgpt" -> "https://chatgpt.com/backend-api/codex"
         | _ -> ""
 
-    let defaultBaseUrlForKind (kind: ProviderKind) : string =
-        defaultBaseUrl (kindName kind)
+    let defaultBaseUrlForKind (kind: ProviderKind) : string = defaultBaseUrl (kindName kind)
 
     let private hasRequiredProviderShape (kind: ProviderKind option) (p: ProviderConfig) =
         p.contextWindow.IsSome
         && match kind with
            | Some AnthropicKind -> p.maxTokens.IsSome
-           | Some OpenAiChatKind | Some OpenAiResponsesKind | Some OpenAiChatGptKind -> true
+           | Some OpenAiChatKind
+           | Some OpenAiResponsesKind
+           | Some OpenAiChatGptKind -> true
            | None -> false
 
     let discoverModel (kind: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
         task {
             try
                 let trimmed = baseUrl.TrimEnd('/')
+
                 let target =
                     match parseKind kind with
-                    | Some AnthropicKind -> Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, Anthropic.anthropicAuth baseUrl key)
-                    | Some OpenAiChatKind | Some OpenAiResponsesKind -> Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
+                    | Some AnthropicKind ->
+                        Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, Anthropic.anthropicAuth baseUrl key)
+                    | Some OpenAiChatKind
+                    | Some OpenAiResponsesKind ->
+                        Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
                     | Some OpenAiChatGptKind -> None // the ChatGPT backend serves no models endpoint — contextWindow must be configured
                     | None -> None
+
                 match target with
                 | None -> return (None, None)
                 | Some(url, headers) ->
                     use req = new HttpRequestMessage(HttpMethod.Get, url)
-                    for (k, v) in headers do req.Headers.TryAddWithoutValidation(k, v) |> ignore
+
+                    for (k, v) in headers do
+                        req.Headers.TryAddWithoutValidation(k, v) |> ignore
+
                     use cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
                     let! resp = http.SendAsync(req, cts.Token)
-                    if not resp.IsSuccessStatusCode then return (None, None)
+
+                    if not resp.IsSuccessStatusCode then
+                        return (None, None)
                     else
                         let! body = resp.Content.ReadAsStringAsync()
                         use doc = JsonDocument.Parse body
                         let root = doc.RootElement
+
                         let intField (name: string) =
                             match root.TryGetProperty name with
-                            | true, v when v.ValueKind = JsonValueKind.Number -> (match v.TryGetInt32() with true, n -> Some n | _ -> None)
+                            | true, v when v.ValueKind = JsonValueKind.Number ->
+                                (match v.TryGetInt32() with
+                                 | true, n -> Some n
+                                 | _ -> None)
                             | _ -> None
+
                         return (intField "max_input_tokens", intField "max_tokens")
-            with _ -> return (None, None)
+            with _ ->
+                return (None, None)
         }
 
     type ModelResolution =
@@ -116,29 +131,60 @@ module ModelRegistry =
     let resolve (cfg: ModelConfig) : ModelResolution =
         let activeProviderKind = activeKind cfg
         let known = Option.isSome activeProviderKind
-        let keyed = Config.activeProvider cfg |> Option.map authAvailable |> Option.defaultValue false
+
+        let keyed =
+            Config.activeProvider cfg
+            |> Option.map authAvailable
+            |> Option.defaultValue false
+
         let effectiveCfg, contextTarget =
             if known && keyed then
                 match Config.activeProvider cfg with
                 | Some p ->
                     let key = Config.resolveKey p |> Option.defaultValue ""
-                    let kindName = activeProviderKind |> Option.map kindName |> Option.defaultValue cfg.active
+
+                    let kindName =
+                        activeProviderKind |> Option.map kindName |> Option.defaultValue cfg.active
+
                     let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl kindName)
+
                     let discIn, discOut =
-                        if hasRequiredProviderShape activeProviderKind p then (None, None)
-                        else (discoverModel kindName baseUrl key p.model).Result
+                        if hasRequiredProviderShape activeProviderKind p then
+                            (None, None)
+                        else
+                            (discoverModel kindName baseUrl key p.model).Result
+
                     let cw =
                         p.contextWindow
                         |> Option.orElse (discIn |> Option.map (fun w -> w - w / 20))
                         |> Option.filter (fun w -> w >= 1000)
+
                     let mt = p.maxTokens |> Option.orElse discOut
-                    ({ cfg with providers = Map.add cfg.active { p with contextWindow = cw; maxTokens = mt } cfg.providers }, cw)
+
+                    ({ cfg with
+                        providers =
+                            Map.add
+                                cfg.active
+                                { p with
+                                    contextWindow = cw
+                                    maxTokens = mt }
+                                cfg.providers },
+                     cw)
                 | None -> (cfg, None)
             else
                 (cfg, None)
+
         let kindName = activeKindName effectiveCfg
-        let effMaxTokens = Config.activeProvider effectiveCfg |> Option.bind (fun p -> p.maxTokens)
-        let canUseProvider = known && keyed && Option.isSome contextTarget && (kindName <> Some "anthropic" || Option.isSome effMaxTokens)
+
+        let effMaxTokens =
+            Config.activeProvider effectiveCfg |> Option.bind (fun p -> p.maxTokens)
+
+        let canUseProvider =
+            known
+            && keyed
+            && Option.isSome contextTarget
+            && (kindName <> Some "anthropic" || Option.isSome effMaxTokens)
+
         { effectiveCfg = effectiveCfg
           contextTarget = contextTarget
           known = known
@@ -152,24 +198,43 @@ module ModelRegistry =
             fun prompt _ct ->
                 let last =
                     prompt.recent
-                    |> List.tryFindBack (fun t -> match t.role with User _ -> true | _ -> false)
+                    |> List.tryFindBack (fun t ->
+                        match t.role with
+                        | User _ -> true
+                        | _ -> false)
                     |> Option.map (fun t -> textOf t.content)
                     |> Option.defaultValue ""
-                let text =
-                    if last = "" then "(no model configured — stub model active; configure a provider key for real model calls)"
-                    else "(stub model) last input: " + last
-                Task.FromResult { text = text; toolCalls = []; reasoning = None } }
 
-    let internal fromResolvedConfig (blobs: BlobStore) (stream: string -> unit) (reportUsage: string -> unit) (cfg: ModelConfig) : Model =
+                let text =
+                    if last = "" then
+                        "(no model configured — stub model active; configure a provider key for real model calls)"
+                    else
+                        "(stub model) last input: " + last
+
+                Task.FromResult
+                    { text = text
+                      toolCalls = []
+                      reasoning = None } }
+
+    let internal fromResolvedConfig
+        (blobs: BlobStore)
+        (stream: string -> unit)
+        (reportUsage: string -> unit)
+        (cfg: ModelConfig)
+        : Model =
         match Config.activeProvider cfg with
         | Some p when authAvailable p ->
             match providerKind p with
             | Some kind ->
-                let key () = Config.resolveKey p |> Option.defaultValue ""
+                let key () =
+                    Config.resolveKey p |> Option.defaultValue ""
+
                 let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrlForKind kind)
+
                 match kind with
                 | OpenAiChatKind -> OpenAiChat.create p.model baseUrl key blobs p.maxTokens stream reportUsage
-                | OpenAiResponsesKind -> OpenAiResponses.create p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage
+                | OpenAiResponsesKind ->
+                    OpenAiResponses.create p.model baseUrl key blobs p.maxTokens p.reasoningEffort stream reportUsage
                 | AnthropicKind ->
                     match p.maxTokens with
                     | Some mt -> Anthropic.create p.model baseUrl key blobs mt p.reasoningEffort stream reportUsage
@@ -182,13 +247,32 @@ module ModelRegistry =
                     match CodexAuth.createSource (codexAuthPath p) "galatea" with
                     | Some src ->
                         let effort = p.reasoningEffort |> Option.orElse (Some "xhigh")
-                        OpenAiResponses.createWithAuth "openai-chatgpt" p.model baseUrl src.headers src.bindingKey src.sessionId src.onUnauthorized blobs None effort stream reportUsage
+
+                        OpenAiResponses.createWithAuth
+                            "openai-chatgpt"
+                            p.model
+                            baseUrl
+                            src.headers
+                            src.bindingKey
+                            src.sessionId
+                            src.onUnauthorized
+                            blobs
+                            None
+                            effort
+                            stream
+                            reportUsage
                     | None -> stub
             | None -> stub
         | _ -> stub
 
-    let fromConfig (blobs: BlobStore) (stream: string -> unit) (reportUsage: string -> unit) (cfg: ModelConfig) : Model =
+    let fromConfig
+        (blobs: BlobStore)
+        (stream: string -> unit)
+        (reportUsage: string -> unit)
+        (cfg: ModelConfig)
+        : Model =
         let resolved = resolve cfg
+
         if resolved.canUseProvider then
             fromResolvedConfig blobs stream reportUsage resolved.effectiveCfg
         else

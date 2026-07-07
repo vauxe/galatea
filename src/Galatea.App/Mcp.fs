@@ -45,17 +45,22 @@ module Mcp =
                 RedirectStandardError = true,
                 UseShellExecute = false
             )
-        for a in args do psi.ArgumentList.Add a
+
+        for a in args do
+            psi.ArgumentList.Add a
+
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
         // A model call step's CallTools dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
         // safe StreamWriter, so serialize the writes (else concurrent WriteLineAsync throws or interleaves, breaking framing).
         let sendGate = new System.Threading.SemaphoreSlim(1, 1)
+
         { send =
             fun line ->
                 task {
                     do! sendGate.WaitAsync()
+
                     try
                         do! proc.StandardInput.WriteLineAsync line
                         do! proc.StandardInput.FlushAsync()
@@ -70,8 +75,17 @@ module Mcp =
                 }
           dispose =
             fun () ->
-                (try (if not proc.HasExited then proc.Kill true) with _ -> ())
-                (try proc.Dispose() with _ -> ()) // Kill terminates the child; Dispose releases the Process handle + the redirected stream handles
+                (try
+                    (if not proc.HasExited then
+                         proc.Kill true)
+                 with _ ->
+                     ())
+
+                (try
+                    proc.Dispose()
+                 with _ ->
+                     ()) // Kill terminates the child; Dispose releases the Process handle + the redirected stream handles
+
                 sendGate.Dispose() }
 
     // HTTP transport (MCP Streamable HTTP): POST each JSON-RPC message to `url`; the response is either a single
@@ -83,7 +97,9 @@ module Mcp =
     let httpTransport (url: string) : Transport =
         // SocketsHttpHandler with a bounded PooledConnectionLifetime so a long-lived mount re-resolves DNS (a
         // process-lifetime HttpClient otherwise pins its connection to a stale IP across a gateway failover).
-        let http = new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0))
+        let http =
+            new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0))
+
         let incoming = Channel.CreateUnbounded<string>()
         let cts = new CancellationTokenSource() // dispose cancels in-flight POST/reads, so a held-open SSE stream can't strand a connection
         let mutable sessionId: string option = None // MCP sessions: echo the server-assigned Mcp-Session-Id back
@@ -93,47 +109,82 @@ module Mcp =
             task {
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
                 req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
-                req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream") |> ignore
-                req.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion) |> ignore // the spec requires this header on HTTP requests
-                if sessionId.IsSome then req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
+
+                req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream")
+                |> ignore
+
+                req.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
+                |> ignore // the spec requires this header on HTTP requests
+
+                if sessionId.IsSome then
+                    req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
+
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 let mutable sidVals: IEnumerable<string> = null
-                if resp.Headers.TryGetValues("Mcp-Session-Id", &sidVals) then sessionId <- Some(Seq.head sidVals)
+
+                if resp.Headers.TryGetValues("Mcp-Session-Id", &sidVals) then
+                    sessionId <- Some(Seq.head sidVals)
+
                 if not resp.IsSuccessStatusCode then
                     // a non-2xx is an honest transport failure → fail the call (connect fails its tcs), never a silent stall
                     let! body = resp.Content.ReadAsStringAsync cts.Token
-                    return raise (Exception(sprintf "mcp HTTP %d: %s" (int resp.StatusCode) (if body.Length > 200 then body.Substring(0, 200) else body)))
+
+                    return
+                        raise (
+                            Exception(
+                                sprintf
+                                    "mcp HTTP %d: %s"
+                                    (int resp.StatusCode)
+                                    (if body.Length > 200 then body.Substring(0, 200) else body)
+                            )
+                        )
                 else
-                    let ct = match resp.Content.Headers.ContentType with null -> "" | c -> c.MediaType
+                    let ct =
+                        match resp.Content.Headers.ContentType with
+                        | null -> ""
+                        | c -> c.MediaType
+
                     if ct = "text/event-stream" then
                         // SSE: a message is the `data:` lines of one event, joined by '\n' (one optional leading space
                         // stripped per the spec); a blank line ends the event → enqueue the JSON-RPC message it carried.
                         use! stream = resp.Content.ReadAsStreamAsync cts.Token
                         use reader = new StreamReader(stream)
                         let sb = StringBuilder()
+
                         let dispatch () =
                             if sb.Length > 0 then
                                 incoming.Writer.TryWrite(sb.ToString().TrimEnd('\n')) |> ignore
                                 sb.Clear() |> ignore
+
                         let mutable go = true
+
                         while go do
                             let! ln = reader.ReadLineAsync cts.Token
-                            if isNull ln then go <- false
-                            elif ln = "" then dispatch ()
+
+                            if isNull ln then
+                                go <- false
+                            elif ln = "" then
+                                dispatch ()
                             elif ln.StartsWith "data:" then
                                 let v = ln.Substring 5
                                 sb.Append(if v.StartsWith " " then v.Substring 1 else v).Append('\n') |> ignore
-                            else () // ignore event: / id: / retry: / comments
+                            else
+                                () // ignore event: / id: / retry: / comments
+
                         dispatch () // a stream that ends without a final blank line still delivers its message
                     else
                         let! body = resp.Content.ReadAsStringAsync cts.Token
-                        if not (String.IsNullOrWhiteSpace body) then incoming.Writer.TryWrite body |> ignore
+
+                        if not (String.IsNullOrWhiteSpace body) then
+                            incoming.Writer.TryWrite body |> ignore
             }
+
         { send = (fun line -> pump line)
           receive =
             (fun () ->
                 task {
                     let! ok = incoming.Reader.WaitToReadAsync().AsTask()
+
                     if not ok then
                         return None
                     else
@@ -142,9 +193,17 @@ module Mcp =
                 })
           dispose =
             (fun () ->
-                (try cts.Cancel() with _ -> ())
+                (try
+                    cts.Cancel()
+                 with _ ->
+                     ())
+
                 incoming.Writer.TryComplete() |> ignore
-                (try http.Dispose() with _ -> ())) }
+
+                (try
+                    http.Dispose()
+                 with _ ->
+                     ())) }
 
     // A connected client: one reader loop matches each response to its pending request by id, so calls are safely
     // concurrent over the single pipe. `call` awaits a result; `notify` fires a no-id notification.
@@ -170,6 +229,7 @@ module Mcp =
             try
                 use doc = JsonDocument.Parse line
                 let root = doc.RootElement
+
                 match root.TryGetProperty "id" with
                 | true, idEl when idEl.ValueKind = JsonValueKind.Number ->
                     match pending.TryRemove(idEl.GetInt32()) with
@@ -179,45 +239,69 @@ module Mcp =
                             // the server is byte-untrusted: bound the error text (the success path caps content/
                             // structuredContent; this error path must too) so a huge error payload can't flood the ledger.
                             let raw = err.GetRawText()
-                            let raw = if raw.Length > 2000 then raw.Substring(0, 2000) + "… (truncated)" else raw
+
+                            let raw =
+                                if raw.Length > 2000 then
+                                    raw.Substring(0, 2000) + "… (truncated)"
+                                else
+                                    raw
+
                             tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
                         | _ ->
                             match root.TryGetProperty "result" with
                             | true, res -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc
-                            | _ -> tcs.TrySetException(Exception "mcp response has neither result nor error") |> ignore
+                            | _ ->
+                                tcs.TrySetException(Exception "mcp response has neither result nor error")
+                                |> ignore
                     | _ -> () // unknown id — ignore
                 | _ -> () // a notification, or a server→client request: we advertise no client capabilities, so we never expect one — ignore
-            with _ -> ()
+            with _ ->
+                ()
 
         let reader =
             task {
                 try
                     let mutable go = true
+
                     while go do
                         let! line = t.receive ()
+
                         match line with
                         | None -> go <- false
                         | Some l -> dispatch l
-                with _ -> ()
+                with _ ->
+                    ()
+
                 Volatile.Write(&closed, true)
                 failAllPending ()
             }
+
         reader |> ignore // hot background loop; tied to the transport's lifetime (dispose closes the transport →
         // `receive` returns None → this loop ends; no separate join needed)
 
         let call (method: string) (params': obj) : Task<JsonElement> =
             task {
                 let id = Interlocked.Increment(&nextId)
-                let tcs = TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let tcs =
+                    TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
+
                 pending.[id] <- tcs
                 // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not model-call
                 // ceiling. Without it an unresponsive server would orphan one tcs per call for the process's life.
                 // Disposed when the call resolves, so a normal response cancels the timer.
                 use cts = new CancellationTokenSource()
+
                 use _evict =
                     cts.Token.Register(fun () ->
                         match pending.TryRemove id with
-                        | true, t -> t.TrySetException(TimeoutException(sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds)) |> ignore
+                        | true, t ->
+                            t.TrySetException(
+                                TimeoutException(
+                                    sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
+                                )
+                            )
+                            |> ignore
                         | _ -> ())
                 // re-check AFTER inserting: if the reader closed the transport in the window between our check and
                 // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
@@ -230,29 +314,57 @@ module Mcp =
                     // response, which for a server that holds its POST-SSE stream open never returns — but the reader
                     // resolves us by id as soon as the response arrives, so we must await the tcs, not the send. A
                     // send error (POST error / closed pipe) fails this pending call honestly instead of stalling it.
-                    let sendTask = t.send (JsonSerializer.Serialize {| jsonrpc = "2.0"; id = id; method = method; ``params`` = params' |})
+                    let sendTask =
+                        t.send (
+                            JsonSerializer.Serialize
+                                {| jsonrpc = "2.0"
+                                   id = id
+                                   method = method
+                                   ``params`` = params' |}
+                        )
+
                     sendTask.ContinueWith(
                         (fun (st: Task) ->
                             pending.TryRemove id |> ignore
-                            tcs.TrySetException(if isNull st.Exception then Exception "mcp send failed" else st.Exception :> exn) |> ignore),
-                        TaskContinuationOptions.OnlyOnFaulted)
+
+                            tcs.TrySetException(
+                                if isNull st.Exception then
+                                    Exception "mcp send failed"
+                                else
+                                    st.Exception :> exn
+                            )
+                            |> ignore),
+                        TaskContinuationOptions.OnlyOnFaulted
+                    )
                     |> ignore
+
                     cts.CancelAfter callTimeout // arm the eviction deadline (cancelled on dispose when the call resolves)
+
                 return! tcs.Task
             }
 
         let notify (method: string) (params': obj) : Task<unit> =
-            t.send (JsonSerializer.Serialize {| jsonrpc = "2.0"; method = method; ``params`` = params' |})
+            t.send (
+                JsonSerializer.Serialize
+                    {| jsonrpc = "2.0"
+                       method = method
+                       ``params`` = params' |}
+            )
 
-        { call = call; notify = notify; dispose = t.dispose }
+        { call = call
+          notify = notify
+          dispose = t.dispose }
 
     // ---- mapping an MCP tools/call result to an honest, multimodal ToolOutcome ----
 
     // The model's opaque Args string → the MCP `arguments` object. A JSON object passes through; anything else
     // (a bare string, empty) becomes {} (the server validates against its own inputSchema and errors honestly).
     let private parseArguments (argsJson: string) : JsonElement =
-        let fallback () = JsonDocument.Parse("{}").RootElement.Clone()
+        let fallback () =
+            JsonDocument.Parse("{}").RootElement.Clone()
+
         let a = if isNull argsJson then "" else argsJson.Trim()
+
         if a.StartsWith "{" then
             try
                 JsonDocument.Parse(a).RootElement.Clone()
@@ -266,6 +378,7 @@ module Mcp =
     // what lands in State/ledger/blobs — so the cap belongs here, at ingest.)
     [<Literal>]
     let private maxText = 262144 // 256 KiB of text per result
+
     [<Literal>]
     let private maxImageBytes = 8388608 // 8 MiB per decoded image
 
@@ -279,8 +392,10 @@ module Mcp =
                 match res.TryGetProperty "content" with
                 | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for b in arr.EnumerateArray() -> b ]
                 | _ -> []
+
             let parts = ResizeArray<Part>()
             let mutable textLen = 0
+
             for item in contentItems do
                 match item.TryGetProperty "type" with
                 | true, ty when ty.ValueKind = JsonValueKind.String ->
@@ -289,19 +404,29 @@ module Mcp =
                         match item.TryGetProperty "text" with
                         | true, txt when txt.ValueKind = JsonValueKind.String && textLen < maxText ->
                             let s = txt.GetString()
-                            let s = if textLen + s.Length > maxText then s.Substring(0, maxText - textLen) else s
+
+                            let s =
+                                if textLen + s.Length > maxText then
+                                    s.Substring(0, maxText - textLen)
+                                else
+                                    s
+
                             parts.Add(Text s)
                             textLen <- textLen + s.Length
                         | _ -> ()
                     | "image" ->
                         match item.TryGetProperty "data", item.TryGetProperty "mimeType" with
-                        | (true, d), (true, mt) when d.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String ->
+                        | (true, d), (true, mt) when
+                            d.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String
+                            ->
                             try
                                 let bytes = Convert.FromBase64String(d.GetString())
+
                                 if bytes.Length <= maxImageBytes then
                                     let! ref = blobs.put (mt.GetString()) bytes
                                     parts.Add(Image ref)
-                            with _ -> () // undecodable image → drop it, never fabricate
+                            with _ ->
+                                () // undecodable image → drop it, never fabricate
                         | _ -> ()
                     | _ -> () // unknown content item type — drop
                 | _ -> ()
@@ -311,9 +436,23 @@ module Mcp =
             match res.TryGetProperty "structuredContent" with
             | true, sc when sc.ValueKind = JsonValueKind.Object && textLen < maxText ->
                 let s = "\n" + sc.GetRawText() // leading newline: it renders glued to the content otherwise
-                parts.Add(Text(if textLen + s.Length > maxText then s.Substring(0, maxText - textLen) else s))
+
+                parts.Add(
+                    Text(
+                        if textLen + s.Length > maxText then
+                            s.Substring(0, maxText - textLen)
+                        else
+                            s
+                    )
+                )
             | _ -> ()
-            let parts = if parts.Count = 0 then [ Text "(no content)" ] else List.ofSeq parts
+
+            let parts =
+                if parts.Count = 0 then
+                    [ Text "(no content)" ]
+                else
+                    List.ofSeq parts
+
             return Returned parts
         }
 
@@ -326,7 +465,12 @@ module Mcp =
     let private callHandler (blobs: BlobStore) (c: Client) (toolName: string) : ToolRegistry.Handler =
         fun (Args a) ->
             task {
-                let! res = c.call "tools/call" {| name = toolName; arguments = parseArguments a |}
+                let! res =
+                    c.call
+                        "tools/call"
+                        {| name = toolName
+                           arguments = parseArguments a |}
+
                 return! resultToOutcome blobs res
             }
 
@@ -334,77 +478,149 @@ module Mcp =
 
     let private strArg (name: string) (Args a) : string =
         let a = if isNull a then "" else a.Trim()
+
         if a.StartsWith "{" then
             try
                 use d = JsonDocument.Parse a
-                match d.RootElement.TryGetProperty name with true, v when v.ValueKind = JsonValueKind.String -> v.GetString() | _ -> ""
-            with _ -> ""
-        elif name = "uri" || name = "name" then a // a bare string is the uri / prompt name
-        else ""
+
+                match d.RootElement.TryGetProperty name with
+                | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+                | _ -> ""
+            with _ ->
+                ""
+        elif name = "uri" || name = "name" then
+            a // a bare string is the uri / prompt name
+        else
+            ""
 
     // the named sub-object (e.g. a prompt's arguments) as a server params value; {} if absent/malformed.
     let private subObj (name: string) (Args a) : obj =
         let a = if isNull a then "" else a.Trim()
+
         if a.StartsWith "{" then
             try
                 use d = JsonDocument.Parse a
+
                 match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = JsonValueKind.Object -> box (JsonSerializer.Deserialize<Dictionary<string, obj>>(v.GetRawText()))
+                | true, v when v.ValueKind = JsonValueKind.Object ->
+                    box (JsonSerializer.Deserialize<Dictionary<string, obj>>(v.GetRawText()))
                 | _ -> emptyObj
-            with _ -> emptyObj
-        else emptyObj
+            with _ ->
+                emptyObj
+        else
+            emptyObj
 
     let private strElem (el: JsonElement) (name: string) : string =
-        match el.TryGetProperty name with true, v when v.ValueKind = JsonValueKind.String -> v.GetString() | _ -> ""
+        match el.TryGetProperty name with
+        | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
+        | _ -> ""
 
     let private listOutcome (res: JsonElement) (arrName: string) (fmt: JsonElement -> string) : ToolOutcome =
-        let items = match res.TryGetProperty arrName with true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ] | _ -> []
-        Returned [ Text(if List.isEmpty items then "(none)" else items |> List.map fmt |> String.concat "\n") ]
+        let items =
+            match res.TryGetProperty arrName with
+            | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ]
+            | _ -> []
+
+        Returned
+            [ Text(
+                  if List.isEmpty items then
+                      "(none)"
+                  else
+                      items |> List.map fmt |> String.concat "\n"
+              ) ]
 
     // resources/read → its `contents` items (text, or a base64 blob → a native Image, else an honest marker), bounded.
     let private contentsToOutcome (blobs: BlobStore) (res: JsonElement) : Task<ToolOutcome> =
         task {
-            let items = match res.TryGetProperty "contents" with true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ] | _ -> []
+            let items =
+                match res.TryGetProperty "contents" with
+                | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ]
+                | _ -> []
+
             let parts = ResizeArray<Part>()
             let mutable textLen = 0
+
             for it in items do
                 match it.TryGetProperty "text" with
                 | true, t when t.ValueKind = JsonValueKind.String && textLen < maxText ->
                     let s = t.GetString()
-                    let s = if textLen + s.Length > maxText then s.Substring(0, maxText - textLen) else s
+
+                    let s =
+                        if textLen + s.Length > maxText then
+                            s.Substring(0, maxText - textLen)
+                        else
+                            s
+
                     parts.Add(Text s)
                     textLen <- textLen + s.Length
                 | _ ->
                     match it.TryGetProperty "blob", it.TryGetProperty "mimeType" with
-                    | (true, b), (true, mt) when b.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String ->
+                    | (true, b), (true, mt) when
+                        b.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String
+                        ->
                         try
                             let s = b.GetString()
+
                             if s.Length > maxImageBytes / 3 * 4 + 8 then // bound the base64 STRING before decoding, so an oversized blob can't OOM the process
-                                parts.Add(Text(sprintf "(oversized binary resource — ~%d bytes, %s)" (s.Length / 4 * 3) (mt.GetString())))
+                                parts.Add(
+                                    Text(
+                                        sprintf
+                                            "(oversized binary resource — ~%d bytes, %s)"
+                                            (s.Length / 4 * 3)
+                                            (mt.GetString())
+                                    )
+                                )
                             else
                                 let bytes = Convert.FromBase64String s
+
                                 if (mt.GetString()).StartsWith "image/" && bytes.Length <= maxImageBytes then
                                     let! ref = blobs.put (mt.GetString()) bytes
                                     parts.Add(Image ref)
                                 else
-                                    parts.Add(Text(sprintf "(binary resource — %d bytes, %s)" bytes.Length (mt.GetString())))
-                        with _ -> ()
+                                    parts.Add(
+                                        Text(sprintf "(binary resource — %d bytes, %s)" bytes.Length (mt.GetString()))
+                                    )
+                        with _ ->
+                            ()
                     | _ -> ()
-            return Returned(if parts.Count = 0 then [ Text "(empty resource)" ] else List.ofSeq parts)
+
+            return
+                Returned(
+                    if parts.Count = 0 then
+                        [ Text "(empty resource)" ]
+                    else
+                        List.ofSeq parts
+                )
         }
 
     // prompts/get → its `messages` flattened to attributed text (role: text).
     let private promptOutcome (res: JsonElement) : ToolOutcome =
-        let msgs = match res.TryGetProperty "messages" with true, arr when arr.ValueKind = JsonValueKind.Array -> [ for m in arr.EnumerateArray() -> m ] | _ -> []
+        let msgs =
+            match res.TryGetProperty "messages" with
+            | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for m in arr.EnumerateArray() -> m ]
+            | _ -> []
+
         let line (m: JsonElement) =
             let role = strElem m "role"
+
             let text =
                 match m.TryGetProperty "content" with
-                | true, c when c.ValueKind = JsonValueKind.Object -> (match c.TryGetProperty "text" with true, t when t.ValueKind = JsonValueKind.String -> t.GetString() | _ -> c.GetRawText())
+                | true, c when c.ValueKind = JsonValueKind.Object ->
+                    (match c.TryGetProperty "text" with
+                     | true, t when t.ValueKind = JsonValueKind.String -> t.GetString()
+                     | _ -> c.GetRawText())
                 | true, c -> c.GetRawText()
                 | _ -> ""
+
             (if role = "" then "" else role + ": ") + text
-        Returned [ Text(if List.isEmpty msgs then "(empty prompt)" else msgs |> List.map line |> String.concat "\n") ]
+
+        Returned
+            [ Text(
+                  if List.isEmpty msgs then
+                      "(empty prompt)"
+                  else
+                      msgs |> List.map line |> String.concat "\n"
+              ) ]
 
     // `<prefix>.resource`: no arg → resources/list; {uri} → resources/read.
     let private resourceHandler (blobs: BlobStore) (c: Client) : ToolRegistry.Handler =
@@ -413,7 +629,13 @@ module Mcp =
                 match strArg "uri" args with
                 | "" ->
                     let! res = c.call "resources/list" emptyObj
-                    return listOutcome res "resources" (fun r -> strElem r "uri" + (match strElem r "name" with "" -> "" | n -> " — " + n))
+
+                    return
+                        listOutcome res "resources" (fun r ->
+                            strElem r "uri"
+                            + (match strElem r "name" with
+                               | "" -> ""
+                               | n -> " — " + n))
                 | uri ->
                     let! res = c.call "resources/read" {| uri = uri |}
                     return! contentsToOutcome blobs res
@@ -426,9 +648,20 @@ module Mcp =
                 match strArg "name" args with
                 | "" ->
                     let! res = c.call "prompts/list" emptyObj
-                    return listOutcome res "prompts" (fun p -> strElem p "name" + (match strElem p "description" with "" -> "" | d -> " — " + d))
+
+                    return
+                        listOutcome res "prompts" (fun p ->
+                            strElem p "name"
+                            + (match strElem p "description" with
+                               | "" -> ""
+                               | d -> " — " + d))
                 | name ->
-                    let! res = c.call "prompts/get" {| name = name; arguments = subObj "arguments" args |}
+                    let! res =
+                        c.call
+                            "prompts/get"
+                            {| name = name
+                               arguments = subObj "arguments" args |}
+
                     return promptOutcome res
             }
 
@@ -438,9 +671,16 @@ module Mcp =
     // transport is disposed (which kills the process, ends the reader, and errors the abandoned handshake — which
     // we observe so it isn't an unobserved exception), and None is returned. The Client is returned (and kept
     // alive) ONLY on success — so there is no leaked process or orphaned Client.
-    let mount (blobs: BlobStore) (prefix: string) (timeout: TimeSpan) (callTimeout: TimeSpan) (t: Transport) : Task<(Entry list * Client) option> =
+    let mount
+        (blobs: BlobStore)
+        (prefix: string)
+        (timeout: TimeSpan)
+        (callTimeout: TimeSpan)
+        (t: Transport)
+        : Task<(Entry list * Client) option> =
         task {
             let c = connect callTimeout t
+
             let handshake: Task<Entry list> =
                 task {
                     let! initRes =
@@ -449,23 +689,31 @@ module Mcp =
                             {| protocolVersion = protocolVersion
                                capabilities = emptyObj
                                clientInfo = {| name = "galatea"; version = "1" |} |}
+
                     do! c.notify "notifications/initialized" emptyObj
                     // which optional capabilities the server advertises (resources / prompts)
                     let hasCap (name: string) =
                         match initRes.TryGetProperty "capabilities" with
-                        | true, caps when caps.ValueKind = JsonValueKind.Object -> (match caps.TryGetProperty name with true, _ -> true | _ -> false)
+                        | true, caps when caps.ValueKind = JsonValueKind.Object ->
+                            (match caps.TryGetProperty name with
+                             | true, _ -> true
+                             | _ -> false)
                         | _ -> false
+
                     let! toolsRes = c.call "tools/list" emptyObj
+
                     let toolEls =
                         match toolsRes.TryGetProperty "tools" with
                         | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for el in arr.EnumerateArray() -> el ]
                         | _ -> []
+
                     let toolEntries =
                         toolEls
                         |> List.choose (fun el ->
                             match el.TryGetProperty "name" with
                             | true, n when n.ValueKind = JsonValueKind.String && n.GetString() <> "" ->
                                 let toolName = n.GetString()
+
                                 let desc =
                                     match el.TryGetProperty "description" with
                                     | true, d when d.ValueKind = JsonValueKind.String -> d.GetString()
@@ -476,25 +724,51 @@ module Mcp =
                                     match el.TryGetProperty "inputSchema" with
                                     | true, s when s.ValueKind = JsonValueKind.Object -> Some(s.GetRawText())
                                     | _ -> None
+
                                 let fullName = prefix + "." + toolName
-                                Some(fullName, ({ tool = ToolName fullName; description = desc; schema = schema }, callHandler blobs c toolName))
+
+                                Some(
+                                    fullName,
+                                    ({ tool = ToolName fullName
+                                       description = desc
+                                       schema = schema },
+                                     callHandler blobs c toolName)
+                                )
                             | _ -> None)
                     // resources / prompts: one dual-mode tool each, added only if the server advertised the MCP capability
                     let resourceEntries =
                         if hasCap "resources" then
-                            [ (prefix + ".resource", ({ tool = ToolName(prefix + ".resource"); description = "This server's resources. No args → list them (uri — name); {\"uri\": \"...\"} → read one."; schema = None }, resourceHandler blobs c)) ]
-                        else []
+                            [ (prefix + ".resource",
+                               ({ tool = ToolName(prefix + ".resource")
+                                  description =
+                                    "This server's resources. No args → list them (uri — name); {\"uri\": \"...\"} → read one."
+                                  schema = None },
+                                resourceHandler blobs c)) ]
+                        else
+                            []
+
                     let promptEntries =
                         if hasCap "prompts" then
-                            [ (prefix + ".prompt", ({ tool = ToolName(prefix + ".prompt"); description = "This server's prompts. No args → list them (name — description); {\"name\": \"...\" [, \"arguments\": {...}]} → get one."; schema = None }, promptHandler c)) ]
-                        else []
+                            [ (prefix + ".prompt",
+                               ({ tool = ToolName(prefix + ".prompt")
+                                  description =
+                                    "This server's prompts. No args → list them (name — description); {\"name\": \"...\" [, \"arguments\": {...}]} → get one."
+                                  schema = None },
+                                promptHandler c)) ]
+                        else
+                            []
+
                     return toolEntries @ resourceEntries @ promptEntries
                 }
+
             try
                 let! entries = handshake.WaitAsync timeout
                 return Some(entries, c)
             with _ ->
                 c.dispose () // kill the process → the reader ends and the abandoned handshake errors on transport close
-                handshake.ContinueWith(fun (h: Task<Entry list>) -> h.Exception |> ignore) |> ignore // observe the error
+
+                handshake.ContinueWith(fun (h: Task<Entry list>) -> h.Exception |> ignore)
+                |> ignore // observe the error
+
                 return None
         }
