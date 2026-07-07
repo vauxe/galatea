@@ -737,31 +737,43 @@ let private withOneShotServer (status: int) (body: string) (f: string -> 'a) : '
     finally
         listener.Stop()
 
-let ``real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed`` () =
+let ``real network: CodexAuth.refreshAt classifies the response (200 rotates, 4xx invalid_grant is permanent, transient is retryable)``
+    ()
+    =
     let jwt =
         jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_R"
-    // 200 with a valid rotated token → adopted; the sent token is the fallback, but the response rotates it
+    // 200 with a valid rotated token → Refreshed; the sent token is the fallback, but the response rotates it
     match
         withOneShotServer 200 (sprintf """{"access_token":"%s","refresh_token":"rt-A"}""" jwt) (fun url ->
             (CodexAuth.refreshAt url "rt-old").Result)
     with
-    | Some t ->
+    | CodexAuth.Refreshed t ->
         Expect.equal (t.accessToken) (jwt) "the rotated access token is read from the 200 body"
         Expect.equal (t.refreshToken) ("rt-A") "the rotated refresh token is read"
         Expect.equal (t.accountId) ("acct_R") "the account id is decoded from the new access token"
-    | None -> failwith "expected Some on a 200 refresh"
-    // non-2xx → None (the status is gated before parsing)
-    Expect.isNone
-        (withOneShotServer 400 """{"error":"invalid_grant"}""" (fun url -> (CodexAuth.refreshAt url "rt-old").Result))
-        "a non-2xx refresh yields None"
-    // 200 but malformed body → None (never fabricate a session)
-    Expect.isNone
-        (withOneShotServer 200 "{ not json" (fun url -> (CodexAuth.refreshAt url "rt-old").Result))
-        "a malformed 200 body yields None"
+    | other -> failwithf "expected Refreshed on a 200 refresh, got %A" other
+    // a 4xx repudiating the refresh_token → PermanentFailure (re-POSTing it can never help), with an actionable message
+    match
+        withOneShotServer 400 """{"error":"invalid_grant"}""" (fun url -> (CodexAuth.refreshAt url "rt-old").Result)
+    with
+    | CodexAuth.PermanentFailure m ->
+        Expect.stringContains (m) ("codex login") "an invalid_grant 4xx is permanent and names the fix"
+    | other -> failwithf "expected PermanentFailure on invalid_grant, got %A" other
+    // a 200 with a malformed body is an anomaly → TransientFailure (bounded retry), never a fabricated session
+    match withOneShotServer 200 "{ not json" (fun url -> (CodexAuth.refreshAt url "rt-old").Result) with
+    | CodexAuth.TransientFailure _ -> ()
+    | other -> failwithf "expected TransientFailure on a malformed 200 body, got %A" other
+    // a 5xx is server-side and may clear → TransientFailure (retryable), not a dead session
+    match
+        withOneShotServer 503 """{"error":"upstream unavailable"}""" (fun url ->
+            (CodexAuth.refreshAt url "rt-old").Result)
+    with
+    | CodexAuth.TransientFailure _ -> ()
+    | other -> failwithf "expected TransientFailure on a 5xx, got %A" other
 
 let ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)`` () =
-    // the secondary would return a VALID token — so if refreshAt followed the redirect it would return Some. Asserting
-    // None proves the token endpoint's redirects are disabled (the refresh_token rides the POST body and must not be re-sent).
+    // the secondary would return a VALID token — so if refreshAt followed the redirect it would return Refreshed. Asserting
+    // it is NOT Refreshed proves the token endpoint's redirects are disabled (the refresh_token rides the POST body and must not be re-sent).
     let jwt =
         jwtWithExp (DateTimeOffset.UtcNow.AddYears(5).ToUnixTimeSeconds()) "acct_R"
 
@@ -785,9 +797,10 @@ let ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwar
         System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
 
         try
-            Expect.isNone
-                ((CodexAuth.refreshAt (prefix.TrimEnd('/')) "rt-old").Result)
-                "a 307 from the token endpoint is a failed refresh, not a follow — the refresh_token is never forwarded"
+            match (CodexAuth.refreshAt (prefix.TrimEnd('/')) "rt-old").Result with
+            | CodexAuth.Refreshed _ ->
+                failwith "a 307 must NOT be followed — the refresh_token would be forwarded to the redirect target"
+            | _ -> () // an unfollowed 307 is a (transient) non-follow: the refresh_token is never re-sent
         finally
             listener.Stop())
 
@@ -1029,7 +1042,7 @@ let ``real adapter: a 401 triggers a token refresh and exactly one retry (reacti
             refreshed.Value <- true
 
             Task.FromResult(
-                Some(
+                CodexAuth.Refreshed(
                     { accessToken = fresh
                       refreshToken = "rt-new"
                       accountId = "acct_401"
@@ -1244,7 +1257,7 @@ let ``real adapter: a persistent 401 on the subscription path retries exactly on
 
         let fakeRefresh (_: string) =
             Task.FromResult(
-                Some(
+                CodexAuth.Refreshed(
                     { accessToken = jwtWithExp (far + 1L) "acct"
                       refreshToken = "rt2"
                       accountId = "acct"
@@ -1450,8 +1463,8 @@ let tests =
                     "real adapter: the openai-chatgpt request carries the subscription auth headers on the wire"
                     ``real adapter: the openai-chatgpt request carries the subscription auth headers on the wire``
                 testCase
-                    "real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed"
-                    ``real network: CodexAuth.refreshAt adopts a rotated token on 200, and returns None on non-2xx / malformed``
+                    "real network: CodexAuth.refreshAt classifies the response (200 rotates, 4xx invalid_grant is permanent, transient is retryable)"
+                    ``real network: CodexAuth.refreshAt classifies the response (200 rotates, 4xx invalid_grant is permanent, transient is retryable)``
                 testCase
                     "real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)"
                     ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwards the refresh_token)``

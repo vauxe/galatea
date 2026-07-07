@@ -1362,7 +1362,7 @@ let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cro
     let fakeRefresh (_: string) =
         System.Threading.Interlocked.Increment calls |> ignore
         System.Threading.Thread.Sleep 50 // widen the window so a missing lock would let both refresh
-        Task.FromResult(Some(mkTokens fresh "rt-A" "acct_X"))
+        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
     // two INDEPENDENT sources (separate in-process gates) over the same file — only the .lock + re-read-under-lock can
     // collapse them to a single refresh; the loser re-reads the winner's written token and adopts it.
     let srcA = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
@@ -1405,7 +1405,7 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
         let fresh = fakeJwt (farUnix ()) "acct_X"
 
         let fakeRefresh (_: string) =
-            Task.FromResult(Some(mkTokens fresh "rt-A" "acct_X"))
+            Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
 
         match CodexAuth.createSourceWith fakeRefresh path "galatea" with
         | Some src ->
@@ -1448,7 +1448,7 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
                 File.SetUnixFileMode(dir, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
         | None -> failwith "expected a source from a valid ChatGPT session"
 
-let ``CodexAuth negative-caches a failed refresh (does not re-hit the token endpoint on the very next 401)`` () =
+let ``CodexAuth backs off a TRANSIENT refresh failure (does not re-hit the token endpoint on the very next 401)`` () =
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
     let stale = fakeJwt (nearUnix ()) "acct"
@@ -1462,17 +1462,59 @@ let ``CodexAuth negative-caches a failed refresh (does not re-hit the token endp
 
     let fakeRefresh (_: string) =
         System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(None: CodexAuth.Tokens option) // every refresh fails (e.g. a revoked/dead refresh token)
+        Task.FromResult(CodexAuth.TransientFailure "network blip") // a retryable failure (network/5xx/429)
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
     | Some src ->
-        src.onUnauthorized () // 1st 401 → attempts a refresh (fails)
-        src.onUnauthorized () // 2nd 401 immediately → within the cooldown → must NOT re-hit the token endpoint
+        src.onUnauthorized () // 1st 401 → attempts a refresh (transient fail) → starts the exponential backoff (~2s)
+        src.onUnauthorized () // 2nd 401 immediately → within the backoff window → must NOT re-hit the token endpoint
 
         Expect.equal
             (calls.Value)
             (1)
-            "a failed refresh is negative-cached — a dead refresh token isn't re-POSTed to auth.openai.com on the very next 401"
+            "a transient failure backs off — the token endpoint isn't re-POSTed within the backoff window (no hammering)"
+    | None -> failwith "expected a source"
+
+let ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error``
+    ()
+    =
+    let dir = tmpDir ()
+    let path = Path.Combine(dir, "auth.json")
+    let stale = fakeJwt (nearUnix ()) "acct" // near expiry → a refresh is needed, and the access token is not usable
+
+    File.WriteAllText(
+        path,
+        sprintf """{"tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct"}}""" stale
+    )
+
+    let calls = ref 0
+
+    let fakeRefresh (_: string) =
+        System.Threading.Interlocked.Increment calls |> ignore
+        Task.FromResult(CodexAuth.PermanentFailure "invalid_grant") // the refresh token is repudiated (revoked / re-logged-in elsewhere)
+
+    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
+    | Some src ->
+        // the first header build needs a refresh → it fails PERMANENTLY → the token is marked dead and (being unusable) the
+        // source surfaces an ACTIONABLE error rather than emitting a bearer that can only 401
+        let msg =
+            try
+                src.headers () |> ignore
+                ""
+            with ModelCommon.ProviderUnauthorized m ->
+                m
+
+        Expect.stringContains
+            (msg)
+            ("codex login")
+            "a permanently-dead session surfaces an actionable re-login error (not a silent 401)"
+
+        src.onUnauthorized () // a later 401 must NOT re-POST the known-dead refresh token
+
+        Expect.equal
+            (calls.Value)
+            (1)
+            "the dead refresh token is POSTed once, then never again (no hammering auth.openai.com with a revoked token)"
     | None -> failwith "expected a source"
 
 let ``CodexAuth.parse rejects an account-less session (an empty account id could only 401)`` () =
@@ -1516,7 +1558,7 @@ let ``CodexAuth.createSourceWith refreshes with the IN-MEMORY token, adopts + pe
 
     let fakeRefresh (rt: string) =
         called.Add rt
-        Task.FromResult(Some(mkTokens fresh "rt-A" "acct_X"))
+        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
     | Some src ->
@@ -1562,7 +1604,7 @@ let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fai
     )
 
     let fakeRefreshFails (_: string) =
-        Task.FromResult(None: CodexAuth.Tokens option)
+        Task.FromResult(CodexAuth.TransientFailure "network")
 
     match CodexAuth.createSourceWith fakeRefreshFails path "galatea" with
     | Some src ->
@@ -1574,7 +1616,7 @@ let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fai
         Expect.equal
             (bearer)
             (Some("Bearer " + stale))
-            "a failed refresh keeps the stale token so the call surfaces a real 401 — it never throws and never fabricates a session"
+            "a transient refresh failure keeps the stale token so the call surfaces a real 401 — it never throws and never fabricates a session"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
 let ``CodexAuth.createSourceWith backfills the account id from the prior token when a refresh omits it`` () =
@@ -1595,7 +1637,7 @@ let ``CodexAuth.createSourceWith backfills the account id from the prior token w
         + ".sig"
 
     let fakeRefresh (_: string) =
-        Task.FromResult(Some(mkTokens freshNoAcct "rt-A" ""))
+        Task.FromResult(CodexAuth.Refreshed(mkTokens freshNoAcct "rt-A" ""))
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
     | Some src ->
@@ -1628,7 +1670,7 @@ let ``CodexAuth.createSourceWith collapses concurrent header builds on one sourc
     let fakeRefresh (_: string) =
         System.Threading.Interlocked.Increment calls |> ignore
         System.Threading.Thread.Sleep 50 // widen the window so a non-serialized impl would double-refresh
-        Task.FromResult(Some(mkTokens fresh "rt-A" "acct_X"))
+        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
     | Some src ->
@@ -1745,7 +1787,7 @@ let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick o
         let exp = far + 1000000L * int64 calls.Value // each refresh yields a STRICTLY later expiry, as real tokens do
 
         Task.FromResult(
-            Some(
+            CodexAuth.Refreshed(
                 { accessToken = fakeJwt exp "acct"
                   refreshToken = "R-new"
                   accountId = "acct"
@@ -1938,8 +1980,11 @@ let tests =
                     "CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)"
                     ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)``
                 testCase
-                    "CodexAuth negative-caches a failed refresh (does not re-hit the token endpoint on the very next 401)"
-                    ``CodexAuth negative-caches a failed refresh (does not re-hit the token endpoint on the very next 401)``
+                    "CodexAuth backs off a TRANSIENT refresh failure (does not re-hit the token endpoint on the very next 401)"
+                    ``CodexAuth backs off a TRANSIENT refresh failure (does not re-hit the token endpoint on the very next 401)``
+                testCase
+                    "CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error"
+                    ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error``
                 testCase
                     "the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), not by the frame"
                     ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), not by the frame``
