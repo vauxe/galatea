@@ -36,6 +36,7 @@ module ModelAdapter =
     let anthropic = Anthropic.create
 
     let activeKindName = ModelRegistry.activeKindName
+    let providerLabel = ModelRegistry.providerLabel
     let isRecognized = ModelRegistry.isRecognized
     let defaultBaseUrl = ModelRegistry.defaultBaseUrl
     let discoverModel = ModelRegistry.discoverModel
