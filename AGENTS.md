@@ -45,8 +45,8 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Build, Test, Run
 
 ```sh
-dotnet restore galatea.slnx --locked-mode -m:1
-dotnet build galatea.slnx --no-restore -v quiet -m:1
+dotnet restore galatea.slnx --locked-mode
+dotnet build galatea.slnx --no-restore -v quiet
 dotnet run --project tests/Galatea.Core.Tests --no-build
 dotnet run --project tests/Galatea.Runtime.Tests --no-build
 dotnet run --project tests/Galatea.App.Tests --no-build

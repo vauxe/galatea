@@ -19,9 +19,9 @@ jobs:
       - name: Format check (Fantomas)
         run: dotnet fantomas --check src tests mcp
       - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode -m:1
+        run: dotnet restore galatea.slnx --locked-mode
       - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet
       - name: Dependency audit
         run: dotnet list galatea.slnx package --vulnerable --include-transitive --no-restore
       - name: Static analysis (G-Research F# analyzers)
@@ -52,9 +52,9 @@ jobs:
         with:
           global-json-file: global.json
       - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode -m:1
+        run: dotnet restore galatea.slnx --locked-mode
       - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet
       - name: Run unit suites
         run: |
           dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
@@ -70,9 +70,9 @@ jobs:
         with:
           global-json-file: global.json
       - name: Restore packages (locked)
-        run: dotnet restore galatea.slnx --locked-mode -m:1
+        run: dotnet restore galatea.slnx --locked-mode
       - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -m:1
+        run: dotnet build galatea.slnx --no-restore -v quiet
       - name: Run full suites
         run: |
           dotnet run --project tests/Galatea.Core.Tests --no-build
