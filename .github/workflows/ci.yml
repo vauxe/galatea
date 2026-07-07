@@ -22,9 +22,10 @@ jobs:
       - name: Build
         run: dotnet build galatea.slnx -v quiet -m:1
       - name: Static analysis (G-Research F# analyzers)
-        # Analyzers run out-of-band via the fsharp-analyzers CLI, not the F# compiler. Warning-severity findings are
-        # reported but do not fail the job; error-severity findings do. Escalate specific codes to blocking with
-        # e.g. `--treat-as-error GRA-STRING-002`. The analyzer DLLs come from the analyzers-only PackageReference.
+        # Analyzers run out-of-band via the fsharp-analyzers CLI, not the F# compiler. GRA-STRING-001/002 (culture-
+        # sensitive String.StartsWith/EndsWith) are promoted to errors and block the job; every other finding stays an
+        # advisory warning. Promote more codes by adding them to --treat-as-error. Analyzer DLLs come from the
+        # analyzers-only PackageReference on each production project.
         run: |
           analyzers=$(find ~/.nuget/packages/g-research.fsharp.analyzers -type d -path '*analyzers/dotnet/fs' | head -1)
           dotnet fsharp-analyzers \
@@ -32,7 +33,8 @@ jobs:
             --project src/Galatea.Runtime/Galatea.Runtime.fsproj \
             --project src/Galatea.App/Galatea.App.fsproj \
             --project mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj \
-            --analyzers-path "$analyzers" --code-root .
+            --analyzers-path "$analyzers" --code-root . \
+            --treat-as-error GRA-STRING-001 GRA-STRING-002
 
   unit:
     name: Unit (${{ matrix.os }})
