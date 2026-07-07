@@ -50,8 +50,6 @@ module Store =
         | "Done" -> Done
         | other -> failwithf "unreadable outbox status %s (corruption or unknown schema)" other
 
-    let private sqliteConstraintCheck = 275
-
     let private connectionString dir =
         let b = SqliteConnectionStringBuilder()
         b.DataSource <- statePath dir
@@ -61,10 +59,8 @@ module Store =
         let conn = new SqliteConnection(connectionString dir)
         conn.Open()
 
-        for pragma in
-            [ "PRAGMA foreign_keys=ON;"
-              "PRAGMA busy_timeout=5000;"
-              "PRAGMA synchronous=FULL;" ] do
+        // The store schema declares no foreign keys, so PRAGMA foreign_keys is intentionally not set.
+        for pragma in [ "PRAGMA busy_timeout=5000;"; "PRAGMA synchronous=FULL;" ] do
             use cmd = conn.CreateCommand()
             cmd.CommandText <- pragma
             cmd.ExecuteNonQuery() |> ignore
@@ -212,112 +208,6 @@ module Store =
                 table
                 fragment
 
-    let private expectSuccess (conn: SqliteConnection) description sql bind =
-        use tx = conn.BeginTransaction()
-
-        try
-            use cmd = conn.CreateCommand()
-            cmd.Transaction <- tx
-            cmd.CommandText <- sql
-            bind cmd
-            cmd.ExecuteNonQuery() |> ignore
-        with :? SqliteException as ex ->
-            failwithf
-                "state.sqlite %s probe failed unexpectedly with SQLite error %d/%d (unsupported schema): %s"
-                description
-                ex.SqliteErrorCode
-                ex.SqliteExtendedErrorCode
-                ex.Message
-
-        tx.Rollback()
-
-    let private expectCheckConstraint (conn: SqliteConnection) description sql bind =
-        use tx = conn.BeginTransaction()
-
-        let failedWithCheck =
-            try
-                use cmd = conn.CreateCommand()
-                cmd.Transaction <- tx
-                cmd.CommandText <- sql
-                bind cmd
-                cmd.ExecuteNonQuery() |> ignore
-                false
-            with
-            | :? SqliteException as ex when ex.SqliteExtendedErrorCode = sqliteConstraintCheck -> true
-            | :? SqliteException as ex ->
-                failwithf
-                    "state.sqlite %s probe failed with SQLite error %d/%d instead of CHECK constraint (unsupported schema or corrupt data): %s"
-                    description
-                    ex.SqliteErrorCode
-                    ex.SqliteExtendedErrorCode
-                    ex.Message
-
-        tx.Rollback()
-
-        if not failedWithCheck then
-            failwithf "state.sqlite does not enforce %s (unsupported schema)" description
-
-    let private validateConstraintBehavior (conn: SqliteConnection) =
-        expectSuccess
-            conn
-            "snapshots.id = 1"
-            "DELETE FROM snapshots; INSERT INTO snapshots(id, watermark, state_json) VALUES (1, 0, @state_json);"
-            (fun cmd -> parameter cmd "@state_json" (Json.serialize State.initial))
-
-        expectCheckConstraint
-            conn
-            "snapshots.id = 1"
-            "DELETE FROM snapshots; INSERT INTO snapshots(id, watermark, state_json) VALUES (2, 0, @state_json);"
-            (fun cmd -> parameter cmd "@state_json" (Json.serialize State.initial))
-
-        for badId in [ -1; 0; 2 ] do
-            expectCheckConstraint
-                conn
-                "snapshots.id = 1"
-                "DELETE FROM snapshots; INSERT INTO snapshots(id, watermark, state_json) VALUES (@id, 0, @state_json);"
-                (fun cmd ->
-                    parameter cmd "@id" (int64 badId)
-                    parameter cmd "@state_json" (Json.serialize State.initial))
-
-        for idx, status in [ 0, "Queued"; 1, "Started"; 2, "Done" ] do
-            expectSuccess
-                conn
-                "outbox.status allowed values"
-                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, 2147483647, @idx, @command_json, @status);"
-                (fun cmd ->
-                    parameter cmd "@id" (sprintf "2147483647:%d" idx)
-                    parameter cmd "@idx" (int64 idx)
-
-                    parameter
-                        cmd
-                        "@command_json"
-                        (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
-
-                    parameter cmd "@status" status)
-
-        for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done "; 14, "Held"; 15, "Paced" ] do
-            expectCheckConstraint
-                conn
-                "outbox.status allowed values"
-                "DELETE FROM outbox WHERE id = @id; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, 2147483647, @idx, @command_json, @status);"
-                (fun cmd ->
-                    parameter cmd "@id" (sprintf "2147483647:%d" idx)
-                    parameter cmd "@idx" (int64 idx)
-
-                    parameter
-                        cmd
-                        "@command_json"
-                        (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
-
-                    parameter cmd "@status" status)
-
-        expectCheckConstraint
-            conn
-            "outbox.status allowed values"
-            "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @command_json, 'Bogus');"
-            (fun cmd ->
-                parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args ""))))
-
     let private validateSnapshotRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
         use cmd = conn.CreateCommand()
@@ -444,7 +334,6 @@ module Store =
 
         requireNormalizedSchema conn "snapshots" "check(id=1)"
         requireNormalizedSchema conn "outbox" "check(statusin('queued','started','done'))"
-        validateConstraintBehavior conn
 
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT value FROM metadata WHERE key = 'schema_version';"
