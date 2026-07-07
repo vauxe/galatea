@@ -52,29 +52,48 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
                 RedirectStandardError = true,
                 UseShellExecute = false
             )
+
         psi.ArgumentList.Add "-p"
         psi.ArgumentList.Add "--output-format"
         psi.ArgumentList.Add "json"
+
         for a in extraArgs do
             psi.ArgumentList.Add a
+
         psi.ArgumentList.Add prompt
+
         match cwd with
         | Some d when d <> "" -> psi.WorkingDirectory <- d
         | _ -> ()
+
         use p = new Process(StartInfo = psi)
         p.Start() |> ignore
         live[p.Id] <- p
         // EOF the child's stdin → it uses the argv prompt and never touches ours (the JSON-RPC input stream)
-        let _ = (try p.StandardInput.Close() with _ -> ())
-        use cts = new CancellationTokenSource(TimeSpan.FromSeconds(float (timeoutSeconds ())))
+        let _ =
+            (try
+                p.StandardInput.Close()
+             with _ ->
+                 ())
+
+        use cts =
+            new CancellationTokenSource(TimeSpan.FromSeconds(float (timeoutSeconds ())))
+
         let outT = p.StandardOutput.ReadToEndAsync()
         let errT = p.StandardError.ReadToEndAsync()
+
         try
             try
                 do! p.WaitForExitAsync cts.Token
             with :? OperationCanceledException ->
-                let _ = (try p.Kill true with _ -> ())
+                let _ =
+                    (try
+                        p.Kill true
+                     with _ ->
+                         ())
+
                 failwithf "claude timed out after %ds (killed)" (timeoutSeconds ())
+
             let! out = outT
             let! err = errT
             return p.ExitCode, out, err
@@ -94,23 +113,31 @@ let private parseResult (s: string) : ClaudeResult =
     try
         use d = JsonDocument.Parse s
         let r = d.RootElement
+
         let str (name: string) =
             match r.TryGetProperty name with
             | true, v when v.ValueKind = JsonValueKind.String -> Some(v.GetString())
             | _ -> None
+
         let isErr =
             match r.TryGetProperty "is_error" with
             | true, v when v.ValueKind = JsonValueKind.True -> true
             | _ -> false
-        { result = str "result"; sessionId = str "session_id"; isError = isErr }
+
+        { result = str "result"
+          sessionId = str "session_id"
+          isError = isErr }
     with _ ->
-        { result = None; sessionId = None; isError = false }
+        { result = None
+          sessionId = None
+          isError = false }
 
 // Map a claude run to result parts. Failure = a non-zero exit OR the CLI's own is_error; either RAISES (→ the server's
 // honest isError result), never a fabricated success. The session id is kept recoverable even on failure, so the caller
 // can `claude_reply` to retry. Success → the assistant text + a `session_id: <id>` part.
 let private toParts (code: int, out: string, err: string) : Server.Part list =
     let parsed = parseResult out
+
     if code <> 0 || parsed.isError then
         let primary =
             match parsed.result with
@@ -118,14 +145,25 @@ let private toParts (code: int, out: string, err: string) : Server.Part list =
             | _ ->
                 let e = err.Trim()
                 if e <> "" then e else out.Trim()
-        let primary = if primary.Length > 2000 then primary.Substring(0, 2000) else primary
-        let session = match parsed.sessionId with Some s -> sprintf " [session_id: %s]" s | None -> ""
+
+        let primary =
+            if primary.Length > 2000 then
+                primary.Substring(0, 2000)
+            else
+                primary
+
+        let session =
+            match parsed.sessionId with
+            | Some s -> sprintf " [session_id: %s]" s
+            | None -> ""
+
         failwithf "claude failed (exit %d%s): %s%s" code (if parsed.isError then ", is_error" else "") primary session
     else
         let text =
             match parsed.result with
             | Some r -> r
             | None -> out.Trim() // an unexpected shape: surface the raw output rather than fabricate
+
         [ yield Server.Text text
           match parsed.sessionId with
           | Some sid -> yield Server.Text(sprintf "\nsession_id: %s" sid) // leading newline: the parts render glued otherwise
@@ -148,8 +186,12 @@ let private claudeTool: Server.Tool =
       inputSchema =
         {| ``type`` = "object"
            properties =
-            {| prompt = {| ``type`` = "string"; description = "The task or question for Claude Code." |}
-               cwd = {| ``type`` = "string"; description = "Optional working directory to run in." |} |}
+            {| prompt =
+                {| ``type`` = "string"
+                   description = "The task or question for Claude Code." |}
+               cwd =
+                {| ``type`` = "string"
+                   description = "Optional working directory to run in." |} |}
            required = [| "prompt" |] |}
       run =
         fun args ->
@@ -170,9 +212,15 @@ let private replyTool: Server.Tool =
       inputSchema =
         {| ``type`` = "object"
            properties =
-            {| session_id = {| ``type`` = "string"; description = "The session id returned by a prior `claude` call." |}
-               prompt = {| ``type`` = "string"; description = "The next message for the resumed session." |}
-               cwd = {| ``type`` = "string"; description = "Optional working directory to run in." |} |}
+            {| session_id =
+                {| ``type`` = "string"
+                   description = "The session id returned by a prior `claude` call." |}
+               prompt =
+                {| ``type`` = "string"
+                   description = "The next message for the resumed session." |}
+               cwd =
+                {| ``type`` = "string"
+                   description = "Optional working directory to run in." |} |}
            required = [| "session_id"; "prompt" |] |}
       run =
         fun args ->
@@ -188,6 +236,11 @@ let private replyTool: Server.Tool =
 [<EntryPoint>]
 let main _ =
     (Server.serve "galatea-claude-code" [ claudeTool; replyTool ]).GetAwaiter().GetResult()
+
     for kv in live do
-        (try kv.Value.Kill true with _ -> ()) // shutdown (stdin EOF): kill any claude still in flight rather than orphan it
+        (try
+            kv.Value.Kill true
+         with _ ->
+             ()) // shutdown (stdin EOF): kill any claude still in flight rather than orphan it
+
     0

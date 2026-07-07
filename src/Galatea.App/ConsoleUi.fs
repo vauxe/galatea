@@ -16,14 +16,24 @@ module ConsoleUi =
     // never calls `stream`, so `express` prints the whole reply as before. Single-writer loop ⇒ no concurrent surfacing.
     let create () : Ui =
         let mutable streaming = false
-        let closeLine () = if streaming then (printfn ""; streaming <- false) // close an open streamed line with a newline
+
+        let closeLine () =
+            if streaming then
+                (printfn ""
+                 streaming <- false) // close an open streamed line with a newline
+
         { display =
             fun s ->
                 task {
-                    if streaming then closeLine () // the deltas already showed `s`; just close the line
-                    else printfn "%s" s
+                    if streaming then
+                        closeLine () // the deltas already showed `s`; just close the line
+                    else
+                        printfn "%s" s
                 }
-          stream = fun delta -> (printf "%s" delta; streaming <- true)
+          stream =
+            fun delta ->
+                (printf "%s" delta
+                 streaming <- true)
           notify =
             fun n ->
                 task {

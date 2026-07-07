@@ -12,13 +12,13 @@ type MemoryItem =
       content: Part list
       createdAt: Instant
       pinned: bool } // pinned entries are furnished into every model call's standing frame — which entries ride the
-                     // frame is the model's decision, subject only to the mechanical budget. The constitution is a
-                     // separate seeded given, never a memory item.
+// frame is the model's decision, subject only to the mechanical budget. The constitution is a
+// separate seeded given, never a memory item.
 
 type MemoryEdit =
     | Set of MemoryId option * Part list * bool option // upsert: None id → a fresh content-addressed id; the bool pins
-                                                       // (None keeps the entry's current pin; false for a new entry).
-                                                       // The reserved id "profile" is the pinned self-entry whenever it exists.
+    // (None keeps the entry's current pin; false for a new entry).
+    // The reserved id "profile" is the pinned self-entry whenever it exists.
     | Retire of MemoryId
 
 type Memory =

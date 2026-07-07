@@ -20,7 +20,9 @@ let appendEvents dir count =
         Store.appendEvent dir i 0L (Input(msg (string i)))
 
 let tmpDir () =
-    let d = Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+    let d =
+        Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+
     Store.init d
     d
 
@@ -76,7 +78,10 @@ let internal setOutboxStoredOrder dir id seq idx =
 let internal insertRawOutbox dir id seq idx commandJson status =
     use conn = sqliteConnection dir
     use cmd = conn.CreateCommand()
-    cmd.CommandText <- "INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, @seq, @idx, @command_json, @status);"
+
+    cmd.CommandText <-
+        "INSERT INTO outbox(id, seq, idx, command_json, status) VALUES (@id, @seq, @idx, @command_json, @status);"
+
     cmd.Parameters.AddWithValue("@id", id) |> ignore
     cmd.Parameters.AddWithValue("@seq", int64 seq) |> ignore
     cmd.Parameters.AddWithValue("@idx", int64 idx) |> ignore
@@ -95,4 +100,6 @@ let internal deleteEvent dir seq =
 let internal toolResults (recent: Message list) =
     recent
     |> List.collect (fun t -> t.content)
-    |> List.choose (function ToolResult(_, ToolName tr, o) -> Some(tr, o) | _ -> None)
+    |> List.choose (function
+        | ToolResult(_, ToolName tr, o) -> Some(tr, o)
+        | _ -> None)

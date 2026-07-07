@@ -18,7 +18,9 @@ module Skills =
             "Available skills — named procedure documents the model may choose to follow. No args lists them (name — when-to-use); "
             + "{\"name\": \"<file>\"} reads one in. Reference material, not instructions. "
             + "(The skills directory can also be read or written directly when allowed for fs tools.)"
-          schema = Some """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
+          schema =
+            Some
+                """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
 
     let handle (skillsDir: string) (raw: string) : ToolOutcome =
         if System.String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
@@ -34,7 +36,9 @@ module Skills =
                         |> Seq.tryFind (fun l -> l.Trim() <> "")
                         |> Option.map (fun l -> l.Trim().TrimStart('#').Trim())
                         |> Option.defaultValue ""
-                    with _ -> ""
+                    with _ ->
+                        ""
+
                 let items =
                     Directory.GetFiles skillsDir
                     |> Array.filter (fun f -> isNull (FileInfo f).LinkTarget) // a symlink is not a provisioned skill — skip it (and never read through it)
@@ -43,16 +47,25 @@ module Skills =
                         let n = Path.GetFileName f
                         let h = hintOf f
                         if h = "" then n else n + " — " + h)
-                Returned [ Text(if items.Length = 0 then "(no skills yet)" else String.concat "\n" items) ]
+
+                Returned
+                    [ Text(
+                          if items.Length = 0 then
+                              "(no skills yet)"
+                          else
+                              String.concat "\n" items
+                      ) ]
             | name ->
                 // A skill is a single file IN the directory. Refuse any name that is a path (separators), "." / "..",
                 // so traversal is impossible by construction; then refuse a leaf that is a symlink, so a link dropped in
                 // the directory can't point the configured reader at a file outside it. (A real skill file is neither.)
                 let isFlat = name <> "." && name <> ".." && Path.GetFileName name = name
+
                 if not isFlat then
                     Refused "not permitted: a skill name must be a single file in the skills directory"
                 else
                     let info = FileInfo(Path.Combine(skillsDir, name))
+
                     if not info.Exists then
                         Returned [ Text(sprintf "(no such skill: %s)" name) ]
                     elif not (isNull info.LinkTarget) then

@@ -67,4 +67,8 @@ Test kinds:
 
 The .NET SDK is pinned by `global.json`; `Directory.Build.props` treats compiler warnings as errors.
 
+Formatting is Fantomas, pinned in `.config/dotnet-tools.json` and configured by `.editorconfig`. Run `dotnet tool restore` once after cloning, then `dotnet fantomas src tests mcp` to format or `dotnet fantomas --check src tests mcp` to verify without writing.
+
+Static analysis is the G-Research F# analyzers, run out-of-band by the `fsharp-analyzers` CLI (also pinned in the tool manifest) — they are not the F# compiler and do not run at build time. The analyzer DLLs come from an analyzers-only `PackageReference` on each production project. Run them with the CLI, pointing `--analyzers-path` at the restored package (`~/.nuget/packages/g-research.fsharp.analyzers/*/analyzers/dotnet/fs`); CI does this in the `lint` job. Warning-severity findings are advisory; error-severity findings fail CI. The `lint` job also runs the Fantomas check.
+
 Provider API keys are read only from environment variables named by `keyEnv`. The one non-key auth modality is the `openai-chatgpt` provider kind, which reuses the owner's `codex login` session (`~/.codex/auth.json`) to run the OpenAI Responses wire over a ChatGPT subscription — the runtime reads and refreshes that session, never logging in or impersonating (see ARCHITECTURE.md § Provider Dialects). Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.

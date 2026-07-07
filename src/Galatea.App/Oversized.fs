@@ -18,19 +18,47 @@ module Oversized =
             match outcome with
             | Refused _ -> return outcome
             | Returned parts ->
-                let textLen = parts |> List.sumBy (function Text t -> t.Length | _ -> 0) // a tool result is Text / Image; only text counts toward the bound
+                let textLen =
+                    parts
+                    |> List.sumBy (function
+                        | Text t -> t.Length
+                        | _ -> 0) // a tool result is Text / Image; only text counts toward the bound
+
                 if textLen <= threshold then
                     return outcome
                 else
-                    let fullText = parts |> List.choose (function Text t -> Some t | _ -> None) |> String.concat ""
-                    let images = parts |> List.filter (function Image _ -> true | _ -> false)
+                    let fullText =
+                        parts
+                        |> List.choose (function
+                            | Text t -> Some t
+                            | _ -> None)
+                        |> String.concat ""
+
+                    let images =
+                        parts
+                        |> List.filter (function
+                            | Image _ -> true
+                            | _ -> false)
+
                     let! ref = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes fullText)
                     // Reserve room for the signal so the bounded result is ITSELF ≤ threshold — then bound is idempotent
                     // (double-wrapping can't yield a ref to a truncated preview). 256 covers the signal + 64-char hash.
                     let previewBudget = threshold - 256
-                    let cut = if Char.IsHighSurrogate fullText.[previewBudget - 1] then previewBudget - 1 else previewBudget // never split a surrogate pair
+
+                    let cut =
+                        if Char.IsHighSurrogate fullText.[previewBudget - 1] then
+                            previewBudget - 1
+                        else
+                            previewBudget // never split a surrogate pair
+
                     let preview = fullText.Substring(0, cut)
-                    let signal = sprintf "\n…(output is %d chars — too large for one view; the full output is preserved at blob %s. Refine the command (grep / head / a slice) or read it in pieces.)" fullText.Length ref.hash
+
+                    let signal =
+                        sprintf
+                            "\n…(output is %d chars — too large for one view; the full output is preserved at blob %s. Refine the command (grep / head / a slice) or read it in pieces.)"
+                            fullText.Length
+                            ref.hash
+
                     return Returned(Text(preview + signal) :: images)
         }
 

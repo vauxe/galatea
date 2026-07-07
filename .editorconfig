@@ -10,3 +10,12 @@ indent_size = 4
 
 [*.{json,yml,yaml,md}]
 indent_size = 2
+
+# F# sources: read by Fantomas and the IDE. Unset options take Fantomas defaults.
+[*.{fs,fsx,fsi}]
+indent_size = 4
+max_line_length = 120
+
+# Project, solution, and build files.
+[*.{fsproj,slnx,props,targets}]
+indent_size = 2

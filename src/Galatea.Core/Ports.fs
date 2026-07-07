@@ -18,21 +18,22 @@ exception ContextWindowExceeded of string
 // The CancellationToken cancels a timed-out (or shutting-down) model call so the underlying request / SSE stream is TORN
 // DOWN, not just abandoned — without it a hung provider call leaks its socket + stream until its own backstop fires,
 // and the late exception is unobserved. The loop cancels it at the per-model-call deadline.
-type Model = { respond: Prompt -> System.Threading.CancellationToken -> Task<ModelResponse> }
+type Model =
+    { respond: Prompt -> System.Threading.CancellationToken -> Task<ModelResponse> }
 
 type Tools =
-    { call: ToolRequest -> Task<ToolOutcome>       // unregistered → Refused, never a fabricated success
+    { call: ToolRequest -> Task<ToolOutcome> // unregistered → Refused, never a fabricated success
       catalog: unit -> ToolCatalog }
 
 type Ui =
-    { display: string -> Task<unit>      // the canonical surfacing of the reply's words (after the fold), or — when the
-                                         // reply streamed live — the finalizer of the already-shown line
-      stream: string -> unit             // a live text delta as it arrives during a model call (a progressive preview; the adapter
-                                         // calls it, a non-streaming model never does); `display` reconciles the two
+    { display: string -> Task<unit> // the canonical surfacing of the reply's words (after the fold), or — when the
+      // reply streamed live — the finalizer of the already-shown line
+      stream: string -> unit // a live text delta as it arrives during a model call (a progressive preview; the adapter
+      // calls it, a non-streaming model never does); `display` reconciles the two
       notify: Notice -> Task<unit> }
 
 type Clock = { now: unit -> Instant }
 
 type BlobStore =
-    { put: string -> byte[] -> Task<BlobRef>   // (mediaType, bytes) → a content-addressed ref; the put sets the ref's mediaType
+    { put: string -> byte[] -> Task<BlobRef> // (mediaType, bytes) → a content-addressed ref; the put sets the ref's mediaType
       get: string -> Task<byte[] option> }

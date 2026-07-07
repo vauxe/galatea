@@ -23,4 +23,12 @@
     <PackageReference Include="SQLitePCLRaw.core" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Analyzers-only asset: loaded by the fsharp-analyzers CLI, never a compile/runtime dependency. -->
+    <PackageReference Include="G-Research.FSharp.Analyzers">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
 </Project>

@@ -8,10 +8,13 @@ open Galatea.Core
 module Format =
     // Lowercase-hex of a SHA-256 digest — the one content-address encoding, shared by the blob store + memory ids.
     let hex (bytes: byte[]) : string =
-        System.Security.Cryptography.SHA256.HashData bytes |> Array.map (fun b -> b.ToString("x2")) |> String.concat ""
+        System.Security.Cryptography.SHA256.HashData bytes
+        |> Array.map (fun b -> b.ToString("x2"))
+        |> String.concat ""
 
     let isBlobHash (hash: string) =
-        hash.Length = 64 && hash |> Seq.forall (fun c -> ('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))
+        hash.Length = 64
+        && hash |> Seq.forall (fun c -> ('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))
 
     let isImageMediaType (mediaType: string) =
         match mediaType with
@@ -35,13 +38,16 @@ module Format =
     // The one definition of this arg convention, shared by find_tool ("query") and skill ("name") so they can't drift.
     let jsonFieldOrBare (field: string) (raw: string) : string =
         let r = if isNull raw then "" else raw.Trim()
+
         if r.StartsWith "{" then
             try
                 use d = System.Text.Json.JsonDocument.Parse r
+
                 match d.RootElement.TryGetProperty field with
                 | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> v.GetString()
                 | _ -> ""
-            with _ -> ""
+            with _ ->
+                ""
         else
             r
 
@@ -61,18 +67,23 @@ module Format =
     // are already in the store). The ONE definition is consumed by FileMemory.parseEditOf, shared by the live remember
     // handler and the ledger-replay rebuild, so multimodal memory authoring reconstructs identically on replay.
     let imagesField (raw: string) : Part list =
-        if System.String.IsNullOrWhiteSpace raw then []
+        if System.String.IsNullOrWhiteSpace raw then
+            []
         else
             try
                 use d = System.Text.Json.JsonDocument.Parse raw
+
                 match d.RootElement.TryGetProperty "images" with
                 | true, arr when arr.ValueKind = System.Text.Json.JsonValueKind.Array ->
                     [ for e in arr.EnumerateArray() do
-                        if e.ValueKind = System.Text.Json.JsonValueKind.String then
-                            let s = e.GetString().Trim().TrimStart('[').Trim()
-                            let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
-                            match s.Split(' ') with
-                            | [| h; mt |] when isBlobHash h && isImageMediaType mt -> yield Image { hash = h; mediaType = mt }
-                            | _ -> () ]
+                          if e.ValueKind = System.Text.Json.JsonValueKind.String then
+                              let s = e.GetString().Trim().TrimStart('[').Trim()
+                              let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+
+                              match s.Split(' ') with
+                              | [| h; mt |] when isBlobHash h && isImageMediaType mt ->
+                                  yield Image { hash = h; mediaType = mt }
+                              | _ -> () ]
                 | _ -> []
-            with _ -> []
+            with _ ->
+                []

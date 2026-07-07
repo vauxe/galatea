@@ -13,59 +13,139 @@ module OpenAiChat =
     let openAiMessages (blobs: BlobStore) (recent: Message list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
+
             for t in prepare recent do
                 match t.role with
                 | Agent ->
                     let toolCalls = callsOf t.content
+
                     let tc =
-                        toolCalls |> List.map (fun (id, name, a) -> box {| id = wireId id; ``type`` = "function"; ``function`` = {| name = name; arguments = a |} |})
-                    if List.isEmpty tc then out.Add(box {| role = "assistant"; content = textOf t.content |})
-                    else out.Add(box {| role = "assistant"; content = textOf t.content; tool_calls = List.toArray tc |})
+                        toolCalls
+                        |> List.map (fun (id, name, a) ->
+                            box
+                                {| id = wireId id
+                                   ``type`` = "function"
+                                   ``function`` = {| name = name; arguments = a |} |})
+
+                    if List.isEmpty tc then
+                        out.Add(
+                            box
+                                {| role = "assistant"
+                                   content = textOf t.content |}
+                        )
+                    else
+                        out.Add(
+                            box
+                                {| role = "assistant"
+                                   content = textOf t.content
+                                   tool_calls = List.toArray tc |}
+                        )
                 | Tool ->
                     for (id, _, o) in resultsOf t.content do
-                        out.Add(box {| role = "tool"; tool_call_id = wireId id; content = outcomeWireText o |})
+                        out.Add(
+                            box
+                                {| role = "tool"
+                                   tool_call_id = wireId id
+                                   content = outcomeWireText o |}
+                        )
                 | User _ ->
-                    let! parts = t.content |> List.map (partContent nativeText (openAiImg blobs)) |> List.toArray |> Task.WhenAll
-                    out.Add(box {| role = "user"; content = Array.concat parts |})
+                    let! parts =
+                        t.content
+                        |> List.map (partContent nativeText (openAiImg blobs))
+                        |> List.toArray
+                        |> Task.WhenAll
+
+                    out.Add(
+                        box
+                            {| role = "user"
+                               content = Array.concat parts |}
+                    )
+
             return List.ofSeq out
         }
 
     let openAiTools (catalog: ToolCatalog) : obj[] =
         catalog.tools
-        |> List.map (fun s -> let (ToolName n) = s.tool in box {| ``type`` = "function"; ``function`` = {| name = n; description = s.description; parameters = schemaObj s |} |})
+        |> List.map (fun s ->
+            let (ToolName n) = s.tool in
+
+            box
+                {| ``type`` = "function"
+                   ``function`` =
+                    {| name = n
+                       description = s.description
+                       parameters = schemaObj s |} |})
         |> List.toArray
 
     let openAiBody (model: string) (system: string) (msgs: obj list) (tools: obj[]) (maxTokens: int option) : string =
-        let messages = (if system = "" then msgs else box {| role = "system"; content = system |} :: msgs) |> List.toArray
+        let messages =
+            (if system = "" then
+                 msgs
+             else
+                 box {| role = "system"; content = system |} :: msgs)
+            |> List.toArray
+
         [ "model", box model
           "messages", box messages
           "stream", box true
           "stream_options", box {| include_usage = true |}
           "prompt_cache_key", box (cacheKeyOf system) ]
-        @ (match maxTokens with Some n -> [ "max_tokens", box n ] | None -> [])
-        @ (if tools.Length > 0 then [ "tools", box tools; "tool_choice", box "auto" ] else [])
+        @ (match maxTokens with
+           | Some n -> [ "max_tokens", box n ]
+           | None -> [])
+        @ (if tools.Length > 0 then
+               [ "tools", box tools; "tool_choice", box "auto" ]
+           else
+               [])
         |> Map.ofList
         |> Json.serialize
 
-    let openAiStreamReply (stream: string -> unit) (reportUsage: string -> unit) (url: string) (headers: (string * string) list) (body: string) (ct: System.Threading.CancellationToken) : Task<ModelResponse> =
+    let openAiStreamReply
+        (stream: string -> unit)
+        (reportUsage: string -> unit)
+        (url: string)
+        (headers: (string * string) list)
+        (body: string)
+        (ct: System.Threading.CancellationToken)
+        : Task<ModelResponse> =
         task {
             let text = StringBuilder()
             let reasoning = StringBuilder()
-            let toolCalls = System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>()
+
+            let toolCalls =
+                System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>()
+
             let mutable completed = false
             let mutable finishReasonToolCalls = false
             let mutable failure = None
+
             let onData (payload: string) =
                 if payload = "[DONE]" then
                     completed <- true
                 else
                     use d = JsonDocument.Parse payload
-                    (match tryProp d.RootElement "error" with Some e when e.ValueKind = JsonValueKind.Object -> failure <- Some(strProp e "message" "stream error") | _ -> ())
+
+                    (match tryProp d.RootElement "error" with
+                     | Some e when e.ValueKind = JsonValueKind.Object ->
+                         failure <- Some(strProp e "message" "stream error")
+                     | _ -> ())
+
                     (match tryProp d.RootElement "usage" with
                      | Some u when u.ValueKind = JsonValueKind.Object ->
-                         let cached = tryProp u "prompt_tokens_details" |> Option.map (fun pd -> intProp pd "cached_tokens") |> Option.defaultValue 0
-                         reportUsage (sprintf "in=%d out=%d%s" (intProp u "prompt_tokens") (intProp u "completion_tokens") (if cached > 0 then sprintf " cache_read=%d" cached else ""))
+                         let cached =
+                             tryProp u "prompt_tokens_details"
+                             |> Option.map (fun pd -> intProp pd "cached_tokens")
+                             |> Option.defaultValue 0
+
+                         reportUsage (
+                             sprintf
+                                 "in=%d out=%d%s"
+                                 (intProp u "prompt_tokens")
+                                 (intProp u "completion_tokens")
+                                 (if cached > 0 then sprintf " cache_read=%d" cached else "")
+                         )
                      | _ -> ())
+
                     match arrProp d.RootElement "choices" with
                     | first :: _ ->
                         match tryProp first "finish_reason" with
@@ -74,37 +154,99 @@ module OpenAiChat =
                         | Some fr when fr.ValueKind = JsonValueKind.String && fr.GetString() = "tool_calls" ->
                             finishReasonToolCalls <- true
                         | _ -> ()
+
                         match tryProp first "delta" with
                         | Some delta ->
-                            (match strProp delta "content" "" with "" -> () | c -> text.Append c |> ignore; stream c)
-                            (match strProp delta "refusal" "" with "" -> () | r -> text.Append r |> ignore; stream r)
+                            (match strProp delta "content" "" with
+                             | "" -> ()
+                             | c ->
+                                 text.Append c |> ignore
+                                 stream c)
+
+                            (match strProp delta "refusal" "" with
+                             | "" -> ()
+                             | r ->
+                                 text.Append r |> ignore
+                                 stream r)
+
                             reasoning.Append(strProp delta "reasoning_content" "") |> ignore
+
                             for tc in arrProp delta "tool_calls" do
-                                let idx = match tryProp tc "index" with Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32() | _ -> 0
-                                let nameB, argsB = match toolCalls.TryGetValue idx with | true, e -> e | _ -> (let e = StringBuilder(), StringBuilder() in toolCalls.[idx] <- e; e)
+                                let idx =
+                                    match tryProp tc "index" with
+                                    | Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32()
+                                    | _ -> 0
+
+                                let nameB, argsB =
+                                    match toolCalls.TryGetValue idx with
+                                    | true, e -> e
+                                    | _ ->
+                                        (let e = StringBuilder(), StringBuilder() in
+                                         toolCalls.[idx] <- e
+                                         e)
+
                                 match tryProp tc "function" with
-                                | Some fn -> nameB.Append(strProp fn "name" "") |> ignore; argsB.Append(strProp fn "arguments" "") |> ignore
+                                | Some fn ->
+                                    nameB.Append(strProp fn "name" "") |> ignore
+                                    argsB.Append(strProp fn "arguments" "") |> ignore
                                 | None -> ()
                         | None -> ()
                     | [] -> ()
+
             do! readSse url headers body false onData ct
+
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why
             | None when not completed -> return failwith "openai stream ended before [DONE]"
-            | None when toolCalls |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0) ->
+            | None when
+                toolCalls
+                |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0)
+                ->
                 return failwith "openai stream ended with an incomplete tool_call"
             | None when finishReasonToolCalls && toolCalls.Count = 0 ->
                 return failwith "openai stream ended with tool_calls finish_reason but no tool call"
             | None ->
-                let requests = [ for kv in toolCalls do let (n, a) = kv.Value in if n.Length > 0 then yield { tool = ToolName(n.ToString()); args = Args(a.ToString()) } ]
-                return { text = text.ToString(); toolCalls = requests; reasoning = (match reasoning.ToString() with "" -> None | r -> Some r) }
+                let requests =
+                    [ for kv in toolCalls do
+                          let (n, a) = kv.Value in
+
+                          if n.Length > 0 then
+                              yield
+                                  { tool = ToolName(n.ToString())
+                                    args = Args(a.ToString()) } ]
+
+                return
+                    { text = text.ToString()
+                      toolCalls = requests
+                      reasoning =
+                        (match reasoning.ToString() with
+                         | "" -> None
+                         | r -> Some r) }
         }
 
-    let create (model: string) (baseUrl: string) (key: unit -> string) (blobs: BlobStore) (maxTokens: int option) (stream: string -> unit) (reportUsage: string -> unit) : Model =
+    let create
+        (model: string)
+        (baseUrl: string)
+        (key: unit -> string)
+        (blobs: BlobStore)
+        (maxTokens: int option)
+        (stream: string -> unit)
+        (reportUsage: string -> unit)
+        : Model =
         { respond =
             fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent
-                    let body = openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
-                    return! openAiStreamReply stream reportUsage (baseUrl.TrimEnd('/') + "/chat/completions") [ "Authorization", "Bearer " + key () ] body ct
+
+                    let body =
+                        openAiBody model (renderSystem prompt) msgs (openAiTools prompt.catalog) maxTokens
+
+                    return!
+                        openAiStreamReply
+                            stream
+                            reportUsage
+                            (baseUrl.TrimEnd('/') + "/chat/completions")
+                            [ "Authorization", "Bearer " + key () ]
+                            body
+                            ct
                 } }
