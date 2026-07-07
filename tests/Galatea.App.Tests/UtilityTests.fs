@@ -17,7 +17,11 @@ open Galatea.App.UnitTestSupport
 
 let ``Format.partsText renders text and marks images`` () =
     Expect.equal (Format.partsText [ Text "hello" ]) ("hello") "should be equal"
-    Expect.stringContains (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ]) ("[image h image/png]") "the marker carries the hash so a recalled image remains addressable"
+
+    Expect.stringContains
+        (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ])
+        ("[image h image/png]")
+        "the marker carries the hash so a recalled image remains addressable"
 
 let ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent`` () =
     // an explicit shell + flags win, verbatim
@@ -28,18 +32,44 @@ let ``Exec.resolveShell uses a shell override, else a platform default, and is i
     Expect.isNonEmpty (argv) "should be non-empty"
     Expect.equal (Exec.resolveShell prog argv) ((prog, argv)) "should be equal"
     // the suite runs on Unix → the default is a POSIX/bash-style shell invoked with -lc
-    if not (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Windows) then
+    if
+        not (
+            System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform
+                System.Runtime.InteropServices.OSPlatform.Windows
+        )
+    then
         Expect.equal (argv) ([ "-lc" ]) "should be equal"
 
 let ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces`` () =
-    Expect.equal (Program.parseImageCommand "@image /tmp/a.png a red bike") ("/tmp/a.png", "a red bike") "path then caption"
+    Expect.equal
+        (Program.parseImageCommand "@image /tmp/a.png a red bike")
+        ("/tmp/a.png", "a red bike")
+        "path then caption"
+
     Expect.equal (Program.parseImageCommand "@image /tmp/a.png") ("/tmp/a.png", "") "no caption → empty"
     Expect.equal (Program.parseImageCommand "@image   /p/q.jpg  hi ") ("/p/q.jpg", "hi") "surrounding space trimmed"
-    Expect.equal (Program.parseImageCommand "@image \"/tmp/my photo.png\" a red bike") ("/tmp/my photo.png", "a red bike") "quoted path may contain spaces"
-    Expect.equal (Program.parseImageCommand "@image \"C:\\Users\\Ada\\My Photos\\a.png\"") ("C:\\Users\\Ada\\My Photos\\a.png", "") "quoted Windows path may contain spaces"
+
+    Expect.equal
+        (Program.parseImageCommand "@image \"/tmp/my photo.png\" a red bike")
+        ("/tmp/my photo.png", "a red bike")
+        "quoted path may contain spaces"
+
+    Expect.equal
+        (Program.parseImageCommand "@image \"C:\\Users\\Ada\\My Photos\\a.png\"")
+        ("C:\\Users\\Ada\\My Photos\\a.png", "")
+        "quoted Windows path may contain spaces"
 
 let ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored`` () =
-    let flags, pos = Program.parseArgs [| "--role"; "scholar"; "/srv/store"; "--project"; "/p"; "--config"; "/c.json" |]
+    let flags, pos =
+        Program.parseArgs
+            [| "--role"
+               "scholar"
+               "/srv/store"
+               "--project"
+               "/p"
+               "--config"
+               "/c.json" |]
+
     Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
     Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
     Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
@@ -92,15 +122,31 @@ let ``Pace.minInterval throttles only with ms>0 within the interval; off and ela
 
 
 let tests =
-    testList "Galatea.App.UtilityTests" [
-        testList "unit" [
-            testCase "Format.partsText renders text and marks images" ``Format.partsText renders text and marks images``
-            testCase "Exec.resolveShell uses a shell override, else a platform default, and is idempotent" ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent``
-            testCase "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces" ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
-            testCase "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored" ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
-            testCase "Program.classifyInput routes EOF / blank / image-command / speech" ``Program.classifyInput routes EOF / blank / image-command / speech``
-            testCase "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise" ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
-            testCase "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise" ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
-            testCase "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops" ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops``
-        ]
-    ]
+    testList
+        "Galatea.App.UtilityTests"
+        [ testList
+              "unit"
+              [ testCase
+                    "Format.partsText renders text and marks images"
+                    ``Format.partsText renders text and marks images``
+                testCase
+                    "Exec.resolveShell uses a shell override, else a platform default, and is idempotent"
+                    ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent``
+                testCase
+                    "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces"
+                    ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
+                testCase
+                    "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored"
+                    ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
+                testCase
+                    "Program.classifyInput routes EOF / blank / image-command / speech"
+                    ``Program.classifyInput routes EOF / blank / image-command / speech``
+                testCase
+                    "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise"
+                    ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
+                testCase
+                    "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise"
+                    ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
+                testCase
+                    "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops"
+                    ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops`` ] ]

@@ -14,10 +14,14 @@ module ToolRegistry =
     let createDeferring (deferred: Set<string>) (handlers: Map<string, ToolDefinition * Handler>) : Tools =
         { catalog =
             fun () ->
-                { tools = handlers |> Map.toList |> List.choose (fun (n, (s, _)) -> if Set.contains n deferred then None else Some s) }
+                { tools =
+                    handlers
+                    |> Map.toList
+                    |> List.choose (fun (n, (s, _)) -> if Set.contains n deferred then None else Some s) }
           call =
             fun call ->
                 let (ToolName name) = call.tool
+
                 match Map.tryFind name handlers with
                 | Some(_, h) -> h call.args
                 | None -> Task.FromResult(Refused("no such tool: " + name)) }

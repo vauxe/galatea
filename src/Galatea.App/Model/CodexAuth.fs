@@ -26,8 +26,14 @@ module CodexAuth =
     // the credential to the redirect target. (A token endpoint never legitimately redirects.)
     let private authHttp =
         new HttpClient(
-            new SocketsHttpHandler(AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes 2.0, ConnectTimeout = TimeSpan.FromSeconds 10.0, AutomaticDecompression = System.Net.DecompressionMethods.All),
-            Timeout = TimeSpan.FromSeconds 30.0)
+            new SocketsHttpHandler(
+                AllowAutoRedirect = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
+                ConnectTimeout = TimeSpan.FromSeconds 10.0,
+                AutomaticDecompression = System.Net.DecompressionMethods.All
+            ),
+            Timeout = TimeSpan.FromSeconds 30.0
+        )
 
     // The JWT claim namespace carrying the ChatGPT account id (sent as the `chatgpt-account-id` request header).
     let private authClaim = "https://api.openai.com/auth"
@@ -36,14 +42,28 @@ module CodexAuth =
     // anomaly, so we always send one — under our own name (galatea), never another client's.
     let private userAgent =
         let ver =
-            try (match System.Reflection.Assembly.GetExecutingAssembly().GetName().Version with null -> "0" | v -> string v)
-            with _ -> "0"
+            try
+                (match System.Reflection.Assembly.GetExecutingAssembly().GetName().Version with
+                 | null -> "0"
+                 | v -> string v)
+            with _ ->
+                "0"
+
         let os =
-            if RuntimeInformation.IsOSPlatform OSPlatform.Windows then "windows"
-            elif RuntimeInformation.IsOSPlatform OSPlatform.OSX then "macos"
-            elif RuntimeInformation.IsOSPlatform OSPlatform.Linux then "linux"
-            else "unknown"
-        let release = try string Environment.OSVersion.Version with _ -> "0"
+            if RuntimeInformation.IsOSPlatform OSPlatform.Windows then
+                "windows"
+            elif RuntimeInformation.IsOSPlatform OSPlatform.OSX then
+                "macos"
+            elif RuntimeInformation.IsOSPlatform OSPlatform.Linux then
+                "linux"
+            else
+                "unknown"
+
+        let release =
+            try
+                string Environment.OSVersion.Version
+            with _ ->
+                "0"
         // lower-case arch ("x64"/"arm64"), as Node (os.arch()) and codex (os_info) report — not .NET's "X64"
         let arch = (string RuntimeInformation.OSArchitecture).ToLowerInvariant()
         sprintf "galatea/%s (%s %s; %s)" ver os release arch // e.g. "galatea/1.0.0.0 (linux 6.6.0.0; x64)"
@@ -58,14 +78,22 @@ module CodexAuth =
     let defaultAuthPath () : string =
         let home =
             match Environment.GetEnvironmentVariable "CODEX_HOME" with
-            | null | "" -> Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.UserProfile, ".codex")
+            | null
+            | "" -> Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.UserProfile, ".codex")
             | h -> h
+
         Path.Combine(home, "auth.json")
 
     // base64url (a JWT segment) → bytes. Tolerant of missing padding and of standard base64.
     let private base64UrlDecode (s: string) : byte[] =
         let t = s.Replace('-', '+').Replace('_', '/')
-        let padded = match t.Length % 4 with 2 -> t + "==" | 3 -> t + "=" | _ -> t
+
+        let padded =
+            match t.Length % 4 with
+            | 2 -> t + "=="
+            | 3 -> t + "="
+            | _ -> t
+
         Convert.FromBase64String padded
 
     // Parse a JWT payload (the middle segment) to a JSON OBJECT, or None if it isn't a well-formed 3-part JWT whose payload
@@ -78,9 +106,14 @@ module CodexAuth =
             | [| _; payload; _ |] ->
                 use doc = JsonDocument.Parse(base64UrlDecode payload)
                 let root = doc.RootElement
-                if root.ValueKind = JsonValueKind.Object then Some(root.Clone()) else None
+
+                if root.ValueKind = JsonValueKind.Object then
+                    Some(root.Clone())
+                else
+                    None
             | _ -> None
-        with _ -> None
+        with _ ->
+            None
 
     // The access-token JWT's `exp` (unix seconds) as an absolute time. None when absent/unparseable/out-of-range → treated
     // as expired (so a garbage exp forces a refresh, never throws — FromUnixTimeSeconds throws outside its valid range).
@@ -88,8 +121,17 @@ module CodexAuth =
         jwtPayload accessToken
         |> Option.bind (fun p -> ModelCommon.tryProp p "exp")
         |> Option.bind (fun v ->
-            match (if v.ValueKind = JsonValueKind.Number then v.TryGetInt64() else (false, 0L)) with
-            | true, s -> (try Some(DateTimeOffset.FromUnixTimeSeconds s) with _ -> None) // FromUnixTimeSeconds throws out of range
+            match
+                (if v.ValueKind = JsonValueKind.Number then
+                     v.TryGetInt64()
+                 else
+                     (false, 0L))
+            with
+            | true, s ->
+                (try
+                    Some(DateTimeOffset.FromUnixTimeSeconds s)
+                 with _ ->
+                     None) // FromUnixTimeSeconds throws out of range
             | _ -> None)
 
     // The ChatGPT account id from the access-token JWT (auth."chatgpt_account_id"). "" when absent (tryProp/strProp guard
@@ -105,16 +147,20 @@ module CodexAuth =
     let parse (json: string) : Tokens option =
         try
             use doc = JsonDocument.Parse json
+
             match ModelCommon.tryProp doc.RootElement "tokens" with
             | Some tk ->
                 let str name = ModelCommon.strProp tk name ""
                 let access = str "access_token"
                 let refresh = str "refresh_token"
-                let accountId = let a = str "account_id" in if a <> "" then a else accountIdOf access
+
+                let accountId =
+                    let a = str "account_id" in if a <> "" then a else accountIdOf access
                 // Require access + refresh + a resolvable account id. Without the account id the request could only fail at
                 // the backend (an empty `chatgpt-account-id` header), so treat an account-less file as no usable session →
                 // the provider honestly falls to the stub rather than emitting a request that cannot succeed.
-                if access = "" || refresh = "" || accountId = "" then None
+                if access = "" || refresh = "" || accountId = "" then
+                    None
                 else
                     Some
                         { accessToken = access
@@ -122,17 +168,27 @@ module CodexAuth =
                           accountId = accountId
                           expiresAt = expiryOf access |> Option.defaultValue DateTimeOffset.MinValue }
             | None -> None
-        with _ -> None
+        with _ ->
+            None
 
     let read (path: string) : Tokens option =
-        try if File.Exists path then parse (File.ReadAllText path) else None with _ -> None
+        try
+            if File.Exists path then
+                parse (File.ReadAllText path)
+            else
+                None
+        with _ ->
+            None
 
     // Is a usable ChatGPT subscription credential present at `path`? (the gate for the openai-chatgpt provider kind)
     let available (path: string) : bool = (read path).IsSome
 
     // The refresh request body (JSON), matching what codex sends. Exposed for a unit test of its shape.
     let refreshBody (refreshToken: string) : string =
-        JsonSerializer.Serialize {| client_id = clientId; grant_type = "refresh_token"; refresh_token = refreshToken |}
+        JsonSerializer.Serialize
+            {| client_id = clientId
+               grant_type = "refresh_token"
+               refresh_token = refreshToken |}
 
     // Parse the token endpoint's refresh response. Pure (no I/O) so its branches are unit-testable: an empty/absent
     // access_token → None; a response omitting refresh_token keeps the one we sent (rotation is optional per response);
@@ -140,16 +196,22 @@ module CodexAuth =
     let parseRefreshResponse (json: string) (fallbackRefresh: string) : Tokens option =
         try
             use doc = JsonDocument.Parse json
-            let str name = ModelCommon.strProp doc.RootElement name ""
+
+            let str name =
+                ModelCommon.strProp doc.RootElement name ""
+
             let access = str "access_token"
-            if access = "" then None
+
+            if access = "" then
+                None
             else
                 Some
                     { accessToken = access
                       refreshToken = (let r = str "refresh_token" in if r <> "" then r else fallbackRefresh)
                       accountId = accountIdOf access
                       expiresAt = expiryOf access |> Option.defaultValue (DateTimeOffset.UtcNow.AddMinutes 55.0) }
-        with _ -> None
+        with _ ->
+            None
 
     // Exchange the refresh_token for a fresh access/refresh token by POSTing to `url`. `refresh` wires the real token
     // endpoint; the `url` seam lets an integration test drive the HTTP wrapper (status gating + parse) against a fake
@@ -162,11 +224,14 @@ module CodexAuth =
                 req.Content <- new StringContent(refreshBody refreshToken, Encoding.UTF8, "application/json")
                 use cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 20.0)
                 use! resp = authHttp.SendAsync(req, cts.Token)
-                if not resp.IsSuccessStatusCode then return None
+
+                if not resp.IsSuccessStatusCode then
+                    return None
                 else
                     let! txt = resp.Content.ReadAsStringAsync()
                     return parseRefreshResponse txt refreshToken
-            with _ -> return None
+            with _ ->
+                return None
         }
 
     // Exchange the refresh_token for a fresh access/refresh token (stateless; the same call codex makes on token expiry).
@@ -189,11 +254,17 @@ module CodexAuth =
             // starts from an empty object.
             let rootOpt =
                 if File.Exists path then
-                    match (try JsonNode.Parse(File.ReadAllText path) with _ -> null) with
+                    match
+                        (try
+                            JsonNode.Parse(File.ReadAllText path)
+                         with _ ->
+                             null)
+                    with
                     | :? JsonObject as o -> Some o
                     | _ -> None // present but unparseable → do not clobber
                 else
                     Some(JsonObject())
+
             match rootOpt with
             | None -> () // leave the file as-is; the in-memory token drives this run
             | Some root ->
@@ -204,26 +275,38 @@ module CodexAuth =
                         let tk = JsonObject()
                         root["tokens"] <- tk
                         tk
+
                 tokens["access_token"] <- JsonValue.Create t.accessToken
                 tokens["refresh_token"] <- JsonValue.Create t.refreshToken
-                if t.accountId <> "" then tokens["account_id"] <- JsonValue.Create t.accountId
+
+                if t.accountId <> "" then
+                    tokens["account_id"] <- JsonValue.Create t.accountId
+
                 root["last_refresh"] <- JsonValue.Create(DateTimeOffset.UtcNow.ToString "o")
                 let json = root.ToJsonString(JsonSerializerOptions(WriteIndented = true))
                 let tmp = path + "." + Guid.NewGuid().ToString "N" + ".tmp"
                 let opts = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write)
+
                 if not (OperatingSystem.IsWindows()) then
                     opts.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
                 try
                     (use fs = new FileStream(tmp, opts)
                      use w = new StreamWriter(fs)
                      w.Write json
                      w.Flush()
                      fs.Flush true) // fsync the data before the rename, so a crash can't leave a truncated credential file
+
                     File.Move(tmp, path, true)
                 finally
                     // on a write/rename failure the temp (holding a live credential) must not be left orphaned
-                    if File.Exists tmp then (try File.Delete tmp with _ -> ())
-        with _ -> ()
+                    if File.Exists tmp then
+                        (try
+                            File.Delete tmp
+                         with _ ->
+                             ())
+        with _ ->
+            ()
 
     // A refreshing header source for the openai-chatgpt provider: `headers` is evaluated per model call, `bindingKey` is
     // the STABLE account id (so reasoning replay is not invalidated by a rotating access token).
@@ -241,7 +324,11 @@ module CodexAuth =
     // min of expiry — re-reading the file first (codex may have refreshed it already), else refreshing and writing back.
     // The injected `refreshFn` is the seam that lets tests drive the refresh success / rotation / failure branches without
     // a network call; `createSource` wires the real `refresh`.
-    let createSourceWith (refreshFn: string -> Task<Tokens option>) (path: string) (originator: string) : Source option =
+    let createSourceWith
+        (refreshFn: string -> Task<Tokens option>)
+        (path: string)
+        (originator: string)
+        : Source option =
         match read path with
         | None -> None
         | Some initial ->
@@ -250,7 +337,9 @@ module CodexAuth =
             let mutable lastRefreshFailure: DateTimeOffset option = None // negative cache — see refreshAndAdopt
             // A stable per-source id sent as the `session-id` header — a normal request-correlation id.
             let sessionId = Guid.NewGuid().ToString "N"
-            let usable (t: Tokens) = t.expiresAt - DateTimeOffset.UtcNow > refreshWindow
+
+            let usable (t: Tokens) =
+                t.expiresAt - DateTimeOffset.UtcNow > refreshWindow
             // Refresh with the IN-MEMORY refresh token — NEVER the on-disk one: it is always at least as new (a fresher disk
             // token would carry a usable access token and be adopted before we get here), so after a silent writeBack failure
             // we must not fall back to the already-rotated, revoked token still on disk and brick the session.
@@ -264,7 +353,11 @@ module CodexAuth =
                     match (refreshFn current.refreshToken).Result with
                     | Some t ->
                         lastRefreshFailure <- None
-                        let t = { t with accountId = (if t.accountId <> "" then t.accountId else current.accountId) }
+
+                        let t =
+                            { t with
+                                accountId = (if t.accountId <> "" then t.accountId else current.accountId) }
+
                         current <- t
                         writeBack path t
                         current
@@ -278,27 +371,41 @@ module CodexAuth =
             // on a permanent error (missing dir, read-only/denied perms) so a broken path can't stall the loop for ~30s.
             let acquireLock () : IO.FileStream option =
                 let lockPath = path + ".lock"
+
                 let rec go n =
-                    try Some(new IO.FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                    try
+                        Some(new IO.FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     with
-                    | :? IO.DirectoryNotFoundException | :? IO.FileNotFoundException -> None // permanent: the path is gone
+                    | :? IO.DirectoryNotFoundException
+                    | :? IO.FileNotFoundException -> None // permanent: the path is gone
                     | :? UnauthorizedAccessException -> None // permanent: read-only dir / denied perms
-                    | :? IO.IOException -> if n <= 0 then None else (System.Threading.Thread.Sleep 100; go (n - 1)) // transient: peer holds it
+                    | :? IO.IOException ->
+                        if n <= 0 then
+                            None
+                        else
+                            (System.Threading.Thread.Sleep 100
+                             go (n - 1)) // transient: peer holds it
                     | _ -> None
+
                 go 300 // ~30s backstop under genuine contention; the holder keeps it for one refresh, so a peer normally waits ~1s
             // Adopt a usable on-disk token if codex (or a peer) already refreshed it — so we don't spend a refresh needlessly.
             let adoptFreshDisk () =
                 match read path with
-                | Some disk when usable disk -> current <- disk; true
+                | Some disk when usable disk ->
+                    current <- disk
+                    true
                 | _ -> false
+
             let ensure () : Tokens =
                 // A needed refresh runs synchronously (.Result) under `gate`. This is a DELIBERATE, bounded block: it fires
                 // only within 5 min of expiry (rare), serializes concurrent refreshes to exactly one (in-process via `gate`,
                 // cross-process via acquireLock), and cannot deadlock (this host has no SynchronizationContext). The model
                 // call cannot proceed without a valid token anyway, so the wait is inherent, not added latency.
                 lock gate (fun () ->
-                    if usable current then current // still valid
-                    elif adoptFreshDisk () then current // codex refreshed the file first — no lock, no refresh needed
+                    if usable current then
+                        current // still valid
+                    elif adoptFreshDisk () then
+                        current // codex refreshed the file first — no lock, no refresh needed
                     else
                         match acquireLock () with
                         | Some fl ->
@@ -320,6 +427,7 @@ module CodexAuth =
                         match acquireLock () with
                         | Some fl ->
                             use _lock = fl
+
                             match read path with
                             | Some disk when disk.expiresAt > current.expiresAt -> current <- disk
                             | _ -> refreshAndAdopt () |> ignore
@@ -329,12 +437,19 @@ module CodexAuth =
             // a header we don't need.
             let headers () =
                 let t = ensure ()
+
                 [ "Authorization", "Bearer " + t.accessToken
                   "chatgpt-account-id", t.accountId
                   "originator", originator
                   "User-Agent", userAgent
                   "session-id", sessionId
                   "x-client-request-id", Guid.NewGuid().ToString "N" ]
-            Some { headers = headers; bindingKey = initial.accountId; sessionId = sessionId; onUnauthorized = refreshNow }
 
-    let createSource (path: string) (originator: string) : Source option = createSourceWith refresh path originator
+            Some
+                { headers = headers
+                  bindingKey = initial.accountId
+                  sessionId = sessionId
+                  onUnauthorized = refreshNow }
+
+    let createSource (path: string) (originator: string) : Source option =
+        createSourceWith refresh path originator

@@ -40,7 +40,11 @@ module Server =
     let private partObj (part: Part) : obj =
         match part with
         | Text s -> box {| ``type`` = "text"; text = s |}
-        | Image (mime, data) -> box {| ``type`` = "image"; data = data; mimeType = mime |}
+        | Image(mime, data) ->
+            box
+                {| ``type`` = "image"
+                   data = data
+                   mimeType = mime |}
 
     // Run the server loop until stdin closes (the client disposed us). Returns when the input stream ends.
     let serve (serverName: string) (tools: Tool list) : Task<unit> =
@@ -57,6 +61,7 @@ module Server =
             let writeLine (line: string) : Task<unit> =
                 task {
                     do! writeGate.WaitAsync()
+
                     try
                         do! stdout.WriteLineAsync line
                     finally
@@ -72,10 +77,14 @@ module Server =
                 writeLine (JsonSerializer.Serialize m)
 
             let resultOf idEl payload = respond idEl "result" payload
-            let errorOf idEl code message = respond idEl "error" (box {| code = code; message = message |})
+
+            let errorOf idEl code message =
+                respond idEl "error" (box {| code = code; message = message |})
 
             let isErrorText (text: string) : obj =
-                box {| content = [| box {| ``type`` = "text"; text = text |} |]; isError = true |}
+                box
+                    {| content = [| box {| ``type`` = "text"; text = text |} |]
+                       isError = true |}
 
             // Handle one request (id present). Runs detached from the read loop so a long tool call can't stall it; the
             // client matches responses to requests by id, so out-of-order completion is fine.
@@ -94,6 +103,7 @@ module Server =
                                 | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
                                 | _ -> ProtocolVersion
                             | None -> ProtocolVersion
+
                         do!
                             resultOf
                                 idEl
@@ -104,7 +114,12 @@ module Server =
                     | "ping" -> do! resultOf idEl emptyObj
                     | "tools/list" ->
                         let arr =
-                            [| for t in tools -> box {| name = t.name; description = t.description; inputSchema = t.inputSchema |} |]
+                            [| for t in tools ->
+                                   box
+                                       {| name = t.name
+                                          description = t.description
+                                          inputSchema = t.inputSchema |} |]
+
                         do! resultOf idEl (box {| tools = arr |})
                     | "tools/call" ->
                         let name =
@@ -114,6 +129,7 @@ module Server =
                                 | true, n when n.ValueKind = JsonValueKind.String -> n.GetString()
                                 | _ -> ""
                             | None -> ""
+
                         let argsEl =
                             match paramsEl with
                             | Some p ->
@@ -130,11 +146,16 @@ module Server =
                                 | true, tool ->
                                     try
                                         let! parts = tool.run argsEl
-                                        return box {| content = parts |> List.map partObj |> List.toArray; isError = false |}
+
+                                        return
+                                            box
+                                                {| content = parts |> List.map partObj |> List.toArray
+                                                   isError = false |}
                                     with ex ->
                                         return isErrorText ex.Message // attributed, untrusted — the model sees it, never a stall
                                 | _ -> return isErrorText (sprintf "unknown tool '%s'" name)
                             }
+
                         do! resultOf idEl payload
                     | other -> do! errorOf idEl -32601 (sprintf "method not found: %s" other)
                 }
@@ -143,8 +164,10 @@ module Server =
             // notifications/initialized) needs no response; a malformed line is skipped — the loop never crashes.
             try
                 let mutable go = true
+
                 while go do
                     let! line = stdin.ReadLineAsync()
+
                     if isNull line then
                         go <- false // stdin closed → exit
                     elif String.IsNullOrWhiteSpace line then
@@ -154,25 +177,35 @@ module Server =
                             try
                                 use d = JsonDocument.Parse line
                                 let root = d.RootElement
+
                                 let method =
                                     match root.TryGetProperty "method" with
                                     | true, m when m.ValueKind = JsonValueKind.String -> Some(m.GetString())
                                     | _ -> None
                                 // clone what we keep: the doc is disposed at the end of this scope
-                                let idEl = match root.TryGetProperty "id" with true, v -> Some(v.Clone()) | _ -> None
-                                let paramsEl = match root.TryGetProperty "params" with true, p -> Some(p.Clone()) | _ -> None
+                                let idEl =
+                                    match root.TryGetProperty "id" with
+                                    | true, v -> Some(v.Clone())
+                                    | _ -> None
+
+                                let paramsEl =
+                                    match root.TryGetProperty "params" with
+                                    | true, p -> Some(p.Clone())
+                                    | _ -> None
+
                                 Some(method, idEl, paramsEl)
                             with _ ->
                                 None
+
                         match parsed with
-                        | Some (Some method, Some idEl, paramsEl) ->
+                        | Some(Some method, Some idEl, paramsEl) ->
                             // detached + self-contained error swallow: a write error while shutting down can't surface as unobserved
                             (task {
                                 try
                                     do! handle idEl method paramsEl
                                 with _ ->
                                     ()
-                             })
+                            })
                             |> ignore
                         | _ -> () // a notification, or a line with no method — nothing to answer
             with _ ->

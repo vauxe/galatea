@@ -6,6 +6,34 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    name: Lint (format + analyzers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          # the SDK band is pinned in global.json (net10.0); setup-dotnet installs it
+          global-json-file: global.json
+      - name: Restore tools
+        run: dotnet tool restore
+      - name: Format check (Fantomas)
+        run: dotnet fantomas --check src tests mcp
+      - name: Build
+        run: dotnet build galatea.slnx -v quiet -m:1
+      - name: Static analysis (G-Research F# analyzers)
+        # Analyzers run out-of-band via the fsharp-analyzers CLI, not the F# compiler. Warning-severity findings are
+        # reported but do not fail the job; error-severity findings do. Escalate specific codes to blocking with
+        # e.g. `--treat-as-error GRA-STRING-002`. The analyzer DLLs come from the analyzers-only PackageReference.
+        run: |
+          analyzers=$(find ~/.nuget/packages/g-research.fsharp.analyzers -type d -path '*analyzers/dotnet/fs' | head -1)
+          dotnet fsharp-analyzers \
+            --project src/Galatea.Core/Galatea.Core.fsproj \
+            --project src/Galatea.Runtime/Galatea.Runtime.fsproj \
+            --project src/Galatea.App/Galatea.App.fsproj \
+            --project mcp/Galatea.Mcp.ClaudeCode/Galatea.Mcp.ClaudeCode.fsproj \
+            --analyzers-path "$analyzers" --code-root .
+
   unit:
     name: Unit (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

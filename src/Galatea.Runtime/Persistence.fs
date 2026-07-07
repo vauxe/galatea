@@ -13,7 +13,11 @@ module Persistence =
     let private stage (dir: string) (seq: int) (commands: Command list) =
         commands
         |> List.iteri (fun i command ->
-            Store.putOutboxIfAbsent dir { id = sprintf "%d:%d" seq i; command = command; status = Queued })
+            Store.putOutboxIfAbsent
+                dir
+                { id = sprintf "%d:%d" seq i
+                  command = command
+                  status = Queued })
 
     // Commit one fold: event + emitted outbox entries + snapshot watermark move together.
     let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (commands: Command list) : int =

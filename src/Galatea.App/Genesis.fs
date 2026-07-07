@@ -23,10 +23,13 @@ module Genesis =
     // file exists it is never overwritten, so the role dir is read once and never again.
     let copyConstitution (roleDir: string) (dir: string) : unit =
         let dest = storeFile dir
+
         if not (File.Exists dest) then
             let src = Path.Combine(roleDir, "constitution.md")
+
             if not (File.Exists src) then
                 failwithf "no %s — the constitution is required to start an instance" src
+
             Directory.CreateDirectory dir |> ignore
             writeDurable dest (File.ReadAllText src)
 

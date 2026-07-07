@@ -12,14 +12,25 @@ let clock: Clock = { now = (fun () -> now0) }
 let clockRef (r: int64 ref) : Clock = { now = (fun () -> Instant r.Value) }
 
 let tmpDir () =
-    let d = Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+    let d =
+        Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+
     Directory.CreateDirectory d |> ignore
     d
 
 // Run sessions emit their output process-globally. Capture by session id so tests remain parallel-safe.
-let internal sessionCaptures = System.Collections.Concurrent.ConcurrentQueue<string * string>()
-let wireSessions () = Sessions.setEmitter (fun id burst -> sessionCaptures.Enqueue(id, burst))
-let capturedFor (id: string) = sessionCaptures |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> String.concat "\n"
+let internal sessionCaptures =
+    System.Collections.Concurrent.ConcurrentQueue<string * string>()
+
+let wireSessions () =
+    Sessions.setEmitter (fun id burst -> sessionCaptures.Enqueue(id, burst))
+
+let capturedFor (id: string) =
+    sessionCaptures
+    |> Seq.filter (fun (i, _) -> i = id)
+    |> Seq.map snd
+    |> String.concat "\n"
+
 let sessionIdOf (o: ToolOutcome) =
     match o with
     | Returned parts ->
@@ -29,6 +40,7 @@ let sessionIdOf (o: ToolOutcome) =
 
 let waitUntil (pred: unit -> bool) =
     let mutable n = 0
+
     while not (pred ()) && n < 200 do
         System.Threading.Thread.Sleep 20
         n <- n + 1

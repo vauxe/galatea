@@ -60,10 +60,15 @@ module Store =
     let private openConnection dir =
         let conn = new SqliteConnection(connectionString dir)
         conn.Open()
-        for pragma in [ "PRAGMA foreign_keys=ON;"; "PRAGMA busy_timeout=5000;"; "PRAGMA synchronous=FULL;" ] do
+
+        for pragma in
+            [ "PRAGMA foreign_keys=ON;"
+              "PRAGMA busy_timeout=5000;"
+              "PRAGMA synchronous=FULL;" ] do
             use cmd = conn.CreateCommand()
             cmd.CommandText <- pragma
             cmd.ExecuteNonQuery() |> ignore
+
         conn
 
     let private exec (conn: SqliteConnection) (sql: string) =
@@ -79,26 +84,38 @@ module Store =
     let private parameter (cmd: SqliteCommand) name (value: obj) =
         cmd.Parameters.AddWithValue(name, value) |> ignore
 
-    type private EventStats = { count: int64; minSeq: int64; maxSeq: int64 }
+    type private EventStats =
+        { count: int64
+          minSeq: int64
+          maxSeq: int64 }
 
     let private eventStats (conn: SqliteConnection) (tx: SqliteTransaction option) =
         use cmd = conn.CreateCommand()
+
         match tx with
         | Some t -> cmd.Transaction <- t
         | None -> ()
+
         cmd.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM events;"
         use reader = cmd.ExecuteReader()
         reader.Read() |> ignore
+
         { count = reader.GetInt64 0
           minSeq = reader.GetInt64 1
           maxSeq = reader.GetInt64 2 }
 
     let private validateEventSequenceTx (conn: SqliteConnection) (tx: SqliteTransaction option) =
         let s = eventStats conn tx
+
         if s.count = 0L then
             0L
         elif s.minSeq <> 1L || s.count <> s.maxSeq then
-            failwithf "ledger events in %s are not contiguous (count %d, min seq %d, max seq %d) — refusing to skip a missing message" conn.DataSource s.count s.minSeq s.maxSeq
+            failwithf
+                "ledger events in %s are not contiguous (count %d, min seq %d, max seq %d) — refusing to skip a missing message"
+                conn.DataSource
+                s.count
+                s.minSeq
+                s.maxSeq
         else
             s.maxSeq
 
@@ -107,6 +124,7 @@ module Store =
     let private validateSnapshotWatermarkAgainst (source: string) (maxSeq: int64) watermark =
         if watermark < 0 then
             failwithf "snapshot watermark %d is invalid (corruption)" watermark
+
         if int64 watermark > maxSeq then
             failwithf "snapshot watermark %d exceeds max event seq %d in %s (corruption)" watermark maxSeq source
 
@@ -116,8 +134,10 @@ module Store =
     let private requireNextEventSeq conn tx seq =
         if seq < 1 then
             failwithf "event seq %d is invalid; ledger events start at 1" seq
+
         let s = eventStats conn (Some tx)
         let expected = s.maxSeq + 1L
+
         if int64 seq <> expected then
             failwithf "event seq %d is not the next append position %d (corruption or caller bug)" seq expected
 
@@ -137,11 +157,13 @@ module Store =
         cmd.CommandText <- sprintf "PRAGMA table_info(%s);" table
         use reader = cmd.ExecuteReader()
         let columns = ResizeArray<ColumnInfo>()
+
         while reader.Read() do
             columns.Add
                 { name = reader.GetString(1).ToLowerInvariant()
                   notNull = reader.GetInt32(3) <> 0
                   primaryKeyOrdinal = reader.GetInt32(5) }
+
         List.ofSeq columns
 
     let private tableColumns conn table =
@@ -149,17 +171,25 @@ module Store =
 
     let private tablePrimaryKey conn table =
         tableInfo conn table
-        |> List.choose (fun c -> if c.primaryKeyOrdinal > 0 then Some(c.primaryKeyOrdinal, c.name) else None)
+        |> List.choose (fun c ->
+            if c.primaryKeyOrdinal > 0 then
+                Some(c.primaryKeyOrdinal, c.name)
+            else
+                None)
         |> List.sortBy fst
         |> List.map snd
 
     let private tableNotNullColumns conn table =
-        tableInfo conn table |> List.filter (fun c -> c.notNull) |> List.map (fun c -> c.name) |> Set.ofList
+        tableInfo conn table
+        |> List.filter (fun c -> c.notNull)
+        |> List.map (fun c -> c.name)
+        |> Set.ofList
 
     let private tableSql (conn: SqliteConnection) table =
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT sql FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(@name);"
         parameter cmd "@name" table
+
         match cmd.ExecuteScalar() with
         | :? string as sql -> sql
         | _ -> failwithf "state.sqlite table '%s' has no schema SQL (corruption or unsupported schema)" table
@@ -173,23 +203,33 @@ module Store =
 
     let private requireNormalizedSchema conn table (fragment: string) =
         if not ((normalizedTableSql conn table).Contains(fragment, StringComparison.Ordinal)) then
-            failwithf "state.sqlite table '%s' is missing required schema fragment %s (unsupported schema)" table fragment
+            failwithf
+                "state.sqlite table '%s' is missing required schema fragment %s (unsupported schema)"
+                table
+                fragment
 
     let private expectSuccess (conn: SqliteConnection) description sql bind =
         use tx = conn.BeginTransaction()
+
         try
             use cmd = conn.CreateCommand()
             cmd.Transaction <- tx
             cmd.CommandText <- sql
             bind cmd
             cmd.ExecuteNonQuery() |> ignore
-        with
-        | :? SqliteException as ex ->
-            failwithf "state.sqlite %s probe failed unexpectedly with SQLite error %d/%d (unsupported schema): %s" description ex.SqliteErrorCode ex.SqliteExtendedErrorCode ex.Message
+        with :? SqliteException as ex ->
+            failwithf
+                "state.sqlite %s probe failed unexpectedly with SQLite error %d/%d (unsupported schema): %s"
+                description
+                ex.SqliteErrorCode
+                ex.SqliteExtendedErrorCode
+                ex.Message
+
         tx.Rollback()
 
     let private expectCheckConstraint (conn: SqliteConnection) description sql bind =
         use tx = conn.BeginTransaction()
+
         let failedWithCheck =
             try
                 use cmd = conn.CreateCommand()
@@ -200,8 +240,16 @@ module Store =
                 false
             with
             | :? SqliteException as ex when ex.SqliteExtendedErrorCode = sqliteConstraintCheck -> true
-            | :? SqliteException as ex -> failwithf "state.sqlite %s probe failed with SQLite error %d/%d instead of CHECK constraint (unsupported schema or corrupt data): %s" description ex.SqliteErrorCode ex.SqliteExtendedErrorCode ex.Message
+            | :? SqliteException as ex ->
+                failwithf
+                    "state.sqlite %s probe failed with SQLite error %d/%d instead of CHECK constraint (unsupported schema or corrupt data): %s"
+                    description
+                    ex.SqliteErrorCode
+                    ex.SqliteExtendedErrorCode
+                    ex.Message
+
         tx.Rollback()
+
         if not failedWithCheck then
             failwithf "state.sqlite does not enforce %s (unsupported schema)" description
 
@@ -235,7 +283,12 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
+
+                    parameter
+                        cmd
+                        "@command_json"
+                        (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
+
                     parameter cmd "@status" status)
 
         for idx, status in [ 10, ""; 11, "Bogus"; 12, "queued"; 13, "Done "; 14, "Held"; 15, "Paced" ] do
@@ -246,31 +299,45 @@ module Store =
                 (fun cmd ->
                     parameter cmd "@id" (sprintf "2147483647:%d" idx)
                     parameter cmd "@idx" (int64 idx)
-                    parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
+
+                    parameter
+                        cmd
+                        "@command_json"
+                        (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args "")))
+
                     parameter cmd "@status" status)
 
         expectCheckConstraint
             conn
             "outbox.status allowed values"
             "DELETE FROM outbox WHERE id = '2147483647:2147483647'; INSERT INTO outbox(id, seq, idx, command_json, status) VALUES ('2147483647:2147483647', 2147483647, 2147483647, @command_json, 'Bogus');"
-            (fun cmd -> parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args ""))))
+            (fun cmd ->
+                parameter cmd "@command_json" (Json.serialize (CallTool(ToolCallId(0, 0), ToolName "probe", Args ""))))
 
     let private validateSnapshotRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT id, watermark, state_json FROM snapshots ORDER BY id;"
         use reader = cmd.ExecuteReader()
+
         while reader.Read() do
             let id = int (reader.GetInt64 0)
+
             if id <> 1 then
                 failwithf "snapshot row id %d is invalid; only id = 1 is supported" id
+
             let watermark = int (reader.GetInt64 1)
             validateSnapshotWatermarkAgainst conn.DataSource maxSeq watermark
             let stateJson = reader.GetString 2
+
             try
                 Json.deserialize<State> stateJson |> ignore
             with ex ->
-                failwithf "unreadable snapshot payload at id=%d in %s (corruption or unknown schema): %s" id conn.DataSource ex.Message
+                failwithf
+                    "unreadable snapshot payload at id=%d in %s (corruption or unknown schema): %s"
+                    id
+                    conn.DataSource
+                    ex.Message
 
     let private validateOutboxRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
@@ -278,32 +345,53 @@ module Store =
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT id, seq, idx, command_json, status FROM outbox ORDER BY seq, idx;"
         use reader = cmd.ExecuteReader()
+
         while reader.Read() do
             let id = reader.GetString 0
             let storedSeq = reader.GetInt64 1
             let storedIdx = reader.GetInt64 2
             let idSeq, idIdx = orderOf id
+
             if storedSeq < 1L || storedIdx < 0L then
                 failwithf "outbox row %s stores invalid seq/index %d:%d (corruption)" id storedSeq storedIdx
+
             if storedSeq > maxSeq then
-                failwithf "outbox row %s references event seq %d beyond max event seq %d (corruption)" id storedSeq maxSeq
+                failwithf
+                    "outbox row %s references event seq %d beyond max event seq %d (corruption)"
+                    id
+                    storedSeq
+                    maxSeq
+
             if (int64 idSeq, int64 idIdx) <> (storedSeq, storedIdx) then
                 failwithf "outbox row %s stores seq/index %d:%d (corruption)" id storedSeq storedIdx
+
             if not (seen.Add(storedSeq, storedIdx)) then
                 failwithf "duplicate outbox order %d:%d in %s (corruption)" storedSeq storedIdx conn.DataSource
+
             let commandJson = reader.GetString 3
             let status = reader.GetString 4
             parseStatus status |> ignore
+
             try
                 Json.deserialize<Command> commandJson |> ignore
             with ex ->
-                failwithf "unreadable outbox payload at id=%s in %s (corruption or unknown schema): %s" id conn.DataSource ex.Message
+                failwithf
+                    "unreadable outbox payload at id=%s in %s (corruption or unknown schema): %s"
+                    id
+                    conn.DataSource
+                    ex.Message
 
     let private validateOutboxTarget (conn: SqliteConnection) (tx: SqliteTransaction) id =
         let seq, idx = orderOf id
         let maxSeq = validateEventSequenceTx conn (Some tx)
+
         if int64 seq > maxSeq then
-            failwithf "outbox id %s references event seq %d beyond max event seq %d (corruption or caller bug)" id seq maxSeq
+            failwithf
+                "outbox id %s references event seq %d beyond max event seq %d (corruption or caller bug)"
+                id
+                seq
+                maxSeq
+
         seq, idx
 
     let private validateSchema (conn: SqliteConnection) =
@@ -317,13 +405,24 @@ module Store =
         for table, columns in required do
             if not (tableExists conn table) then
                 failwithf "state.sqlite is missing required table '%s' (corruption or unsupported store)" table
+
             let actual = tableColumns conn table
+
             for column in columns do
                 if not (Set.contains column actual) then
-                    failwithf "state.sqlite table '%s' is missing required column '%s' (corruption or unsupported schema)" table column
+                    failwithf
+                        "state.sqlite table '%s' is missing required column '%s' (corruption or unsupported schema)"
+                        table
+                        column
 
-        for table, pk in [ "events", [ "seq" ]; "snapshots", [ "id" ]; "outbox", [ "id" ]; "wakes", [ "ms" ]; "metadata", [ "key" ] ] do
+        for table, pk in
+            [ "events", [ "seq" ]
+              "snapshots", [ "id" ]
+              "outbox", [ "id" ]
+              "wakes", [ "ms" ]
+              "metadata", [ "key" ] ] do
             let actual = tablePrimaryKey conn table
+
             if actual <> pk then
                 failwithf "state.sqlite table '%s' has primary key %A, expected %A (unsupported schema)" table actual pk
 
@@ -333,6 +432,7 @@ module Store =
               "outbox", [ "id"; "seq"; "idx"; "command_json"; "status" ]
               "metadata", [ "key"; "value" ] ] do
             let actual = tableNotNullColumns conn table
+
             for column in columns do
                 if not (Set.contains column actual) then
                     failwithf "state.sqlite table '%s' column '%s' must be NOT NULL (unsupported schema)" table column
@@ -343,22 +443,31 @@ module Store =
 
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT value FROM metadata WHERE key = 'schema_version';"
+
         match cmd.ExecuteScalar() with
         | :? string as version when version = "1" -> ()
         | null -> failwith "state.sqlite has no schema_version metadata (corruption or unsupported schema)"
         | other -> failwithf "state.sqlite schema_version %O is unsupported" other
 
         validateEventSequence conn |> ignore
+
         do
             use eventCmd = conn.CreateCommand()
             eventCmd.CommandText <- "SELECT seq, event_json FROM events ORDER BY seq;"
             use events = eventCmd.ExecuteReader()
+
             while events.Read() do
                 let seq = events.GetInt64 0
+
                 try
-                    Json.deserialize<Event>(events.GetString 1) |> ignore
+                    Json.deserialize<Event> (events.GetString 1) |> ignore
                 with ex ->
-                    failwithf "unreadable event payload at seq=%d in %s (corruption or unknown schema): %s" seq conn.DataSource ex.Message
+                    failwithf
+                        "unreadable event payload at seq=%d in %s (corruption or unknown schema): %s"
+                        seq
+                        conn.DataSource
+                        ex.Message
+
         validateSnapshotRows conn
         validateOutboxRows conn
 
@@ -429,23 +538,27 @@ module Store =
         |> List.filter (fun path -> File.Exists path || Directory.Exists path)
 
     let private sqliteWalSidecars (dir: string) =
-        [ statePath dir + "-wal"; statePath dir + "-shm" ]
-        |> List.filter File.Exists
+        [ statePath dir + "-wal"; statePath dir + "-shm" ] |> List.filter File.Exists
 
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
 
         let dbPath = statePath dir
         let creating = not (File.Exists dbPath)
+
         match fileBackedAuthorityArtifacts dir with
         | [] -> ()
         | found ->
-            failwithf "file-backed store authority found beside SQLite store path: %s — migrate it explicitly or choose a new store" (String.concat ", " found)
+            failwithf
+                "file-backed store authority found beside SQLite store path: %s — migrate it explicitly or choose a new store"
+                (String.concat ", " found)
 
         match sqliteWalSidecars dir with
         | [] -> ()
         | found ->
-            failwithf "SQLite WAL sidecar authority found beside state.sqlite: %s — checkpoint or migrate it explicitly before running" (String.concat ", " found)
+            failwithf
+                "SQLite WAL sidecar authority found beside state.sqlite: %s — checkpoint or migrate it explicitly before running"
+                (String.concat ", " found)
 
         if creating then
             ()
@@ -466,8 +579,12 @@ module Store =
     // keeps the returned handle alive (a dropped/GC'd handle would release the lock).
     let acquireLock (dir: string) : IDisposable option =
         Directory.CreateDirectory dir |> ignore
+
         try
-            Some(new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) :> IDisposable)
+            Some(
+                new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                :> IDisposable
+            )
         with _ ->
             None
 
@@ -506,8 +623,13 @@ module Store =
                 let seq = int (reader.GetInt64 0)
                 let ts = reader.GetInt64 1
                 let eventJson = reader.GetString 2
+
                 if seq <> expected then
-                    failwithf "ledger event gap after watermark %d: expected seq %d, found seq %d (corruption)" watermark expected seq
+                    failwithf
+                        "ledger event gap after watermark %d: expected seq %d, found seq %d (corruption)"
+                        watermark
+                        expected
+                        seq
 
                 try
                     records.Add
@@ -527,6 +649,7 @@ module Store =
         validateSnapshotWatermark conn (Some tx) watermark
         use cmd = conn.CreateCommand()
         cmd.Transaction <- tx
+
         cmd.CommandText <-
             """
             INSERT INTO snapshots(id, watermark, state_json)
@@ -535,6 +658,7 @@ module Store =
                 watermark = excluded.watermark,
                 state_json = excluded.state_json;
             """
+
         parameter cmd "@watermark" (int64 watermark)
         parameter cmd "@state_json" (Json.serialize state)
         cmd.ExecuteNonQuery() |> ignore
@@ -551,11 +675,16 @@ module Store =
         else
             use conn = openConnection dir
             validateEventSequence conn |> ignore
+
             let row =
                 use cmd = conn.CreateCommand()
                 cmd.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id = 1;"
                 use reader = cmd.ExecuteReader()
-                if reader.Read() then Some(int (reader.GetInt64 0), reader.GetString 1) else None
+
+                if reader.Read() then
+                    Some(int (reader.GetInt64 0), reader.GetString 1)
+                else
+                    None
 
             match row with
             | Some(watermark, stateJson) ->
@@ -566,7 +695,10 @@ module Store =
                         { watermark = watermark
                           state = Json.deserialize<State> stateJson }
                 with ex ->
-                    failwithf "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned commands: %s" (statePath dir) ex.Message
+                    failwithf
+                        "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned commands: %s"
+                        (statePath dir)
+                        ex.Message
             | None -> None
 
     // ---- outbox (idempotent durable command staging) ----
@@ -575,11 +707,13 @@ module Store =
         let seq, idx = validateOutboxTarget conn tx e.id
         use cmd = conn.CreateCommand()
         cmd.Transaction <- tx
+
         cmd.CommandText <-
             """
             INSERT OR IGNORE INTO outbox(id, seq, idx, command_json, status)
             VALUES (@id, @seq, @idx, @command_json, @status);
             """
+
         parameter cmd "@id" e.id
         parameter cmd "@seq" (int64 seq)
         parameter cmd "@idx" (int64 idx)
@@ -599,6 +733,7 @@ module Store =
         let seq, idx = validateOutboxTarget conn tx e.id
         use cmd = conn.CreateCommand()
         cmd.Transaction <- tx
+
         cmd.CommandText <-
             """
             INSERT INTO outbox(id, seq, idx, command_json, status)
@@ -609,6 +744,7 @@ module Store =
                 command_json = excluded.command_json,
                 status = excluded.status;
             """
+
         parameter cmd "@id" e.id
         parameter cmd "@seq" (int64 seq)
         parameter cmd "@idx" (int64 idx)
