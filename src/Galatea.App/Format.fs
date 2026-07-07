@@ -39,7 +39,7 @@ module Format =
     let jsonFieldOrBare (field: string) (raw: string) : string =
         let r = if isNull raw then "" else raw.Trim()
 
-        if r.StartsWith "{" then
+        if r.StartsWith("{", StringComparison.Ordinal) then
             try
                 use d = System.Text.Json.JsonDocument.Parse r
 
@@ -78,7 +78,14 @@ module Format =
                     [ for e in arr.EnumerateArray() do
                           if e.ValueKind = System.Text.Json.JsonValueKind.String then
                               let s = e.GetString().Trim().TrimStart('[').Trim()
-                              let s = (if s.StartsWith "image " then s.Substring 6 else s).TrimEnd(']').Trim()
+
+                              let s =
+                                  (if s.StartsWith("image ", StringComparison.Ordinal) then
+                                       s.Substring 6
+                                   else
+                                       s)
+                                      .TrimEnd(']')
+                                      .Trim()
 
                               match s.Split(' ') with
                               | [| h; mt |] when isBlobHash h && isImageMediaType mt ->

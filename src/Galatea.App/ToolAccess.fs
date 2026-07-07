@@ -73,7 +73,7 @@ module ToolAccess =
     // filesystem root "/" (else the prefix "//" matches nothing and a "/" access entry would be silently accepted-but-inert).
     let private under (root: string) (p: string) =
         let sep = string Path.DirectorySeparatorChar
-        let prefix = if root.EndsWith sep then root else root + sep
+        let prefix = if root.EndsWith(sep, pathCmp) then root else root + sep
         p.StartsWith(prefix, pathCmp)
 
     // True if `path` canonicalizes to one of `roots` or somewhere under it (symlinks fully resolved). The fs

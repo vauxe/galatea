@@ -35,7 +35,7 @@ module ExternalTools =
     let private field (bareOk: bool) (name: string) (Args a) : string =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use doc = JsonDocument.Parse a
 
@@ -57,7 +57,7 @@ module ExternalTools =
     let private argBool (name: string) (Args a) : bool =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use doc = JsonDocument.Parse a
 
@@ -73,7 +73,7 @@ module ExternalTools =
     let private argInt (name: string) (Args a) : int option =
         let a = if isNull a then "" else a.Trim()
 
-        if a.StartsWith "{" then
+        if a.StartsWith("{", StringComparison.Ordinal) then
             try
                 use doc = JsonDocument.Parse a
 

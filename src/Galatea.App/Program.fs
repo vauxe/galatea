@@ -17,9 +17,9 @@ let parseArgs (argv: string[]) : Map<string, string> * string list =
     let rec go i flags pos =
         if i >= argv.Length then
             (flags, List.rev pos)
-        elif argv.[i].StartsWith "--" && i + 1 < argv.Length then
+        elif argv.[i].StartsWith("--", StringComparison.Ordinal) && i + 1 < argv.Length then
             go (i + 2) (Map.add (argv.[i].Substring 2) argv.[i + 1] flags) pos
-        elif argv.[i].StartsWith "--" then
+        elif argv.[i].StartsWith("--", StringComparison.Ordinal) then
             go (i + 1) flags pos // a valueless trailing flag — ignored
         else
             go (i + 1) flags (argv.[i] :: pos)
@@ -30,7 +30,7 @@ let parseArgs (argv: string[]) : Map<string, string> * string list =
 let parseImageCommand (line: string) : string * string =
     let rest = line.Substring("@image ".Length).Trim()
 
-    if rest.StartsWith "\"" then
+    if rest.StartsWith("\"", StringComparison.Ordinal) then
         match rest.IndexOf('"', 1) with
         | i when i > 0 -> rest.Substring(1, i - 1), rest.Substring(i + 1).Trim()
         | _ -> rest.Substring 1, ""
@@ -52,7 +52,7 @@ let classifyInput (line: string) : InputLine =
         Eof
     elif String.IsNullOrWhiteSpace line then
         Blank
-    elif line.StartsWith "@image " then
+    elif line.StartsWith("@image ", StringComparison.Ordinal) then
         ImageCmd(parseImageCommand line)
     else
         Say line
