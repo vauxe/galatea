@@ -39,7 +39,8 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
 - Say model, loop, ledger, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
-- `seed/constitution.md` is the exception: it is first-person seed text for the agent.
+- `seed/constitution.md` is repository seed material: it may use first-person
+  agent text, but it is not an implicit runtime default.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
 
 ## Build, Test, Run
@@ -54,7 +55,7 @@ dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list u
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- <store-dir>  # positional explicit store path
+dotnet run --project src/Galatea.App -- --role <role> --store <store-dir>
 ```
 
 Test kinds:

@@ -59,7 +59,9 @@ let ``Program.parseImageCommand splits path and caption, supporting quoted paths
         ("C:\\Users\\Ada\\My Photos\\a.png", "")
         "quoted Windows path may contain spaces"
 
-let ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored`` () =
+let ``Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored``
+    ()
+    =
     let flags, pos =
         Program.parseArgs
             [| "--role"
@@ -73,11 +75,62 @@ let ``Program.parseArgs splits --key value flags from positionals; a valueless t
     Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
     Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
     Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
-    Expect.equal pos [ "/srv/store" ] "a bare arg is the positional store"
+    Expect.equal pos [ "/srv/store" ] "a bare arg remains an unexpected positional"
     let flags2, pos2 = Program.parseArgs [| "/store"; "--store" |] // trailing valueless flag
-    Expect.equal pos2 [ "/store" ] "the positional still parses"
+    Expect.equal pos2 [ "/store" ] "the positional still parses as unexpected"
     Expect.isFalse (Map.containsKey "store" flags2) "a trailing valueless flag is dropped, not assigned an empty value"
-    Expect.equal (Program.parseArgs [||]) (Map.empty, []) "no args → no flags, no positionals (today's default path)"
+    Expect.equal (Program.parseArgs [||]) (Map.empty, []) "no args → no flags, no positionals"
+
+let ``Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role`` () =
+    let cfgRoot = tmpDir ()
+    let prevC = Environment.GetEnvironmentVariable "XDG_CONFIG_HOME"
+
+    try
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", cfgRoot)
+
+        Expect.equal (Program.resolveRole None) None "no explicit role and no default role means no role"
+
+        let scholarRole = Path.Combine(cfgRoot, "galatea", "roles", "scholar")
+        Directory.CreateDirectory scholarRole |> ignore
+        File.WriteAllText(Path.Combine(scholarRole, "constitution.md"), "I am a configured role.")
+
+        Expect.equal
+            (Program.resolveRole None)
+            None
+            "a lone non-default role is not auto-picked; pass --role scholar explicitly"
+
+        let defaultRole = Path.Combine(cfgRoot, "galatea", "roles", "default")
+        Directory.CreateDirectory defaultRole |> ignore
+        File.WriteAllText(Path.Combine(defaultRole, "constitution.md"), "I am a configured role.")
+
+        Expect.equal
+            (Program.resolveRole None)
+            (Some("default", defaultRole))
+            "a configured default role is still picked automatically"
+
+        let customRole = Path.Combine(tmpDir (), "custom")
+        let expectedName, expectedDir = Layout.roleNameAndDir customRole
+
+        Expect.equal
+            (Program.resolveRole (Some customRole))
+            (Some(expectedName, expectedDir))
+            "an explicit role path remains valid"
+    finally
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", prevC)
+
+let ``Program.resolveStore uses only --store or the derived role-project store`` () =
+    let project = Path.Combine(tmpDir (), "project")
+    let explicitStore = Path.Combine(tmpDir (), "store")
+
+    Expect.equal
+        (Program.resolveStore (Some explicitStore) "default" project)
+        (Path.GetFullPath explicitStore)
+        "--store is the explicit store path"
+
+    Expect.equal
+        (Program.resolveStore None "default" project)
+        (Layout.derivedStore "default" project)
+        "without --store, the store is derived from role and project"
 
 let ``Program.classifyInput routes EOF / blank / image-command / speech`` () =
     Expect.equal (Program.classifyInput null) (Program.Eof) "null is EOF"
@@ -136,8 +189,14 @@ let tests =
                     "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces"
                     ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
                 testCase
-                    "Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored"
-                    ``Program.parseArgs splits --key value flags from positionals; a valueless trailing flag is ignored``
+                    "Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored"
+                    ``Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored``
+                testCase
+                    "Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role"
+                    ``Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role``
+                testCase
+                    "Program.resolveStore uses only --store or the derived role-project store"
+                    ``Program.resolveStore uses only --store or the derived role-project store``
                 testCase
                     "Program.classifyInput routes EOF / blank / image-command / speech"
                     ``Program.classifyInput routes EOF / blank / image-command / speech``
