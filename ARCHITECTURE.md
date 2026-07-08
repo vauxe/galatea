@@ -377,9 +377,9 @@ A store contains:
 - copied seed files such as the constitution.
 
 The role, project, config, seed, and store layout is specified in
-[docs/layout-and-config.md](docs/layout-and-config.md). The cwd seed, project
-config, and `cwd/.galatea` store are fallback cases in that layout, not a
-separate source of truth.
+[docs/layout-and-config.md](docs/layout-and-config.md). A role must resolve
+explicitly or through the configured role directory; a store is either explicit
+or derived from `(role, project)`.
 
 Recovery reads the last SQLite snapshot and re-folds the event tail past its
 watermark. In-flight tool commands come from the durable outbox (each entry

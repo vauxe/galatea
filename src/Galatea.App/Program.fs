@@ -8,12 +8,12 @@ open Galatea.Core
 open Galatea.Runtime
 
 // One directory holds the whole durable instance (`state.sqlite`, memory projections, status, logs, blobs, seed) — self-hosted, on hardware
-// the person keeps. main resolves where it lives from --store / a positional arg / the (role, project)
-// convention / the cwd default; see the resolution block in main.
+// the person keeps. main resolves where it lives from --store or the (role, project) convention; see the resolution
+// block in main.
 //
 // Split argv into (flags, positionals): a `--key value` pair becomes flags.[key]; anything else is positional. A
-// trailing `--key` with no value is ignored (no boolean flags today). Pure — the resolution it feeds (store / role
-// / project / config layer) is unit-tested through this.
+// trailing `--key` with no value is ignored (no boolean flags today). Pure — the resolution it feeds (role / store /
+// project / config layer) is unit-tested through this.
 let parseArgs (argv: string[]) : Map<string, string> * string list =
     let rec go i flags pos =
         if i >= argv.Length then
@@ -58,6 +58,26 @@ let classifyInput (line: string) : InputLine =
     else
         Say line
 
+let private isRoleDir (dir: string) =
+    File.Exists(Path.Combine(dir, "constitution.md"))
+
+let resolveRole (explicitRole: string option) : (string * string) option =
+    match explicitRole with
+    | Some r when r <> "" -> Some(Layout.roleNameAndDir r)
+    | _ ->
+        let rolesDir = Layout.rolesDir ()
+        let defaultRole = Path.Combine(rolesDir, "default")
+
+        if isRoleDir defaultRole then
+            Some("default", defaultRole)
+        else
+            None
+
+let resolveStore (explicitStore: string option) (roleName: string) (project: string) : string =
+    match explicitStore with
+    | Some s when s <> "" -> Path.GetFullPath s
+    | _ -> Layout.derivedStore roleName project
+
 // Operational logging is the shell's, not the model's: stderr, so the expressed output (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
 
@@ -67,6 +87,12 @@ let main argv =
     let flags, positionals = parseArgs argv
     let flag k = Map.tryFind k flags
 
+    match positionals |> List.filter (fun p -> not (String.IsNullOrWhiteSpace p)) with
+    | [] -> ()
+    | p :: _ ->
+        log (sprintf "unexpected positional argument '%s' — use --store <dir> for an explicit store path" p)
+        Environment.Exit 1
+
     // The PROJECT this instance works for: --project, else the cwd. It locates the per-project config layer and, by
     // convention, keys the store — so two projects under one role stay distinct instances.
     let project =
@@ -75,48 +101,23 @@ let main argv =
         | _ -> cwd
 
     // The ROLE (the model-agnostic seed: constitution + optional profile/skills): --role names one (a bare name under
-    // <configHome>/roles/, a path used verbatim). Absent: auto-pick a LONE role under <configHome>/roles/, else
-    // 'default' there, else fall back to <cwd>/seed — today's single-instance layout. roleName (when there is one)
-    // keys the store. (The role/project convention adds no external reach; reach stays default-none,
-    // enabled only by the `tools` config; automatic tool access is ruled out by that floor — see docs/layout-and-config.md.)
-    let roleNameOpt, roleDir =
-        match flag "role" with
-        | Some r when r <> "" -> let (n, d) = Layout.roleNameAndDir r in (Some n, d)
-        | _ ->
-            let rolesDir = Layout.rolesDir ()
-            // a real role is a dir holding constitution.md — so a stray dir (.git, an editor backup, a tmp) under
-            // roles/ can't hijack the lone-pick and make a no-role run crash at genesis on a missing constitution.
-            let isRole d =
-                File.Exists(Path.Combine(d, "constitution.md"))
+    // <configHome>/roles/, a path used verbatim). Absent: use <configHome>/roles/default. A run without a role has no
+    // seed contract. The role name keys the derived store. (The role/project convention adds no external reach; reach
+    // stays default-none, enabled only by the `tools` config; automatic tool access is ruled out by that floor — see
+    // docs/layout-and-config.md.)
+    let roleName, roleDir =
+        match resolveRole (flag "role") with
+        | Some role -> role
+        | None ->
+            log
+                "no role configured — pass --role <name-or-path> or create ~/.config/galatea/roles/default/constitution.md"
 
-            let entries =
-                try
-                    (if Directory.Exists rolesDir then
-                         Directory.GetDirectories rolesDir |> Array.filter isRole
-                     else
-                         [||])
-                with _ ->
-                    [||]
+            Environment.Exit 1
+            "", ""
 
-            let defaultRole = Path.Combine(rolesDir, "default")
-
-            if entries.Length = 1 then
-                (Some(Path.GetFileName(entries.[0].TrimEnd(Path.DirectorySeparatorChar, '/'))), entries.[0])
-            elif isRole defaultRole then
-                (Some "default", defaultRole)
-            else
-                (None, Path.Combine(cwd, "seed")) // the degenerate single-instance case: seed beside the cwd
-
-    // The STORE (this instance's whole durable state): --store, else a positional arg, else the
-    // convention-derived per-(role, project) path under <stateHome>, else today's <cwd>/.galatea.
-    let dir =
-        match flag "store", List.tryHead positionals with
-        | Some s, _ when s <> "" -> Path.GetFullPath s
-        | _, Some p when not (String.IsNullOrWhiteSpace p) -> p // a bare positional arg is the store
-        | _ ->
-            match roleNameOpt with
-            | Some roleName -> Layout.derivedStore roleName project
-            | None -> Path.Combine(cwd, ".galatea")
+    // The STORE (this instance's whole durable state): --store, else the convention-derived per-(role, project) path
+    // under <stateHome>.
+    let dir = resolveStore (flag "store") roleName project
 
     // The config STACK (docs/layout-and-config.md § Merge Stack; later overrides earlier): the shared user config, the per-project
     // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
@@ -145,10 +146,8 @@ let main argv =
     let lastPromptChars = ref 0 // char size of the last assembled input (set via Loop.Env.notePromptChars); paired with the returned token count to estimate the budget
     let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
     // The resolved layout (helps when running several instances): which role seeds this store and which project it
-    // serves. Only when a role is in play — the degenerate single-instance case (no role, store = <cwd>/.galatea) logs nothing.
-    (match roleNameOpt with
-     | Some rn -> log (sprintf "role — %s (%s); project %s" rn roleDir project)
-     | None -> ())
+    // serves.
+    log (sprintf "role — %s (%s); project %s" roleName roleDir project)
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
     let storeLock =

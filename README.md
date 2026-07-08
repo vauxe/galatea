@@ -96,10 +96,15 @@ enabling filesystem, shell, or MCP reach.
 
 ## Seed And Role
 
-`seed/constitution.md` is the default given. It states only facts about the
-runtime and should stay first-person. An owner may provide a richer role seed or
-optional `seed/profile.md`; the runtime seeds the pinned `profile` entry from it
-once, and the model curates its pinned entries after that.
+Roles live under `~/.config/galatea/roles/<name>/` unless `--role <path>` is
+used. A role must provide `constitution.md` and may provide `profile.md` and
+`skills/`. Without `--role`, Galatea uses `roles/default` if it exists; otherwise
+startup fails.
+
+The repository `seed/constitution.md` is seed material an owner may copy into a
+role. At genesis, the runtime copies the role constitution into the store once.
+An optional role `profile.md` seeds the pinned `profile` entry once; after that,
+the model curates pinned entries through memory tools.
 
 ## License
 
