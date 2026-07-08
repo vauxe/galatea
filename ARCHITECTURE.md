@@ -328,8 +328,9 @@ confinement arrives with the OS sandbox backend, not before.
 `find_tool`, `wake`, and `skill` are built-ins; `spawn` is
 delegation with a separate ledger, not raw tool reach.
 
-External tools are provided in this order (opt-in mechanics and safety caveats
-are in [docs/tool-access.md](docs/tool-access.md)):
+External tools are provided in this order. Current config mechanics are in
+[docs/layout-and-config.md](docs/layout-and-config.md); the target process
+sandbox boundary is in [docs/sandbox.md](docs/sandbox.md).
 
 - **`run`:** the universal local actuator through the platform shell,
   synchronous or as a session.

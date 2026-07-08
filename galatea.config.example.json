@@ -96,7 +96,8 @@
 
   // OPTIONAL: external reach added by this config layer. With no earlier config layer, omitting `tools` or leaving it
   // empty means no external tools. Config layers merge arrays, so tools from earlier user/project layers still apply.
-  // Add only entries whose reach you accept; examples live in docs/tool-access.md. `fs` entries are ToolAccess-bounded and cannot
-  // expose the store. `run` and stdio MCP are unconfined when enabled; MCP Streamable HTTP uses `url` and is a trusted endpoint.
+  // Add only entries whose reach you accept; examples live in docs/layout-and-config.md. The target process sandbox design
+  // is in docs/sandbox.md. `fs` entries are ToolAccess-bounded and cannot expose the store. `run` and stdio MCP are
+  // unconfined when enabled; MCP Streamable HTTP uses `url` and is a trusted endpoint.
   "tools": []
 }

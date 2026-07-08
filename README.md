@@ -15,7 +15,7 @@ execution, and honest failure reporting. Prefer precise terms such as
 - [ARCHITECTURE.md](ARCHITECTURE.md) - design contract, terminology, and
   invariants.
 - [docs/README.md](docs/README.md) - focused design notes for memory, layout,
-  config, and tool access.
+  config, and sandboxing.
 - [AGENTS.md](AGENTS.md) - contributor and coding-agent workflow rules.
 
 ## Quick Start
@@ -91,8 +91,9 @@ OpenAI provider kinds require `contextWindow` because their models endpoint does
 not report one. Anthropic can discover the input window. `maxTokens` is an
 output cap and can be set manually when discovery is unavailable.
 
-Tool access entries are opt-in. See [docs/tool-access.md](docs/tool-access.md) before
-enabling filesystem, shell, or MCP reach.
+Tool access entries are opt-in. Current config rules are in
+[docs/layout-and-config.md](docs/layout-and-config.md); the target process
+sandbox boundary is in [docs/sandbox.md](docs/sandbox.md).
 
 ## Seed And Role
 
