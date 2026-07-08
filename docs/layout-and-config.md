@@ -115,9 +115,38 @@ Path resolution and config loading do not authorize tools.
 - Inward/delegation tools (`recall`, `status`, `find_tool`, memory tools,
   `wake`, `skill`, `spawn`) do not go through `ToolAccess`.
 
-See [tool-access.md](tool-access.md) and
-[ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access) for the full
-trust boundary.
+Example entries:
+
+```jsonc
+{
+  "kind": "fs",
+  "reads": ["/srv/galatea-workspace"],
+  "writes": ["/srv/galatea-workspace"]
+}
+
+{
+  "kind": "run",
+  "unconfined": true,
+  "timeout": 120
+}
+
+{
+  "kind": "mcp",
+  "command": "npx",
+  "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
+  "prefix": "files"
+}
+
+{
+  "kind": "mcp",
+  "url": "http://127.0.0.1:8765/mcp",
+  "prefix": "local"
+}
+```
+
+See [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access) for the
+current trust boundary and [sandbox.md](sandbox.md) for the target process
+sandbox design.
 
 ## Code
 
