@@ -30,10 +30,10 @@ module Store =
     let statePath (dir: string) = Path.Combine(dir, "state.sqlite")
 
     let private orderOf (id: string) =
-        match id.Split(':') with
+        match id.Split ':' with
         | [| s; i |] ->
             match Int32.TryParse s, Int32.TryParse i with
-            | (true, seq), (true, idx) when seq >= 1 && idx >= 0 && id = sprintf "%d:%d" seq idx -> (seq, idx)
+            | (true, seq), (true, idx) when seq >= 1 && idx >= 0 && id = sprintf "%d:%d" seq idx -> seq, idx
             | _ -> failwithf "malformed outbox id %s" id
         | _ -> failwithf "malformed outbox id %s" id
 
@@ -128,7 +128,7 @@ module Store =
         validateSnapshotWatermarkAgainst conn.DataSource (validateEventSequenceTx conn tx) watermark
 
     let private validateState source (state: State) =
-        if (not state.callOwed) && not (Set.isEmpty state.pendingToolCalls) then
+        if not state.callOwed && not (Set.isEmpty state.pendingToolCalls) then
             failwithf "snapshot state in %s has pending tool calls but no owed model step (corruption)" source
 
     let private requireNextEventSeq conn tx seq =
@@ -161,8 +161,8 @@ module Store =
         while reader.Read() do
             columns.Add
                 { name = reader.GetString(1).ToLowerInvariant()
-                  notNull = reader.GetInt32(3) <> 0
-                  primaryKeyOrdinal = reader.GetInt32(5) }
+                  notNull = reader.GetInt32 3 <> 0
+                  primaryKeyOrdinal = reader.GetInt32 5 }
 
         List.ofSeq columns
 
@@ -236,7 +236,7 @@ module Store =
 
     let private validateOutboxRows (conn: SqliteConnection) =
         let maxSeq = validateEventSequence conn
-        let seen = System.Collections.Generic.HashSet<int64 * int64>()
+        let seen = Collections.Generic.HashSet<int64 * int64>()
         use cmd = conn.CreateCommand()
         cmd.CommandText <- "SELECT id, seq, idx, command_json, status FROM outbox ORDER BY seq, idx;"
         use reader = cmd.ExecuteReader()

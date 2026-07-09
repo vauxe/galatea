@@ -16,8 +16,7 @@ module Genesis =
     let private writeDurable (dir: string) (path: string) (text: string) =
         let bytes = Encoding.UTF8.GetBytes text
 
-        let tmp =
-            Path.Combine(dir, ".constitution." + Guid.NewGuid().ToString("N") + ".tmp")
+        let tmp = Path.Combine(dir, ".constitution." + Guid.NewGuid().ToString "N" + ".tmp")
 
         try
             use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)

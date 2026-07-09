@@ -1,14 +1,8 @@
 module Galatea.App.LiveEndToEndTests
 
 open Expecto
-open Galatea.TestSupport
 
-open System
 open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
-open Galatea.Core
-open Galatea.Runtime
 open Galatea.App
 open Galatea.App.RuntimeEndToEndSupport
 
@@ -19,7 +13,7 @@ let ``LIVE (opt-in): the model produces a spoken reply to a greeting`` () =
     | Some cfg ->
         let b = liveHarness cfg [] ""
         hears b "Hello — please greet me back in one short sentence." |> ignore
-        Expect.isNonEmpty (b.said) "should be non-empty" // the real model actually produced words
+        Expect.isNonEmpty b.said "should be non-empty" // the real model actually produced words
 
 let ``LIVE (opt-in): the models endpoint discovers the window (Anthropic) or honestly reports none (OpenAI)`` () =
     match liveCfg () with
@@ -32,8 +26,7 @@ let ``LIVE (opt-in): the models endpoint discovers the window (Anthropic) or hon
         let baseUrl =
             p.baseUrl |> Option.defaultValue (ModelAdapter.defaultBaseUrl kindName)
 
-        let (maxIn, maxOut) =
-            (ModelAdapter.discoverModel kindName baseUrl key p.model).Result
+        let maxIn, maxOut = (ModelAdapter.discoverModel kindName baseUrl key p.model).Result
 
         match kindName with
         | "anthropic" ->
@@ -62,8 +55,8 @@ let ``LIVE (opt-in): the model writes a file when asked, using the fs tool`` () 
                 path)
         |> ignore
 
-        Expect.isTrue (File.Exists path) ("the model should have written the file via fs_write")
-        Expect.stringContains (File.ReadAllText path) ("BANANA") "should contain"
+        Expect.isTrue (File.Exists path) "the model should have written the file via fs_write"
+        Expect.stringContains (File.ReadAllText path) "BANANA" "should contain"
 
 let ``LIVE (opt-in): the model remembers a fact and recalls it on a later message`` () =
     match liveCfg () with
@@ -77,7 +70,7 @@ let ``LIVE (opt-in): the model remembers a fact and recalls it on a later messag
         hears b "What is my favorite number? Use your recall tool if you need to."
         |> ignore
 
-        Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("42") "should contain"
+        Expect.stringContains (String.concat " " (List.ofSeq b.said)) "42" "should contain"
 
 let ``LIVE (opt-in): the model keeps the conversation thread across messages`` () =
     match liveCfg () with
@@ -86,7 +79,7 @@ let ``LIVE (opt-in): the model keeps the conversation thread across messages`` (
         let b = liveHarness cfg [] ""
         hears b "My name is Kai. Please remember it for this conversation." |> ignore
         hears b "What is my name?" |> ignore
-        Expect.stringContains (String.concat " " (List.ofSeq b.said)) ("Kai") "should contain"
+        Expect.stringContains (String.concat " " (List.ofSeq b.said)) "Kai" "should contain"
 
 let ``LIVE (opt-in): prompt caching is wired — a later message READS the cached prefix`` () =
     match liveCfg () with

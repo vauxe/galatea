@@ -41,7 +41,7 @@ module OpenAiChat =
                                    tool_calls = List.toArray tc |}
                         )
                 | Tool ->
-                    for (id, _, o) in resultsOf t.content do
+                    for id, _, o in resultsOf t.content do
                         out.Add(
                             box
                                 {| role = "tool"
@@ -125,26 +125,26 @@ module OpenAiChat =
                 else
                     use d = JsonDocument.Parse payload
 
-                    (match tryProp d.RootElement "error" with
-                     | Some e when e.ValueKind = JsonValueKind.Object ->
-                         failure <- Some(strProp e "message" "stream error")
-                     | _ -> ())
+                    match tryProp d.RootElement "error" with
+                    | Some e when e.ValueKind = JsonValueKind.Object ->
+                        failure <- Some(strProp e "message" "stream error")
+                    | _ -> ()
 
-                    (match tryProp d.RootElement "usage" with
-                     | Some u when u.ValueKind = JsonValueKind.Object ->
-                         let cached =
-                             tryProp u "prompt_tokens_details"
-                             |> Option.map (fun pd -> intProp pd "cached_tokens")
-                             |> Option.defaultValue 0
+                    match tryProp d.RootElement "usage" with
+                    | Some u when u.ValueKind = JsonValueKind.Object ->
+                        let cached =
+                            tryProp u "prompt_tokens_details"
+                            |> Option.map (fun pd -> intProp pd "cached_tokens")
+                            |> Option.defaultValue 0
 
-                         reportUsage (
-                             sprintf
-                                 "in=%d out=%d%s"
-                                 (intProp u "prompt_tokens")
-                                 (intProp u "completion_tokens")
-                                 (if cached > 0 then sprintf " cache_read=%d" cached else "")
-                         )
-                     | _ -> ())
+                        reportUsage (
+                            sprintf
+                                "in=%d out=%d%s"
+                                (intProp u "prompt_tokens")
+                                (intProp u "completion_tokens")
+                                (if cached > 0 then sprintf " cache_read=%d" cached else "")
+                        )
+                    | _ -> ()
 
                     match arrProp d.RootElement "choices" with
                     | first :: _ ->
@@ -157,17 +157,17 @@ module OpenAiChat =
 
                         match tryProp first "delta" with
                         | Some delta ->
-                            (match strProp delta "content" "" with
-                             | "" -> ()
-                             | c ->
-                                 text.Append c |> ignore
-                                 stream c)
+                            match strProp delta "content" "" with
+                            | "" -> ()
+                            | c ->
+                                text.Append c |> ignore
+                                stream c
 
-                            (match strProp delta "refusal" "" with
-                             | "" -> ()
-                             | r ->
-                                 text.Append r |> ignore
-                                 stream r)
+                            match strProp delta "refusal" "" with
+                            | "" -> ()
+                            | r ->
+                                text.Append r |> ignore
+                                stream r
 
                             reasoning.Append(strProp delta "reasoning_content" "") |> ignore
 
@@ -181,9 +181,9 @@ module OpenAiChat =
                                     match toolCalls.TryGetValue idx with
                                     | true, e -> e
                                     | _ ->
-                                        (let e = StringBuilder(), StringBuilder() in
-                                         toolCalls.[idx] <- e
-                                         e)
+                                        let e = StringBuilder(), StringBuilder() in
+                                        toolCalls.[idx] <- e
+                                        e
 
                                 match tryProp tc "function" with
                                 | Some fn ->
@@ -200,7 +200,7 @@ module OpenAiChat =
             | None when not completed -> return failwith "openai stream ended before [DONE]"
             | None when
                 toolCalls
-                |> Seq.exists (fun kv -> let (n, a) = kv.Value in n.Length = 0 || a.Length = 0)
+                |> Seq.exists (fun kv -> let n, a = kv.Value in n.Length = 0 || a.Length = 0)
                 ->
                 return failwith "openai stream ended with an incomplete tool_call"
             | None when finishReasonToolCalls && toolCalls.Count = 0 ->
@@ -208,7 +208,7 @@ module OpenAiChat =
             | None ->
                 let requests =
                     [ for kv in toolCalls do
-                          let (n, a) = kv.Value in
+                          let n, a = kv.Value in
 
                           if n.Length > 0 then
                               yield
@@ -219,9 +219,9 @@ module OpenAiChat =
                     { text = text.ToString()
                       toolCalls = requests
                       reasoning =
-                        (match reasoning.ToString() with
-                         | "" -> None
-                         | r -> Some r) }
+                        match reasoning.ToString() with
+                        | "" -> None
+                        | r -> Some r }
         }
 
     let create
@@ -245,7 +245,7 @@ module OpenAiChat =
                         openAiStreamReply
                             stream
                             reportUsage
-                            (baseUrl.TrimEnd('/') + "/chat/completions")
+                            (baseUrl.TrimEnd '/' + "/chat/completions")
                             [ "Authorization", "Bearer " + key () ]
                             body
                             ct

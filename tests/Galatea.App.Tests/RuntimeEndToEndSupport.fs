@@ -1,12 +1,10 @@
 module Galatea.App.RuntimeEndToEndSupport
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
 open System.Threading.Tasks
-open System.Threading.Channels
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -15,7 +13,7 @@ open Galatea.App
 
 let internal tmp () =
     let d =
-        Path.Combine(Path.GetTempPath(), "galatea-e2e-" + Guid.NewGuid().ToString("N"))
+        Path.Combine(Path.GetTempPath(), "galatea-e2e-" + Guid.NewGuid().ToString "N")
 
     Directory.CreateDirectory d |> ignore
     d
@@ -39,7 +37,7 @@ let internal callC tool args : ModelResponse =
 let internal callsC calls : ModelResponse = reply "" calls
 
 let internal modelScript (replies: ModelResponse list) : Model =
-    let q = System.Collections.Generic.Queue<ModelResponse>(replies)
+    let q = Collections.Generic.Queue<ModelResponse> replies
     { respond = fun _ _ -> Task.FromResult(if q.Count > 0 then q.Dequeue() else reply "" []) } // exhausted → rest (never loops)
 
 // what the model "sees" in a prompt, as TEXT — the framed system, plus each recent message's content with tool
@@ -54,7 +52,7 @@ let internal blockText (b: Part) =
     | ToolResult(_, _, Refused r) -> r
 
 let internal promptText (p: Prompt) =
-    (p.system @ (p.recent |> List.collect (fun t -> t.content)))
+    p.system @ (p.recent |> List.collect (fun t -> t.content))
     |> List.map blockText
     |> String.concat "\n"
 
@@ -120,14 +118,14 @@ let internal mkHarnessF
 
     let ui: Ui =
         { display =
-            (fun s ->
+            fun s ->
                 said.Add s
-                Task.FromResult())
-          stream = (fun d -> streamed.Add d)
+                Task.FromResult()
+          stream = fun d -> streamed.Add d
           notify =
-            (fun n ->
+            fun n ->
                 notices.Add n
-                Task.FromResult()) }
+                Task.FromResult() }
 
     let model = mkModel blobs ui.stream (fun u -> usage.Add u) // ui first, so a streaming adapter surfaces live deltas + usage through it
     let memory = FileMemory.create dir clock
@@ -191,11 +189,11 @@ let internal mkHarnessF
           eventWindow = eventWindow
           timeout = timeout
           toolTimeout = toolTimeout
-          externalTool = (fun (ToolName n) -> n = "spawn" || Map.containsKey n provisioned) // same classification Program wires
-          pace = (fun () -> Task.FromResult())
-          constitution = (fun () -> [ Text "I am Galatea — native to the model." ])
-          pinned = (fun () -> FileMemory.readPinned dir)
-          report = (fun rs -> statusSnapshot.Value <- rs)
+          externalTool = fun (ToolName n) -> n = "spawn" || Map.containsKey n provisioned // same classification Program wires
+          pace = fun () -> Task.FromResult()
+          constitution = fun () -> [ Text "I am Galatea — native to the model." ]
+          pinned = fun () -> FileMemory.readPinned dir
+          report = fun rs -> statusSnapshot.Value <- rs
           notePromptChars = ignore }
 
     Store.writeSnapshot dir 0 State.initial // genesis anchor (no seed copy needed — constitution is furnished directly)
@@ -272,9 +270,9 @@ let internal saidContains (live: Live) (text: string) =
 
 
 let internal freePort () =
-    let l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    let l = new Net.Sockets.TcpListener(Net.IPAddress.Loopback, 0)
     l.Start()
-    let p = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    let p = (l.LocalEndpoint :?> Net.IPEndPoint).Port
     l.Stop()
     p
 
@@ -362,16 +360,16 @@ let internal anthropicToolUse (tool: string) (argsJson: string) =
 let internal withFakeProvider (fallback: string) (responses: string list) (f: string -> unit) =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
-    let q = System.Collections.Concurrent.ConcurrentQueue<string>(responses)
+    let q = Collections.Concurrent.ConcurrentQueue<string> responses
 
     let serve () =
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore // drain the request
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore // drain the request
 
                 let body =
                     match q.TryDequeue() with
@@ -385,10 +383,10 @@ let internal withFakeProvider (fallback: string) (responses: string list) (f: st
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/'))
+        f (prefix.TrimEnd '/')
     finally
         listener.Stop()
 
@@ -406,7 +404,7 @@ let internal withFakeAnthropic (responses: string list) (f: string -> unit) =
 let internal withFlakyProvider (failures: int) (success: string) (f: string -> unit) =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let count = ref 0
@@ -415,7 +413,7 @@ let internal withFlakyProvider (failures: int) (success: string) (f: string -> u
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 let n = System.Threading.Interlocked.Increment count
 
                 let body =
@@ -432,10 +430,10 @@ let internal withFlakyProvider (failures: int) (success: string) (f: string -> u
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/'))
+        f (prefix.TrimEnd '/')
     finally
         listener.Stop()
 
@@ -445,16 +443,16 @@ let internal withFakeResponsesCapturing (responses: string list) (f: string -> R
     let captured = ResizeArray<string>()
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
-    let q = System.Collections.Concurrent.ConcurrentQueue<string>(responses)
+    let q = Collections.Concurrent.ConcurrentQueue<string> responses
 
     let serve () =
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                let body = (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd()
+                let body = (new StreamReader(ctx.Request.InputStream)).ReadToEnd()
                 lock captured (fun () -> captured.Add body)
 
                 let resp =
@@ -469,10 +467,10 @@ let internal withFakeResponsesCapturing (responses: string list) (f: string -> R
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/')) captured
+        f (prefix.TrimEnd '/') captured
     finally
         listener.Stop()
 
@@ -482,21 +480,21 @@ let internal withFakeResponsesCapturing (responses: string list) (f: string -> R
 let internal withScriptedProvider (script: (int * string) list) (fallback: string) (f: string -> unit) =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
-    let q = System.Collections.Concurrent.ConcurrentQueue<int * string>(script)
+    let q = Collections.Concurrent.ConcurrentQueue<int * string> script
 
     let serve () =
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
 
                 let status, body =
                     match q.TryDequeue() with
                     | true, sb -> sb
-                    | _ -> (200, fallback)
+                    | _ -> 200, fallback
 
                 ctx.Response.StatusCode <- status
 
@@ -509,10 +507,10 @@ let internal withScriptedProvider (script: (int * string) list) (fallback: strin
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/'))
+        f (prefix.TrimEnd '/')
     finally
         listener.Stop()
 
@@ -521,7 +519,7 @@ let internal withScriptedProvider (script: (int * string) list) (fallback: strin
 let internal withAuthCapturingAnthropic (sink: ResizeArray<string>) (f: string -> unit) =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
 
@@ -529,7 +527,7 @@ let internal withAuthCapturingAnthropic (sink: ResizeArray<string>) (f: string -
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
 
                 lock sink (fun () ->
                     sink.Add(ctx.Request.Headers.["Authorization"] |> Option.ofObj |> Option.defaultValue ""))
@@ -541,10 +539,10 @@ let internal withAuthCapturingAnthropic (sink: ResizeArray<string>) (f: string -
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/'))
+        f (prefix.TrimEnd '/')
     finally
         listener.Stop()
 
@@ -611,7 +609,7 @@ let rec internal findUp (start: string) (marker: string) : string option =
 
 // The built server DLL (the slnx builds it alongside the suite). None → not built → the test skips honestly.
 let internal claudeServerDll () : string option =
-    findUp (AppContext.BaseDirectory) "galatea.slnx"
+    findUp AppContext.BaseDirectory "galatea.slnx"
     |> Option.bind (fun root ->
         // search ONLY the bin/ output, and skip ref assemblies (obj/.../ref|refint) — a reference assembly is
         // metadata-only and `dotnet` can't run it, which would silently hang the handshake.

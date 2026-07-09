@@ -1,16 +1,10 @@
 module Galatea.Runtime.StoreTests
 
 open Expecto
-open Galatea.TestSupport
 
-open System
 open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
-open System.Collections.Generic
 open Galatea.Core
 open Galatea.Runtime
-open Microsoft.Data.Sqlite
 open Galatea.Runtime.UnitTestSupport
 
 
@@ -63,8 +57,8 @@ let ``event append then readLedgerAfter returns only events past the watermark``
     let dir = tmpDir ()
     Store.appendEvent dir 1 0L (Input(Sender "clock", [ Text "tick" ]))
     Store.appendEvent dir 2 0L (Input(msg "a"))
-    Expect.equal ((Store.readLedgerAfter dir 0).Length) (2) "should be equal"
-    Expect.equal (Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq)) ([ 2 ]) "should be equal"
+    Expect.equal (Store.readLedgerAfter dir 0).Length 2 "should be equal"
+    Expect.equal (Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq)) [ 2 ] "should be equal"
 
 let ``snapshot writes and reads back with its watermark`` () =
     let dir = tmpDir ()
@@ -76,8 +70,8 @@ let ``snapshot writes and reads back with its watermark`` () =
 
     match Store.readSnapshot dir with
     | Some s ->
-        Expect.equal (s.watermark) (5) "should be equal"
-        Expect.isTrue (s.state.callOwed) "should hold"
+        Expect.equal s.watermark 5 "should be equal"
+        Expect.isTrue s.state.callOwed "should hold"
     | None -> failwith "no snapshot"
 
 let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
@@ -94,8 +88,8 @@ let ``a present-but-corrupt snapshot fails loudly — never a silent None that w
             true
 
     Expect.isTrue
-        (threw)
-        ("a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned command)")
+        threw
+        "a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned command)"
 
 let ``snapshot state with pending calls but no owed model step fails loudly`` () =
     let dir = tmpDir ()
@@ -366,7 +360,7 @@ let ``outbox insert is idempotent — never resets an existing entry's status`` 
     Store.putOutboxIfAbsent dir e
     Store.updateOutbox dir { e with status = Done }
     Store.putOutboxIfAbsent dir e // must NOT reset to Queued
-    Expect.equal ((Store.readOutbox dir |> List.head).status) (Done) "should be equal"
+    Expect.equal (Store.readOutbox dir |> List.head).status Done "should be equal"
 
 let ``readOutbox returns entries in (seq, index) emission order, not filesystem order`` () =
     let dir = tmpDir ()
@@ -379,7 +373,7 @@ let ``readOutbox returns entries in (seq, index) emission order, not filesystem 
               command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
               status = Queued }
 
-    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "1:0"; "1:1"; "2:0"; "10:0" ]) "should be equal"
+    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) [ "1:0"; "1:1"; "2:0"; "10:0" ] "should be equal"
 
 let ``structured store writes do not create file-backed authority artifacts`` () =
     let dir = tmpDir ()
@@ -420,7 +414,7 @@ let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
     Store.updateOutbox dir { mk "1:0" with status = Done }
     Store.updateOutbox dir { mk "2:0" with status = Done }
     Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
-    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) ([ "2:0" ]) "should be equal"
+    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) [ "2:0" ] "should be equal"
 
 // ================= armed wakes (scheduled wake occasions) =================
 
@@ -430,7 +424,7 @@ let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` 
     Store.armWake dir (Instant 3000L)
     Store.armWake dir (Instant 1000L)
     Store.armWake dir (Instant 3000L) // same Instant again — must not duplicate
-    Expect.equal (Store.readWakes dir) ([ Instant 1000L; Instant 3000L ]) "should be equal"
+    Expect.equal (Store.readWakes dir) [ Instant 1000L; Instant 3000L ] "should be equal"
 
 let ``disarmWake removes one occasion, others remain; an absent disarm is a no-op`` () =
     let dir = tmpDir ()
@@ -439,9 +433,9 @@ let ``disarmWake removes one occasion, others remain; an absent disarm is a no-o
         Store.armWake dir (Instant ms)
 
     Store.disarmWake dir (Instant 2L)
-    Expect.equal (Store.readWakes dir) ([ Instant 1L; Instant 3L ]) "should be equal"
+    Expect.equal (Store.readWakes dir) [ Instant 1L; Instant 3L ] "should be equal"
     Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
-    Expect.equal (Store.readWakes dir) ([ Instant 1L; Instant 3L ]) "should be equal"
+    Expect.equal (Store.readWakes dir) [ Instant 1L; Instant 3L ] "should be equal"
 
 let private owed = { State.initial with callOwed = true } // a model step owed — folding a Reply from it stages its tool calls
 
@@ -452,10 +446,10 @@ let ``commit appends the event, snapshots state', and stages every command to th
     let ev = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
     let state', commands = Decide.decide owed ev // commands = [ its CallTool ]
     let seq = Persistence.commit dir 0 0L ev state' commands
-    Expect.equal (seq) (1) "should be equal"
-    Expect.equal ((Store.readLedgerAfter dir 0).Length) (1) "should be equal"
+    Expect.equal seq 1 "should be equal"
+    Expect.equal (Store.readLedgerAfter dir 0).Length 1 "should be equal"
     Expect.equal (Store.readSnapshot dir |> Option.map (fun s -> s.watermark)) (Some 1) "should be equal"
-    Expect.equal ((Store.readOutbox dir).Length) (commands.Length) "should be equal"
+    Expect.equal (Store.readOutbox dir).Length commands.Length "should be equal"
 
 let ``commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)``
     ()
@@ -469,7 +463,7 @@ let ``commit stages a memory-tool call to the outbox like any other CallTool (at
     let s2, e2 = Decide.decide owed reply
     Persistence.commit dir 0 0L reply s2 e2 |> ignore
     let outbox = Store.readOutbox dir
-    Expect.equal (outbox.Length) (1) "should be equal"
+    Expect.equal outbox.Length 1 "should be equal"
 
     Expect.isTrue
         (outbox
@@ -486,8 +480,8 @@ let private genesis () = s0
 let ``recover on genesis returns the genesis state at watermark 0`` () =
     let dir = tmpDir ()
     let wm, st = Persistence.recover dir genesis
-    Expect.equal (wm) (0) "should be equal"
-    Expect.equal (st) (s0) "should be equal"
+    Expect.equal wm 0 "should be equal"
+    Expect.equal st s0 "should be equal"
 
 let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
     let dir = tmpDir ()
@@ -499,8 +493,8 @@ let ``recover replays a committed-but-not-yet-snapshotted tail (crash between ap
     let s2, _ = Decide.decide s1 ev2
     Store.appendEvent dir 2 0L ev2 // event durable; snapshot still at 1
     let wm, st = Persistence.recover dir genesis
-    Expect.equal (wm) (2) "should be equal" // tail re-folded
-    Expect.equal (st) (s2) "should be equal" // state rebuilt to include fold 2 — nothing lost
+    Expect.equal wm 2 "should be equal" // tail re-folded
+    Expect.equal st s2 "should be equal" // state rebuilt to include fold 2 — nothing lost
 
 let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
     let dir = tmpDir ()
@@ -515,7 +509,7 @@ let ``recover preserves a Started outbox entry — re-staging never resets it`` 
 
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Expect.equal ((Store.readOutbox dir |> List.head).status) (Started) "should be equal" // re-staging never resets it
+    Expect.equal (Store.readOutbox dir |> List.head).status Started "should be equal" // re-staging never resets it
 
 let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
     let dir = tmpDir ()
@@ -530,7 +524,7 @@ let ``recover does not reset an already-done outbox entry (idempotent redrive, a
 
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Expect.equal ((Store.readOutbox dir |> List.head).status) (Done) "should be equal" // re-emitting on replay preserves Done
+    Expect.equal (Store.readOutbox dir |> List.head).status Done "should be equal" // re-emitting on replay preserves Done
 
 let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
     let dir = tmpDir ()
@@ -540,7 +534,7 @@ let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids �
     let before = Store.readOutbox dir |> List.length
     Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
     Persistence.recover dir genesis |> ignore
-    Expect.equal (Store.readOutbox dir |> List.length) (before) "should be equal" // same id re-staged → idempotent, count unchanged
+    Expect.equal (Store.readOutbox dir |> List.length) before "should be equal" // same id re-staged → idempotent, count unchanged
 
 // ================= persistence gaps: store lock · per-event ts · loud corruption =================
 
@@ -552,7 +546,7 @@ let ``the store lock allows one holder, refuses a second, and frees on release``
     | Some l1 ->
         Expect.isTrue
             (Option.isNone (Store.acquireLock dir))
-            ("a second process must be refused while the first holds it")
+            "a second process must be refused while the first holds it"
 
         l1.Dispose()
 
@@ -565,7 +559,7 @@ let ``a ledger event carries the per-event timestamp`` () =
     Store.appendEvent dir 1 1_700_000_000_000L (Input(msg "hi"))
 
     match Store.readLedgerAfter dir 0 with
-    | [ r ] -> Expect.equal (r.ts) (1_700_000_000_000L) "should be equal"
+    | [ r ] -> Expect.equal r.ts 1_700_000_000_000L "should be equal"
     | other -> failwithf "expected one ledger event, got %d" (List.length other)
 
 let ``a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)`` () =

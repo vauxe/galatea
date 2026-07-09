@@ -1,12 +1,10 @@
 module Galatea.App.ProviderEndToEndTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
 open System.Threading.Tasks
-open System.Threading.Channels
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -17,8 +15,8 @@ let ``real adapter, fake provider: the model greets back through the actual requ
     withFakeOpenAi [ openAiSay "hello, Kai" ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("hello, Kai") "should contain"
-        Expect.contains (b.usage) ("in=11 out=7") "the server's token usage was reported for status (observability)")
+        Expect.contains b.said "hello, Kai" "should contain"
+        Expect.contains b.usage "in=11 out=7" "the server's token usage was reported for status (observability)")
 
 let ``real adapter, fake provider: the model calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
@@ -31,15 +29,15 @@ let ``real adapter, fake provider: the model calls a tool natively, then replies
         let b = mkHarnessF (openAiModel baseUrl) [ fsAccess ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "should hold" // the native tool call really ran the fs tool
-        Expect.equal (File.ReadAllText path) ("WIRED") "should be equal"
-        Expect.contains (b.said) ("wrote it") "should contain") // and the next model call (over the tool result) returned text
+        Expect.equal (File.ReadAllText path) "WIRED" "should be equal"
+        Expect.contains b.said "wrote it" "should contain") // and the next model call (over the tool result) returned text
 
 let ``real adapter: a transient 503 is retried with backoff, then succeeds`` () =
     // a flaky provider: the first request gets a 503 (overloaded), the next succeeds. The adapter must retry (a transient
     // failure is not "the model is unreachable") and surface the eventual reply, not error on the first blip.
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let count = ref 0
@@ -48,7 +46,7 @@ let ``real adapter: a transient 503 is retried with backoff, then succeeds`` () 
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 let n = System.Threading.Interlocked.Increment count
                 let resp = ctx.Response
 
@@ -65,12 +63,12 @@ let ``real adapter: a transient 503 is retried with backoff, then succeeds`` () 
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        let b = mkHarnessF (openAiModel (prefix.TrimEnd('/'))) [] ""
+        let b = mkHarnessF (openAiModel (prefix.TrimEnd '/')) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("hello after retry") "the transient 503 was retried and then succeeded"
+        Expect.contains b.said "hello after retry" "the transient 503 was retried and then succeeded"
         Expect.isTrue (count.Value >= 2) "the request was retried (the server saw at least two attempts)"
     finally
         listener.Stop()
@@ -79,8 +77,8 @@ let ``real adapter, fake provider: a reply with only text (no tool call) becomes
     withFakeOpenAi [ openAiSay "just talking, no tool" ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.contains (b.said) ("just talking, no tool") "should contain" // the assistant text is spoken
-        Expect.isFalse (live.state.active) "should not hold")
+        Expect.contains b.said "just talking, no tool" "should contain" // the assistant text is spoken
+        Expect.isFalse live.state.active "should not hold")
 
 let ``real adapter, fake provider: Chat SSE accumulates content + tool-call args split across multiple chunks`` () =
     // the central streaming risk: per-index fragment accumulation must NOT reset each chunk. Split the spoken text across
@@ -90,7 +88,7 @@ let ``real adapter, fake provider: Chat SSE accumulates content + tool-call args
     let path = Path.Combine(ws, "split.txt")
     let argsFull = sprintf """{"path":%s,"content":"SPLIT"}""" (jstr path)
     let mid = argsFull.Length / 2
-    let frag1, frag2 = argsFull.Substring(0, mid), argsFull.Substring(mid)
+    let frag1, frag2 = argsFull.Substring(0, mid), argsFull.Substring mid
 
     let stream =
         sse """{"choices":[{"delta":{"content":"multi-"}}]}"""
@@ -108,27 +106,27 @@ let ``real adapter, fake provider: Chat SSE accumulates content + tool-call args
     withFakeOpenAi [ stream; openAiSay "done" ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [ fsAccess ws ] ""
         hears b "go" |> ignore
-        Expect.contains (b.said) ("multi-chunk") "the content fragments accumulated into the spoken text"
+        Expect.contains b.said "multi-chunk" "the content fragments accumulated into the spoken text"
         Expect.isTrue (File.Exists path) "the tool ran — its arguments accumulated across chunks into valid JSON"
-        Expect.equal (File.ReadAllText path) ("SPLIT") "the split arguments assembled correctly")
+        Expect.equal (File.ReadAllText path) "SPLIT" "the split arguments assembled correctly")
 
 let ``real adapter, fake provider: the Responses API path greets back through the actual request/response path`` () =
     withFakeResponses [ responsesSay "hello from Responses" ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("hello from Responses") "should contain") // the real responsesInput/responsesBody/extractResponses path ran
+        Expect.contains b.said "hello from Responses" "should contain") // the real responsesInput/responsesBody/extractResponses path ran
 
 let ``real adapter, fake provider: the Responses SSE stream surfaces text deltas live to the UI`` () =
     withFakeResponses [ responsesSay "live tokens" ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("live tokens") "the assembled reply still surfaces canonically"
+        Expect.contains b.said "live tokens" "the assembled reply still surfaces canonically"
 
         Expect.isTrue
             (b.streamed |> Seq.exists (fun d -> d.Contains "live tokens"))
             "the output_text.delta surfaced live through ui.stream"
 
-        Expect.contains (b.usage) ("in=11 out=7") "response.completed usage was reported for status")
+        Expect.contains b.usage "in=11 out=7" "response.completed usage was reported for status")
 
 let ``real adapter, fake provider: the Responses API path calls a tool natively, then replies with its result`` () =
     let ws = tmp ()
@@ -141,8 +139,8 @@ let ``real adapter, fake provider: the Responses API path calls a tool natively,
         let b = mkHarnessF (responsesModel baseUrl) [ fsAccess ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "should hold" // the flat function_call item really ran the fs tool
-        Expect.equal (File.ReadAllText path) ("RESP-WIRED") "should be equal"
-        Expect.contains (b.said) ("wrote it") "should contain") // and the next model call (over the function_call_output) returned text
+        Expect.equal (File.ReadAllText path) "RESP-WIRED" "should be equal"
+        Expect.contains b.said "wrote it" "should contain") // and the next model call (over the function_call_output) returned text
 
 let ``real adapter, fake provider: a mid-stream response.failed errors honestly, never a fabricated reply`` () =
     // the SSE opens 200 then carries an in-band failure (no usable output) — must surface as a ModelError + ModelUnavailable
@@ -153,9 +151,9 @@ let ``real adapter, fake provider: a mid-stream response.failed errors honestly,
     withFakeResponses [ failed ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "no words fabricated when the provider failed in-band"
-        Expect.contains (b.notices) (ModelUnavailable) "the in-band failure surfaces as the honest unreachable notice"
-        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+        Expect.isEmpty b.said "no words fabricated when the provider failed in-band"
+        Expect.contains b.notices ModelUnavailable "the in-band failure surfaces as the honest unreachable notice"
+        Expect.isFalse live.state.active "and the loop comes to rest, not frozen")
 
 let ``real adapter, fake provider: terminal response.incomplete commits the partial message, not an error`` () =
     let partial =
@@ -168,12 +166,12 @@ let ``real adapter, fake provider: terminal response.incomplete commits the part
         let live = hears b "hi"
 
         Expect.contains
-            (b.said)
-            ("partial")
+            b.said
+            "partial"
             "the provider gave terminal delta text without a completed item, so the partial message is still committed"
 
-        Expect.isEmpty (b.notices) "response.incomplete is a terminal truncation, not provider unreachable"
-        Expect.isFalse (live.state.active) "and cadence derives from the partial reply")
+        Expect.isEmpty b.notices "response.incomplete is a terminal truncation, not provider unreachable"
+        Expect.isFalse live.state.active "and cadence derives from the partial reply")
 
 let ``real adapter, fake provider: response.incomplete with filtered content errors honestly`` () =
     let filtered =
@@ -184,9 +182,9 @@ let ``real adapter, fake provider: response.incomplete with filtered content err
     withFakeResponses [ filtered ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "filtered partial output is not committed as a model message"
-        Expect.contains (b.notices) (ModelUnavailable) "content-filtered incomplete output errors at the boundary"
-        Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary error")
+        Expect.isEmpty b.said "filtered partial output is not committed as a model message"
+        Expect.contains b.notices ModelUnavailable "content-filtered incomplete output errors at the boundary"
+        Expect.isFalse live.state.active "and the loop comes to rest after the boundary error")
 
 let ``real adapter, fake provider: incomplete Responses tool-call stream errors honestly`` () =
     let partialTool =
@@ -199,9 +197,9 @@ let ``real adapter, fake provider: incomplete Responses tool-call stream errors 
     withFakeResponses [ partialTool ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "write a note"
-        Expect.isEmpty (b.said) "an incomplete tool call is not treated as silent rest"
-        Expect.contains (b.notices) (ModelUnavailable) "the incomplete tool-call stream errors at the boundary"
-        Expect.isFalse (live.state.active) "and the loop comes to rest after the boundary error")
+        Expect.isEmpty b.said "an incomplete tool call is not treated as silent rest"
+        Expect.contains b.notices ModelUnavailable "the incomplete tool-call stream errors at the boundary"
+        Expect.isFalse live.state.active "and the loop comes to rest after the boundary error")
 
 let ``real adapter, fake provider: the Responses reasoning path replays the encrypted reasoning item across a tool call``
     ()
@@ -228,19 +226,19 @@ let ``real adapter, fake provider: the Responses reasoning path replays the encr
         let b = mkHarnessF (responsesReasoningModel baseUrl) [ fsAccess ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "the function_call ran the fs tool"
-        Expect.contains (b.said) ("done reasoning") "the model returned text after the tool result"
+        Expect.contains b.said "done reasoning" "the model returned text after the tool result"
         // the CONTINUATION request (after the tool result) must replay the encrypted reasoning item — a store:false
         // reasoning continuation needs it (the API requires the reasoning item that preceded the function_call)
         Expect.isTrue (captured.Count >= 2) "two requests were made (initial + continuation)"
 
         Expect.stringContains
-            (captured.[captured.Count - 1])
-            ("ENCRT-XYZ")
+            captured.[captured.Count - 1]
+            "ENCRT-XYZ"
             "the continuation replays the encrypted reasoning item"
 
         Expect.stringContains
-            (captured.[captured.Count - 1])
-            ("reasoning.encrypted_content")
+            captured.[captured.Count - 1]
+            "reasoning.encrypted_content"
             "...and still requests encrypted reasoning on the continuation")
 
 let ``real adapter, fake provider: fromConfig routes openai-responses to the Responses API path`` () =
@@ -260,8 +258,8 @@ let ``real adapter, fake provider: fromConfig routes openai-responses to the Res
             hears b "hi" |> ignore
 
             Expect.contains
-                (b.said)
-                ("routed through Responses")
+                b.said
+                "routed through Responses"
                 "fromConfig selected the Responses provider and the full wire path ran"))
 
 let ``real adapter, fake provider: fromConfig routes by explicit provider kind, not profile name`` () =
@@ -280,8 +278,8 @@ let ``real adapter, fake provider: fromConfig routes by explicit provider kind, 
             hears b "hi" |> ignore
 
             Expect.contains
-                (b.said)
-                ("routed by kind")
+                b.said
+                "routed by kind"
                 "fromConfig selected the Responses provider from kind while active remained a profile name"))
 
 let ``real adapter, fake provider: fromConfig refuses OpenAI-compatible profiles without a context window`` () =
@@ -303,8 +301,8 @@ let ``real adapter, fake provider: fromConfig refuses OpenAI-compatible profiles
                 (b.said |> Seq.exists (fun s -> s.Contains "stub model"))
                 "fromConfig shares production resolver gating"
 
-            Expect.isEmpty (b.streamed) "the stub does not stream provider deltas"
-            Expect.isEmpty (b.usage) "the stub does not report provider usage"))
+            Expect.isEmpty b.streamed "the stub does not stream provider deltas"
+            Expect.isEmpty b.usage "the stub does not report provider usage"))
 
 let ``real adapter, fake provider: resolve applies production discovery and gating`` () =
     withEnv "GALATEA_E2E_RESOLVE_KEY" "sk-test" (fun () ->
@@ -363,13 +361,13 @@ let ``real adapter, fake provider: the Anthropic SSE stream greets back and surf
     withFakeAnthropic [ anthropicSay "hello from Anthropic" ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         hears b "hi" |> ignore
-        Expect.contains (b.said) ("hello from Anthropic") "the assembled reply surfaces" // anthropicStreamReply assembled the content_block deltas
+        Expect.contains b.said "hello from Anthropic" "the assembled reply surfaces" // anthropicStreamReply assembled the content_block deltas
 
         Expect.isTrue
             (b.streamed |> Seq.exists (fun d -> d.Contains "hello from Anthropic"))
             "the text_delta surfaced live through ui.stream"
 
-        Expect.contains (b.usage) ("in=11 out=7") "message_start + message_delta usage was reported for status")
+        Expect.contains b.usage "in=11 out=7" "message_start + message_delta usage was reported for status")
 
 let ``real adapter, fake provider: the Anthropic SSE stream assembles a native tool_use, then replies`` () =
     let ws = tmp ()
@@ -382,8 +380,8 @@ let ``real adapter, fake provider: the Anthropic SSE stream assembles a native t
         let b = mkHarnessF (anthropicModel baseUrl) [ fsAccess ws ] ""
         hears b "write a note" |> ignore
         Expect.isTrue (File.Exists path) "the assembled tool_use (input_json_delta) ran the fs tool"
-        Expect.equal (File.ReadAllText path) ("ANTHRO") "should be equal"
-        Expect.contains (b.said) ("wrote it") "and the next model call (over the tool result) returned text")
+        Expect.equal (File.ReadAllText path) "ANTHRO" "should be equal"
+        Expect.contains b.said "wrote it" "and the next model call (over the tool result) returned text")
 
 let ``real adapter, fake provider: an Anthropic classifier refusal (stop_reason) errors honestly, never a silent rest``
     ()
@@ -405,14 +403,14 @@ let ``real adapter, fake provider: an Anthropic classifier refusal (stop_reason)
     withFakeAnthropic [ refusal ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "do something disallowed"
-        Expect.isEmpty (b.said) "the streamed partial is discarded — no reply is fabricated for a classifier refusal"
+        Expect.isEmpty b.said "the streamed partial is discarded — no reply is fabricated for a classifier refusal"
 
         Expect.contains
-            (b.notices)
-            (ModelUnavailable)
+            b.notices
+            ModelUnavailable
             "a refusal surfaces as the honest unreachable notice, not an empty rest"
 
-        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+        Expect.isFalse live.state.active "and the loop comes to rest, not frozen")
 
 let ``real adapter, fake provider: a mid-stream Anthropic error event errors honestly, never a fabricated reply`` () =
     // the SSE opens 200 then carries an in-band `error` event (e.g. overloaded) — must surface as a ModelError, never a
@@ -424,9 +422,9 @@ let ``real adapter, fake provider: a mid-stream Anthropic error event errors hon
     withFakeAnthropic [ errored ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "no words fabricated when the Anthropic stream carries an in-band error"
-        Expect.contains (b.notices) (ModelUnavailable) "the in-band error surfaces as the honest unreachable notice"
-        Expect.isFalse (live.state.active) "and the loop comes to rest, not frozen")
+        Expect.isEmpty b.said "no words fabricated when the Anthropic stream carries an in-band error"
+        Expect.contains b.notices ModelUnavailable "the in-band error surfaces as the honest unreachable notice"
+        Expect.isFalse live.state.active "and the loop comes to rest, not frozen")
 
 let ``real adapter, fake provider: a momentary 503 is retried within the budget, then succeeds`` () =
     // the provider 503s once (a brief overload), then returns the real reply: sendWithRetry must ABSORB the blip and
@@ -436,8 +434,8 @@ let ``real adapter, fake provider: a momentary 503 is retried within the budget,
         hears b "hi" |> ignore
 
         Expect.contains
-            (b.said)
-            ("recovered after a blip")
+            b.said
+            "recovered after a blip"
             "the transient 503 was retried within budget and the reply came through")
 
 let ``real adapter, fake provider: the API key is re-resolved per request (uses rotation), not captured once`` () =
@@ -448,7 +446,7 @@ let ``real adapter, fake provider: the API key is re-resolved per request (uses 
 
     withAuthCapturingAnthropic auths (fun baseUrl ->
         let rotatingKey () =
-            incr n
+            n.Value <- n.Value + 1
             sprintf "rotating-key-%d" n.Value // simulate env var rotation between requests
 
         let b =
@@ -462,12 +460,9 @@ let ``real adapter, fake provider: the API key is re-resolved per request (uses 
         hears b "two" |> ignore)
 
     Expect.isTrue (auths.Count >= 2) "two requests were made"
-    Expect.stringContains (auths.[0]) "rotating-key-" "the Authorization header carried the thunk's value"
+    Expect.stringContains auths.[0] "rotating-key-" "the Authorization header carried the thunk's value"
 
-    Expect.notEqual
-        (auths.[0])
-        (auths.[1])
-        "the key was re-resolved per request (rotation takes effect), not captured once"
+    Expect.notEqual auths.[0] auths.[1] "the key was re-resolved per request (rotation takes effect), not captured once"
 
 let private ctxOverflow =
     """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"""
@@ -477,7 +472,7 @@ let ``real adapter, fake provider: a context-overflow 400 drops the oldest messa
     // (request 3) on a smaller tail, which succeeds. Proves the runtime recovers from an overflow (the char budget can't
     // predict token cost) instead of failing forever.
     withScriptedProvider
-        [ (200, anthropicSay "ok"); (400, ctxOverflow); (200, anthropicSay "fits now") ]
+        [ 200, anthropicSay "ok"; 400, ctxOverflow; 200, anthropicSay "fits now" ]
         (anthropicSay "extra")
         (fun baseUrl ->
             let b = mkHarnessF (anthropicModel baseUrl) [] ""
@@ -485,11 +480,11 @@ let ``real adapter, fake provider: a context-overflow 400 drops the oldest messa
             let live = hears b "two" // request 2 → 400 overflow → drop oldest, retry → request 3 → 200 "fits now"
 
             Expect.contains
-                (b.said)
-                ("fits now")
+                b.said
+                "fits now"
                 "the runtime recovered from the context overflow by retrying with a smaller tail"
 
-            Expect.isFalse (live.state.active) "and came to rest, not stuck failing")
+            Expect.isFalse live.state.active "and came to rest, not stuck failing")
 
 let ``real adapter, fake provider: a context overflow the newest message can't fit errors honestly (bounded, no infinite shrink)``
     ()
@@ -499,9 +494,9 @@ let ``real adapter, fake provider: a context overflow the newest message can't f
     withScriptedProvider [ (400, ctxOverflow) ] ctxOverflow (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi" // 1 message → overflow → can't drop below 1 → honest ModelError
-        Expect.isEmpty (b.said) "no fabricated reply when even the minimal tail overflows"
-        Expect.contains (b.notices) (ModelUnavailable) "an unshrinkable overflow surfaces honestly"
-        Expect.isFalse (live.state.active) "and the loop comes to rest, not looping forever")
+        Expect.isEmpty b.said "no fabricated reply when even the minimal tail overflows"
+        Expect.contains b.notices ModelUnavailable "an unshrinkable overflow surfaces honestly"
+        Expect.isFalse live.state.active "and the loop comes to rest, not looping forever")
 
 let ``real adapter, fake provider: a content-less completed stream is a silent rest, not an error`` () =
     // A complete provider message with no text and no tool call is the native expression of rest: the model chose no act and
@@ -514,24 +509,24 @@ let ``real adapter, fake provider: a content-less completed stream is a silent r
     withFakeAnthropic [ empty ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "no words are fabricated"
-        Expect.isEmpty (b.notices) "a clean silent rest is not a provider error"
-        Expect.isFalse (live.state.active) "and the loop comes to rest, not stuck")
+        Expect.isEmpty b.said "no words are fabricated"
+        Expect.isEmpty b.notices "a clean silent rest is not a provider error"
+        Expect.isFalse live.state.active "and the loop comes to rest, not stuck")
 
 let ``real adapter, fake provider: content-less completed Chat and Responses streams are silent rest`` () =
     withFakeOpenAi [ chatDone ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "Chat: no words are fabricated"
-        Expect.isEmpty (b.notices) "Chat: a clean [DONE] rest is not a provider error"
-        Expect.isFalse (live.state.active) "Chat: the loop comes to rest")
+        Expect.isEmpty b.said "Chat: no words are fabricated"
+        Expect.isEmpty b.notices "Chat: a clean [DONE] rest is not a provider error"
+        Expect.isFalse live.state.active "Chat: the loop comes to rest")
 
     withFakeResponses [ sse """{"type":"response.completed","response":{}}""" ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "Responses: no words are fabricated"
-        Expect.isEmpty (b.notices) "Responses: a clean response.completed rest is not a provider error"
-        Expect.isFalse (live.state.active) "Responses: the loop comes to rest")
+        Expect.isEmpty b.said "Responses: no words are fabricated"
+        Expect.isEmpty b.notices "Responses: a clean response.completed rest is not a provider error"
+        Expect.isFalse live.state.active "Responses: the loop comes to rest")
 
 let ``real adapter, fake provider: streams without terminal completion return ModelError honestly, never silent-rest``
     ()
@@ -541,9 +536,9 @@ let ``real adapter, fake provider: streams without terminal completion return Mo
     withFakeOpenAi [ chatPartial ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "Chat: an unterminated stream is not committed as speech"
-        Expect.contains (b.notices) (ModelUnavailable) "Chat: missing [DONE] errors at the boundary"
-        Expect.isFalse (live.state.active) "Chat: the loop stops instead of treating EOF as rest")
+        Expect.isEmpty b.said "Chat: an unterminated stream is not committed as speech"
+        Expect.contains b.notices ModelUnavailable "Chat: missing [DONE] errors at the boundary"
+        Expect.isFalse live.state.active "Chat: the loop stops instead of treating EOF as rest")
 
     let responsesPartial =
         sse
@@ -552,9 +547,9 @@ let ``real adapter, fake provider: streams without terminal completion return Mo
     withFakeResponses [ responsesPartial ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "Responses: an unterminated stream is not committed as speech"
-        Expect.contains (b.notices) (ModelUnavailable) "Responses: missing response.completed errors at the boundary"
-        Expect.isFalse (live.state.active) "Responses: the loop stops instead of treating EOF as rest")
+        Expect.isEmpty b.said "Responses: an unterminated stream is not committed as speech"
+        Expect.contains b.notices ModelUnavailable "Responses: missing response.completed errors at the boundary"
+        Expect.isFalse live.state.active "Responses: the loop stops instead of treating EOF as rest")
 
     let anthropicPartial =
         sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
@@ -562,9 +557,9 @@ let ``real adapter, fake provider: streams without terminal completion return Mo
     withFakeAnthropic [ anthropicPartial ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "Anthropic: an unterminated stream is not committed as speech"
-        Expect.contains (b.notices) (ModelUnavailable) "Anthropic: missing message_stop errors at the boundary"
-        Expect.isFalse (live.state.active) "Anthropic: the loop stops instead of treating EOF as rest")
+        Expect.isEmpty b.said "Anthropic: an unterminated stream is not committed as speech"
+        Expect.contains b.notices ModelUnavailable "Anthropic: missing message_stop errors at the boundary"
+        Expect.isFalse live.state.active "Anthropic: the loop stops instead of treating EOF as rest")
 
 let ``real adapter, fake provider: Anthropic message_start then message_stop without message_delta errors`` () =
     let terminalOnly =
@@ -574,9 +569,9 @@ let ``real adapter, fake provider: Anthropic message_start then message_stop wit
     withFakeAnthropic [ terminalOnly ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "a stream missing the required message_delta is not committed as a silent reply"
-        Expect.contains (b.notices) (ModelUnavailable) "the incomplete Anthropic stream errors at the boundary"
-        Expect.isFalse (live.state.active) "the loop stops after the boundary error")
+        Expect.isEmpty b.said "a stream missing the required message_delta is not committed as a silent reply"
+        Expect.contains b.notices ModelUnavailable "the incomplete Anthropic stream errors at the boundary"
+        Expect.isFalse live.state.active "the loop stops after the boundary error")
 
 let ``real adapter, fake provider: malformed terminal tool-call streams return ModelError honestly`` () =
     let chatToolWithoutName =
@@ -586,9 +581,9 @@ let ``real adapter, fake provider: malformed terminal tool-call streams return M
     withFakeOpenAi [ chatToolWithoutName ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "call a tool"
-        Expect.isEmpty (b.said) "Chat: a malformed tool call is not treated as silent rest"
-        Expect.contains (b.notices) (ModelUnavailable) "Chat: malformed terminal tool-call stream errors"
-        Expect.isFalse (live.state.active) "Chat: the loop stops after the boundary error")
+        Expect.isEmpty b.said "Chat: a malformed tool call is not treated as silent rest"
+        Expect.contains b.notices ModelUnavailable "Chat: malformed terminal tool-call stream errors"
+        Expect.isFalse live.state.active "Chat: the loop stops after the boundary error")
 
     let responsesToolWithoutName =
         sse
@@ -598,9 +593,9 @@ let ``real adapter, fake provider: malformed terminal tool-call streams return M
     withFakeResponses [ responsesToolWithoutName ] (fun baseUrl ->
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "call a tool"
-        Expect.isEmpty (b.said) "Responses: a malformed tool call is not treated as silent rest"
-        Expect.contains (b.notices) (ModelUnavailable) "Responses: malformed terminal tool-call stream errors"
-        Expect.isFalse (live.state.active) "Responses: the loop stops after the boundary error")
+        Expect.isEmpty b.said "Responses: a malformed tool call is not treated as silent rest"
+        Expect.contains b.notices ModelUnavailable "Responses: malformed terminal tool-call stream errors"
+        Expect.isFalse live.state.active "Responses: the loop stops after the boundary error")
 
     let anthropicArgsWithoutToolStart =
         sse """{"type":"message_start","message":{"usage":{"input_tokens":5}}}"""
@@ -611,9 +606,9 @@ let ``real adapter, fake provider: malformed terminal tool-call streams return M
     withFakeAnthropic [ anthropicArgsWithoutToolStart ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "call a tool"
-        Expect.isEmpty (b.said) "Anthropic: tool args without a tool_use block are not treated as silent rest"
-        Expect.contains (b.notices) (ModelUnavailable) "Anthropic: malformed terminal tool-call stream errors"
-        Expect.isFalse (live.state.active) "Anthropic: the loop stops after the boundary error")
+        Expect.isEmpty b.said "Anthropic: tool args without a tool_use block are not treated as silent rest"
+        Expect.contains b.notices ModelUnavailable "Anthropic: malformed terminal tool-call stream errors"
+        Expect.isFalse live.state.active "Anthropic: the loop stops after the boundary error")
 
 let ``real adapter, fake provider: malformed SSE data errors honestly even if a terminal event follows`` () =
     let garbledThenStop = sse "{not-json}" + sse """{"type":"message_stop"}"""
@@ -621,9 +616,9 @@ let ``real adapter, fake provider: malformed SSE data errors honestly even if a 
     withFakeAnthropic [ garbledThenStop ] (fun baseUrl ->
         let b = mkHarnessF (anthropicModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "malformed provider data is not committed as a silent reply"
-        Expect.contains (b.notices) (ModelUnavailable) "malformed data errors honestly"
-        Expect.isFalse (live.state.active) "the loop stops after the boundary error")
+        Expect.isEmpty b.said "malformed provider data is not committed as a silent reply"
+        Expect.contains b.notices ModelUnavailable "malformed data errors honestly"
+        Expect.isFalse live.state.active "the loop stops after the boundary error")
 
 let ``real adapter, fake provider: OpenAI Chat refusal is speech; content-filter still errors`` () =
     let refusal =
@@ -632,9 +627,9 @@ let ``real adapter, fake provider: OpenAI Chat refusal is speech; content-filter
     withFakeOpenAi [ refusal ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.contains (b.said) "I cannot comply." "Chat refusal is model text, so it is surfaced as speech"
-        Expect.isEmpty (b.notices) "Chat refusal text is not a provider error"
-        Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
+        Expect.contains b.said "I cannot comply." "Chat refusal is model text, so it is surfaced as speech"
+        Expect.isEmpty b.notices "Chat refusal text is not a provider error"
+        Expect.isFalse live.state.active "the loop comes to rest after the model reply")
 
     let filtered =
         sse """{"choices":[{"delta":{},"finish_reason":"content_filter"}]}""" + chatDone
@@ -642,9 +637,9 @@ let ``real adapter, fake provider: OpenAI Chat refusal is speech; content-filter
     withFakeOpenAi [ filtered ] (fun baseUrl ->
         let b = mkHarnessF (openAiModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "filtered content is not treated as a silent reply"
-        Expect.contains (b.notices) (ModelUnavailable) "content_filter errors honestly at the boundary"
-        Expect.isFalse (live.state.active) "the loop stops after the content-filter error")
+        Expect.isEmpty b.said "filtered content is not treated as a silent reply"
+        Expect.contains b.notices ModelUnavailable "content_filter errors honestly at the boundary"
+        Expect.isFalse live.state.active "the loop stops after the content-filter error")
 
 let ``real adapter, fake provider: Responses refusal streams are surfaced as model speech`` () =
     let refusal =
@@ -656,13 +651,10 @@ let ``real adapter, fake provider: Responses refusal streams are surfaced as mod
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
 
-        Expect.contains
-            (b.said)
-            "I cannot comply."
-            "Responses refusal text is model output, so it is surfaced as speech"
+        Expect.contains b.said "I cannot comply." "Responses refusal text is model output, so it is surfaced as speech"
 
-        Expect.isEmpty (b.notices) "Responses refusal text is not a provider error"
-        Expect.isFalse (live.state.active) "the loop comes to rest after the model reply")
+        Expect.isEmpty b.notices "Responses refusal text is not a provider error"
+        Expect.isFalse live.state.active "the loop comes to rest after the model reply")
 
 
 // A minimal (unsigned) JWT carrying just the claims CodexAuth reads — a valid, non-expired ChatGPT session, so
@@ -707,22 +699,22 @@ let ``real adapter, fake provider: fromConfig wires openai-chatgpt to the Respon
         hears b "hi" |> ignore
 
         Expect.contains
-            (b.said)
-            ("hello over the subscription")
+            b.said
+            "hello over the subscription"
             "fromConfig built a REAL openai-chatgpt model (not the stub) and drove the Responses wire against the configured backend using the codex session")
 
 // Run `f` against a one-shot local HTTP server that answers a single request with the given status + body.
 let private withOneShotServer (status: int) (body: string) (f: string -> 'a) : 'a =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
 
     let serve () =
         try
             let ctx = listener.GetContext()
-            (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+            (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
             ctx.Response.StatusCode <- status
             let bytes = Text.Encoding.UTF8.GetBytes body
             ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
@@ -730,10 +722,10 @@ let private withOneShotServer (status: int) (body: string) (f: string -> 'a) : '
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/'))
+        f (prefix.TrimEnd '/')
     finally
         listener.Stop()
 
@@ -748,16 +740,16 @@ let ``real network: CodexAuth.refreshAt classifies the response (200 rotates, 4x
             (CodexAuth.refreshAt url "rt-old").Result)
     with
     | CodexAuth.Refreshed t ->
-        Expect.equal (t.accessToken) (jwt) "the rotated access token is read from the 200 body"
-        Expect.equal (t.refreshToken) ("rt-A") "the rotated refresh token is read"
-        Expect.equal (t.accountId) ("acct_R") "the account id is decoded from the new access token"
+        Expect.equal t.accessToken jwt "the rotated access token is read from the 200 body"
+        Expect.equal t.refreshToken "rt-A" "the rotated refresh token is read"
+        Expect.equal t.accountId "acct_R" "the account id is decoded from the new access token"
     | other -> failwithf "expected Refreshed on a 200 refresh, got %A" other
     // a 4xx repudiating the refresh_token → PermanentFailure (re-POSTing it can never help), with an actionable message
     match
         withOneShotServer 400 """{"error":"invalid_grant"}""" (fun url -> (CodexAuth.refreshAt url "rt-old").Result)
     with
     | CodexAuth.PermanentFailure m ->
-        Expect.stringContains (m) ("codex login") "an invalid_grant 4xx is permanent and names the fix"
+        Expect.stringContains m "codex login" "an invalid_grant 4xx is permanent and names the fix"
     | other -> failwithf "expected PermanentFailure on invalid_grant, got %A" other
     // a 200 with a malformed body is an anomaly → TransientFailure (bounded retry), never a fabricated session
     match withOneShotServer 200 "{ not json" (fun url -> (CodexAuth.refreshAt url "rt-old").Result) with
@@ -780,24 +772,24 @@ let ``real network: CodexAuth.refreshAt does NOT follow a redirect (never forwar
     withOneShotServer 200 (sprintf """{"access_token":"%s","refresh_token":"rt-A"}""" jwt) (fun secondaryUrl ->
         let port = freePort ()
         let prefix = sprintf "http://localhost:%d/" port
-        let listener = new System.Net.HttpListener()
+        let listener = new Net.HttpListener()
         listener.Prefixes.Add prefix
         listener.Start()
 
         let serve () =
             try
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 ctx.Response.StatusCode <- 307
                 ctx.Response.RedirectLocation <- secondaryUrl
                 ctx.Response.OutputStream.Close()
             with _ ->
                 ()
 
-        System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+        Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
         try
-            match (CodexAuth.refreshAt (prefix.TrimEnd('/')) "rt-old").Result with
+            match (CodexAuth.refreshAt (prefix.TrimEnd '/') "rt-old").Result with
             | CodexAuth.Refreshed _ ->
                 failwith "a 307 must NOT be followed — the refresh_token would be forwarded to the redirect target"
             | _ -> () // an unfollowed 307 is a (transient) non-follow: the refresh_token is never re-sent
@@ -809,16 +801,16 @@ let ``real adapter: the openai-chatgpt request carries the subscription auth hea
     // actually puts them on the request — a regression that dropped them would 401 every real call while unit tests stayed green.
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
-    let captured = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
+    let captured = Collections.Concurrent.ConcurrentDictionary<string, string>()
 
     let serve () =
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
 
                 for k in
                     [ "Authorization"
@@ -839,7 +831,7 @@ let ``real adapter: the openai-chatgpt request carries the subscription auth hea
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         let dir = tmp ()
@@ -859,7 +851,7 @@ let ``real adapter: the openai-chatgpt request carries the subscription auth hea
             Config.parse (
                 sprintf
                     """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}"""
-                    (jstr (prefix.TrimEnd('/')))
+                    (jstr (prefix.TrimEnd '/'))
                     (jstr authPath)
             )
 
@@ -878,18 +870,18 @@ let ``real adapter: the openai-chatgpt request carries the subscription auth hea
             ("Bearer " + jwt)
             "the ChatGPT access token is sent as the bearer on the wire"
 
-        Expect.equal (cap "chatgpt-account-id") ("acct_HDR") "the account id header reaches the wire"
-        Expect.equal (cap "originator") ("galatea") "the honest originator reaches the wire"
+        Expect.equal (cap "chatgpt-account-id") "acct_HDR" "the account id header reaches the wire"
+        Expect.equal (cap "originator") "galatea" "the honest originator reaches the wire"
         Expect.isTrue ((cap "User-Agent").StartsWith "galatea/") "a name/version User-Agent reaches the wire"
-        Expect.notEqual (cap "session-id") ("") "a session-id reaches the wire"
-        Expect.equal (cap "OpenAI-Beta") ("") "OpenAI-Beta is NOT sent on the HTTP path"
+        Expect.notEqual (cap "session-id") "" "a session-id reaches the wire"
+        Expect.equal (cap "OpenAI-Beta") "" "OpenAI-Beta is NOT sent on the HTTP path"
     finally
         listener.Stop()
 
 let ``real adapter: the openai-chatgpt request body is zstd-compressed and decompresses to the Responses JSON`` () =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let mutable contentEncoding = ""
@@ -900,15 +892,15 @@ let ``real adapter: the openai-chatgpt request body is zstd-compressed and decom
         try
             let ctx = listener.GetContext()
 
-            (match ctx.Request.Headers.["Content-Encoding"] with
-             | null -> ()
-             | v -> contentEncoding <- v)
+            match ctx.Request.Headers.["Content-Encoding"] with
+            | null -> ()
+            | v -> contentEncoding <- v
 
-            (match ctx.Request.Headers.["session-id"] with
-             | null -> ()
-             | v -> sessionIdHeader <- v)
+            match ctx.Request.Headers.["session-id"] with
+            | null -> ()
+            | v -> sessionIdHeader <- v
 
-            use ms = new IO.MemoryStream()
+            use ms = new MemoryStream()
             ctx.Request.InputStream.CopyTo ms // HttpListener does NOT decompress the request body, so these are the raw sent bytes
             raw.AddRange(ms.ToArray())
             ctx.Response.ContentType <- "text/event-stream"
@@ -918,7 +910,7 @@ let ``real adapter: the openai-chatgpt request body is zstd-compressed and decom
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         let dir = tmp ()
@@ -938,7 +930,7 @@ let ``real adapter: the openai-chatgpt request body is zstd-compressed and decom
             Config.parse (
                 sprintf
                     """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}"""
-                    (jstr (prefix.TrimEnd('/')))
+                    (jstr (prefix.TrimEnd '/'))
                     (jstr authPath)
             )
 
@@ -946,33 +938,33 @@ let ``real adapter: the openai-chatgpt request body is zstd-compressed and decom
             mkHarnessF (fun blobs stream usage -> ModelAdapter.fromConfig blobs stream usage cfg) [] ""
 
         hears b "hi" |> ignore
-        Expect.equal (contentEncoding) ("zstd") "the request body is sent with Content-Encoding: zstd"
+        Expect.equal contentEncoding "zstd" "the request body is sent with Content-Encoding: zstd"
         // decompress the captured bytes and confirm they are the real stateless Responses request (proves it round-trips)
         use d = new ZstdSharp.Decompressor()
 
         let plain =
-            System.Text.Encoding.UTF8.GetString((d.Unwrap(System.ReadOnlySpan<byte>(raw.ToArray()))).ToArray())
+            System.Text.Encoding.UTF8.GetString((d.Unwrap(ReadOnlySpan<byte>(raw.ToArray()))).ToArray())
 
-        Expect.stringContains (plain) ("\"store\":false") "the decompressed body is the stateless Responses request"
-        Expect.stringContains (plain) ("\"model\":\"gpt-5.5\"") "…for the configured model"
+        Expect.stringContains plain "\"store\":false" "the decompressed body is the stateless Responses request"
+        Expect.stringContains plain "\"model\":\"gpt-5.5\"" "…for the configured model"
         // no reasoningEffort in the config → the openai-chatgpt kind DEFAULTS to the highest effort ("xhigh") and requests
         // encrypted reasoning (these are reasoning models)
         Expect.stringContains
-            (plain)
-            ("\"effort\":\"xhigh\"")
+            plain
+            "\"effort\":\"xhigh\""
             "reasoning defaults to the highest effort (xhigh) when unconfigured"
 
         Expect.stringContains
-            (plain)
-            ("reasoning.encrypted_content")
+            plain
+            "reasoning.encrypted_content"
             "…and encrypted reasoning is requested so it can be replayed across tool calls"
         // the cache-routing key is the per-session id (matches the session-id header) — so parallel instances route apart
         use doc = System.Text.Json.JsonDocument.Parse plain
-        Expect.notEqual (sessionIdHeader) ("") "a session-id header was sent"
+        Expect.notEqual sessionIdHeader "" "a session-id header was sent"
 
         Expect.equal
             (doc.RootElement.GetProperty("prompt_cache_key").GetString())
-            (sessionIdHeader)
+            sessionIdHeader
             "prompt_cache_key is the per-session id (same value as the session-id header)"
     finally
         listener.Stop()
@@ -988,7 +980,7 @@ let private chatgptPrompt: Prompt =
 let ``real adapter: a 401 triggers a token refresh and exactly one retry (reactive recovery)`` () =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let reqCount = ref 0
@@ -998,12 +990,12 @@ let ``real adapter: a 401 triggers a token refresh and exactly one retry (reacti
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 let n = System.Threading.Interlocked.Increment reqCount
 
-                (match ctx.Request.Headers.["Authorization"] with
-                 | null -> ()
-                 | v -> auths.Add v)
+                match ctx.Request.Headers.["Authorization"] with
+                | null -> ()
+                | v -> auths.Add v
 
                 let resp = ctx.Response
 
@@ -1020,7 +1012,7 @@ let ``real adapter: a 401 triggers a token refresh and exactly one retry (reacti
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         let dir = tmp ()
@@ -1057,7 +1049,7 @@ let ``real adapter: a 401 triggers a token refresh and exactly one retry (reacti
             OpenAiResponses.createWithAuth
                 "openai-chatgpt"
                 "gpt-5.5"
-                (prefix.TrimEnd('/'))
+                (prefix.TrimEnd '/')
                 src.headers
                 src.bindingKey
                 src.sessionId
@@ -1068,24 +1060,24 @@ let ``real adapter: a 401 triggers a token refresh and exactly one retry (reacti
                 ignore
                 ignore
 
-        let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+        let reply = (m.respond chatgptPrompt Threading.CancellationToken.None).Result
 
         Expect.stringContains
-            (reply.text)
-            ("recovered after refresh")
+            reply.text
+            "recovered after refresh"
             "the 401 was recovered: refresh + one retry produced the reply"
 
-        Expect.isTrue (refreshed.Value) "the token was refreshed on the 401"
-        Expect.equal (reqCount.Value) (2) "exactly one retry (401, then success) — not a retry storm"
-        Expect.notEqual (auths.[0]) (auths.[1]) "the retry used the REFRESHED bearer, not the stale one"
-        Expect.equal (auths.[1]) ("Bearer " + fresh) "the retry carried the new access token"
+        Expect.isTrue refreshed.Value "the token was refreshed on the 401"
+        Expect.equal reqCount.Value 2 "exactly one retry (401, then success) — not a retry storm"
+        Expect.notEqual auths.[0] auths.[1] "the retry used the REFRESHED bearer, not the stale one"
+        Expect.equal auths.[1] ("Bearer " + fresh) "the retry carried the new access token"
     finally
         listener.Stop()
 
 let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the limit`` () =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let reqCount = ref 0
@@ -1095,7 +1087,7 @@ let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the l
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 System.Threading.Interlocked.Increment reqCount |> ignore
                 let resp = ctx.Response
                 resp.StatusCode <- 429
@@ -1112,7 +1104,7 @@ let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the l
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         let dir = tmp ()
@@ -1132,7 +1124,7 @@ let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the l
             Config.parse (
                 sprintf
                     """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}"""
-                    (jstr (prefix.TrimEnd('/')))
+                    (jstr (prefix.TrimEnd '/'))
                     (jstr authPath)
             )
 
@@ -1140,21 +1132,17 @@ let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the l
 
         let err =
             try
-                (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
-                |> ignore
+                (m.respond chatgptPrompt Threading.CancellationToken.None).Result |> ignore
 
                 ""
             with ex ->
                 (if isNull ex.InnerException then ex else ex.InnerException).Message
 
-        Expect.equal
-            (reqCount.Value)
-            (1)
-            "a terminal usage-limit 429 is NOT retried (retrying a hard limit is pointless)"
+        Expect.equal reqCount.Value 1 "a terminal usage-limit 429 is NOT retried (retrying a hard limit is pointless)"
 
-        Expect.stringContains (err) ("usage limit") "the surfaced error names the usage limit"
-        Expect.stringContains (err) ("pro plan") "…with the plan"
-        Expect.stringContains (err) ("resets in") "…and a reset-time hint"
+        Expect.stringContains err "usage limit" "the surfaced error names the usage limit"
+        Expect.stringContains err "pro plan" "…with the plan"
+        Expect.stringContains err "resets in" "…and a reset-time hint"
     finally
         listener.Stop()
 
@@ -1162,7 +1150,7 @@ let ``real adapter: a terminal usage-limit 429 is NOT retried and surfaces the l
 let private withScriptedListener (script: (int * string) list) (f: string -> int ref -> 'a) : 'a =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let reqCount = ref 0
@@ -1171,7 +1159,7 @@ let private withScriptedListener (script: (int * string) list) (f: string -> int
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 let n = System.Threading.Interlocked.Increment reqCount
                 let status, body = script.[min (n - 1) (script.Length - 1)]
                 let resp = ctx.Response
@@ -1186,10 +1174,10 @@ let private withScriptedListener (script: (int * string) list) (f: string -> int
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
-        f (prefix.TrimEnd('/')) reqCount
+        f (prefix.TrimEnd '/') reqCount
     finally
         listener.Stop()
 
@@ -1215,15 +1203,15 @@ let private chatgptModel (baseUrl: string) (authPath: string) =
 
 let ``real adapter: a transient (non-terminal) 429 is retried within budget, then succeeds`` () =
     withScriptedListener
-        [ (429, """{"error":"rate limited, please slow down"}""")
-          (200, responsesSay "ok after backoff") ]
+        [ 429, """{"error":"rate limited, please slow down"}"""
+          200, responsesSay "ok after backoff" ]
         (fun baseUrl reqCount ->
             let m = chatgptModel baseUrl (Path.Combine(tmp (), "auth.json"))
-            let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+            let reply = (m.respond chatgptPrompt Threading.CancellationToken.None).Result
 
             Expect.stringContains
-                (reply.text)
-                ("ok after backoff")
+                reply.text
+                "ok after backoff"
                 "a transient 429 (no hard-limit markers) is retried within budget and then succeeds"
 
             Expect.isTrue (reqCount.Value >= 2) "the transient 429 was retried (server saw >= 2 requests)")
@@ -1233,15 +1221,15 @@ let ``real adapter: a 401 on the api-key path surfaces honestly and is not retri
         // the api-key Responses path has no refresh hook (onUnauthorized = None) → a 401 must propagate, not retry/loop
         let b = mkHarnessF (responsesModel baseUrl) [] ""
         let live = hears b "hi"
-        Expect.isEmpty (b.said) "no reply is fabricated on a 401"
+        Expect.isEmpty b.said "no reply is fabricated on a 401"
 
         Expect.contains
-            (b.notices)
-            (ModelUnavailable)
+            b.notices
+            ModelUnavailable
             "a 401 on the api-key path surfaces as the honest unreachable notice"
 
-        Expect.isFalse (live.state.active) "the loop comes to rest, not looping"
-        Expect.equal (reqCount.Value) (1) "the api-key path does not retry a 401 (no refresh hook)")
+        Expect.isFalse live.state.active "the loop comes to rest, not looping"
+        Expect.equal reqCount.Value 1 "the api-key path does not retry a 401 (no refresh hook)")
 
 let ``real adapter: a persistent 401 on the subscription path retries exactly once, then surfaces an error`` () =
     withScriptedListener [ (401, """{"error":"token expired"}""") ] (fun baseUrl reqCount ->
@@ -1285,15 +1273,14 @@ let ``real adapter: a persistent 401 on the subscription path retries exactly on
 
         let threw =
             try
-                (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
-                |> ignore
+                (m.respond chatgptPrompt Threading.CancellationToken.None).Result |> ignore
 
                 false
             with _ ->
                 true
 
-        Expect.isTrue (threw) "a persistent 401 (refresh didn't help) surfaces an error"
-        Expect.equal (reqCount.Value) (2) "exactly ONE retry after refresh (2 requests) — it does not loop")
+        Expect.isTrue threw "a persistent 401 (refresh didn't help) surfaces an error"
+        Expect.equal reqCount.Value 2 "exactly ONE retry after refresh (2 requests) — it does not loop")
 
 let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-disk token (full wiring, offline)`` () =
     // Exercises the PRODUCTION path fromConfig → createSource → createWithAuth → src.onUnauthorized (a regression that
@@ -1313,7 +1300,7 @@ let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-di
 
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let reqCount = ref 0
@@ -1323,12 +1310,12 @@ let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-di
         try
             while listener.IsListening do
                 let ctx = listener.GetContext()
-                (new IO.StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
+                (new StreamReader(ctx.Request.InputStream)).ReadToEnd() |> ignore
                 let n = System.Threading.Interlocked.Increment reqCount
 
-                (match ctx.Request.Headers.["Authorization"] with
-                 | null -> ()
-                 | v -> auths.Add v)
+                match ctx.Request.Headers.["Authorization"] with
+                | null -> ()
+                | v -> auths.Add v
 
                 let resp = ctx.Response
 
@@ -1352,29 +1339,29 @@ let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-di
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         let cfg =
             Config.parse (
                 sprintf
                     """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","baseUrl":%s,"contextWindow":200000,"authFile":%s}}}}"""
-                    (jstr (prefix.TrimEnd('/')))
+                    (jstr (prefix.TrimEnd '/'))
                     (jstr authPath)
             )
 
         let m = ModelAdapter.fromConfig (FileBlobStore.create (tmp ())) ignore ignore cfg
-        let reply = (m.respond chatgptPrompt System.Threading.CancellationToken.None).Result
+        let reply = (m.respond chatgptPrompt Threading.CancellationToken.None).Result
 
         Expect.stringContains
-            (reply.text)
-            ("recovered via disk")
+            reply.text
+            "recovered via disk"
             "fromConfig's 401 hook recovered by adopting the peer-refreshed on-disk token"
 
-        Expect.equal (reqCount.Value) (2) "exactly one retry"
+        Expect.equal reqCount.Value 2 "exactly one retry"
 
         Expect.equal
-            (auths.[1])
+            auths.[1]
             ("Bearer " + newer)
             "the retry carried the newer on-disk token (adopted with NO network refresh)"
     finally
@@ -1383,7 +1370,7 @@ let ``real adapter: fromConfig recovers a 401 by adopting a peer-refreshed on-di
 let ``real adapter: the api-key Responses path sends PLAIN JSON (only the subscription path compresses)`` () =
     let port = freePort ()
     let prefix = sprintf "http://localhost:%d/" port
-    let listener = new System.Net.HttpListener()
+    let listener = new Net.HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let mutable contentEncoding = "absent"
@@ -1392,13 +1379,13 @@ let ``real adapter: the api-key Responses path sends PLAIN JSON (only the subscr
     let serve () =
         try
             let ctx = listener.GetContext()
-            use ms = new IO.MemoryStream()
+            use ms = new MemoryStream()
             ctx.Request.InputStream.CopyTo ms
             raw.AddRange(ms.ToArray())
 
-            (match ctx.Request.Headers.["Content-Encoding"] with
-             | null -> ()
-             | v -> contentEncoding <- v)
+            match ctx.Request.Headers.["Content-Encoding"] with
+            | null -> ()
+            | v -> contentEncoding <- v
 
             ctx.Response.ContentType <- "text/event-stream"
             let b = Text.Encoding.UTF8.GetBytes(responsesSay "ok")
@@ -1407,22 +1394,19 @@ let ``real adapter: the api-key Responses path sends PLAIN JSON (only the subscr
         with _ ->
             ()
 
-    System.Threading.Thread(System.Threading.ThreadStart serve, IsBackground = true).Start()
+    Threading.Thread(Threading.ThreadStart serve, IsBackground = true).Start()
 
     try
         // the api-key Responses provider (dialect "openai-responses") must NOT compress — OpenAI rejects Content-Encoding:
         // zstd on api.openai.com; only the ChatGPT-subscription backend accepts it
-        let b = mkHarnessF (responsesModel (prefix.TrimEnd('/'))) [] ""
+        let b = mkHarnessF (responsesModel (prefix.TrimEnd '/')) [] ""
         hears b "hi" |> ignore
 
-        Expect.equal
-            (contentEncoding)
-            ("absent")
-            "the api-key Responses path sends plain JSON (no Content-Encoding: zstd)"
+        Expect.equal contentEncoding "absent" "the api-key Responses path sends plain JSON (no Content-Encoding: zstd)"
 
         Expect.stringContains
             (System.Text.Encoding.UTF8.GetString(raw.ToArray()))
-            ("\"store\":false")
+            "\"store\":false"
             "…and the body is the plain Responses request"
     finally
         listener.Stop()

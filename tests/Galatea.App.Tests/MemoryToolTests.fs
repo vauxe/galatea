@@ -1,11 +1,8 @@
 module Galatea.App.MemoryToolTests
 
 open Expecto
-open Galatea.TestSupport
 
-open System
 open System.IO
-open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -28,14 +25,14 @@ let ``the remember tool appends a plain memory item (it can never author the con
     |> ignore
 
     let all = (mem.readAll ()).Result
-    Expect.equal (List.length all) (1) "should be equal"
-    Expect.equal (Format.partsText all.[0].content) ("ada likes cats") "should be equal"
+    Expect.equal (List.length all) 1 "should be equal"
+    Expect.equal (Format.partsText all.[0].content) "ada likes cats" "should be equal"
 
     match memoryTool mem ignore "remember" """{"content":""}""" with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("needs content") "should contain"
+    | Returned p -> Expect.stringContains (Format.partsText p) "needs content" "should contain"
     | Refused e -> failwith e
 
-    Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-content remember wrote nothing"
+    Expect.equal (List.length (mem.readAll ()).Result) 1 "the empty-content remember wrote nothing"
 
 let ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing`` () =
     let dir = tmpDir ()
@@ -44,9 +41,9 @@ let ``remember with the reserved profile id pins the standing self-entry; empty 
     memoryTool mem ignore "remember" """{"id":"profile","pin":true,"content":"I am Galatea, becoming who I choose."}"""
     |> ignore
 
-    Expect.equal (FileMemory.readPinned dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
     memoryTool mem ignore "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
-    Expect.equal (FileMemory.readPinned dir) ([ Text "I am Galatea, becoming who I choose." ]) "should be equal"
+    Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
 
 let ``profile is the reserved standing self-entry — remember cannot write it unpinned`` () =
     let dir = tmpDir ()
@@ -55,14 +52,14 @@ let ``profile is the reserved standing self-entry — remember cannot write it u
     memoryTool mem ignore "remember" """{"id":"profile","content":"profile without an explicit pin"}"""
     |> ignore
 
-    Expect.equal (FileMemory.readPinned dir) ([ Text "profile without an explicit pin" ]) "profile is pinned by its id"
+    Expect.equal (FileMemory.readPinned dir) [ Text "profile without an explicit pin" ] "profile is pinned by its id"
 
     memoryTool mem ignore "remember" """{"id":"profile","pin":false,"content":"profile still pinned"}"""
     |> ignore
 
     Expect.equal
         (FileMemory.readPinned dir)
-        ([ Text "profile still pinned" ])
+        [ Text "profile still pinned" ]
         "pin=false cannot unpin the reserved profile"
 
 let ``remember and retire reject ids with path syntax — memory ids are map keys, not paths`` () =
@@ -71,14 +68,14 @@ let ``remember and retire reject ids with path syntax — memory ids are map key
 
     match memoryTool mem ignore "remember" """{"id":"../outside","content":"escape"}""" with
     | Returned p ->
-        Expect.stringContains (Format.partsText p) ("valid id") "invalid id is refused before it can name a file"
+        Expect.stringContains (Format.partsText p) "valid id" "invalid id is refused before it can name a file"
     | Refused e -> failwith e
 
-    Expect.isEmpty ((mem.readAll ()).Result) "invalid id wrote nothing"
+    Expect.isEmpty (mem.readAll ()).Result "invalid id wrote nothing"
     Expect.isFalse (File.Exists(Path.Combine(dir, "outside.md"))) "invalid id did not escape memory/"
 
     match memoryTool mem ignore "retire" """{"id":"../outside"}""" with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid retire id is refused"
+    | Returned p -> Expect.stringContains (Format.partsText p) "valid id" "invalid retire id is refused"
     | Refused e -> failwith e
 
 let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
@@ -91,10 +88,10 @@ let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
           """{"id":"abc\n","content":"newline"}"""
           """{"id":"abc\r","content":"carriage return"}""" ] do
         match memoryTool mem ignore "remember" raw with
-        | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid remember id is refused"
+        | Returned p -> Expect.stringContains (Format.partsText p) "valid id" "invalid remember id is refused"
         | Refused e -> failwith e
 
-    Expect.isEmpty ((mem.readAll ()).Result) "invalid ids wrote nothing"
+    Expect.isEmpty (mem.readAll ()).Result "invalid ids wrote nothing"
 
     for raw in
         [ """{"id":"\u00e9"}"""
@@ -102,7 +99,7 @@ let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
           """{"id":"abc\n"}"""
           """{"id":"abc\r"}""" ] do
         match memoryTool mem ignore "retire" raw with
-        | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "invalid retire id is refused"
+        | Returned p -> Expect.stringContains (Format.partsText p) "valid id" "invalid retire id is refused"
         | Refused e -> failwith e
 
 let ``remember tool schema exposes id and pin because they are part of the public tool contract`` () =
@@ -132,25 +129,25 @@ let ``the retire tool retires a memory by id; an empty id is invalid and writes 
     let id = let (MemoryId i) = (mem.readAll ()).Result.[0].id in i
 
     match memoryTool mem ignore "retire" """{"id":""}""" with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("valid id") "empty id is outside the current id schema"
+    | Returned p -> Expect.stringContains (Format.partsText p) "valid id" "empty id is outside the current id schema"
     | Refused e -> failwith e
 
-    Expect.equal (List.length (mem.readAll ()).Result) (1) "the empty-id retire dropped nothing"
+    Expect.equal (List.length (mem.readAll ()).Result) 1 "the empty-id retire dropped nothing"
 
     match memoryTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) with
     | Returned p -> Expect.equal (Format.partsText p) "retired." "retire reports the prompt-visible success string"
     | Refused e -> failwith e
 
-    Expect.isEmpty ((mem.readAll ()).Result) "the item was retired"
+    Expect.isEmpty (mem.readAll ()).Result "the item was retired"
 
 let ``memory tools return Refused when the memory edit fails`` () =
     let mem: Memory =
         { remember =
             fun edit ->
                 match edit with
-                | Retire _ -> Task.FromException<unit>(System.IO.IOException "locked")
+                | Retire _ -> Task.FromException<unit>(IOException "locked")
                 | _ -> Task.FromResult()
-          readAll = fun () -> Task.FromResult([]) }
+          readAll = fun () -> Task.FromResult [] }
 
     match memoryTool mem ignore "retire" """{"id":"stuck"}""" with
     | Refused why ->
@@ -168,7 +165,7 @@ let ``memory tools report success from the edit itself, without rereading memory
             fun _ ->
                 wrote.Value <- true
                 Task.FromResult()
-          readAll = fun () -> Task.FromException<MemoryItem list>(System.IO.IOException "memory unavailable") }
+          readAll = fun () -> Task.FromException<MemoryItem list>(IOException "memory unavailable") }
 
     match memoryTool mem ignore "remember" """{"content":"durable enough"}""" with
     | Returned parts ->
@@ -197,8 +194,8 @@ let ``the wake tool schedules the next wake at now + seconds; negative / overflo
         armed.Value
 
     Expect.equal (arm "60") (Some(Instant(1000L + 60_000L))) "should be equal" // clock now0 = 1000ms → absolute Instant
-    Expect.equal (arm "-5") (None) "should be equal" // negative → nothing
-    Expect.equal (arm "1e18") (None) "should be equal" // so-far-future it would overflow → arms nothing (never an immediate wake)
+    Expect.equal (arm "-5") None "should be equal" // negative → nothing
+    Expect.equal (arm "1e18") None "should be equal" // so-far-future it would overflow → arms nothing (never an immediate wake)
     Expect.equal (arm "0") (Some(Instant 1000L)) "should be equal" // 0s = wake now (boundary still arms)
 
 

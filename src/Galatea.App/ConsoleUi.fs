@@ -19,8 +19,8 @@ module ConsoleUi =
 
         let closeLine () =
             if streaming then
-                (printfn ""
-                 streaming <- false) // close an open streamed line with a newline
+                printfn ""
+                streaming <- false // close an open streamed line with a newline
 
         { display =
             fun s ->
@@ -32,8 +32,8 @@ module ConsoleUi =
                 }
           stream =
             fun delta ->
-                (printf "%s" delta
-                 streaming <- true)
+                printf "%s" delta
+                streaming <- true
           notify =
             fun n ->
                 task {

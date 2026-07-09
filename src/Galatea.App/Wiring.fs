@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 

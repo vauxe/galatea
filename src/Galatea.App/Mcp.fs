@@ -54,7 +54,7 @@ module Mcp =
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
         // A model call step's CallTools dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
         // safe StreamWriter, so serialize the writes (else concurrent WriteLineAsync throws or interleaves, breaking framing).
-        let sendGate = new System.Threading.SemaphoreSlim(1, 1)
+        let sendGate = new SemaphoreSlim(1, 1)
 
         { send =
             fun line ->
@@ -71,20 +71,20 @@ module Mcp =
             fun () ->
                 task {
                     let! line = proc.StandardOutput.ReadLineAsync()
-                    return (if isNull line then None else Some line)
+                    return if isNull line then None else Some line
                 }
           dispose =
             fun () ->
-                (try
-                    (if not proc.HasExited then
-                         proc.Kill true)
-                 with _ ->
-                     ())
+                try
+                    if not proc.HasExited then
+                        proc.Kill true
+                with _ ->
+                    ()
 
-                (try
+                try
                     proc.Dispose()
-                 with _ ->
-                     ()) // Kill terminates the child; Dispose releases the Process handle + the redirected stream handles
+                with _ ->
+                    () // Kill terminates the child; Dispose releases the Process handle + the redirected stream handles
 
                 sendGate.Dispose() }
 
@@ -153,7 +153,7 @@ module Mcp =
 
                         let dispatch () =
                             if sb.Length > 0 then
-                                incoming.Writer.TryWrite(sb.ToString().TrimEnd('\n')) |> ignore
+                                incoming.Writer.TryWrite(sb.ToString().TrimEnd '\n') |> ignore
                                 sb.Clear() |> ignore
 
                         let mutable go = true
@@ -175,7 +175,8 @@ module Mcp =
                                         else
                                             v
                                     )
-                                    .Append('\n')
+                                    .Append
+                                    '\n'
                                 |> ignore
                             else
                                 () // ignore event: / id: / retry: / comments
@@ -188,9 +189,9 @@ module Mcp =
                             incoming.Writer.TryWrite body |> ignore
             }
 
-        { send = (fun line -> pump line)
+        { send = fun line -> pump line
           receive =
-            (fun () ->
+            fun () ->
                 task {
                     let! ok = incoming.Reader.WaitToReadAsync().AsTask()
 
@@ -199,20 +200,20 @@ module Mcp =
                     else
                         let! l = incoming.Reader.ReadAsync().AsTask()
                         return Some l
-                })
+                }
           dispose =
-            (fun () ->
-                (try
+            fun () ->
+                try
                     cts.Cancel()
-                 with _ ->
-                     ())
+                with _ ->
+                    ()
 
                 incoming.Writer.TryComplete() |> ignore
 
-                (try
+                try
                     http.Dispose()
-                 with _ ->
-                     ())) }
+                with _ ->
+                    () }
 
     // A connected client: one reader loop matches each response to its pending request by id, so calls are safely
     // concurrent over the single pipe. `call` awaits a result; `notify` fires a no-id notification.
@@ -293,7 +294,7 @@ module Mcp =
                 let id = Interlocked.Increment(&nextId)
 
                 let tcs =
-                    TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    TaskCompletionSource<JsonElement> TaskCreationOptions.RunContinuationsAsynchronously
 
                 pending.[id] <- tcs
                 // A deadline that EVICTS the pending entry if no response arrives — transport hygiene, not model-call
@@ -679,9 +680,9 @@ module Mcp =
             let text =
                 match m.TryGetProperty "content" with
                 | true, c when c.ValueKind = JsonValueKind.Object ->
-                    (match c.TryGetProperty "text" with
-                     | true, t when t.ValueKind = JsonValueKind.String -> t.GetString()
-                     | _ -> c.GetRawText())
+                    match c.TryGetProperty "text" with
+                    | true, t when t.ValueKind = JsonValueKind.String -> t.GetString()
+                    | _ -> c.GetRawText()
                 | true, c -> c.GetRawText()
                 | _ -> ""
 
@@ -706,9 +707,9 @@ module Mcp =
                     return
                         listItemsOutcome items (fun r ->
                             strElem r "uri"
-                            + (match strElem r "name" with
-                               | "" -> ""
-                               | n -> " — " + n))
+                            + match strElem r "name" with
+                              | "" -> ""
+                              | n -> " — " + n)
                 | uri ->
                     let! res = c.call "resources/read" {| uri = uri |}
                     return! contentsToOutcome blobs res
@@ -725,9 +726,9 @@ module Mcp =
                     return
                         listItemsOutcome items (fun p ->
                             strElem p "name"
-                            + (match strElem p "description" with
-                               | "" -> ""
-                               | d -> " — " + d))
+                            + match strElem p "description" with
+                              | "" -> ""
+                              | d -> " — " + d)
                 | name ->
                     let! res =
                         c.call
@@ -768,9 +769,9 @@ module Mcp =
                     let hasCap (name: string) =
                         match initRes.TryGetProperty "capabilities" with
                         | true, caps when caps.ValueKind = JsonValueKind.Object ->
-                            (match caps.TryGetProperty name with
-                             | true, _ -> true
-                             | _ -> false)
+                            match caps.TryGetProperty name with
+                            | true, _ -> true
+                            | _ -> false
                         | _ -> false
 
                     let! toolEls = listAll c "tools/list" "tools"

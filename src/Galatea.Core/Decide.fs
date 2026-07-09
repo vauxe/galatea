@@ -43,18 +43,18 @@ module Decide =
 
             | Reply(parts, _reasoning) ->
                 // resolves the due model step (decide never reads the reasoning — assemble carries it to the ledger).
-                (match callsOf parts with
-                 | [] -> { state with callOwed = false }, [] // no tool calls: the reply rests
-                 | calls ->
-                     // a parallel SET of tool calls: each result-bearing and joined by `pendingToolCalls`. Calls mean
-                     // carry on — the owed step stays owed and falls due again when the last result lands.
-                     let pending =
-                         (state.pendingToolCalls, calls)
-                         ||> List.fold (fun acc (id, _, _) -> Set.add id acc)
+                match callsOf parts with
+                | [] -> { state with callOwed = false }, [] // no tool calls: the reply rests
+                | calls ->
+                    // a parallel SET of tool calls: each result-bearing and joined by `pendingToolCalls`. Calls mean
+                    // carry on — the owed step stays owed and falls due again when the last result lands.
+                    let pending =
+                        (state.pendingToolCalls, calls)
+                        ||> List.fold (fun acc (id, _, _) -> Set.add id acc)
 
-                     { state with
-                         pendingToolCalls = pending },
-                     (calls |> List.map (fun (id, t, a) -> CallTool(id, t, a))))
+                    { state with
+                        pendingToolCalls = pending },
+                    calls |> List.map (fun (id, t, a) -> CallTool(id, t, a))
 
             | ToolResolved(id, _outcome) ->
                 // its ToolCallId leaves `pendingToolCalls`; the join is complete exactly when none remain — the owed
