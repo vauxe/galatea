@@ -1,321 +1,480 @@
 # Sandbox Design
 
-This document defines the target sandbox for local external processes. It is a
-design contract, not a claim that `run`, stdio MCP, or network access are
-currently confined.
+This document defines the target sandbox for Galatea-managed external reach. It
+is the final implementation contract, not a claim about today's confinement.
 
 ## Goal
 
-Galatea may let a model ask for local process reach through tools such as `run`
-or stdio MCP. A local process can execute arbitrary code, inherit ambient
-descriptors, read credential files, use local IPC, spawn children, consume host
-resources, and keep running after the parent call times out. The sandbox must
-therefore be an operating-system boundary around a process tree, not a command
-parser, prompt, allowlist, model critic, or stderr heuristic.
+The sandbox protects the owner without reducing Galatea's model-facing
+capability.
 
-The design has one rule:
+Transparency is a hard contract. For an approved and enforceable call, the model
+sees the same tool names, schemas, arguments, shell semantics, session behavior,
+stdio streams, exit status, and MCP tool schemas whether the owner chose
+`Managed`, `Unconfined`, or an owner-trusted adapter. The sandbox constrains
+external effects; it does not replace the model-facing interface with a weaker
+one.
 
-> Compile owner-granted reach into one managed authority profile, and start a
-> local process only when the selected platform backend can enforce every part of
-> that profile.
+Approval and sandbox selection are owner-side protocol. The model is not asked
+to choose a sandbox mode, add an escalation flag, or retry with a different
+command shape. The sandbox-specific model-visible outcome is `Refused` when
+approval is denied, times out, is unavailable, or Galatea cannot honestly enforce
+the approved boundary. Refusal is a failure signal, not a degraded capability.
 
-Backend support is observable, not aspirational: a backend must publish a support
-matrix, pass its probes, and refuse profile shapes it cannot enforce. If a
-configured managed process tool cannot be supported at load time, the tool is not
-registered. If a registered tool receives a per-call shape the backend cannot
-launch, the call returns `Refused`.
+Stdio MCP schemas are part of the model-facing surface. Discovery always runs
+inside the selected boundary and verifies the configured schema contract. If that
+contract cannot be obtained under the selected boundary, the mount is refused and
+reported. Galatea does not rewrite server schemas, discover them with weaker
+authority, or expose a smaller sandbox-shaped schema.
 
-The only escape hatch is explicit `Unconfined` execution. Owner-trusted wrappers,
-containers, remote executors, and HTTP MCP endpoints are separate adapters; they
-must not be reported as Galatea-managed confinement.
+A local external process is arbitrary code running on the owner's machine. It
+can read files, inherit descriptors, use local IPC, spawn children, consume
+resources, and outlive one tool call. The boundary is therefore an OS boundary
+around a process tree, not a prompt rule, command parser, path-string check,
+allowlist, model critic, or stderr heuristic.
 
-## Current State
+## Scope
 
-`ToolAccess` currently records readable paths, writable paths, and a timeout.
-Structured `fs_*` tools enforce those path bounds in-process and reject access to
-the runtime store.
+The final sandbox covers every local external process Galatea starts:
 
-`run` and stdio MCP are not sandboxed today. When enabled, they run with the
-Galatea process's effective privileges. `run` also has a best-effort stderr
-denial heuristic; that is current behavior only and must not be part of the
-managed sandbox contract.
+- shell-shaped `run`, including sessions and descendants;
+- stdio MCP servers, including discovery and the whole server lifetime; and
+- future local external-process tools mounted through `CallTool`.
 
-Streamable HTTP MCP endpoints are owner-trusted network endpoints, not local
-sandboxed processes. They may be remote, private-network, or loopback endpoints.
-They need a separate endpoint policy covering scheme, host and IP class, DNS,
-TLS/auth, redirects, and localhost/private-network reach.
+Built-in structured tools keep their own in-process contracts. This includes
+bounded `fs_*`, memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`,
+and `spawn`. Bounded `fs_*` tools must never expose the runtime store.
 
-## Process Modes
+Streamable HTTP MCP endpoints are explicit network reach, not local processes.
+They use the endpoint policy below.
 
-Local external execution has two explicit modes:
+## Owner Grants
 
-1. **Managed:** Galatea owns the sandbox. A platform backend must prove it can
-   enforce the managed authority profile before launch.
-2. **Unconfined:** the child runs with the Galatea process's effective
-   privileges. This mode is available only when the owner explicitly asks for it.
+Owner configuration grants capabilities. Model tool calls do not grant or expand
+authority.
 
-Not every process-like adapter is a process mode. An owner-provided wrapper,
-container invocation, or delegated executor may still be useful, but it is not a
-`ProcessSandboxProfile` variant. Galatea owns only the wrapper process, stdio,
-and environment unless the adapter exposes an explicit cleanup contract. Logs,
-tool descriptions, and outcomes must say that such execution is owner-trusted and
-not Galatea-enforced.
+Existing `ToolAccess` entries and future sandbox fields compile into a
+`ProcessAuthorityProfile`. The profile describes the authority a local external
+process may use: confinement mode, filesystem roots, cwd, launcher,
+environment, credentials, descriptors or handles, IPC, network, identity,
+resources, and lifetime.
 
-## Managed Authority Profile
+Changing from `Managed` to `Unconfined`, adding a network domain, exposing a
+credential, or granting local IPC is an owner configuration change. The sandbox
+layer has no prompt callback that silently widens authority.
 
-A managed profile has deny-by-default values for every profile part. A backend
-may register managed process support only when it can enforce each default, and
-may accept explicit grants only for profile fields it can enforce.
+Approvals may explain, refuse, select a predeclared profile, or persist owner
+policy. They are not sandbox authority. Exact approval caches are UX state, not
+enforcement. There is no `RequireEscalated`-style path inside `Managed`; a call
+that needs different effects needs a different owner-granted profile or explicit
+`Unconfined` execution. Shell parsing and prefix matching may support display or
+approval UX, but never grant authority.
 
-Managed v1 keeps the owner configuration surface closed: filesystem roots,
-working-directory policy, timeout/output limits, and the chosen top-level
-launcher. There is no v1 grant syntax for secrets, non-stdio descriptors,
-arbitrary IPC, network, devices, identity changes, or CPU/memory controls. Those
-parts stay denied or make the profile unsupported until a later design gives them
-their own contract.
+The runtime store is never grantable. A grant that names the store, contains it,
+or sits under it is invalid, including through path aliases.
 
-1. **Filesystem:** explicit readable roots and explicit writable roots. There are
-   no deny masks in v1; a broad root plus exclusions is too easy to misread
-   across platforms. Restricted profiles start from a private filesystem view,
-   not from read-only host `/`. Backend support mounts must be small, read-only,
-   documented system paths needed to start the chosen launcher. Special files
-   inside granted roots, such as Unix sockets, FIFOs, device nodes, and Docker
-   sockets, are hidden or make the grant invalid unless explicitly granted
-   through the relevant IPC/device field.
-2. **Working directory:** the child starts in a private temp directory or an
-   explicit writable root. The runtime process's inherited current directory is
-   never reused implicitly. A working directory equal to, containing, or under the
-   runtime store is rejected.
-3. **Launcher and executable reach:** Galatea resolves only the top-level
-   launcher or wrapper before launch. It does not parse shell command text to
-   resolve every command inside it. Managed v1 launches that resolved top-level
-   program with argv. If `run` remains a shell-command surface, the shell is the
-   launcher: command-internal lookup, shebang dispatch, interpreter loading, and
-   shell startup behavior happen inside the sandboxed filesystem and environment.
-   The shell, startup files, support `PATH`, and every executable reachable
-   through that `PATH` are part of the execution grant; writable `PATH` entries
-   and shell startup files from writable roots are rejected.
-4. **Environment and secrets:** the child receives an allowlisted environment.
-   Secret-bearing variables and credential discovery variables are absent by
-   default, including `HOME`, `USERPROFILE`, `APPDATA`, `XDG_*`, `SSH_AUTH_SOCK`,
-   `GIT_ASKPASS`, cloud credential variables, proxy variables, and dynamic
-   loader injection variables unless explicitly granted.
-5. **Descriptors and handles:** the child inherits only stdio and explicitly
-   granted descriptors or Windows handles. Handles are non-inheritable by
-   default, and launch uses an operating-system allowlist mechanism such as
-   `close_range`, `closefrom`, `posix_spawn_file_actions`, or Windows
-   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. A platform that can only set
-   close-on-exec on a best-effort basis is unsupported for managed launch.
-6. **IPC and local authority:** local authority channels are denied independent
-   of network policy. Unix sockets, abstract sockets, D-Bus, SSH/GPG agents,
-   Docker sockets, Wayland/X11, macOS Mach services, keychains, Windows named
-   pipes, COM/RPC, window-station or desktop access, and credential brokers are
-   blocked unless an explicit grant names them and the backend can enforce the
-   grant.
-7. **Network:** TCP, UDP, raw sockets, DNS, IPv4, IPv6, loopback, and proxy-env
-   reach are denied unless explicitly granted. Granting network does not grant
-   local IPC or credential channels.
-8. **Identity and process authority:** the child runs with a low-privilege
-   identity. Supplementary groups, Linux capabilities, Windows privileges,
-   ptrace/debug APIs, process memory reads, and signals or job control against
-   parent and sibling processes are denied unless explicitly granted and
-   enforceable.
-9. **Resource limits:** managed launch has a finite resource envelope: wall time,
-   output size, process count, file descriptors, private temp/disk/inode usage,
-   and, where the platform can enforce them, CPU and memory. A backend that
-   cannot provide a basic denial-of-service envelope must not register managed
-   process support.
-10. **Process lifetime:** the backend owns the process tree. Timeout, close, and
-    runtime shutdown must terminate descendants, not only the immediate child.
+## Approval Lifetime and Effect
 
-The runtime store is not a deny mask. Any owner grant that equals the store,
-contains the store, or sits under the store is rejected while the profile is
-compiled. Synthetic mountpoint directories are allowed only when they do not bind
-host paths that expose the store.
+An approval chooses how long an owner grant lives:
 
-Path strings are not the security boundary. Backends must either pin filesystem
-objects by handle/inode where the platform allows it, or reject roots whose
-symlinks, hardlinks, bind mounts, reparse points, junctions, case rules, or
-volume aliases make exact enforcement ambiguous.
+- **One-shot:** applies only to the current pending tool call.
+- **Session:** applies to this Galatea process or owner session and may be cached
+  by exact grant to avoid repeat prompts.
+- **Persistent:** applies only when the owner explicitly saves it to owner
+  configuration.
 
-## Backend Contract
+When the App can determine before launch that a call needs additional owner
+authority, the call waits at the owner-approval boundary before any child process
+starts. If the owner approves, Galatea compiles the new profile and runs the same
+tool call. The model does not need to observe a refusal and issue a second tool
+call.
 
-A managed backend implements a two-step contract:
+Approval produces a new owner-granted profile. A new tool call can use that
+profile immediately. Existing `run` sessions and stdio MCP servers do not gain
+authority in place; they keep the profile identity they started with until they
+are stopped and restarted. A live update is allowed only for a backend row that
+the `SupportReport` marks live-updatable and only after the backend proves the
+running process cannot bypass the update.
 
-1. **Probe:** report whether this host can enforce every requested profile part.
-   The probe result names the support matrix rows it accepts and the rows it must
-   refuse.
-2. **Launch:** start the process tree only for a profile the probe accepted.
+`Refused` is the result when the owner denies approval, approval times out, the
+session is non-interactive, the request is invalid, or the backend still cannot
+enforce the approved profile. It is not the normal approval protocol.
 
-Unsupported profile shapes are refused, not downgraded. An owner config change
-may add an explicit grant and recompile the profile, but no approval path may
-silently turn a managed profile into unconfined execution. The owner must choose
-`Unconfined` for that.
+## Confinement Modes
 
-## Outcome Semantics
+Execution has two confinement choices:
 
-`Refused` means the process tool did not produce an honest completed result.
-Refusal reasons should distinguish at least:
+1. **Managed:** Galatea owns the sandbox and enforces the full
+   `ProcessAuthorityProfile` before launch.
+2. **Unconfined:** the process runs with Galatea's effective host privileges.
+   This is an explicit owner choice.
 
-- `profile_unsupported`: the backend cannot enforce the requested profile;
-- `invalid_grant`: the profile names authority that cannot be granted safely;
-- `launch_failed_before_start`: setup failed before the child started;
-- `timeout_after_start_effects_unknown`: the child started but did not complete
-  before timeout; and
-- `termination_unconfirmed`: the backend could not confirm process-tree cleanup.
+If a managed backend cannot enforce the requested profile, the tool call or MCP
+mount returns `Refused`. Galatea never falls back from `Managed` to
+`Unconfined`, and never registers a weaker model-facing tool.
 
-A process result maps to `Returned` only when the process completes inside the
-sandbox before timeout. If the process started, emitted partial output, and then
-timed out, the outcome is `Refused`; the partial output is diagnostic only. A
-program that receives `EACCES` inside the sandbox and exits nonzero before the
-timeout normally maps to `Returned`, not `Refused`, unless the backend has a
-reliable out-of-band denial signal.
+Configured local process tools and MCP mounts that are refused before they enter
+the tool catalog must still be visible through `status` or an equivalent
+diagnostic notice with the refusal reason. Absence must not be the only signal.
 
-## Ownership Boundary
+Managed backends fail closed. Missing enforcement dependencies, skipped path
+rules, point-in-time glob expansion, credential-mask degradation, external proxy
+substitution, unsupported live updates, and broad platform escape hatches are
+`Refused` unless the owner explicitly configures them as `Unconfined` or
+owner-trusted adapters. Warning-only downgrade is not a managed sandbox outcome.
 
-The sandbox belongs in `Galatea.App`, beside local process startup for `run` and
-stdio MCP. `Galatea.Core` and `Galatea.Runtime` do not learn platform sandbox
-mechanisms; `decide` and `assemble` stay pure and total.
+Owner-provided wrappers, container CLIs, delegated executors, and remote runners
+are owner-trusted adapters unless Galatea controls their enforcement contract
+end to end. Owner-visible logs, status, and audit metadata must say when
+enforcement is external to Galatea; model-facing tool schemas and descriptions
+stay stable.
 
-Inward tools such as memory tools, `recall`, `status`, `find_tool`, `wake`,
-`skill`, and `spawn` do not go through this process sandbox. They have separate
-runtime contracts.
+## Model-Facing UX Contract
 
-## Backends
+The model-facing language stays stable:
+
+- `run` remains shell-shaped. Pipes, redirection, globbing, command substitution,
+  shell builtins, and command lookup keep normal shell semantics inside the
+  selected boundary.
+- Sessions inherit the boundary chosen at launch. `write_stdin` can only write to
+  an existing contained session; it cannot widen authority. Dead, refused, or
+  untracked sessions return `Refused`.
+- The model never receives a sandbox-specific replacement tool, reduced MCP
+  schema, rewritten argument schema, or alternate command syntax.
+- Stale tool calls, unavailable configured tools, MCP startup failures, hidden or
+  disabled tools, schema mismatch, backend degradation, and recent denials are
+  visible through `status`, `find_tool`, or an equivalent diagnostic notice.
+  Those notices explain availability; they do not ask the model to manage
+  sandbox policy.
+- Command parsing is never a security boundary. It can help render approvals or
+  build exact owner-policy cache keys.
+
+## Process Authority Profile
+
+`ProcessAuthorityProfile` is App-local data. It is not an agent profile, seed
+setting, model command, loop command, or `Galatea.Runtime` concept.
+
+The profile contains these rows:
+
+- **Filesystem:** explicit readable and writable roots. Managed execution starts
+  from a private filesystem view or equivalent OS restriction, not global read
+  access plus deny carveouts. Special files such as sockets, FIFOs, devices, and
+  container daemon sockets are hidden or refused unless an IPC/device grant
+  covers them. Patterns and missing paths are accepted only when the backend also
+  blocks future creation and alias bypasses; otherwise the profile is refused.
+- **Working directory:** an explicit cwd policy. The cwd is a private temp root
+  or an accepted readable/executable root; it does not have to be writable.
+  Galatea's inherited cwd is not reused implicitly. A model-provided cwd is only
+  a selector inside owner-granted cwd roots. Backend-provided execution roots,
+  launcher support files, proxy/CA files, temp roots, and helper binaries are
+  part of the profile, not ambient host inheritance.
+- **Launcher:** Galatea resolves and pins the top-level shell or launcher before
+  launch. For shell-shaped `run`, command lookup, pipes, redirection, globbing,
+  command substitution, and shell builtins happen inside the sandbox. The shell,
+  startup files, support `PATH`, loader reach, and helper executables are part of
+  the granted execution base.
+- **Environment:** allowlisted environment only. Credential discovery, dynamic
+  loader injection, proxy, and desktop/session variables are absent unless the
+  owner grants them.
+- **Credentials:** baseline policy is deny or direct expose. Broker injection is
+  an optional credential row and must name the source, exact destination hosts,
+  protocol/header shape, and plaintext-injection rules. If a declared source is
+  missing, unreadable, malformed, unsupported, or cannot be verified, the backend
+  refuses or denies it. It never warns and exposes the original secret, and never
+  defaults injection to every allowed network host.
+- **Descriptors and handles:** stdio only by default. Other inherited
+  descriptors or handles require explicit grants and a backend allowlist.
+- **IPC and local authority:** denied by default. This includes Unix sockets,
+  D-Bus, SSH/GPG agents, Docker sockets, Wayland/X11, macOS Mach/XPC and
+  keychains, Windows named pipes and COM/RPC, desktop access, and credential
+  brokers.
+- **Network:** one of `Denied`, `MediatedAllowlist`, or `FullDirect`.
+  `MediatedAllowlist` routes allowed traffic through a Galatea-controlled
+  mediator and blocks direct egress outside that channel. `FullDirect` is an
+  explicit owner grant of ambient network reach for that process. Proxy
+  environment variables alone are not enforcement.
+- **Identity and process authority:** low-privilege identity, no debug or
+  process-memory reach into Galatea, parent, or sibling processes, no signaling
+  outside containment, and no ambient privilege escalation.
+- **Resources:** bounded wall time, output, process count, descriptors/handles,
+  and private temp usage. CPU, memory, disk, and inode quotas are optional rows:
+  if requested and unsupported, the profile is refused.
+- **Lifetime:** timeout, session close, MCP unmount, and App shutdown terminate
+  the contained process set, not only the immediate child.
+- **Profile identity:** a stable profile id or hash. Long-lived sessions carry
+  the profile identity they started with; process start refuses if session,
+  profile, or backend state no longer matches.
+
+Path strings are not the security boundary. Backends must pin or reject roots
+whose symlinks, hardlinks, bind mounts, reparse points, junctions, case rules,
+or volume aliases make exact enforcement ambiguous.
+
+## App Interface
+
+The App layer owns local process confinement:
+
+```fsharp
+type LocalExternalReach =
+    | Managed of ProcessAuthorityProfile
+    | Unconfined
+    | OwnerTrustedAdapter of AdapterContract
+
+type SupportCell =
+    | Enforced
+    | Refused of Refusal
+    | OwnerTrustedAdapter of AdapterContract
+
+type ManagedProcessBackend =
+    abstract Probe : ProcessAuthorityProfile -> SupportReport
+    abstract StartSession : ProcessAuthorityProfile -> BackendSessionResult
+    abstract StartProcess : BackendSession -> LocalProcessRequest -> Async<ContainedProcessResult>
+    abstract StopProcess : ContainedProcess -> Async<CleanupOutcome>
+    abstract StopSession : BackendSession -> Async<CleanupOutcome>
+```
+
+`LocalExternalReach` represents every configured external reach. `Managed` is
+Galatea-enforced confinement. `Unconfined` is explicit ambient host process
+reach. `OwnerTrustedAdapter` means enforcement is outside Galatea and must be
+reported as such.
+
+`Probe` returns a `SupportReport`: row, requested policy, effective primitive,
+unavoidable allowances, refusal reason, cleanup obligations, optional
+live-updatable rows, and backend/helper identity and version. `StartSession`
+prepares backend state such as proxies, temporary roots, ACLs, or install checks
+and records the accepted profile id. `StartProcess` re-checks and pins launcher,
+roots, network policy, and backend state before every process start, then returns
+either a completed one-shot result or a contained long-lived process handle with
+streams, stdin, shutdown, cleanup evidence, and boundary-integrity status.
+`StopProcess` and `StopSession` release backend state and report whether cleanup
+was confirmed.
+
+Authority changes normally require stopping the affected process or session and
+starting a new one under a new profile. Live updates are optional backend rows,
+not part of the base interface, and must prove existing processes cannot bypass
+the update.
+
+## Outcomes
+
+Tool boundaries stay honest:
+
+- `Returned`: the process completed before timeout and the backend kept the
+  requested boundary in force.
+- `Refused`: the process did not produce an honest completed result.
+
+Refusal reasons distinguish unsupported profile, invalid grant, backend not
+installed or provisioned, setup failure, launch failure after partial setup,
+timeout, cleanup uncertainty, and backend integrity failure.
+
+The process layer records machine-readable outcome detail before mapping to the
+tool boundary:
+
+```fsharp
+type ProcessOutcome =
+    | Completed of ProcessExit * BoundaryEvidence
+    | Refused of RefusalKind
+    | TimedOut of DiagnosticOutput
+    | CleanupUncertain of DiagnosticOutput
+    | BackendIntegrityFailure of string
+```
+
+Partial stdout or stderr from a timed-out or cleanup-failed process is
+diagnostic only. A sandboxed program that receives `EACCES` inside the boundary
+and exits nonzero before timeout is normally a completed process result, unless
+the backend reports an out-of-band boundary failure.
+
+## Architecture Boundary
+
+The sandbox belongs in `Galatea.App`, beside local process startup for `run`,
+run sessions, stdio MCP, endpoint policy, provider adapters, and owner
+configuration. `Galatea.Core` and `Galatea.Runtime` do not learn platform
+sandbox mechanisms. `decide` and `assemble` stay pure and total. The command
+algebra stays `CallTool`-only.
+
+The loop remains the single writer for a store. The sandbox rejects local
+process grants that expose the store, but does not change persistence, replay,
+loop cadence, model selection, persona, goals, or runtime profile behavior.
+
+`spawn` creates a child store, so child external reach is compiled fresh for that
+store. Shared adapters are allowed only when they are explicitly owner-trusted or
+their profile excludes every relevant store and sharing is intended. Stdio MCP
+processes are not shared across stores by default.
+
+## Local Process Backends
+
+Every backend enforces the same `ProcessAuthorityProfile`, preserves the same
+Galatea-owned tool surface, and publishes a support/refusal matrix for each
+profile row. Matrix cells are supported, refused, or owner-trusted adapter; there
+is no supported-with-warnings state. The matrix also lists platform-default
+allowances the backend cannot remove, such as required system IPC, service
+lookups, helper access, or pseudo-filesystems. Platform mechanisms differ
+because OS security primitives differ.
+
+No child code runs before the backend applies the requested boundary. Backend
+probes include behavioral checks where install state is insufficient, such as
+direct-egress blocking, private `/proc` availability, seccomp availability, and
+Windows Filtering Platform enforcement.
 
 ### Linux
 
-Linux is the first target because it can express the managed profile most
-directly.
+The Linux backend uses a Galatea-owned fixed-protocol helper. The helper may use
+system primitives and audited helper binaries, but the backend contract is the
+helper protocol.
 
-The Linux backend should be a small launcher/helper using bubblewrap or an
-equivalent namespace mechanism plus explicit post-setup hardening. The support
-matrix must cover:
+The support matrix must cover private filesystem and `/proc` views, explicit
+read/write grants, user/PID isolation, direct-egress denial with mediated
+network for allowed traffic, descriptor allowlists, IPC denial, resource bounds,
+and process-tree cleanup. `no_new_privs`, seccomp, cgroups, rlimits, namespaces,
+or equivalent primitives are used where they are the enforcing mechanism.
 
-- filesystem view: mount namespace, explicit bind mounts, private temp, private
-  `/proc`, minimal `/dev`, and read-only support roots;
-- working directory: private temp or an accepted writable root;
-- descriptors: non-inheritable defaults plus launch-time descriptor allowlist;
-- identity: user namespace or other low-privilege identity, dropped groups and
-  capabilities, `no_new_privs`, and no parent/sibling debug authority;
-- IPC: IPC namespace where applicable, hidden runtime socket directories, and
-  refusal for grants containing sockets, FIFOs, or device nodes until explicit
-  IPC/device grants exist;
-- network: network namespace when network is denied, plus seccomp or equivalent
-  socket-family restrictions where needed;
-- resources: process count, file descriptors, output, wall time, private temp,
-  and any CPU/memory limits the selected primitive can enforce; and
-- lifetime: PID namespace, subreaper, cgroup, or equivalent process-tree cleanup.
-
-After the filesystem view exists, apply `no_new_privs` and seccomp in the inner
-process. This order matters because some bubblewrap deployments need setuid
-before `no_new_privs`.
-
-Landlock is not a full managed backend by itself. It may be a supporting layer or
-a fallback only for profiles whose whole matrix can still be enforced by other
-host primitives. It is not used to claim restricted reads, IPC isolation,
-network denial, inherited-descriptor protection, resource limits, or
-pseudo-filesystem exposure that the backend cannot express. WSL1 and hosts
-without usable namespace or process-control primitives are unsupported for
-managed sandboxing.
+Landlock may be an additional defense layer, but is not a complete backend by
+itself.
 
 ### macOS
 
-macOS managed sandboxing is unavailable for the full profile until a concrete
-support matrix and refusal matrix exist. Seatbelt through `/usr/bin/sandbox-exec`
-may help with path and network policy, but that alone is not a complete managed
-backend because the full profile also includes descriptors, local authority
-channels, identity/debug authority, resource limits, and process-tree lifetime.
+The macOS backend uses a generated Seatbelt profile plus App-owned process
+supervision. `/usr/bin/sandbox-exec` is an implementation mechanism, not the
+portable contract.
 
-Launcher hygiene such as environment clearing and descriptor allowlists may still
-be implemented, but it must not be reported as Galatea-managed confinement.
+The support matrix must cover filesystem rules including path normalization and
+rename bypass resistance, mediated network with direct-egress denial, Mach/XPC
+allowlists, Unix socket policy, environment and credential policy before launch,
+descriptor allowlists, descendant cleanup, and available resource limits.
+Authority Seatbelt cannot express is refused.
 
 ### Windows
 
-Windows managed sandboxing is unavailable for arbitrary filesystem profiles until
-one concrete grant-materialization design is chosen. A Windows backend must not
-pretend Unix-style mount projection exists.
+The Windows backend uses native Windows authority. The selected design is a
+dedicated sandbox identity plus a native helper invoked through a fixed
+protocol.
 
-The future support matrix must choose and test one filesystem design, such as an
-AppContainer/package SID with DACL grants, a dedicated sandbox account with
-scoped ACL grants, private staging plus copy-out, or a broker. It must then test
-separate rows for job-object process-tree control, TCP/UDP filtering, named
-pipes, COM/RPC, window station and desktop interaction, credential access, handle
-inheritance, and low-privilege identity. Host ACL changes are allowed only as
-scoped, auditable, reversible, crash-safe setup support; they are not the whole
-sandbox boundary.
+The support matrix must cover one-time provisioning, Windows Filtering Platform
+egress fencing keyed on the sandbox identity, scoped and recoverable NTFS ACL
+grants, launch as the sandbox identity, restricted token and integrity settings,
+Job object containment, handle allowlists, non-interactive desktop isolation,
+compatible process mitigations, fresh sandbox-user environment, and
+`shell:false` outer launch with the configured inner shell inside the sandbox.
+
+Host ACL mutation is setup support, not the whole sandbox. It must be scoped,
+auditable, reversible, and recoverable after crashes.
+
+## Network and Endpoint Policy
+
+Managed local process network is selected by the profile:
+
+- `Denied` blocks network reach.
+- `MediatedAllowlist` blocks direct egress and sends approved traffic through a
+  host proxy or equivalent mediator.
+- `FullDirect` grants direct network reach and is logged as such.
+
+For mediated traffic:
+
+- proxy access uses per-session authentication or equivalent attribution, and
+  unknown tokens fail closed;
+- domain policy is structured: no protocol, path, port, or broad wildcard in
+  domain entries;
+- allow and deny rules are checked after canonicalization, with deny precedence;
+- HTTP request filtering fails closed if enabled and the filter throws;
+- opaque `CONNECT`, SOCKS, and generic TCP are enforceable only by destination
+  policy unless TLS is terminated or a protocol-aware mediator is configured;
+- DNS, redirects, loopback, link-local and private ranges, IPv6, and proxy
+  bypass attempts are covered by tests; and
+- live policy updates are allowed only where the backend declares that optional
+  row and proves existing processes cannot bypass the update.
+
+TLS termination, protocol-aware filtering, and broker credential injection are
+optional mediated-network rows. When enabled, the mediator substitutes real
+credentials only for exact configured hosts over verified paths.
+
+Streamable HTTP MCP endpoints use endpoint policy instead of local process
+policy. The policy validates scheme, host, DNS results, resolved IP class,
+redirects, TLS/auth requirements, request and response size, timeout, session
+ids, SSE behavior, and localhost or private-network grants for initialize,
+discovery, tool calls, resources, and prompts. It controls only Galatea's traffic
+to the endpoint; the remote endpoint's downstream effects remain owner-trusted.
 
 ## MCP and Trusted Adapters
 
-Stdio MCP servers are local external processes. They use the same managed profile
-contract as `run`, but their default grants are separate configuration, not
-inherited from `run`. A stdio MCP server is sandboxed for its whole lifetime.
-Unsafe MCP process reach must be explicit `Unconfined` execution.
+Stdio MCP servers are local external processes. They use the same confinement
+boundary as `run`, with separate default grants and whole-lifetime confinement.
+Discovery launches the server inside the selected boundary and must produce the
+configured model-facing schema contract. A failed managed launch or schema
+mismatch reports refusal or startup failure; it does not discover tools with
+weaker authority or mount a reduced catalog.
 
-Streamable HTTP MCP is outside local process sandboxing. It needs the separate
-endpoint trust and network policy described in Current State.
+Executor-backed stdio MCP is still local external process reach unless the
+executor is modeled as an owner-trusted adapter. `sandbox: none` startup is valid
+only for explicit `Unconfined` execution.
 
-Owner-trusted wrappers, container CLIs, and delegated executors are explicit
-adapter choices, not managed sandbox profiles. Their tool descriptions and logs
-must say that enforcement is external to Galatea. Galatea owns only wrapper
-startup, stdio, and environment unless the adapter provides a cleanup contract
-for the internal process tree.
+MCP schema parity is a configuration contract, not a runtime guess. The owner
+pins the expected manifest or accepts an initial discovered manifest as the
+configured contract. After that, Galatea either mounts that schema under the
+selected boundary or refuses the mount. Galatea does not rewrite schemas,
+discover them unconfined, or mount a weaker fallback. MCP server-provided
+sandbox metadata is advisory compatibility data, not the boundary.
 
-## Implementation Path
+Owner-trusted wrappers, container CLIs, delegated executors, and remote runners
+may be mounted only as adapters unless their enforcement is brought under the
+same managed backend contract.
 
-1. Add `LocalProcessMode = Managed of ManagedProfile | Unconfined` and a
-   managed-backend `probe`/`launch` interface in `Galatea.App`.
-2. Define fixed v1 defaults for every managed profile part: filesystem, working
-   directory, launcher, environment, descriptors, IPC, network, identity,
-   resources, and lifetime.
-3. Compile existing `ToolAccess` into managed filesystem roots,
-   working-directory policy, timeout, and output limits. Do not add broad grant
-   config in v1; any profile field outside the closed v1 surface remains denied
-   or unsupported.
-4. Remove the current `run` stderr denial heuristic when `run` moves onto a
-   managed backend. A completed process denial is a process result unless the
-   backend supplies an out-of-band denial signal.
-5. Keep `run` unregistered by default until a managed backend accepts the profile
-   or explicit `Unconfined` execution is configured. Preserve `unconfined: true`
-   only as a legacy spelling for `Unconfined`.
-6. Implement Linux managed sandboxing first with the shared profile tests.
-7. Move stdio MCP startup onto the same profile model after `run` is proven.
-8. Keep macOS and Windows managed sandboxing unavailable until each has a
-   concrete support/refusal matrix.
-9. Add HTTP MCP endpoint policy separately from local process sandboxing.
-10. Add owner-trusted wrapper or delegated executor support only as an adapter,
-    not as a third sandbox mode.
+The `srt` shell-string CLI shape is an owner-trusted adapter unless Galatea owns
+a typed backend contract for argv, environment, status, cleanup evidence, and
+boundary-integrity reporting.
+
+## Required Implementation
+
+The final implementation contains:
+
+1. `LocalExternalReach` and `ProcessAuthorityProfile` in `Galatea.App`.
+2. A managed-backend probe/session/process/stop interface with `SupportReport`.
+3. Compilation from owner configuration and existing `ToolAccess` into
+   `ProcessAuthorityProfile`.
+4. A single local process runner used by `run`, run sessions, and stdio MCP.
+5. Managed Linux, macOS, and Windows backends with support/refusal matrices.
+6. Endpoint policy for Streamable HTTP MCP and other owner-granted HTTP reach.
+7. Credential policy for deny, direct expose, and optional broker injection.
+8. Machine-readable process outcomes mapped honestly to `Returned` and
+   `Refused`.
+9. Owner-visible logs, status, and audit metadata that distinguish managed
+   confinement, unconfined execution, and owner-trusted adapters without changing
+   model-facing schemas or descriptions.
+10. `status` or substrate notices for configured tools and MCP mounts that were
+    refused before registration.
+
+Implementation may be delivered incrementally, but the design target is this
+complete contract. Partial platform support, credential brokering, TLS
+termination, protocol-aware filtering, CPU/memory/disk/inode quotas, and live
+policy update are represented as backend refusal for unsupported profile rows,
+not as a separate design version.
 
 ## Validation
 
-Backend tests must cover:
+Tests must prove:
 
-- startup omission for unsupported managed tools versus per-call `Refused` for
-  unsupported registered calls;
-- explicit read, write, and denied paths;
-- store grants rejected at profile compile time;
-- symlink, hardlink, bind mount, reparse point, junction, case, and alias races;
-- denied path creation under writable parents;
-- special files under granted roots: sockets, FIFOs, device nodes, and Docker
-  sockets;
-- working directory defaults and rejection of inherited/store working dirs;
-- launcher resolution, argv mode, shell mode if supported, writable `PATH`
-  rejection, and shell startup file isolation;
-- inherited descriptor and Windows handle leaks;
-- environment and credential discovery leaks;
-- local IPC and credential broker access;
-- network denial, including loopback, DNS, IPv6, UDP, raw sockets, and proxy env;
-- identity and process authority: groups, capabilities, privileges, debug APIs,
-  memory reads, and signals to parent/sibling processes;
-- private `/proc`, minimal `/dev`, private temp, and support-root minimality;
-- resource limits for process count, output, file descriptors, temp/disk/inodes,
-  wall time, and platform-supported CPU/memory;
-- process-tree termination on timeout, close, and runtime shutdown, including
-  confirmed versus unconfirmed cleanup;
-- timeout after partial output returns `Refused` with diagnostic output only;
-- `Managed` and `Unconfined` remain distinguishable in config, logs, and tool
-  descriptions;
-- owner-trusted adapters are never described as Galatea-managed confinement;
-- backend probes refuse unsupported profile shapes before launch;
-- backend refusal reason classes are stable enough for tests; and
-- no fallback from managed sandboxing to unconfined execution.
+- transparency: managed and unconfined `run` expose the same shell/session
+  behavior, successful approval resumes the same pending tool call, `write_stdin`
+  cannot widen session authority, stale sessions refuse, and stdio MCP discovery
+  never uses weaker authority, rewrites server schemas, or exposes a reduced
+  catalog;
+- no downgrade: unsupported managed profiles return `Refused` and never change
+  schema, warn-open, or fall back to unconfined execution;
+- filesystem confinement: store rejection, path normalization, aliases,
+  symlinks, hardlinks, bind mounts, reparse points, junctions, case behavior,
+  and denied-path creation;
+- environment confinement: no credential discovery, dynamic loader injection,
+  descriptor or handle leaks, local IPC, desktop services, container daemons, or
+  credential brokers unless explicitly granted and enforceable;
+- network confinement: direct egress remains blocked without proxy variables,
+  `MediatedAllowlist` traffic obeys mediator, token, domain, request, DNS,
+  redirect, and IP-class policy, and `FullDirect` is logged as explicit
+  owner-granted ambient network;
+- credential policy: brokered credentials never expose real secrets inside the
+  sandbox and inject only at exact configured hosts;
+- process authority: identity isolation blocks debug, process-memory,
+  parent-spawn, and signaling escapes;
+- lifecycle: resource limits and process-tree cleanup hold on timeout, session
+  close, MCP unmount, and App shutdown; and
+- observability: model-facing notices report tool availability and refusal
+  without changing tool schemas, while owner-visible logs, status, and audit
+  metadata distinguish cleanup success, cleanup uncertainty, managed execution,
+  unconfined execution, owner-trusted adapters, schema mismatches, backend
+  degradation, denials, remembered approvals, and live-update limitations.
