@@ -1,14 +1,9 @@
 module Galatea.App.ConfigExampleTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
-open Galatea.Core
-open Galatea.Runtime
 open Galatea.App
 open Galatea.App.RuntimeEndToEndSupport
 
@@ -16,7 +11,7 @@ open Galatea.App.RuntimeEndToEndSupport
 // Guard the SHIPPED example config: it is JSONC (// comments + trailing commas), so it must parse through the real
 // Config parsers. Catches any future syntax slip in the example that a build wouldn't (the file isn't compiled).
 let ``the shipped galatea.config.example.json parses as JSONC`` () =
-    match findUp (AppContext.BaseDirectory) "galatea.slnx" with
+    match findUp AppContext.BaseDirectory "galatea.slnx" with
     | None -> skiptest "repo root not found"
     | Some root ->
         let path = Path.Combine(root, "galatea.config.example.json")

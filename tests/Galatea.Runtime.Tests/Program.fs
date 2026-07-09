@@ -9,7 +9,4 @@ let main argv =
     match validateKnownTestFilter argv with
     | Some code -> code
     | None ->
-        runTestsWithCLIArgs
-            expectoDefaults
-            argv
-            (testList "Galatea.Runtime" [ Galatea.Runtime.TestSuites.tests; Galatea.Runtime.PropertyTests.tests ])
+        runTestsWithCLIArgs expectoDefaults argv (testList "Galatea.Runtime" [ TestSuites.tests; PropertyTests.tests ])

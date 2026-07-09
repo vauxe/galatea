@@ -52,19 +52,19 @@ module BuiltinTools =
               source = None
               limit = None }
 
-        if System.String.IsNullOrWhiteSpace raw then
+        if String.IsNullOrWhiteSpace raw then
             empty
         else
             try
                 use doc = System.Text.Json.JsonDocument.Parse raw
                 let root = doc.RootElement
 
-                if root.ValueKind <> System.Text.Json.JsonValueKind.Object then
+                if root.ValueKind <> Text.Json.JsonValueKind.Object then
                     empty
                 else
                     let str (name: string) =
                         match root.TryGetProperty name with
-                        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String ->
+                        | true, v when v.ValueKind = Text.Json.JsonValueKind.String ->
                             match v.GetString() with
                             | "" -> None
                             | s -> Some s
@@ -72,15 +72,14 @@ module BuiltinTools =
 
                     let num (name: string) =
                         match root.TryGetProperty name with
-                        | true, v when v.ValueKind = System.Text.Json.JsonValueKind.Number ->
+                        | true, v when v.ValueKind = Text.Json.JsonValueKind.Number ->
                             match v.TryGetInt64() with
                             | true, n -> Some n
                             | _ -> None
                         | _ -> None
                     // clamp limit into int range so a huge value reads as "all", never wraps negative (→ silently empty)
                     let limit =
-                        num "limit"
-                        |> Option.map (fun n -> int (min (max 0L n) (int64 System.Int32.MaxValue)))
+                        num "limit" |> Option.map (fun n -> int (min (max 0L n) (int64 Int32.MaxValue)))
 
                     { query = str "query"
                       id = str "id"
@@ -102,7 +101,7 @@ module BuiltinTools =
 
         let okId =
             match f.id with
-            | Some i -> (let (MemoryId id) = it.id in id = i)
+            | Some i -> let (MemoryId id) = it.id in id = i
             | None -> true
 
         let (Instant c) = it.createdAt
@@ -126,17 +125,17 @@ module BuiltinTools =
         | None -> xs
 
     let private numField (name: string) (raw: string) : float option =
-        if System.String.IsNullOrWhiteSpace raw then
+        if String.IsNullOrWhiteSpace raw then
             None
         else
             try
                 use d = System.Text.Json.JsonDocument.Parse raw
 
                 match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.Number ->
-                    (match v.TryGetDouble() with
-                     | true, n -> Some n
-                     | _ -> None)
+                | true, v when v.ValueKind = Text.Json.JsonValueKind.Number ->
+                    match v.TryGetDouble() with
+                    | true, n -> Some n
+                    | _ -> None
                 | _ -> None
             with _ ->
                 None
@@ -194,7 +193,7 @@ module BuiltinTools =
                   (fun (Args raw) ->
                       task {
                           match numField "seconds" raw with
-                          | Some s when System.Double.IsFinite s && s >= 0.0 && s * 1000.0 < 9.0e18 ->
+                          | Some s when Double.IsFinite s && s >= 0.0 && s * 1000.0 < 9.0e18 ->
                               let (Instant now) = clock.now ()
                               let at = now + int64 (s * 1000.0)
 
@@ -311,17 +310,17 @@ module BuiltinTools =
                 && (match f.kind with
                     | Some k -> kind = lc k
                     | None -> true)
-                && (match f.source with
-                    | Some src -> lc(who).Contains(lc src)
-                    | None -> true))
+                && match f.source with
+                   | Some src -> lc(who).Contains(lc src)
+                   | None -> true)
             |> takeRecent f.limit
 
         let body =
             if List.isEmpty kept then
-                (if List.isEmpty entries then
-                     "(no history yet)"
-                 else
-                     "(no matching history)")
+                if List.isEmpty entries then
+                    "(no history yet)"
+                else
+                    "(no matching history)"
             else
                 kept
                 |> List.map (fun (ts, kind, who, text) -> sprintf "[%d %s] %s: %s" ts kind who text)

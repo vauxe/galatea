@@ -28,9 +28,9 @@ let tests =
                         let _, cmds = Decide.decide s e
 
                         List.isEmpty cmds
-                        || (match e with
-                            | Reply _ -> Decide.due s
-                            | _ -> false))
+                        || match e with
+                           | Reply _ -> Decide.due s
+                           | _ -> false)
 
                 testPropertyWithConfig
                     fsConfig
@@ -47,6 +47,6 @@ let tests =
                         // the budget or is a single message kept whole (the live working context is never dropped). With no
                         // constitution / profile, the whole budget is the recent's; images are free, so only text/reasoning count.
                         let kept = (Assemble.assemble { chars = chars } [] [] recent { tools = [] }).recent
-                        let isSuffix = (recent |> List.skip (List.length recent - List.length kept)) = kept
+                        let isSuffix = recent |> List.skip (List.length recent - List.length kept) = kept
                         let bounded = Assemble.messagesLength kept <= max 0 chars || List.length kept <= 1
                         isSuffix && bounded) ] ]

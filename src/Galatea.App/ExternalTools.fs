@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Text
 open System.Text.Json
-open System.Threading.Tasks
 open Galatea.Core
 
 // The runtime's provisionable external tools: a minimal set of external primitives — fs (structured / multimodal file
@@ -134,8 +133,8 @@ module ExternalTools =
                                         match offset, limit with
                                         | None, None -> text
                                         | _ ->
-                                            let lines = text.Split('\n')
-                                            let start = min (max 0 ((defaultArg offset 1) - 1)) lines.Length
+                                            let lines = text.Split '\n'
+                                            let start = min (max 0 (defaultArg offset 1 - 1)) lines.Length
                                             let kept = lines |> Array.skip start
 
                                             let kept =

@@ -30,7 +30,7 @@ module CodexAuth =
                 AllowAutoRedirect = false,
                 PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
                 ConnectTimeout = TimeSpan.FromSeconds 10.0,
-                AutomaticDecompression = System.Net.DecompressionMethods.All
+                AutomaticDecompression = Net.DecompressionMethods.All
             ),
             Timeout = TimeSpan.FromSeconds 30.0
         )
@@ -43,9 +43,9 @@ module CodexAuth =
     let private userAgent =
         let ver =
             try
-                (match System.Reflection.Assembly.GetExecutingAssembly().GetName().Version with
-                 | null -> "0"
-                 | v -> v.ToString())
+                match Reflection.Assembly.GetExecutingAssembly().GetName().Version with
+                | null -> "0"
+                | v -> v.ToString()
             with _ ->
                 "0"
 
@@ -115,7 +115,7 @@ module CodexAuth =
     // account id" (→ refresh / reject), never throw and reject an otherwise-recoverable session.
     let private jwtPayload (jwt: string) : JsonElement option =
         try
-            match jwt.Split('.') with
+            match jwt.Split '.' with
             | [| _; payload; _ |] ->
                 use doc = JsonDocument.Parse(base64UrlDecode payload)
                 let root = doc.RootElement
@@ -135,16 +135,16 @@ module CodexAuth =
         |> Option.bind (fun p -> ModelCommon.tryProp p "exp")
         |> Option.bind (fun v ->
             match
-                (if v.ValueKind = JsonValueKind.Number then
-                     v.TryGetInt64()
-                 else
-                     (false, 0L))
+                if v.ValueKind = JsonValueKind.Number then
+                    v.TryGetInt64()
+                else
+                    false, 0L
             with
             | true, s ->
-                (try
+                try
                     Some(DateTimeOffset.FromUnixTimeSeconds s)
-                 with _ ->
-                     None) // FromUnixTimeSeconds throws out of range
+                with _ ->
+                    None // FromUnixTimeSeconds throws out of range
             | _ -> None)
 
     // The ChatGPT account id from the access-token JWT (auth."chatgpt_account_id"). "" when absent (tryProp/strProp guard
@@ -220,7 +220,7 @@ module CodexAuth =
             else
                 Some
                     { accessToken = access
-                      refreshToken = (let r = str "refresh_token" in if r <> "" then r else fallbackRefresh)
+                      refreshToken = let r = str "refresh_token" in if r <> "" then r else fallbackRefresh
                       accountId = accountIdOf access
                       expiresAt = expiryOf access |> Option.defaultValue (DateTimeOffset.UtcNow.AddMinutes 55.0) }
         with _ ->
@@ -237,7 +237,7 @@ module CodexAuth =
             match parseRefreshResponse body fallbackRefresh with
             | Some t -> Refreshed t
             | None -> TransientFailure(sprintf "token endpoint returned HTTP %d with an unparseable body" status)
-        elif status = 429 || status >= 500 || (status >= 300 && status < 400) then
+        elif status = 429 || status >= 500 || status >= 300 && status < 400 then
             TransientFailure(sprintf "token endpoint returned HTTP %d" status)
         else
             let b = body.ToLowerInvariant()
@@ -263,7 +263,7 @@ module CodexAuth =
             try
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
                 req.Content <- new StringContent(refreshBody refreshToken, Encoding.UTF8, "application/json")
-                use cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 20.0)
+                use cts = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 20.0)
                 use! resp = authHttp.SendAsync(req, cts.Token)
                 let! txt = resp.Content.ReadAsStringAsync()
                 return classifyRefreshResponse (int resp.StatusCode) txt refreshToken
@@ -292,10 +292,10 @@ module CodexAuth =
             let rootOpt =
                 if File.Exists path then
                     match
-                        (try
+                        try
                             JsonNode.Parse(File.ReadAllText path)
-                         with _ ->
-                             null)
+                        with _ ->
+                            null
                     with
                     | :? JsonObject as o -> Some o
                     | _ -> None // present but unparseable → do not clobber
@@ -328,20 +328,20 @@ module CodexAuth =
                     opts.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
                 try
-                    (use fs = new FileStream(tmp, opts)
-                     use w = new StreamWriter(fs)
-                     w.Write json
-                     w.Flush()
-                     fs.Flush true) // fsync the data before the rename, so a crash can't leave a truncated credential file
+                    use fs = new FileStream(tmp, opts)
+                    use w = new StreamWriter(fs)
+                    w.Write json
+                    w.Flush()
+                    fs.Flush true // fsync the data before the rename, so a crash can't leave a truncated credential file
 
                     File.Move(tmp, path, true)
                 finally
                     // on a write/rename failure the temp (holding a live credential) must not be left orphaned
                     if File.Exists tmp then
-                        (try
+                        try
                             File.Delete tmp
-                         with _ ->
-                             ())
+                        with _ ->
+                            ()
         with _ ->
             ()
 
@@ -366,7 +366,7 @@ module CodexAuth =
 
     // Exponential backoff for consecutive transient refresh failures: 2s, 4s, 8s, … capped at 2 min (`n` is the count).
     let private transientBackoff (n: int) : TimeSpan =
-        TimeSpan.FromSeconds(min 120.0 (2.0 * (2.0 ** float (max 0 (n - 1)))))
+        TimeSpan.FromSeconds(min 120.0 (2.0 * 2.0 ** float (max 0 (n - 1))))
 
     // Build a Source from the auth.json at `path`, with the refresh function injected. None when no ChatGPT session is
     // present (the provider then falls to the stub, like a missing key). On each call the token is refreshed if within 5
@@ -420,7 +420,7 @@ module CodexAuth =
 
                         let t =
                             { t with
-                                accountId = (if t.accountId <> "" then t.accountId else current.accountId) }
+                                accountId = if t.accountId <> "" then t.accountId else current.accountId }
 
                         current <- t
                         writeBack path t
@@ -441,22 +441,22 @@ module CodexAuth =
             // Galatea-vs-Galatea; concurrent codex+Galatea refresh can still desync the token family (documented — prefer a
             // dedicated authFile/CODEX_HOME if you run both actively). Retry ONLY a transient sharing violation; bail at once
             // on a permanent error (missing dir, read-only/denied perms) so a broken path can't stall the loop for ~30s.
-            let acquireLock () : IO.FileStream option =
+            let acquireLock () : FileStream option =
                 let lockPath = path + ".lock"
 
                 let rec go n =
                     try
-                        Some(new IO.FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                        Some(new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     with
-                    | :? IO.DirectoryNotFoundException
-                    | :? IO.FileNotFoundException -> None // permanent: the path is gone
+                    | :? DirectoryNotFoundException
+                    | :? FileNotFoundException -> None // permanent: the path is gone
                     | :? UnauthorizedAccessException -> None // permanent: read-only dir / denied perms
-                    | :? IO.IOException ->
+                    | :? IOException ->
                         if n <= 0 then
                             None
                         else
-                            (System.Threading.Thread.Sleep 100
-                             go (n - 1)) // transient: peer holds it
+                            System.Threading.Thread.Sleep 100
+                            go (n - 1) // transient: peer holds it
                     | _ -> None
 
                 go 300 // ~30s backstop under genuine contention; the holder keeps it for one refresh, so a peer normally waits ~1s

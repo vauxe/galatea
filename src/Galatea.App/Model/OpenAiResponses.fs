@@ -34,7 +34,7 @@ module OpenAiResponses =
                                               text = text |} |] |}
                         )
 
-                    for (id, name, a) in callsOf t.content do
+                    for id, name, a in callsOf t.content do
                         out.Add(
                             box
                                 {| ``type`` = "function_call"
@@ -43,7 +43,7 @@ module OpenAiResponses =
                                    arguments = a |}
                         )
                 | Tool ->
-                    for (id, _, o) in resultsOf t.content do
+                    for id, _, o in resultsOf t.content do
                         out.Add(
                             box
                                 {| ``type`` = "function_call_output"
@@ -388,7 +388,7 @@ module OpenAiResponses =
                     // zstd-compress the request body only for the ChatGPT-subscription backend (which accepts it); the
                     // api.openai.com Responses path sends plain JSON.
                     let compress = dialect = "openai-chatgpt"
-                    let url = baseUrl.TrimEnd('/') + "/responses"
+                    let url = baseUrl.TrimEnd '/' + "/responses"
                     // authHeaders () is re-evaluated per send, so the 401 retry (after onUnauthorized refreshes) uses the
                     // fresh token; input/body/binding are reused (only the credential changed).
                     let send () =

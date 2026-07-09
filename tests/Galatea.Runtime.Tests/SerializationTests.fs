@@ -1,16 +1,9 @@
 module Galatea.Runtime.SerializationTests
 
 open Expecto
-open Galatea.TestSupport
 
-open System
-open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
-open System.Collections.Generic
 open Galatea.Core
 open Galatea.Runtime
-open Microsoft.Data.Sqlite
 open Galatea.Runtime.UnitTestSupport
 
 
@@ -31,7 +24,7 @@ let ``each Event kind round-trips through JSON`` () =
           ModelError "model unreachable" ]
 
     for ev in evs do
-        Expect.equal (Json.deserialize<Event> (Json.serialize ev)) (ev) "should be equal"
+        Expect.equal (Json.deserialize<Event> (Json.serialize ev)) ev "should be equal"
 
 let ``an Input carrying an image Blob round-trips through the ledger JSON`` () =
     // a multipart Input with a Blob ref is journaled and re-folded on recovery, so pin the Image union case.
@@ -44,7 +37,7 @@ let ``an Input carrying an image Blob round-trips through the ledger JSON`` () =
               Text "what is this?" ]
         )
 
-    Expect.equal (Json.deserialize<Event> (Json.serialize ev)) (ev) "should be equal"
+    Expect.equal (Json.deserialize<Event> (Json.serialize ev)) ev "should be equal"
 
 let ``a rich State round-trips through JSON — the pendingToolCalls set included`` () =
     let s =
@@ -52,7 +45,7 @@ let ``a rich State round-trips through JSON — the pendingToolCalls set include
             callOwed = true
             pendingToolCalls = Set.ofList [ ToolCallId(0, 1); ToolCallId(0, 2) ] }
 
-    Expect.equal (Json.deserialize<State> (Json.serialize s)) (s) "should be equal"
+    Expect.equal (Json.deserialize<State> (Json.serialize s)) s "should be equal"
 
 let ``a stale snapshot carrying an unmapped 'active' field cannot override derived active`` () =
     // `active` is a DERIVED member, never a stored field — it recomputes from `callOwed`/`pendingToolCalls`.
@@ -62,23 +55,23 @@ let ``a stale snapshot carrying an unmapped 'active' field cannot override deriv
         { s0 with
             pendingToolCalls = Set.ofList [ ToolCallId(0, 1) ] } // derived active = true
 
-    let unmapped = "{\"active\":false," + (Json.serialize s).Substring(1) // re-introduce the dropped field, WRONG value
+    let unmapped = "{\"active\":false," + (Json.serialize s).Substring 1 // re-introduce the dropped field, WRONG value
     let recovered = Json.deserialize<State> unmapped
-    Expect.equal (recovered) (s) "should be equal" // the unmapped field is ignored; every stored field round-trips intact
-    Expect.isTrue (recovered.active) "should hold" // active recomputes from the (non-empty) pendingToolCalls — not the stale stored false
+    Expect.equal recovered s "should be equal" // the unmapped field is ignored; every stored field round-trips intact
+    Expect.isTrue recovered.active "should hold" // active recomputes from the (non-empty) pendingToolCalls — not the stale stored false
     // the inverse, so the assert above isn't vacuous: a stored active=true with EMPTY pendingToolCalls must recover as derived-false.
     let idle = s0 // pendingToolCalls empty, nothing owed → derived active = false
-    let unmappedIdle = "{\"active\":true," + (Json.serialize idle).Substring(1)
+    let unmappedIdle = "{\"active\":true," + (Json.serialize idle).Substring 1
 
     Expect.isFalse
-        ((Json.deserialize<State> unmappedIdle).active)
+        (Json.deserialize<State> unmappedIdle).active
         "active recomputes from empty pendingToolCalls — not the stale stored true"
 
 let ``each Command kind round-trips through JSON`` () =
     let commands = [ CallTool(ToolCallId(0, 2), ToolName "search", Args "cats") ]
 
     for e in commands do
-        Expect.equal (Json.deserialize<Command> (Json.serialize e)) (e) "should be equal"
+        Expect.equal (Json.deserialize<Command> (Json.serialize e)) e "should be equal"
 
 let ``each OutboxStatus round-trips through JSON`` () =
     for status in [ Queued; Started; Done ] do
@@ -87,7 +80,7 @@ let ``each OutboxStatus round-trips through JSON`` () =
               command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
               status = status }
 
-        Expect.equal (Json.deserialize<OutboxEntry> (Json.serialize e)) (e) "should be equal"
+        Expect.equal (Json.deserialize<OutboxEntry> (Json.serialize e)) e "should be equal"
 
 // ================= Store =================
 

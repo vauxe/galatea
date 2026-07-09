@@ -1,12 +1,9 @@
 module Galatea.App.ConfigTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
-open System.Text.Json
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -22,14 +19,14 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
                  "openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"FOO","maxTokens":8000},
                  "anthropic":{"kind":"anthropic","model":"a","baseUrl":null,"keyEnv":"BAR"}}}}"""
 
-    Expect.equal (cfg.active) ("openai") "should be equal"
-    Expect.equal (cfg.providers.["openai"].model) ("m") "should be equal"
-    Expect.equal (cfg.providers.["openai"].baseUrl) (Some "http://x/v3") "should be equal"
-    Expect.equal (cfg.providers.["openai"].keyEnv) ("FOO") "should be equal"
-    Expect.equal (cfg.providers.["openai"].maxTokens) (Some 8000) "should be equal" // owner-provisioned cap parsed
-    Expect.equal (cfg.providers.["openai"].kind) ("openai") "provider kind is explicit"
-    Expect.equal (cfg.providers.["anthropic"].baseUrl) (None) "should be equal"
-    Expect.equal (cfg.providers.["anthropic"].maxTokens) (None) "should be equal" // absent → None (the runtime imposes none)
+    Expect.equal cfg.active "openai" "should be equal"
+    Expect.equal cfg.providers.["openai"].model "m" "should be equal"
+    Expect.equal cfg.providers.["openai"].baseUrl (Some "http://x/v3") "should be equal"
+    Expect.equal cfg.providers.["openai"].keyEnv "FOO" "should be equal"
+    Expect.equal cfg.providers.["openai"].maxTokens (Some 8000) "should be equal" // owner-provisioned cap parsed
+    Expect.equal cfg.providers.["openai"].kind "openai" "provider kind is explicit"
+    Expect.equal cfg.providers.["anthropic"].baseUrl None "should be equal"
+    Expect.equal cfg.providers.["anthropic"].maxTokens None "should be equal" // absent → None (the runtime imposes none)
 
 let ``Config.parse requires explicit provider kind so profile names do not select the wire dialect`` () =
     let cfg =
@@ -38,9 +35,9 @@ let ``Config.parse requires explicit provider kind so profile names do not selec
                  "claude-work":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000},
                  "fast-oai":{"kind":"openai-responses","model":"r","keyEnv":"R"}}}}"""
 
-    Expect.equal (cfg.active) "claude-work" "the active value remains a profile name"
-    Expect.equal (cfg.providers.["claude-work"].kind) "anthropic" "kind selects the provider dialect"
-    Expect.equal (cfg.providers.["fast-oai"].kind) "openai-responses" "kind is parsed per profile"
+    Expect.equal cfg.active "claude-work" "the active value remains a profile name"
+    Expect.equal cfg.providers.["claude-work"].kind "anthropic" "kind selects the provider dialect"
+    Expect.equal cfg.providers.["fast-oai"].kind "openai-responses" "kind is parsed per profile"
 
     let missingKind =
         Config.parse """{"model":{"active":"openai","providers":{"openai":{"model":"m","keyEnv":"K"}}}}"""
@@ -53,7 +50,7 @@ let ``Config.parse reads a float-written maxTokens as an int (a config typo is n
             """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
 
     Expect.equal
-        (cfg.providers.["anthropic"].maxTokens)
+        cfg.providers.["anthropic"].maxTokens
         (Some 8000)
         "a float maxTokens (8000.0) truncates to Some 8000, not None (which would demote Anthropic to the stub)"
 
@@ -65,8 +62,8 @@ let ``Config.parse ignores non-positive maxTokens`` () =
                  "negative":{"kind":"openai","model":"m","keyEnv":"K","maxTokens":-1}
                }}}"""
 
-    Expect.equal (cfg.providers.["zero"].maxTokens) None "zero is not a usable output cap"
-    Expect.equal (cfg.providers.["negative"].maxTokens) None "negative output caps are ignored"
+    Expect.equal cfg.providers.["zero"].maxTokens None "zero is not a usable output cap"
+    Expect.equal cfg.providers.["negative"].maxTokens None "negative output caps are ignored"
 
 let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override`` () =
     // the subscription kind carries no keyEnv (it authenticates from ~/.codex/auth.json); kind+model are still required
@@ -75,16 +72,16 @@ let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) a
             """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"/tmp/a.json"}}}}"""
 
     Expect.isTrue (cfg.providers.ContainsKey "sub") "a kind+model provider is kept even without keyEnv"
-    Expect.equal (cfg.providers.["sub"].kind) ("openai-chatgpt") "the subscription kind is parsed"
-    Expect.equal (cfg.providers.["sub"].keyEnv) ("") "no keyEnv is fine for the subscription kind (defaults to empty)"
-    Expect.equal (cfg.providers.["sub"].authFile) (Some "/tmp/a.json") "the authFile override is parsed"
-    Expect.equal (cfg.providers.["sub"].contextWindow) (Some 256000) "contextWindow is parsed (required for this kind)"
+    Expect.equal cfg.providers.["sub"].kind "openai-chatgpt" "the subscription kind is parsed"
+    Expect.equal cfg.providers.["sub"].keyEnv "" "no keyEnv is fine for the subscription kind (defaults to empty)"
+    Expect.equal cfg.providers.["sub"].authFile (Some "/tmp/a.json") "the authFile override is parsed"
+    Expect.equal cfg.providers.["sub"].contextWindow (Some 256000) "contextWindow is parsed (required for this kind)"
     // authFile is optional — absent → None
     let cfg2 =
         Config.parse
             """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000}}}}"""
 
-    Expect.equal (cfg2.providers.["sub"].authFile) (None) "authFile absent → None (defaults to ~/.codex/auth.json)"
+    Expect.equal cfg2.providers.["sub"].authFile None "authFile absent → None (defaults to ~/.codex/auth.json)"
 
 let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub config, never throws (never crashes startup)``
     ()
@@ -97,13 +94,13 @@ let ``Config.parse is tolerant: malformed / incomplete JSON degrades to a stub c
           """{"model":{"active":"x"}}"""
           """{"model":{"active":"x","providers":{"p":{"model":"m"}}}}""" ] do
         let cfg = Config.parse bad
-        Expect.equal (Config.activeProvider cfg) (None) "should be equal" // no resolvable provider → the stub model runs, the loop still starts
+        Expect.equal (Config.activeProvider cfg) None "should be equal" // no resolvable provider → the stub model runs, the loop still starts
     // a well-formed provider still parses; a sibling missing model/keyEnv is skipped, not fatal
     let cfg =
         Config.parse
             """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","keyEnv":"K"},"broken":{"model":"m"}}}}"""
 
-    Expect.equal (cfg.active) ("openai") "should be equal"
+    Expect.equal cfg.active "openai" "should be equal"
     Expect.isTrue (cfg.providers.ContainsKey "openai") "should hold"
     Expect.isFalse (cfg.providers.ContainsKey "broken") "should not hold"
 
@@ -133,7 +130,7 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
               reasoningEffort = None
               contextWindow = None
               authFile = None })
-        (None)
+        None
         "should be equal"
 
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
@@ -143,7 +140,7 @@ let ``Config.parse skips a non-object provider entry without losing the whole co
         Config.parse
             """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","keyEnv":"K"},"junk":"not-an-object"}}}"""
 
-    Expect.equal (cfg.active) ("openai") "should be equal" // the config survives — not dropped to the stub
+    Expect.equal cfg.active "openai" "should be equal" // the config survives — not dropped to the stub
     Expect.isTrue (cfg.providers.ContainsKey "openai") "should hold" // the valid provider is kept
     Expect.isFalse (cfg.providers.ContainsKey "junk") "should not hold" // the non-object entry is skipped, never fatal
 
@@ -152,16 +149,16 @@ let ``Config.load tolerates an unreadable path — degrades to the stub config, 
     =
     // the read itself (not just the parse) must be tolerant: an unreadable / vanished / locked file → "" → empty config
     let cfg = Config.load "/no/such/dir/definitely-absent-galatea-config.json"
-    Expect.equal (Config.activeProvider cfg) (None) "should be equal"
+    Expect.equal (Config.activeProvider cfg) None "should be equal"
 
 let ``Config.parseTools rejects a non-positive timeout (falls back to the default, never a 0/negative TimeSpan)`` () =
     let toolWith t =
         Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t)
         |> List.head
 
-    Expect.equal ((toolWith "-1").timeoutSec) (30.0) "should be equal" // negative → default (a negative TimeSpan throws in CancellationTokenSource)
-    Expect.equal ((toolWith "0").timeoutSec) (30.0) "should be equal" // zero → default (a zero TimeSpan cancels instantly, failing every run)
-    Expect.equal ((toolWith "12").timeoutSec) (12.0) "should be equal" // a valid positive timeout is used
+    Expect.equal (toolWith "-1").timeoutSec 30.0 "should be equal" // negative → default (a negative TimeSpan throws in CancellationTokenSource)
+    Expect.equal (toolWith "0").timeoutSec 30.0 "should be equal" // zero → default (a zero TimeSpan cancels instantly, failing every run)
+    Expect.equal (toolWith "12").timeoutSec 12.0 "should be equal" // a valid positive timeout is used
 
 let ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url`` () =
     let tools =
@@ -182,13 +179,10 @@ let ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url`
     Expect.equal http.url "http://127.0.0.1:8765/mcp" "HTTP MCP uses url"
 
 let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
-    Expect.equal
-        (Config.parsePaceMs """{"model":{"active":"x","providers":{}},"paceMs":250}""")
-        (250L)
-        "should be equal"
+    Expect.equal (Config.parsePaceMs """{"model":{"active":"x","providers":{}},"paceMs":250}""") 250L "should be equal"
 
-    Expect.equal (Config.parsePaceMs """{"model":{"active":"x","providers":{}}}""") (0L) "should be equal"
-    Expect.equal (Config.parsePaceMs "not json") (0L) "should be equal"
+    Expect.equal (Config.parsePaceMs """{"model":{"active":"x","providers":{}}}""") 0L "should be equal"
+    Expect.equal (Config.parsePaceMs "not json") 0L "should be equal"
 
 let ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
     ()
@@ -286,7 +280,7 @@ let ``Config.mergeLayers drops a duplicate-key layer ATOMICALLY — no half-appl
         5L
         "the duplicate-key layer is dropped whole — its paceMs:99 never half-applies"
 
-    Expect.equal ((Config.parse merged).active) "openai" "the earlier valid layer is left intact by the dropped layer"
+    Expect.equal (Config.parse merged).active "openai" "the earlier valid layer is left intact by the dropped layer"
 
 // ================= Layout (the on-disk role / store derivation) =================
 
@@ -324,7 +318,7 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
     try
         Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", cfgRoot)
         Environment.SetEnvironmentVariable("XDG_STATE_HOME", stRoot)
-        let (n, d) = Layout.roleNameAndDir "scholar"
+        let n, d = Layout.roleNameAndDir "scholar"
         Expect.equal n "scholar" "a bare arg is the role name"
 
         Expect.equal
@@ -333,11 +327,11 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
             "a name resolves under <configHome>/roles/"
 
         let pRole = Path.GetFullPath(Path.Combine(tmpDir (), "myrole"))
-        let (n2, d2) = Layout.roleNameAndDir pRole
+        let n2, d2 = Layout.roleNameAndDir pRole
         Expect.equal n2 "myrole" "a path's leaf is the role name (it keys the store)"
         Expect.equal d2 pRole "a path role dir is used verbatim"
 
-        let (nRoot, _) =
+        let nRoot, _ =
             Layout.roleNameAndDir (
                 Path.GetPathRoot(Path.GetFullPath ".")
                 |> fun r -> if String.IsNullOrEmpty r then "/" else r
@@ -378,18 +372,18 @@ let ``Genesis copies seed/constitution.md into the store once and is not re-read
     Genesis.copyConstitution roleDir store
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
-    Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
+    Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
     Expect.isEmpty (Directory.GetFiles(store, ".constitution.*.tmp")) "successful genesis copy leaves no temp file"
     // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
     Genesis.copyConstitution roleDir store // idempotent — the store file already exists, so it is never overwritten
-    Expect.equal (File.ReadAllText dest) ("I tell the truth.") "should be equal"
+    Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
 
 let ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent`` () =
     let store = tmpDir ()
-    Expect.equal (Genesis.loadConstitution store) ([]) "should be equal" // absent → honestly empty frame
+    Expect.equal (Genesis.loadConstitution store) [] "should be equal" // absent → honestly empty frame
     File.WriteAllText(Path.Combine(store, "constitution.md"), "---\nI am free.\n---")
-    Expect.equal (Genesis.loadConstitution store) ([ Text "---\nI am free.\n---" ]) "should be equal" // verbatim, single part
+    Expect.equal (Genesis.loadConstitution store) [ Text "---\nI am free.\n---" ] "should be equal" // verbatim, single part
 
 let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     let roleDir = tmpDir ()
@@ -397,22 +391,22 @@ let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I belong to no one.")
     Genesis.copyConstitution roleDir store
     let mem = FileMemory.create store clock
-    Expect.isEmpty ((mem.readAll ()).Result) "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
+    Expect.isEmpty (mem.readAll ()).Result "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 
 let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)`` () =
     let withShell =
         Config.parseTools """{"tools":[{"kind":"run","unconfined":true,"shell":"/opt/fish","shellArgs":["-c"]}]}"""
         |> List.head
 
-    Expect.equal (withShell.shell) ("/opt/fish") "should be equal"
-    Expect.equal (withShell.shellArgs) ([ "-c" ]) "should be equal"
+    Expect.equal withShell.shell "/opt/fish" "should be equal"
+    Expect.equal withShell.shellArgs [ "-c" ] "should be equal"
 
     let bare =
         Config.parseTools """{"tools":[{"kind":"run","unconfined":true}]}"""
         |> List.head
 
-    Expect.equal (bare.shell) ("") "should be equal" // "" → Exec.resolveShell picks the platform default at run time
-    Expect.isEmpty (bare.shellArgs) "should be empty"
+    Expect.equal bare.shell "" "should be equal" // "" → Exec.resolveShell picks the platform default at run time
+    Expect.isEmpty bare.shellArgs "should be empty"
 
 
 let tests =

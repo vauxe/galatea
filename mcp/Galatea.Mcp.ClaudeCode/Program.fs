@@ -71,10 +71,10 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
         live[p.Id] <- p
         // EOF the child's stdin → it uses the argv prompt and never touches ours (the JSON-RPC input stream)
         let _ =
-            (try
+            try
                 p.StandardInput.Close()
-             with _ ->
-                 ())
+            with _ ->
+                ()
 
         use cts =
             new CancellationTokenSource(TimeSpan.FromSeconds(float (timeoutSeconds ())))
@@ -87,10 +87,10 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
                 do! p.WaitForExitAsync cts.Token
             with :? OperationCanceledException ->
                 let _ =
-                    (try
+                    try
                         p.Kill true
-                     with _ ->
-                         ())
+                    with _ ->
+                        ()
 
                 failwithf "claude timed out after %ds (killed)" (timeoutSeconds ())
 
@@ -238,9 +238,9 @@ let main _ =
     (Server.serve "galatea-claude-code" [ claudeTool; replyTool ]).GetAwaiter().GetResult()
 
     for kv in live do
-        (try
+        try
             kv.Value.Kill true
-         with _ ->
-             ()) // shutdown (stdin EOF): kill any claude still in flight rather than orphan it
+        with _ ->
+            () // shutdown (stdin EOF): kill any claude still in flight rather than orphan it
 
     0

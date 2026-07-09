@@ -39,16 +39,16 @@ module ToolAccess =
                     let di = DirectoryInfo combined
 
                     if di.Exists then
-                        (match di.ResolveLinkTarget true with
-                         | null -> None
-                         | t -> Some t.FullName)
+                        match di.ResolveLinkTarget true with
+                        | null -> None
+                        | t -> Some t.FullName
                     else
                         let fi = FileInfo combined
 
                         if fi.Exists then
-                            (match fi.ResolveLinkTarget true with
-                             | null -> None
-                             | t -> Some t.FullName)
+                            match fi.ResolveLinkTarget true with
+                            | null -> None
+                            | t -> Some t.FullName
                         else
                             None
                 with _ ->
@@ -98,7 +98,7 @@ module ToolAccess =
             let q = canon p
             eq q store || under store q || under q store
 
-        if (access.reads @ access.writes) |> List.exists touchesStore then
+        if access.reads @ access.writes |> List.exists touchesStore then
             Error "ToolAccess must not name the runtime instance's store"
         else
             Ok access
@@ -128,7 +128,7 @@ module Exec =
             s.Substring(0, cut) + sprintf "\n(truncated; %d chars total)" s.Length
 
     let private firstLine (s: string) =
-        match s.Split('\n') |> Array.tryHead with
+        match s.Split '\n' |> Array.tryHead with
         | Some l -> l.Trim()
         | None -> ""
 
@@ -218,7 +218,7 @@ module Exec =
                     // Bound the post-kill drain: a detached grandchild can hold the pipe open so ReadToEnd never hits EOF.
                     // Wait a short grace then raise regardless (output is discarded on timeout) — `use proc` always disposes.
                     try
-                        do! Task.WhenAll([| (outT :> Task); (errT :> Task) |]).WaitAsync(TimeSpan.FromSeconds 2.0)
+                        do! Task.WhenAll([| outT :> Task; errT :> Task |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ ->
                         ()
                     // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to a ToolResolved Refused.
@@ -267,7 +267,7 @@ module Sessions =
     // Process-global: there is one runtime instance per process, so the registry is the process's (symmetric with the old
     // background-run registry it replaces, and with the MCP clients).
     let private sessions =
-        System.Collections.Concurrent.ConcurrentDictionary<string, Session>()
+        Collections.Concurrent.ConcurrentDictionary<string, Session>()
 
     // How a session's output reaches the model: injected as an Input (the runtime never fabricates it). The shell wires
     // this once at startup (`setEmitter`) to the inbox. Until it is wired there is no honest output channel, so
@@ -282,15 +282,15 @@ module Sessions =
     // Dispose a session's OS handles (timer + process) exactly once, whichever path reaches it first.
     let private dispose (proc: Process) (timer: Timer) (guard: int ref) =
         if System.Threading.Interlocked.Exchange(guard, 1) = 0 then
-            (try
+            try
                 timer.Dispose()
-             with _ ->
-                 ())
+            with _ ->
+                ()
 
-            (try
+            try
                 proc.Dispose()
-             with _ ->
-                 ())
+            with _ ->
+                ()
 
     // Open a session: spawn `command` via the resolved shell (Exec.resolveShell — "" / [] = platform default),
     // stream coalesced output to the inbox (as Input), return the id. Unconfined, like sync `run` — there is no
@@ -359,10 +359,10 @@ module Sessions =
                     // Drain the readers to EOF first so the final output flushes BEFORE the exit notice (honest ordering).
                     // The PARAMETERLESS WaitForExit() waits for the output handlers; run it bounded so a grandchild holding
                     // the pipe open can't park us forever (its late tail just arrives later; the close path produces EOF).
-                    (try
+                    try
                         (Task.Run(fun () -> proc.WaitForExit())).Wait 2000 |> ignore
-                     with _ ->
-                         ())
+                    with _ ->
+                        ()
 
                     flush ()
 
@@ -420,10 +420,10 @@ module Sessions =
             | true, s ->
                 if
                     s.closed.Value
-                    || (try
-                            s.proc.HasExited
-                        with _ ->
-                            true)
+                    || try
+                        s.proc.HasExited
+                       with _ ->
+                           true
                 then
                     return Refused(sprintf "session %s has closed" id)
                 else
@@ -445,10 +445,10 @@ module Sessions =
         | true, s ->
             s.closed.Value <- true
 
-            (try
+            try
                 s.proc.Kill true
-             with _ ->
-                 ()) // → fires Exited, which flushes, skips the notice (closed), removes, disposes
+            with _ ->
+                () // → fires Exited, which flushes, skips the notice (closed), removes, disposes
 
             Returned [ Text(sprintf "closed session %s" id) ]
 
@@ -466,10 +466,10 @@ module Sessions =
         for kv in sessions do
             kv.Value.closed.Value <- true
 
-            (try
+            try
                 kv.Value.proc.Kill true
-             with _ ->
-                 ())
+            with _ ->
+                ()
 
             dispose kv.Value.proc kv.Value.timer kv.Value.disposing
 

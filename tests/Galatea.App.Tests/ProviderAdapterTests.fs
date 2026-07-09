@@ -1,7 +1,6 @@
 module Galatea.App.ProviderAdapterTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
@@ -31,7 +30,7 @@ let ``renderSystem renders the framed system verbatim`` () =
           recent = []
           catalog = { tools = [] } }
 
-    Expect.stringContains (ModelAdapter.renderSystem p) ("I am free.") "should contain" // the framed standing frame, verbatim into the system field
+    Expect.stringContains (ModelAdapter.renderSystem p) "I am free." "should contain" // the framed standing frame, verbatim into the system field
 
 let ``openAiMessages lays out native multi-message and pairs a ToolCall to its ToolResult by the shell's ToolCallId``
     ()
@@ -51,17 +50,17 @@ let ``openAiMessages lays out native multi-message and pairs a ToolCall to its T
         ModelAdapter.openAiBody
             "m"
             "sys"
-            ((ModelAdapter.openAiMessages (blobsTmp ()) recent).Result)
+            (ModelAdapter.openAiMessages (blobsTmp ()) recent).Result
             (ModelAdapter.openAiTools { tools = [] })
             (Some 1024)
 
-    Expect.stringContains (body) ("\"role\":\"system\"") "should contain" // the frame rides a system message
-    Expect.stringContains (body) ("\"role\":\"assistant\"") "should contain"
-    Expect.stringContains (body) ("\"role\":\"tool\"") "should contain"
+    Expect.stringContains body "\"role\":\"system\"" "should contain" // the frame rides a system message
+    Expect.stringContains body "\"role\":\"assistant\"" "should contain"
+    Expect.stringContains body "\"role\":\"tool\"" "should contain"
     // the SAME ToolCallId pairs the assistant tool_call (id) and the tool result (tool_call_id) — a 1:1 native round-trip
     Expect.equal
         (body.Split("call_0_7").Length - 1)
-        (2)
+        2
         "the ToolCallId appears on both the tool_call and its tool result"
 
 let ``anthropicMessages renders the frame as the system field and pairs tool_use to tool_result by ToolCallId`` () =
@@ -78,16 +77,16 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
         ModelAdapter.anthropicBody
             "m"
             "the frame"
-            ((ModelAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result)
+            (ModelAdapter.anthropicMessages (blobsTmp ()) "m" recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
 
-    Expect.stringContains (body) ("\"system\":\"the frame\"") "should contain"
-    Expect.stringContains (body) ("tool_use") "should contain"
-    Expect.stringContains (body) ("tool_result") "should contain"
-    Expect.equal (body.Split("call_0_7").Length - 1) (2) "tool_use id and tool_result tool_use_id share the ToolCallId"
+    Expect.stringContains body "\"system\":\"the frame\"" "should contain"
+    Expect.stringContains body "tool_use" "should contain"
+    Expect.stringContains body "tool_result" "should contain"
+    Expect.equal (body.Split("call_0_7").Length - 1) 2 "tool_use id and tool_result tool_use_id share the ToolCallId"
 
 let ``native tool definitions render every catalog tool (incl. built-in tools); tools omitted when empty`` () =
     let blobs = blobsTmp ()
@@ -109,12 +108,12 @@ let ``native tool definitions render every catalog tool (incl. built-in tools); 
     let oa =
         ModelAdapter.openAiBody "m" "sys" msgs (ModelAdapter.openAiTools catalog) (Some 1024)
 
-    Expect.stringContains (oa) ("\"role\":\"system\"") "should contain"
+    Expect.stringContains oa "\"role\":\"system\"" "should contain"
 
     for n in [ "recall"; "remember"; "wake" ] do
-        Expect.stringContains (oa) (n) ("native tool " + n)
+        Expect.stringContains oa n ("native tool " + n)
 
-    Expect.isFalse ((oa).Contains "response_format") "no json-mode — native tool-calling replaces the JSON wire"
+    Expect.isFalse (oa.Contains "response_format") "no json-mode — native tool-calling replaces the JSON wire"
     // an empty catalog → no tools field at all (e.g. an instance with no external tools)
     Expect.isFalse
         ((ModelAdapter.openAiBody "m" "sys" msgs (ModelAdapter.openAiTools { tools = [] }) (Some 1024)).Contains
@@ -125,14 +124,14 @@ let ``native tool definitions render every catalog tool (incl. built-in tools); 
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" [ userMessage "x" "hi" ]).Result)
+            (ModelAdapter.anthropicMessages blobs "m" [ userMessage "x" "hi" ]).Result
             (ModelAdapter.anthropicTools catalog)
             1024
             false
             None
 
-    Expect.stringContains (an) ("input_schema") "should contain"
-    Expect.stringContains (an) ("remember") "should contain"
+    Expect.stringContains an "input_schema" "should contain"
+    Expect.stringContains an "remember" "should contain"
 
     Expect.isFalse
         ((ModelAdapter.anthropicBody "m" "sys" [] (ModelAdapter.anthropicTools { tools = [] }) 1024 false None).Contains
@@ -159,9 +158,9 @@ let ``a tool's advertised parameter schema is rendered on the wire (Some), else 
         [ ModelAdapter.anthropicBody "m" "sys" [] (ModelAdapter.anthropicTools cat) 1024 false None
           ModelAdapter.openAiBody "m" "sys" [] (ModelAdapter.openAiTools cat) None
           ModelAdapter.responsesBody "m" "sys" [] (ModelAdapter.responsesTools cat) None None ] do
-        Expect.stringContains (body) ("\"required\":[\"id\"]") "the advertised schema reaches the wire verbatim"
-        Expect.stringContains (body) ("\"properties\"") "schema properties present"
-        Expect.stringContains (body) ("additionalProperties") "the None tool falls back to accept-any"
+        Expect.stringContains body "\"required\":[\"id\"]" "the advertised schema reaches the wire verbatim"
+        Expect.stringContains body "\"properties\"" "schema properties present"
+        Expect.stringContains body "additionalProperties" "the None tool falls back to accept-any"
 
 let ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)``
     ()
@@ -196,8 +195,8 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
     let externalTools, _ = ExternalTools.provision store (blobsTmp ()) toolAccess
 
     let mem: Memory =
-        { remember = (fun _ -> Task.FromResult())
-          readAll = (fun () -> Task.FromResult []) }
+        { remember = fun _ -> Task.FromResult()
+          readAll = fun () -> Task.FromResult [] }
 
     let tools =
         BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "ok" ])) None externalTools
@@ -211,19 +210,16 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
             let (ToolName n) = s.tool
             use d = System.Text.Json.JsonDocument.Parse j
 
-            Expect.equal
-                (d.RootElement.ValueKind)
-                (System.Text.Json.JsonValueKind.Object)
-                (n + ": schema is a JSON object")
+            Expect.equal d.RootElement.ValueKind JsonValueKind.Object (n + ": schema is a JSON object")
         | None -> ()
     // and the real schemas reach the wire (distinctive fragments present only if they parsed + rendered, not fell back)
     let an =
         ModelAdapter.anthropicBody "m" "sys" [] (ModelAdapter.anthropicTools catalog) 1024 false None
 
-    Expect.stringContains (an) ("\"pin\"") "remember id/pin schema reached the wire"
-    Expect.stringContains (an) ("\"seconds\"") "wake schema reached the wire"
-    Expect.stringContains (an) ("\"path\"") "fs_* schema reached the wire"
-    Expect.stringContains (an) ("\"task\"") "spawn schema reached the wire"
+    Expect.stringContains an "\"pin\"" "remember id/pin schema reached the wire"
+    Expect.stringContains an "\"seconds\"" "wake schema reached the wire"
+    Expect.stringContains an "\"path\"" "fs_* schema reached the wire"
+    Expect.stringContains an "\"task\"" "spawn schema reached the wire"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
@@ -236,20 +232,20 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
     // OpenAI, set → the owner's cap is sent
     Expect.stringContains
         (ModelAdapter.openAiBody "m" "sys" msgs (ModelAdapter.openAiTools { tools = [] }) (Some 4096))
-        ("\"max_tokens\":4096")
+        "\"max_tokens\":4096"
         "OpenAI sends the owner's cap when set"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
     let an =
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" [ userMessage "x" "hi" ]).Result)
+            (ModelAdapter.anthropicMessages blobs "m" [ userMessage "x" "hi" ]).Result
             (ModelAdapter.anthropicTools { tools = [] })
             4096
             false
             None
 
-    Expect.stringContains (an) ("\"max_tokens\":4096") "Anthropic always sends max_tokens"
+    Expect.stringContains an "\"max_tokens\":4096" "Anthropic always sends max_tokens"
 
 let ``the Anthropic body caches the standing frame on the official host, plain string on a gateway`` () =
     let blobs = blobsTmp ()
@@ -260,15 +256,15 @@ let ``the Anthropic body caches the standing frame on the official host, plain s
     let cached =
         ModelAdapter.anthropicBody "m" "the frame" msgs (ModelAdapter.anthropicTools { tools = [] }) 1024 true None
 
-    Expect.stringContains (cached) ("cache_control") "the official host caches the standing frame"
-    Expect.stringContains (cached) ("ephemeral") "should contain"
-    Expect.stringContains (cached) ("the frame") "the frame text is still present"
+    Expect.stringContains cached "cache_control" "the official host caches the standing frame"
+    Expect.stringContains cached "ephemeral" "should contain"
+    Expect.stringContains cached "the frame" "the frame text is still present"
     // cacheSystem=false (a gateway) → plain string system, no cache_control
     let plain =
         ModelAdapter.anthropicBody "m" "the frame" msgs (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
 
-    Expect.isFalse ((plain).Contains "cache_control") "a gateway gets the plain string system (no cache_control)"
-    Expect.stringContains (plain) ("\"system\":\"the frame\"") "plain string system"
+    Expect.isFalse (plain.Contains "cache_control") "a gateway gets the plain string system (no cache_control)"
+    Expect.stringContains plain "\"system\":\"the frame\"" "plain string system"
 
 let ``the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway``
     ()
@@ -297,7 +293,7 @@ let ``the Anthropic body marks the last message with a cache breakpoint on the o
         (lastContentItemHasCacheControl cached)
         "the official host marks the conversation prefix (last message's last content item)"
 
-    Expect.stringContains (cached) ("ada: second") "the original content survives the cache round-trip"
+    Expect.stringContains cached "ada: second" "the original content survives the cache round-trip"
     // gateway → no message-level breakpoint
     let plain =
         ModelAdapter.anthropicBody "m" "frame" msgs (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
@@ -315,18 +311,18 @@ let ``the Anthropic body enables the adaptive thinking field and effort only whe
     let on =
         ModelAdapter.anthropicBody "m" "sys" msgs (ModelAdapter.anthropicTools { tools = [] }) 2048 false (Some "high")
 
-    Expect.stringContains (on) ("\"adaptive\"") "reasoningEffort set → adaptive thinking field enabled"
-    Expect.stringContains (on) ("\"effort\":\"high\"") "the owner's effort is sent in output_config"
-    Expect.stringContains (on) ("\"summarized\"") "display:summarized so the reasoning summary is recallable"
+    Expect.stringContains on "\"adaptive\"" "reasoningEffort set → adaptive thinking field enabled"
+    Expect.stringContains on "\"effort\":\"high\"" "the owner's effort is sent in output_config"
+    Expect.stringContains on "\"summarized\"" "display:summarized so the reasoning summary is recallable"
     // the fixed-budget format is gone (it 400s on Opus 4.7+/Fable 5)
-    Expect.isFalse ((on).Contains "budget_tokens") "no budget_tokens field"
-    Expect.isFalse ((on).Contains "enabled") "no legacy thinking type:enabled"
+    Expect.isFalse (on.Contains "budget_tokens") "no budget_tokens field"
+    Expect.isFalse (on.Contains "enabled") "no legacy thinking type:enabled"
     // None → no thinking / output_config field (the runtime never guesses provider reasoning support)
     let off =
         ModelAdapter.anthropicBody "m" "sys" msgs (ModelAdapter.anthropicTools { tools = [] }) 1024 false None
 
-    Expect.isFalse ((off).Contains "\"thinking\"") "reasoningEffort None → no thinking field"
-    Expect.isFalse ((off).Contains "output_config") "reasoningEffort None → no output_config field"
+    Expect.isFalse (off.Contains "\"thinking\"") "reasoningEffort None → no thinking field"
+    Expect.isFalse (off.Contains "output_config") "reasoningEffort None → no output_config field"
 
 let ``Anthropic merges a tool-result message adjacent to a user message into one user message (no consecutive same-role)``
     ()
@@ -359,8 +355,8 @@ let ``Anthropic merges a tool-result message adjacent to a user message into one
         "no two consecutive user-role messages on the wire"
 
     let body = Json.serialize (List.toArray msgs)
-    Expect.stringContains (body) ("tool_result") "the tool result is preserved (leads the merged user message)"
-    Expect.stringContains (body) ("and now?") "the following user text is preserved in the same message"
+    Expect.stringContains body "tool_result" "the tool result is preserved (leads the merged user message)"
+    Expect.stringContains body "and now?" "the following user text is preserved in the same message"
 
 let ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame`` () =
     let blobs = blobsTmp ()
@@ -399,17 +395,17 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" recent).Result)
+            (ModelAdapter.anthropicMessages blobs "m" recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
 
-    Expect.stringContains (an) ("\"type\":\"image\"") "the tool-result image is sent as a native Anthropic image block"
-    Expect.stringContains (an) (Convert.ToBase64String bytes) "...with the actual bytes (the model can see the image)"
+    Expect.stringContains an "\"type\":\"image\"" "the tool-result image is sent as a native Anthropic image block"
+    Expect.stringContains an (Convert.ToBase64String bytes) "...with the actual bytes (the model can see the image)"
 
     Expect.stringContains
-        (an)
+        an
         (sprintf "[image %s image/png]" b.hash)
         "Anthropic also keeps the copyable handle so the model can remember the image later"
     // OpenAI: tool content is a string, but the image marker carries the FULL hash (recallable), not just the media type
@@ -417,12 +413,12 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
         ModelAdapter.openAiBody
             "m"
             "sys"
-            ((ModelAdapter.openAiMessages blobs recent).Result)
+            (ModelAdapter.openAiMessages blobs recent).Result
             (ModelAdapter.openAiTools { tools = [] })
             None
 
     Expect.stringContains
-        (oa)
+        oa
         (sprintf "[image %s image/png]" b.hash)
         "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
 
@@ -441,32 +437,32 @@ let ``an orphaned tool result (its ToolCall trimmed out of the window) is droppe
         ModelAdapter.openAiBody
             "m"
             "sys"
-            ((ModelAdapter.openAiMessages blobs recent).Result)
+            (ModelAdapter.openAiMessages blobs recent).Result
             (ModelAdapter.openAiTools { tools = [] })
             (Some 1024)
 
     Expect.isFalse
-        ((oa).Contains "\"role\":\"tool\"")
+        (oa.Contains "\"role\":\"tool\"")
         "the orphan must not render as a tool message (no tool_call_id to pair)"
 
     Expect.isFalse
-        ((oa).Contains "ORPHANED-RESULT")
+        (oa.Contains "ORPHANED-RESULT")
         "the dangling result is dropped from the wire (recall keeps the verbatim)"
 
-    Expect.stringContains (oa) ("ada: continue") "and the request is still valid — the surviving user message is sent"
+    Expect.stringContains oa "ada: continue" "and the request is still valid — the surviving user message is sent"
 
     let an =
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" recent).Result)
+            (ModelAdapter.anthropicMessages blobs "m" recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
 
-    Expect.isFalse ((an).Contains "tool_result") "the orphan must not render as a tool_result block"
-    Expect.isFalse ((an).Contains "ORPHANED-RESULT") "dropped"
+    Expect.isFalse (an.Contains "tool_result") "the orphan must not render as a tool_result block"
+    Expect.isFalse (an.Contains "ORPHANED-RESULT") "dropped"
 
 let ``an orphaned tool call (its ToolResult outside the window) keeps the call and gets a synthetic result, completing the pair``
     ()
@@ -484,15 +480,15 @@ let ``an orphaned tool call (its ToolResult outside the window) keeps the call a
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" recent).Result)
+            (ModelAdapter.anthropicMessages blobs "m" recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
 
-    Expect.stringContains (an) ("tool_use") "the model's tool_use is kept (its action is preserved)"
-    Expect.stringContains (an) ("tool_result") "and a synthetic result completes the pair (no unanswered tool_use)"
-    Expect.equal (an.Split("call_0_5").Length - 1) (2) "the tool_use and its synthetic tool_result share the ToolCallId"
+    Expect.stringContains an "tool_use" "the model's tool_use is kept (its action is preserved)"
+    Expect.stringContains an "tool_result" "and a synthetic result completes the pair (no unanswered tool_use)"
+    Expect.equal (an.Split("call_0_5").Length - 1) 2 "the tool_use and its synthetic tool_result share the ToolCallId"
 
 let ``anthropic reasoning is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
@@ -520,13 +516,13 @@ let ``anthropic reasoning is replayed only to the same model and credential`` ()
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs b recent).Result)
+            (ModelAdapter.anthropicMessages blobs b recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
     // same model + same credential → the Anthropic thinking block (signature included) is replayed verbatim
-    Expect.stringContains (bodyFor binding) ("SIG123") "reasoning is replayed to the same model and credential"
+    Expect.stringContains (bodyFor binding) "SIG123" "reasoning is replayed to the same model and credential"
     // a model change → a different binding → the signature would not validate, so it is dropped
     Expect.isFalse
         ((bodyFor (ModelAdapter.reasoningBinding "anthropic" "other" baseUrl "k1")).Contains "SIG123")
@@ -557,7 +553,7 @@ let ``a window beginning on an assistant message is sent as-is (current models a
     | first :: _ ->
         Expect.stringContains
             (Json.serialize first)
-            ("\"role\":\"assistant\"")
+            "\"role\":\"assistant\""
             "an assistant-first window opens on the assistant message — no spurious anchor"
     | [] -> failwith "expected at least one message"
 
@@ -567,7 +563,7 @@ let ``a window beginning on an assistant message is sent as-is (current models a
     | first :: _ ->
         Expect.stringContains
             (Json.serialize first)
-            ("\"role\":\"assistant\"")
+            "\"role\":\"assistant\""
             "OpenAI likewise accepts an assistant-first request"
     | [] -> failwith "expected at least one message"
     // repairPairs CAN drop the whole window to empty (here a lone orphaned tool-result, whose ToolCall is outside the
@@ -582,7 +578,7 @@ let ``a window beginning on an assistant message is sent as-is (current models a
 
     Expect.stringContains
         (Json.serialize (List.head anchored))
-        ("\"role\":\"user\"")
+        "\"role\":\"user\""
         "the anchor is a neutral user message"
 
 let ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
@@ -594,10 +590,10 @@ let ``a user message carries its sender (the API has no sender field), and conse
     let msgs = (ModelAdapter.openAiMessages blobs recent).Result
     // attribution is preserved as a chat-style prefix...
     let body = Json.serialize (List.toArray msgs)
-    Expect.stringContains (body) ("ada: hi") "the sender is folded into the user text (the wire has no sender field)"
-    Expect.stringContains (body) ("bo: me too") "should contain"
+    Expect.stringContains body "ada: hi" "the sender is folded into the user text (the wire has no sender field)"
+    Expect.stringContains body "bo: me too" "should contain"
     // ...and the two same-role user messages coalesce into a single user message (no consecutive-user-role on the wire)
-    Expect.equal (List.length msgs) (1) "consecutive user messages merge into one user message"
+    Expect.equal (List.length msgs) 1 "consecutive user messages merge into one user message"
 
 let ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])`` () =
     let blobs = blobsTmp ()
@@ -613,14 +609,14 @@ let ``an empty assistant reply does not render an empty content array (Anthropic
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            ((ModelAdapter.anthropicMessages blobs "m" recent).Result)
+            (ModelAdapter.anthropicMessages blobs "m" recent).Result
             (ModelAdapter.anthropicTools { tools = [] })
             1024
             false
             None
 
     Expect.isFalse
-        ((body).Contains "\"content\":[]")
+        (body.Contains "\"content\":[]")
         "an empty assistant message must be dropped, never rendered as content:[]"
 
 let ``input images carry a copyable handle marker into the native request (so the model can remember them)`` () =
@@ -636,16 +632,16 @@ let ``input images carry a copyable handle marker into the native request (so th
         ModelAdapter.openAiBody
             "m"
             ""
-            ((ModelAdapter.openAiMessages blobs recent).Result)
+            (ModelAdapter.openAiMessages blobs recent).Result
             (ModelAdapter.openAiTools { tools = [] })
             (Some 1024)
 
     Expect.stringContains
-        (oa)
+        oa
         (sprintf "[image %s image/png]" b.hash)
         "the self-describing handle (full hash) lets the model reference the image in a remember"
 
-    Expect.stringContains (oa) ("data:image/png;base64") "and the native image block is still sent alongside the handle"
+    Expect.stringContains oa "data:image/png;base64" "and the native image block is still sent alongside the handle"
 
 let ``the remember tool keeps an input image via its handle (multimodal authoring)`` () =
     let dir = tmpDir ()
@@ -672,13 +668,13 @@ let ``the remember tool keeps an input image via its handle (multimodal authorin
         items |> List.find (fun i -> Format.partsText i.content = "not an image")
 
     Expect.equal
-        (item.content)
-        ([ Text "the red bicycle"; Image { hash = hash; mediaType = "image/png" } ])
+        item.content
+        [ Text "the red bicycle"; Image { hash = hash; mediaType = "image/png" } ]
         "a valid content-addressed handle is kept"
 
     Expect.equal
-        (invalid.content)
-        ([ Text "not an image" ])
+        invalid.content
+        [ Text "not an image" ]
         "invalid image handles are ignored rather than becoming blob refs"
 
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
@@ -686,12 +682,12 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
         ModelAdapter.anthropicAuth url "SECRET" |> List.map fst |> Set.ofList
 
     let official = keysOf "https://api.anthropic.com"
-    Expect.contains (official) ("x-api-key") "should contain"
-    Expect.isFalse ((official).Contains("Authorization")) "should not contain"
+    Expect.contains official "x-api-key" "should contain"
+    Expect.isFalse (official.Contains "Authorization") "should not contain"
     let gateway = keysOf "https://ark.cn-beijing.volces.com/api/v3"
-    Expect.contains (gateway) ("Authorization") "should contain"
-    Expect.isFalse ((gateway).Contains("x-api-key")) "should not contain"
-    Expect.contains (official) ("anthropic-version") "should contain"
+    Expect.contains gateway "Authorization" "should contain"
+    Expect.isFalse (gateway.Contains "x-api-key") "should not contain"
+    Expect.contains official "anthropic-version" "should contain"
 
 let ``stub model echoes honestly and never pretends to be a provider`` () =
     let p: Prompt =
@@ -699,11 +695,11 @@ let ``stub model echoes honestly and never pretends to be a provider`` () =
           recent = [ userMessage "ada" "hello" ]
           catalog = { tools = [] } }
 
-    let r = (ModelAdapter.stub.respond p System.Threading.CancellationToken.None).Result
-    Expect.stringContains (r.text) ("hello") "should contain" // echoes the last inbound message
-    Expect.stringContains (r.text) ("stub") "should contain" // ...and flags it is the stub, honestly
-    Expect.isEmpty (r.toolCalls) "should be empty"
-    Expect.equal (r.reasoning) (None) "should be equal"
+    let r = (ModelAdapter.stub.respond p Threading.CancellationToken.None).Result
+    Expect.stringContains r.text "hello" "should contain" // echoes the last inbound message
+    Expect.stringContains r.text "stub" "should contain" // ...and flags it is the stub, honestly
+    Expect.isEmpty r.toolCalls "should be empty"
+    Expect.equal r.reasoning None "should be equal"
 
 let ``fromConfig falls back to the stub when the active provider has no key`` () =
     let dir = tmpDir ()
@@ -720,10 +716,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
           recent = [ userMessage "x" "hi" ]
           catalog = { tools = [] } }
 
-    Expect.stringContains
-        ((model.respond p System.Threading.CancellationToken.None).Result.text)
-        ("stub")
-        "should contain"
+    Expect.stringContains (model.respond p Threading.CancellationToken.None).Result.text "stub" "should contain"
 
 let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)`` () =
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
@@ -739,9 +732,8 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
           catalog = { tools = [] } }
 
     Expect.stringContains
-        (((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p System.Threading.CancellationToken.None)
-            .Result.text)
-        ("stub")
+        ((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p Threading.CancellationToken.None).Result.text
+        "stub"
         "anthropic without maxTokens → stub"
 
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
@@ -756,12 +748,14 @@ let ``extractResponses reads assistant text from output_text, function_call, and
         ModelAdapter.extractResponses
             """{"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"provider reasoning summary"}],"encrypted_content":"ENC123"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"call_0_1","name":"run","arguments":"{\"command\":\"ls\"}"}]}"""
 
-    Expect.equal (r.text) ("hi") "assistant text comes from the message item's output_text part"
+    Expect.equal r.text "hi" "assistant text comes from the message item's output_text part"
+    let expectedTool = ToolName "run"
+    let expectedArgs = Args """{"command":"ls"}"""
 
     Expect.equal
-        (r.toolCalls)
-        ([ { tool = ToolName "run"
-             args = Args """{"command":"ls"}""" } ])
+        r.toolCalls
+        [ { tool = expectedTool
+            args = expectedArgs } ]
         "function_call name + arguments (a JSON string) captured verbatim"
     // the reasoning item is captured WITH encrypted_content (for replay), as a re-emittable JSON array; the server id is DROPPED
     Expect.isTrue
@@ -780,17 +774,17 @@ let ``extractResponses reads assistant text from output_text, function_call, and
         ModelAdapter.extractResponses
             """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"x"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"""
 
-    Expect.equal (rNoEnc.reasoning) (None) "no encrypted_content → nothing to replay → None"
+    Expect.equal rNoEnc.reasoning None "no encrypted_content → nothing to replay → None"
     // only a tool call: no message, no reasoning
     let r2 =
         ModelAdapter.extractResponses
             """{"output":[{"type":"function_call","call_id":"call_0_2","name":"run","arguments":"{}"}]}"""
 
-    Expect.equal (r2.text) ("") "no message item → no text"
-    Expect.equal (r2.toolCalls |> List.map (fun c -> let (ToolName n) = c.tool in n)) ([ "run" ]) "should be equal"
-    Expect.equal (r2.reasoning) (None) "no reasoning item → None"
+    Expect.equal r2.text "" "no message item → no text"
+    Expect.equal (r2.toolCalls |> List.map (fun c -> let (ToolName n) = c.tool in n)) [ "run" ] "should be equal"
+    Expect.equal r2.reasoning None "no reasoning item → None"
     let r3 = ModelAdapter.extractResponses """{"output":[]}"""
-    Expect.equal ((r3.text, r3.toolCalls)) (("", [])) "should be equal"
+    Expect.equal ((r3.text, r3.toolCalls)) ("", []) "should be equal"
 
 let ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId``
     ()
@@ -810,25 +804,25 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
         ModelAdapter.responsesBody
             "m"
             "sys"
-            ((ModelAdapter.responsesInput (blobsTmp ()) "m" recent).Result)
+            (ModelAdapter.responsesInput (blobsTmp ()) "m" recent).Result
             (ModelAdapter.responsesTools { tools = [] })
             (Some 1024)
             None
     // the system prompt rides the top-level `instructions`, NOT a message
-    Expect.stringContains (body) ("\"instructions\":\"sys\"") "the frame is the top-level instructions string"
-    Expect.isFalse ((body).Contains "\"role\":\"system\"") "no system message — Responses uses instructions"
+    Expect.stringContains body "\"instructions\":\"sys\"" "the frame is the top-level instructions string"
+    Expect.isFalse (body.Contains "\"role\":\"system\"") "no system message — Responses uses instructions"
     // flat sibling items: an assistant output_text message, a function_call, a function_call_output
-    Expect.stringContains (body) ("\"type\":\"function_call\"") "the tool call is a flat function_call item"
-    Expect.stringContains (body) ("\"type\":\"function_call_output\"") "the result is a flat function_call_output item"
-    Expect.stringContains (body) ("output_text") "the assistant's words ride an output_text part"
-    Expect.stringContains (body) ("input_text") "the user's words ride an input_text part"
+    Expect.stringContains body "\"type\":\"function_call\"" "the tool call is a flat function_call item"
+    Expect.stringContains body "\"type\":\"function_call_output\"" "the result is a flat function_call_output item"
+    Expect.stringContains body "output_text" "the assistant's words ride an output_text part"
+    Expect.stringContains body "input_text" "the user's words ride an input_text part"
     // the SAME ToolCallId pairs the function_call and its function_call_output (call_id on both)
     Expect.equal
         (body.Split("call_0_7").Length - 1)
-        (2)
+        2
         "the ToolCallId pairs the function_call and its function_call_output"
     // stateless: store=false (full history is replayed each message, never chained by previous_response_id)
-    Expect.stringContains (body) ("\"store\":false") "Responses is sent stateless (store:false)"
+    Expect.stringContains body "\"store\":false" "Responses is sent stateless (store:false)"
 
 let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key``
     ()
@@ -845,11 +839,11 @@ let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned
     let withTools =
         ModelAdapter.responsesBody "m" "sys" input (ModelAdapter.responsesTools catalog) (Some 1024) None
 
-    Expect.stringContains (withTools) ("\"tool_choice\":\"auto\"") "tools present → tool_choice auto"
-    Expect.stringContains (withTools) ("recall") "the catalog tool is declared"
+    Expect.stringContains withTools "\"tool_choice\":\"auto\"" "tools present → tool_choice auto"
+    Expect.stringContains withTools "recall" "the catalog tool is declared"
 
     Expect.isFalse
-        ((withTools).Contains "\"function\":{")
+        (withTools.Contains "\"function\":{")
         "Responses declares tools FLAT (name at top level), not nested under a function object"
     // empty catalog → no tools field at all (an instance with no external tools)
     Expect.isFalse
@@ -865,7 +859,7 @@ let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned
 
     Expect.stringContains
         (ModelAdapter.responsesBody "m" "sys" input (ModelAdapter.responsesTools { tools = [] }) (Some 4096) None)
-        ("\"max_output_tokens\":4096")
+        "\"max_output_tokens\":4096"
         "sends the owner's cap when set"
     // instructions omitted when the frame is empty (no empty top-level field)
     Expect.isFalse
@@ -898,14 +892,14 @@ let ``the Responses body enables reasoning (effort + encrypted_content) only whe
             (Some 1024)
             (Some "high")
 
-    Expect.stringContains (on) ("\"effort\":\"high\"") "reasoningEffort set → reasoning.effort at that level"
-    Expect.stringContains (on) ("reasoning.encrypted_content") "...and include asks for the encrypted reasoning"
+    Expect.stringContains on "\"effort\":\"high\"" "reasoningEffort set → reasoning.effort at that level"
+    Expect.stringContains on "reasoning.encrypted_content" "...and include asks for the encrypted reasoning"
     // None → the runtime never guesses provider reasoning support: no reasoning param, no include
     let off =
         ModelAdapter.responsesBody "m" "sys" input (ModelAdapter.responsesTools { tools = [] }) (Some 1024) None
 
-    Expect.isFalse ((off).Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
-    Expect.isFalse ((off).Contains "encrypted_content") "...and no include"
+    Expect.isFalse (off.Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
+    Expect.isFalse (off.Contains "encrypted_content") "...and no include"
 
 let ``responses reasoning item is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
@@ -933,14 +927,14 @@ let ``responses reasoning item is replayed only to the same model and credential
         ModelAdapter.responsesBody
             "m"
             "sys"
-            ((ModelAdapter.responsesInput blobs b recent).Result)
+            (ModelAdapter.responsesInput blobs b recent).Result
             (ModelAdapter.responsesTools { tools = [] })
             (Some 1024)
             (Some "high")
     // same model + same credential → the reasoning item (encrypted_content) is replayed, leading the message before the function_call
     Expect.stringContains
         (bodyFor binding)
-        ("ENC777")
+        "ENC777"
         "the encrypted reasoning is replayed to the same model and credential (a store:false continuation needs it)"
     // a model change → a different binding → dropped
     Expect.isFalse
@@ -986,13 +980,13 @@ let ``reasoning is not replayed across wire dialects on a shared gateway (same m
         ModelAdapter.responsesBody
             "m"
             "sys"
-            ((ModelAdapter.responsesInput blobs responsesBinding recent).Result)
+            (ModelAdapter.responsesInput blobs responsesBinding recent).Result
             (ModelAdapter.responsesTools { tools = [] })
             (Some 1024)
             (Some "high")
 
     Expect.isFalse
-        ((body).Contains "SIG123")
+        (body.Contains "SIG123")
         "an Anthropic thinking block must not be replayed into a Responses request even at the same model/credential"
 
 let ``responsesInput carries an input image as a native input_image plus a copyable handle marker`` () =
@@ -1008,16 +1002,16 @@ let ``responsesInput carries an input image as a native input_image plus a copya
         ModelAdapter.responsesBody
             "m"
             ""
-            ((ModelAdapter.responsesInput blobs "m" recent).Result)
+            (ModelAdapter.responsesInput blobs "m" recent).Result
             (ModelAdapter.responsesTools { tools = [] })
             (Some 1024)
             None
 
-    Expect.stringContains (body) ("\"type\":\"input_image\"") "the image is a native Responses input_image part"
-    Expect.stringContains (body) ("data:image/png;base64") "...carrying the data URL (the bytes reach the model)"
+    Expect.stringContains body "\"type\":\"input_image\"" "the image is a native Responses input_image part"
+    Expect.stringContains body "data:image/png;base64" "...carrying the data URL (the bytes reach the model)"
 
     Expect.stringContains
-        (body)
+        body
         (sprintf "[image %s image/png]" b.hash)
         "and a copyable handle marker (full hash) so the model can remember it"
 
@@ -1062,19 +1056,19 @@ let ``CodexAuth decodes the JWT exp and the ChatGPT account id from the access t
         (Some(DateTimeOffset.FromUnixTimeSeconds 1893456000L))
         "exp decoded from the JWT payload"
 
-    Expect.equal (CodexAuth.accountIdOf jwt) ("acct_ABC") "account id decoded from the auth claim"
+    Expect.equal (CodexAuth.accountIdOf jwt) "acct_ABC" "account id decoded from the auth claim"
     // a non-JWT / malformed token yields no exp and no account id (treated as expired, empty account) — never throws
-    Expect.equal (CodexAuth.expiryOf "not-a-jwt") (None) "a malformed token has no exp"
-    Expect.equal (CodexAuth.accountIdOf "not-a-jwt") ("") "a malformed token has no account id"
+    Expect.equal (CodexAuth.expiryOf "not-a-jwt") None "a malformed token has no exp"
+    Expect.equal (CodexAuth.accountIdOf "not-a-jwt") "" "a malformed token has no account id"
 
 let ``CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.json`` () =
     let jwt = fakeJwt 1893456000L "acct_ABC"
 
     match CodexAuth.parse (authJson jwt) with
     | Some t ->
-        Expect.equal (t.accessToken) (jwt) "access token read from tokens"
-        Expect.equal (t.refreshToken) ("rt-123") "refresh token read from tokens"
-        Expect.equal (t.accountId) ("acct_from_file") "account id prefers the file field when present"
+        Expect.equal t.accessToken jwt "access token read from tokens"
+        Expect.equal t.refreshToken "rt-123" "refresh token read from tokens"
+        Expect.equal t.accountId "acct_from_file" "account id prefers the file field when present"
     | None -> failwith "expected a ChatGPT session to parse"
     // account id falls back to the JWT claim when the file omits it
     let noAcct =
@@ -1087,10 +1081,10 @@ let ``CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.j
     // an api-key-only auth.json (no tokens object) is NOT a subscription credential
     Expect.equal
         (CodexAuth.parse """{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x"}""")
-        (None)
+        None
         "an api-key-only auth.json is not a ChatGPT session"
 
-    Expect.equal (CodexAuth.parse "{ not json") (None) "malformed auth.json degrades to None, never throws"
+    Expect.equal (CodexAuth.parse "{ not json") None "malformed auth.json degrades to None, never throws"
 
 let ``CodexAuth.available and defaultAuthPath honor CODEX_HOME`` () =
     let dir = tmpDir ()
@@ -1103,15 +1097,15 @@ let ``CodexAuth.available and defaultAuthPath honor CODEX_HOME`` () =
 
     try
         Environment.SetEnvironmentVariable("CODEX_HOME", dir)
-        Expect.equal (CodexAuth.defaultAuthPath ()) (path) "defaultAuthPath uses $CODEX_HOME/auth.json"
+        Expect.equal (CodexAuth.defaultAuthPath ()) path "defaultAuthPath uses $CODEX_HOME/auth.json"
     finally
         Environment.SetEnvironmentVariable("CODEX_HOME", prev)
 
 let ``CodexAuth.refreshBody carries the first-party client id and the refresh grant`` () =
     let body = CodexAuth.refreshBody "rt-xyz"
-    Expect.stringContains (body) ("\"grant_type\":\"refresh_token\"") "the refresh grant"
-    Expect.stringContains (body) ("\"refresh_token\":\"rt-xyz\"") "the stored refresh token"
-    Expect.stringContains (body) ("app_EMoamEEZ73f0CkXaXp7hrann") "OpenAI's first-party OAuth client id"
+    Expect.stringContains body "\"grant_type\":\"refresh_token\"" "the refresh grant"
+    Expect.stringContains body "\"refresh_token\":\"rt-xyz\"" "the stored refresh token"
+    Expect.stringContains body "app_EMoamEEZ73f0CkXaXp7hrann" "OpenAI's first-party OAuth client id"
 
 let ``CodexAuth.createSource builds subscription headers and binds reasoning to the stable account id`` () =
     let dir = tmpDir ()
@@ -1123,7 +1117,7 @@ let ``CodexAuth.createSource builds subscription headers and binds reasoning to 
     match CodexAuth.createSourceWith (fun _ -> failwith "no refresh expected: the token is usable") path "galatea" with
     | Some src ->
         // the binding key is the STABLE account id, not the rotating access token (so replay survives a refresh)
-        Expect.equal (src.bindingKey) ("acct_from_file") "reasoning binds to the account id"
+        Expect.equal src.bindingKey "acct_from_file" "reasoning binds to the account id"
         let hs = src.headers () |> Map.ofList
         Expect.equal (Map.tryFind "Authorization" hs) (Some("Bearer " + jwt)) "bearer is the ChatGPT access token"
         Expect.equal (Map.tryFind "chatgpt-account-id" hs) (Some "acct_from_file") "the account id header is sent"
@@ -1174,9 +1168,9 @@ let ``CodexAuth.parseRefreshResponse covers its branches (valid, refresh fallbac
         CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s","refresh_token":"rt-new"}""" jwt) "rt-old"
     with
     | Some t ->
-        Expect.equal (t.accessToken) (jwt) "the new access token is read"
-        Expect.equal (t.refreshToken) ("rt-new") "the rotated refresh token is read"
-        Expect.equal (t.accountId) ("acct_R") "the account id is decoded from the new access token"
+        Expect.equal t.accessToken jwt "the new access token is read"
+        Expect.equal t.refreshToken "rt-new" "the rotated refresh token is read"
+        Expect.equal t.accountId "acct_R" "the account id is decoded from the new access token"
     | None -> failwith "expected a parsed token"
     // a response that omits refresh_token keeps the one we sent (rotation is optional per response)
     Expect.equal
@@ -1219,23 +1213,23 @@ let ``CodexAuth.writeBack updates the tokens, preserves every other field, is ow
 
     use doc = JsonDocument.Parse(File.ReadAllText path)
     let root = doc.RootElement
-    Expect.equal (root.GetProperty("auth_mode").GetString()) ("chatgpt") "auth_mode preserved"
+    Expect.equal (root.GetProperty("auth_mode").GetString()) "chatgpt" "auth_mode preserved"
 
     Expect.equal
         (root.GetProperty("OPENAI_API_KEY").GetString())
-        ("sk-legacy")
+        "sk-legacy"
         "the legacy API key codex stored is preserved (not dropped)"
 
-    let tk = root.GetProperty("tokens")
-    Expect.equal (tk.GetProperty("access_token").GetString()) ("new-access") "access token updated"
+    let tk = root.GetProperty "tokens"
+    Expect.equal (tk.GetProperty("access_token").GetString()) "new-access" "access token updated"
 
     Expect.equal
         (tk.GetProperty("refresh_token").GetString())
-        ("rt-new")
+        "rt-new"
         "refresh token updated (rotation persisted so codex stays in sync)"
 
-    Expect.equal (tk.GetProperty("id_token").GetString()) ("idt") "other token fields (id_token) preserved"
-    Expect.equal (tk.GetProperty("account_id").GetString()) ("acct_X") "account id preserved"
+    Expect.equal (tk.GetProperty("id_token").GetString()) "idt" "other token fields (id_token) preserved"
+    Expect.equal (tk.GetProperty("account_id").GetString()) "acct_X" "account id preserved"
     Expect.isEmpty (Directory.GetFiles(dir, "*.tmp")) "the atomic write leaves no temp file behind"
 
     if not (OperatingSystem.IsWindows()) then
@@ -1249,8 +1243,8 @@ let ``CodexAuth.writeBack updates the tokens, preserves every other field, is ow
                  ||| UnixFileMode.OtherExecute)
 
         Expect.equal
-            (leaked)
-            (UnixFileMode.None)
+            leaked
+            UnixFileMode.None
             "the credential file is owner-only (no group/other bits) — the secret is never world-readable"
 
 let ``CodexAuth.createSource adopts a fresher on-disk token per call (rotation pickup) while the binding key stays stable``
@@ -1305,8 +1299,8 @@ let ``CodexAuth.createSource adopts a fresher on-disk token per call (rotation p
             "the usable in-memory token is reused without re-reading disk (not jwtThird)"
 
         Expect.equal
-            (src.bindingKey)
-            ("acct_STABLE")
+            src.bindingKey
+            "acct_STABLE"
             "the reasoning binding key stays the stable account id across the token swap"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
@@ -1339,8 +1333,8 @@ let ``CodexAuth.createSource does not adopt a fresher on-disk token from a diffe
         let hs = src.headers () |> Map.ofList
         Expect.equal (Map.tryFind "Authorization" hs) (Some("Bearer " + refreshed)) "same-account refresh wins"
         Expect.equal (Map.tryFind "chatgpt-account-id" hs) (Some "acct_A") "the header stays on the source account"
-        Expect.equal (src.bindingKey) "acct_A" "the reasoning binding stays aligned with the header account"
-        Expect.equal (calls.Value) 1 "different-account disk token is not adopted"
+        Expect.equal src.bindingKey "acct_A" "the reasoning binding stays aligned with the header account"
+        Expect.equal calls.Value 1 "different-account disk token is not adopted"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
 let ``resolve: an openai-chatgpt session without a contextWindow falls to the stub (no models endpoint to discover one)``
@@ -1359,8 +1353,8 @@ let ``resolve: an openai-chatgpt session without a contextWindow falls to the st
         )
 
     let r = ModelAdapter.resolve cfg
-    Expect.isTrue (r.keyed) "the session is present (keyed via auth.json)"
-    Expect.isFalse (r.canUseProvider) "but with no contextWindow the provider is not usable → the stub"
+    Expect.isTrue r.keyed "the session is present (keyed via auth.json)"
+    Expect.isFalse r.canUseProvider "but with no contextWindow the provider is not usable → the stub"
 
 let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)`` () =
     // a 3-part token whose middle segment base64-decodes to VALID JSON that isn't an object — TryGetProperty would throw on
@@ -1369,13 +1363,13 @@ let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no
     let numJwt = b64url """{"alg":"none"}""" + "." + b64url "42" + ".sig"
 
     for jwt in [ arrJwt; numJwt ] do
-        Expect.equal (CodexAuth.expiryOf jwt) (None) "a non-object JWT payload yields no exp (never throws)"
-        Expect.equal (CodexAuth.accountIdOf jwt) ("") "a non-object JWT payload yields no account id (never throws)"
+        Expect.equal (CodexAuth.expiryOf jwt) None "a non-object JWT payload yields no exp (never throws)"
+        Expect.equal (CodexAuth.accountIdOf jwt) "" "a non-object JWT payload yields no account id (never throws)"
     // an out-of-range exp (beyond DateTimeOffset's valid range) degrades to None (→ treated as expired → refresh), never throws
     let hugeExpJwt =
         b64url """{"alg":"none"}""" + "." + b64url """{"exp":99999999999999}""" + ".sig"
 
-    Expect.equal (CodexAuth.expiryOf hugeExpJwt) (None) "an out-of-range exp is total: None, not an exception"
+    Expect.equal (CodexAuth.expiryOf hugeExpJwt) None "an out-of-range exp is total: None, not an exception"
 
 let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cross-process lock (a single refresh)``
     ()
@@ -1412,8 +1406,8 @@ let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cro
         |> Async.RunSynchronously
 
     Expect.equal
-        (calls.Value)
-        (1)
+        calls.Value
+        1
         "two sources sharing one auth.json refresh only ONCE — the cross-process lock serializes them and the loser adopts the written token (no double-spend)"
 
     Expect.isTrue
@@ -1458,7 +1452,7 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
                         true
 
                 if deniedWrites then
-                    let sw = System.Diagnostics.Stopwatch.StartNew()
+                    let sw = Diagnostics.Stopwatch.StartNew()
 
                     let bearer =
                         src.headers ()
@@ -1474,7 +1468,7 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
                             sw.Elapsed.TotalSeconds)
 
                     Expect.equal
-                        (bearer)
+                        bearer
                         (Some("Bearer " + fresh))
                         "the refresh still happened best-effort without the lock"
                 else
@@ -1505,8 +1499,8 @@ let ``CodexAuth backs off a TRANSIENT refresh failure (does not re-hit the token
         src.onUnauthorized () // 2nd 401 immediately → within the backoff window → must NOT re-hit the token endpoint
 
         Expect.equal
-            (calls.Value)
-            (1)
+            calls.Value
+            1
             "a transient failure backs off — the token endpoint isn't re-POSTed within the backoff window (no hammering)"
     | None -> failwith "expected a source"
 
@@ -1540,15 +1534,15 @@ let ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and su
                 m
 
         Expect.stringContains
-            (msg)
-            ("codex login")
+            msg
+            "codex login"
             "a permanently-dead session surfaces an actionable re-login error (not a silent 401)"
 
         src.onUnauthorized () // a later 401 must NOT re-POST the known-dead refresh token
 
         Expect.equal
-            (calls.Value)
-            (1)
+            calls.Value
+            1
             "the dead refresh token is POSTed once, then never again (no hammering auth.openai.com with a revoked token)"
     | None -> failwith "expected a source"
 
@@ -1588,7 +1582,7 @@ let ``CodexAuth.createSourceWith refreshes with the IN-MEMORY token, adopts + pe
             stale
     )
 
-    let called = System.Collections.Generic.List<string>()
+    let called = Collections.Generic.List<string>()
     let fresh = fakeJwt (farUnix ()) "acct_X"
 
     let fakeRefresh (rt: string) =
@@ -1611,19 +1605,19 @@ let ``CodexAuth.createSourceWith refreshes with the IN-MEMORY token, adopts + pe
 
         Expect.sequenceEqual
             (List.ofSeq called)
-            ([ "rt-mem" ])
+            [ "rt-mem" ]
             "refresh uses the IN-MEMORY refresh token, never the on-disk (revoked) one — the anti-brick invariant"
 
-        Expect.equal (bearer) (Some("Bearer " + fresh)) "the refreshed access token is adopted for the request"
+        Expect.equal bearer (Some("Bearer " + fresh)) "the refreshed access token is adopted for the request"
         use doc = JsonDocument.Parse(File.ReadAllText path)
         let tk = doc.RootElement.GetProperty "tokens"
 
         Expect.equal
             (tk.GetProperty("access_token").GetString())
-            (fresh)
+            fresh
             "the fresh access token is persisted back (so codex/next start see it)"
 
-        Expect.equal (tk.GetProperty("refresh_token").GetString()) ("rt-A") "the rotated refresh token is persisted"
+        Expect.equal (tk.GetProperty("refresh_token").GetString()) "rt-A" "the rotated refresh token is persisted"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
 let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fails (surfaces a real 401, never throws or bricks)``
@@ -1649,7 +1643,7 @@ let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fai
             |> Option.map snd
 
         Expect.equal
-            (bearer)
+            bearer
             (Some("Bearer " + stale))
             "a transient refresh failure keeps the stale token so the call surfaces a real 401 — it never throws and never fabricates a session"
     | None -> failwith "expected a source from a valid ChatGPT session"
@@ -1717,7 +1711,7 @@ let ``CodexAuth.createSourceWith collapses concurrent header builds on one sourc
                 |> List.tryFind (fun (k, _) -> k = "Authorization")
                 |> Option.map snd)
 
-        Expect.equal (calls.Value) (1) "8 concurrent header builds trigger exactly one refresh"
+        Expect.equal calls.Value 1 "8 concurrent header builds trigger exactly one refresh"
 
         Expect.isTrue
             (bearers |> Array.forall (fun r -> r = Some("Bearer " + fresh)))
@@ -1733,7 +1727,7 @@ let ``CodexAuth.writeBack creates a fresh file when absent, and refuses to clobb
 
     Expect.equal
         (d1.RootElement.GetProperty("tokens").GetProperty("access_token").GetString())
-        ("acc-a")
+        "acc-a"
         "an absent target is created with the tokens"
 
     if not (OperatingSystem.IsWindows()) then
@@ -1747,8 +1741,8 @@ let ``CodexAuth.writeBack creates a fresh file when absent, and refuses to clobb
                  ||| UnixFileMode.OtherExecute)
 
         Expect.equal
-            (leaked)
-            (UnixFileMode.None)
+            leaked
+            UnixFileMode.None
             "a freshly created credential file is owner-only (0600), not world-readable"
     // present-but-unparseable (codex mid-write / partial read) → left EXACTLY as-is, never overwritten with a stripped-down object
     let p2 = Path.Combine(dir, "bad.json")
@@ -1758,7 +1752,7 @@ let ``CodexAuth.writeBack creates a fresh file when absent, and refuses to clobb
 
     Expect.equal
         (File.ReadAllText p2)
-        (original)
+        original
         "an unparseable existing file is left untouched (codex's fields are never dropped)"
 
     Expect.isEmpty (Directory.GetFiles(dir, "*.tmp")) "no orphaned temp files after either path"
@@ -1773,10 +1767,10 @@ let ``CodexAuth.writeBack keeps an existing account_id when the new tokens carry
 
     Expect.equal
         (tk.GetProperty("account_id").GetString())
-        ("acct_KEEP")
+        "acct_KEEP"
         "an empty new account id does not erase the existing one"
 
-    Expect.equal (tk.GetProperty("access_token").GetString()) ("new") "the access token is still updated"
+    Expect.equal (tk.GetProperty("access_token").GetString()) "new" "the access token is still updated"
 
 let ``CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty`` () =
     let prev = Environment.GetEnvironmentVariable "CODEX_HOME"
@@ -1799,8 +1793,8 @@ let ``resolve: the loosened parse keeps a keyed kind missing keyEnv but marks it
 
     Expect.isTrue (cfg.providers.ContainsKey "o") "kind+model is kept even without keyEnv (keyEnv defaults to empty)"
     let r = ModelAdapter.resolve cfg
-    Expect.isFalse (r.keyed) "an empty keyEnv resolves no key → not keyed"
-    Expect.isFalse (r.canUseProvider) "→ not usable (falls to the stub), and resolve does not throw on the empty keyEnv"
+    Expect.isFalse r.keyed "an empty keyEnv resolves no key → not keyed"
+    Expect.isFalse r.canUseProvider "→ not usable (falls to the stub), and resolve does not throw on the empty keyEnv"
 
 let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)`` () =
     let dir = tmpDir ()
@@ -1835,7 +1829,7 @@ let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick o
     | Some src ->
         // 1st 401: disk == current (nothing newer to adopt) → force a refresh; the in-memory token now leads disk in expiry
         src.onUnauthorized ()
-        Expect.equal (calls.Value) (1) "first 401 forced a refresh (disk == current)"
+        Expect.equal calls.Value 1 "first 401 forced a refresh (disk == current)"
         // simulate disk frozen BEHIND memory (writeBack failed, or a peer wrote an older-but-usable token): put a0 back
         write a0
         // 2nd 401: the on-disk token is OLDER than the in-memory one → must NOT be adopted (its refresh token is revoked →
@@ -1848,14 +1842,11 @@ let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick o
             |> Option.map snd
             |> Option.defaultValue ""
 
-        Expect.notEqual
-            (bearer)
-            ("Bearer " + a0)
-            "onUnauthorized must NOT revert to the older on-disk token (anti-brick)"
+        Expect.notEqual bearer ("Bearer " + a0) "onUnauthorized must NOT revert to the older on-disk token (anti-brick)"
 
         Expect.equal
-            (calls.Value)
-            (2)
+            calls.Value
+            2
             "it refreshed forward via the in-memory token instead of adopting the stale disk token"
     | None -> failwith "expected a source"
 
@@ -1866,16 +1857,14 @@ let ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), 
         ModelAdapter.responsesBodyWith "sess-xyz" "m" "sys" [] (ModelAdapter.responsesTools { tools = [] }) None None
 
     Expect.stringContains
-        (bySession)
-        ("\"prompt_cache_key\":\"sess-xyz\"")
+        bySession
+        "\"prompt_cache_key\":\"sess-xyz\""
         "the explicit per-session key is used verbatim as the cache-routing key"
 
     let byFrame =
         ModelAdapter.responsesBody "m" "sys" [] (ModelAdapter.responsesTools { tools = [] }) None None
 
-    Expect.isFalse
-        ((byFrame).Contains "\"prompt_cache_key\":\"sess-xyz\"")
-        "the frame path does not use the session key"
+    Expect.isFalse (byFrame.Contains "\"prompt_cache_key\":\"sess-xyz\"") "the frame path does not use the session key"
     // two Sources over the same auth.json mint DISTINCT session ids → distinct routing keys, so parallel instances don't
     // funnel onto one cache-routing key (the whole point for heavy parallelism)
     let dir = tmpDir ()
@@ -1883,17 +1872,17 @@ let ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), 
     File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_X"))
     let s1 = CodexAuth.createSource path "galatea" |> Option.get
     let s2 = CodexAuth.createSource path "galatea" |> Option.get
-    Expect.notEqual (s1.sessionId) ("") "a session id is present"
+    Expect.notEqual s1.sessionId "" "a session id is present"
 
     Expect.notEqual
-        (s1.sessionId)
-        (s2.sessionId)
+        s1.sessionId
+        s2.sessionId
         "each Source mints its own session id → parallel instances get independent routing keys"
 
 let ``the openai-chatgpt kind targets the ChatGPT Codex backend by default`` () =
     Expect.equal
         (ModelAdapter.defaultBaseUrl "openai-chatgpt")
-        ("https://chatgpt.com/backend-api/codex")
+        "https://chatgpt.com/backend-api/codex"
         "the subscription kind hits the ChatGPT Codex backend, not api.openai.com"
 
 let ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
@@ -1911,14 +1900,14 @@ let ``resolve marks openai-chatgpt usable when a codex session and contextWindow
         )
 
     let r = ModelAdapter.resolve cfg
-    Expect.isTrue (r.canUseProvider) "a present codex session + contextWindow → the provider is usable (not the stub)"
-    Expect.equal (r.activeKindName) (Some "openai-chatgpt") "the active kind is recognized at resolve time"
+    Expect.isTrue r.canUseProvider "a present codex session + contextWindow → the provider is usable (not the stub)"
+    Expect.equal r.activeKindName (Some "openai-chatgpt") "the active kind is recognized at resolve time"
     // and without the session (authFile points nowhere) it is NOT usable → the stub, honestly
     let cfgNo =
         Config.parse
             """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"/nonexistent/auth.json"}}}}"""
 
-    Expect.isFalse ((ModelAdapter.resolve cfgNo).canUseProvider) "no codex session → not usable (falls to the stub)"
+    Expect.isFalse (ModelAdapter.resolve cfgNo).canUseProvider "no codex session → not usable (falls to the stub)"
 
 let ``fromConfig: openai-chatgpt with no codex session falls to the stub (never fabricates a subscription)`` () =
     let blobs = FileBlobStore.create (tmpDir ())
@@ -1938,9 +1927,8 @@ let ``fromConfig: openai-chatgpt with no codex session falls to the stub (never 
           catalog = { tools = [] } }
 
     Expect.stringContains
-        (((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p System.Threading.CancellationToken.None)
-            .Result.text)
-        ("stub")
+        ((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p Threading.CancellationToken.None).Result.text
+        "stub"
         "no codex session → stub"
 
 let tests =

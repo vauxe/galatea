@@ -2,9 +2,6 @@ module Galatea.Runtime.UnitTestSupport
 
 open System
 open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
-open System.Collections.Generic
 open Galatea.Core
 open Galatea.Runtime
 open Microsoft.Data.Sqlite
@@ -13,7 +10,7 @@ open Microsoft.Data.Sqlite
 
 let now0 = Instant 1000L
 let s0 = State.initial
-let msg text : Sender * Part list = (Sender "ada", [ Text text ]) // a person's input, as the inbox / an Input carries it
+let msg text : Sender * Part list = Sender "ada", [ Text text ] // a person's input, as the inbox / an Input carries it
 
 let appendEvents dir count =
     for i in 1..count do
@@ -21,13 +18,13 @@ let appendEvents dir count =
 
 let tmpDir () =
     let d =
-        Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+        Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString "N")
 
     Store.init d
     d
 
 let rawTmpDir () =
-    Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString("N"))
+    Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString "N")
 
 let internal sqliteConnection dir =
     let b = SqliteConnectionStringBuilder()
