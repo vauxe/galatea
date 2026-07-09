@@ -1,11 +1,9 @@
 module Galatea.App.SpawnTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
 open System.IO
-open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -67,7 +65,7 @@ let private spawnWith (model: Model) : ToolRegistry.Handler =
           blobs = blobsIn ()
           clock = clock
           toolAccess = []
-          budget = (fun () -> { chars = 8000 })
+          budget = fun () -> { chars = 8000 }
           parentStore = parentStore
           eventWindow = 64
           timeout = TimeSpan.FromSeconds 5.0
@@ -82,18 +80,18 @@ let ``joined spawn runs a child to rest on the brief and returns its expressed r
     let h = spawnWith echoModel
 
     match (h (Args "{\"task\": \"summarize the report\"}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("summarize the report") "should contain" // the brief reached the child; its output came back
+    | Returned p -> Expect.stringContains (Format.partsText p) "summarize the report" "should contain" // the brief reached the child; its output came back
     | Refused e -> failwith e
     // a missing task refuses honestly
     match (h (Args "{}")).Result with
-    | Refused m -> Expect.stringContains (m) ("task") "should contain"
+    | Refused m -> Expect.stringContains m "task" "should contain"
     | Returned _ -> failwith "spawn with no task must refuse"
 
 let ``spawn passes the context handed to it into the child's brief`` () =
     let h = spawnWith echoModel
 
     match (h (Args "{\"task\": \"do the thing\", \"context\": \"the secret is plover\"}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("plover") "should contain" // the given context is in the child's view
+    | Returned p -> Expect.stringContains (Format.partsText p) "plover" "should contain" // the given context is in the child's view
     | Refused e -> failwith e
 
 let ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs`` () =
@@ -102,30 +100,30 @@ let ``spawn recursion is depth-bounded — the depth guard refuses past the limi
 
     Expect.isTrue
         (t.Wait(TimeSpan.FromSeconds 20.0))
-        ("spawn must terminate under the depth guard, never recurse forever")
+        "spawn must terminate under the depth guard, never recurse forever"
     // the depth guard must have fired: its "too deep" refusal bubbled up the chain
     match t.Result with
     | Returned p ->
         Expect.stringContains
             (Format.partsText p)
-            ("depth limit reached")
+            "depth limit reached"
             "the depth guard's refusal must bubble to the top — proving maxDepth bounded the recursion"
-    | Refused m -> Expect.stringContains (m) ("too deep") "the top spawn itself was refused at the depth limit"
+    | Refused m -> Expect.stringContains m "too deep" "the top spawn itself was refused at the depth limit"
 
 let ``spawn in the background delivers its result as an Input`` () =
-    let captured = System.Collections.Concurrent.ConcurrentQueue<string>()
+    let captured = Collections.Concurrent.ConcurrentQueue<string>()
     Spawn.setEmitter (fun _ result -> captured.Enqueue result)
     let h = spawnWith echoModel
 
     match (h (Args "{\"task\": \"background-marker-xyz\", \"background\": true}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("running") "should contain" // returns a handle at once
+    | Returned p -> Expect.stringContains (Format.partsText p) "running" "should contain" // returns a handle at once
     | Refused e -> failwith e
 
     waitUntil (fun () -> captured |> Seq.exists (fun s -> s.Contains "background-marker-xyz"))
 
     Expect.isTrue
         (captured |> Seq.exists (fun s -> s.Contains "background-marker-xyz"))
-        ("the backgrounded result must arrive as an Input")
+        "the backgrounded result must arrive as an Input"
 
 let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAccess entry cannot expose child memory``
     ()
@@ -141,7 +139,7 @@ let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAcc
             "checkout is under the system temp root; cannot make a parent store outside the child temp ToolAccess entry"
 
     let parentStore =
-        Path.Combine(cwd, ".galatea-spawn-test-" + Guid.NewGuid().ToString("N"))
+        Path.Combine(cwd, ".galatea-spawn-test-" + Guid.NewGuid().ToString "N")
 
     try
         Store.init parentStore
@@ -230,7 +228,7 @@ let ``spawn revalidates fs ToolAccess against the child store, so a temp ToolAcc
                   spawnModel = childModel
                   clock = clock
                   armWake = Store.armWake parentStore
-                  budget = (fun () -> { chars = 8000 })
+                  budget = fun () -> { chars = 8000 }
                   eventWindow = 64
                   timeout = TimeSpan.FromSeconds 5.0
                   toolTimeout = TimeSpan.FromSeconds 5.0
@@ -324,7 +322,7 @@ let ``spawn writes child tool-output blobs into the parent blob store before del
               spawnModel = childModel
               clock = clock
               armWake = Store.armWake parentStore
-              budget = (fun () -> { chars = 8000 })
+              budget = fun () -> { chars = 8000 }
               eventWindow = 64
               timeout = TimeSpan.FromSeconds 5.0
               toolTimeout = TimeSpan.FromSeconds 5.0

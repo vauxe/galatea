@@ -229,7 +229,7 @@ module Loop =
     let private dispatchEligible (env: Env) (includeStarted: bool) : Task<(string * Event) list> =
         task {
             let eligible (e: OutboxEntry) =
-                e.status = Queued || (includeStarted && e.status = Started)
+                e.status = Queued || includeStarted && e.status = Started
 
             let results = List<string * Event>()
             let toolTasks = List<string * Task<Event>>()
@@ -247,7 +247,7 @@ module Loop =
                     )
                 | CallTool _ -> toolTasks.Add(e.id, dispatchTool env e) // the synchronous `Started` write runs now on the loop thread; only the tool IO tail overlaps, awaited below
 
-            for (id, t) in toolTasks do
+            for id, t in toolTasks do
                 let! ev = t
                 results.Add(id, ev)
 
@@ -272,8 +272,7 @@ module Loop =
         // build newest-first (prepend the <=1 projected message) so the fold is O(n), not O(n^2) from repeated append; then
         // reverse to oldest-first. toolNameOf scans by ToolCallId, so acc order does not affect the attribution.
         let untrimmed =
-            (([], tail) ||> List.fold (fun acc r -> messagesOf acc r.event @ acc))
-            |> List.rev
+            ([], tail) ||> List.fold (fun acc r -> messagesOf acc r.event @ acc) |> List.rev
 
         let recent = Assemble.trimMessages recentBudget untrimmed
 
@@ -444,7 +443,7 @@ module Loop =
 
             let! redriven = dispatchEligible env true
 
-            for (id, ev) in redriven do
+            for id, ev in redriven do
                 work.Enqueue(AckOutbox id, ev)
 
             while alive do
@@ -486,7 +485,7 @@ module Loop =
                             if not more then
                                 alive <- false
                             else
-                                let! (sender, parts) = inbox.ReadAsync().AsTask()
+                                let! sender, parts = inbox.ReadAsync().AsTask()
                                 work.Enqueue(AckNone, Input(sender, parts))
                         with :? OperationCanceledException ->
                             () // a wake deadline hit → loop to fire the due clock input

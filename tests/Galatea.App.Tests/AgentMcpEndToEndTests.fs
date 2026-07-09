@@ -3,13 +3,7 @@ module Galatea.App.AgentMcpEndToEndTests
 open Expecto
 open Galatea.TestSupport
 
-open System
-open System.IO
-open System.Threading.Tasks
-open System.Threading.Channels
 open Galatea.Core
-open Galatea.Runtime
-open Galatea.App
 open Galatea.App.RuntimeEndToEndSupport
 
 

@@ -13,18 +13,18 @@ module Assemble =
         | ToolCall(_, ToolName t, Args a) -> t.Length + a.Length
         | ToolResult(_, ToolName t, outcome) ->
             t.Length
-            + (match outcome with
-               | Returned parts -> List.sumBy partLen parts
-               | Refused r -> r.Length)
+            + match outcome with
+              | Returned parts -> List.sumBy partLen parts
+              | Refused r -> r.Length
 
     // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § Derived Rules, bounded window).
     let partsLength (parts: Part list) : int = List.sumBy partLen parts
 
     let messageLength (m: Message) : int =
         partsLength m.content
-        + (match m.reasoning with
-           | Some r -> r.Length
-           | None -> 0)
+        + match m.reasoning with
+          | Some r -> r.Length
+          | None -> 0
 
     let messagesLength (messages: Message list) : int = List.sumBy messageLength messages
 
@@ -73,9 +73,9 @@ module Assemble =
 
             n.Length
             + s.description.Length
-            + (match s.schema with
-               | Some j -> j.Length
-               | None -> 0))
+            + match s.schema with
+              | Some j -> j.Length
+              | None -> 0)
 
     let inputChars (p: Prompt) : int =
         partsLength p.system + messagesLength p.recent + catalogLength p.catalog

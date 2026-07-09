@@ -23,7 +23,7 @@ let unixCase (name: string) (body: unit -> unit) : Test =
 
 let private probeSymlink (createTarget: string -> unit) (createLink: string -> string -> unit) =
     let root =
-        Path.Combine(Path.GetTempPath(), "galatea-symlink-probe-" + Guid.NewGuid().ToString("N"))
+        Path.Combine(Path.GetTempPath(), "galatea-symlink-probe-" + Guid.NewGuid().ToString "N")
 
     try
         try

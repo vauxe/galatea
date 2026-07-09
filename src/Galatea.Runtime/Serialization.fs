@@ -2,7 +2,6 @@ namespace Galatea.Runtime
 
 open System.Text.Json
 open System.Text.Json.Serialization
-open Galatea.Core
 
 // JSON payloads for the durable ledger events / snapshot / outbox — F# DUs and records via FSharp.SystemTextJson.
 // Memory items are the Memory adapter's concern (legible markdown), never serialized here. The core types

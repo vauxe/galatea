@@ -1,26 +1,23 @@
 module Galatea.Runtime.LoopTests
 
 open Expecto
-open Galatea.TestSupport
 
 open System
-open System.IO
 open System.Threading.Tasks
 open System.Threading.Channels
 open System.Collections.Generic
 open Galatea.Core
 open Galatea.Runtime
-open Microsoft.Data.Sqlite
 open Galatea.Runtime.UnitTestSupport
 
 
 // ================= the loop (the live cycle): interpret · dispatch · pace =================
 
-let clock: Clock = { now = (fun () -> now0) }
+let clock: Clock = { now = fun () -> now0 }
 
 let private tools (outcome: string) : Tools =
-    { call = (fun _ -> Task.FromResult(Returned [ Text outcome ]))
-      catalog = (fun () -> { tools = [] }) }
+    { call = fun _ -> Task.FromResult(Returned [ Text outcome ])
+      catalog = fun () -> { tools = [] } }
 
 let recordingUi () =
     let said = ResizeArray<string>()
@@ -28,14 +25,14 @@ let recordingUi () =
 
     let ui: Ui =
         { display =
-            (fun s ->
+            fun s ->
                 said.Add s
-                Task.FromResult())
+                Task.FromResult()
           stream = ignore
           notify =
-            (fun n ->
+            fun n ->
                 notices.Add n
-                Task.FromResult()) }
+                Task.FromResult() }
 
     said, notices, ui
 
@@ -48,7 +45,7 @@ let call name : ToolRequest =
     { tool = ToolName name; args = Args "" }
 
 let modelReturning (replies: ModelResponse list) : Model =
-    let q = Queue<ModelResponse>(replies)
+    let q = Queue<ModelResponse> replies
     { respond = fun _ _ -> Task.FromResult(q.Dequeue()) }
 
 let modelAlways (r: ModelResponse) : Model =
@@ -63,14 +60,14 @@ let env dir model ui tools : Env =
       tools = tools
       ui = ui
       clock = clock
-      budget = (fun () -> { chars = 8000 })
+      budget = fun () -> { chars = 8000 }
       eventWindow = 64
       timeout = TimeSpan.FromSeconds 5.0
       toolTimeout = TimeSpan.FromSeconds 5.0
-      pace = (fun () -> Task.FromResult())
-      externalTool = (fun _ -> false) // tests treat tools as inward unless a test overrides
-      constitution = (fun () -> [])
-      pinned = (fun () -> [])
+      pace = fun () -> Task.FromResult()
+      externalTool = fun _ -> false // tests treat tools as inward unless a test overrides
+      constitution = fun () -> []
+      pinned = fun () -> []
       report = ignore
       notePromptChars = ignore }
 
@@ -82,8 +79,8 @@ let ``the loop lives: an input stimulus drives a full message to an expressed re
     let live =
         (Loop.drive (env dir model ui (tools "ok")) s0 0 [ Input(msg "hi") ]).Result
 
-    Expect.contains (said) ("hello, ada") "should contain"
-    Expect.isFalse (live.state.active) "should not hold" // the loop rested
+    Expect.contains said "hello, ada" "should contain"
+    Expect.isFalse live.state.active "should not hold" // the loop rested
     Expect.isTrue (Set.isEmpty live.state.pendingToolCalls) "should hold" // nothing left in flight
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold"
 
@@ -101,8 +98,8 @@ let ``the profile is furnished into the frame, unconditionally, beside the const
 
     let e =
         { env dir capturing ui (tools "ok") with
-            constitution = (fun () -> [ Text "I belong to no one." ])
-            pinned = (fun () -> [ Text "I am Galatea, becoming who I choose." ]) }
+            constitution = fun () -> [ Text "I belong to no one." ]
+            pinned = fun () -> [ Text "I am Galatea, becoming who I choose." ] }
 
     (Loop.drive e s0 0 [ Input(msg "hi") ]).Result |> ignore
 
@@ -113,8 +110,8 @@ let ``the profile is furnished into the frame, unconditionally, beside the const
             | _ -> "")
         |> String.concat ""
     // kept as two distinct givens, constitution vs. profile — both framed into the standing frame
-    Expect.stringContains (systemText) ("I belong to no one.") "should contain" // the seeded constitution
-    Expect.stringContains (systemText) ("I am Galatea, becoming who I choose.") "should contain" // the model-authored profile
+    Expect.stringContains systemText "I belong to no one." "should contain" // the seeded constitution
+    Expect.stringContains systemText "I am Galatea, becoming who I choose." "should contain" // the model-authored profile
 
 let ``a reply's reasoning is carried onto its Agent message in the recent tail`` () =
     let dir = tmpDir ()
@@ -143,9 +140,9 @@ let ``a ModelError: the model says nothing fabricated; the shell surfaces a syst
     let live =
         (Loop.drive (env dir modelFaulting ui (tools "ok")) s0 0 [ Input(msg "are you there?") ]).Result
 
-    Expect.isEmpty (said) "should be empty" // no reply fabricated as the expressed output
-    Expect.isFalse (live.state.active) "should not hold"
-    Expect.contains (notices) (ModelUnavailable) "should contain" // the runtime surfaced a not-the-model notice
+    Expect.isEmpty said "should be empty" // no reply fabricated as the expressed output
+    Expect.isFalse live.state.active "should not hold"
+    Expect.contains notices ModelUnavailable "should contain" // the runtime surfaced a not-the-model notice
 
 let ``a tool call round-trips: model call -> CallTool -> ToolResolved -> re-model call -> reply, and the model sees the tool result``
     ()
@@ -157,10 +154,10 @@ let ``a tool call round-trips: model call -> CallTool -> ToolResolved -> re-mode
     let live =
         (Loop.drive (env dir model ui (tools "a cat result")) s0 0 [ Input(msg "look it up") ]).Result
 
-    Expect.contains (said) ("found it") "should contain"
+    Expect.contains said "found it" "should contain"
     Expect.isTrue (Set.isEmpty live.state.pendingToolCalls) "should hold"
     // the tool outcome entered the recent tail as an attributed Tool message (ToolResult part, ToolName re-derived from the ToolCall)
-    Expect.contains (toolResults live.recent) (("search", Returned [ Text "a cat result" ])) "should contain"
+    Expect.contains (toolResults live.recent) ("search", Returned [ Text "a cat result" ]) "should contain"
 
 let ``a resolved tool result survives a restart in the recent tail (rehydrate re-attributes the ToolResult)`` () =
     let dir = tmpDir ()
@@ -170,14 +167,14 @@ let ``a resolved tool result survives a restart in the recent tail (rehydrate re
     let before =
         (Loop.drive (env dir model ui (tools "a cat result")) s0 0 [ Input(msg "look it up") ]).Result
 
-    Expect.contains (toolResults before.recent) (("search", Returned [ Text "a cat result" ])) "should contain" // present before the restart
+    Expect.contains (toolResults before.recent) ("search", Returned [ Text "a cat result" ]) "should contain" // present before the restart
     // restart: recover State from disk, then drive nothing — rehydrate rebuilds the recent tail from the ledger.
     let wm, state = Persistence.recover dir (fun () -> s0)
 
     let after =
         (Loop.drive (env dir (modelReturning []) ui (tools "x")) state wm []).Result
     // the result must STILL be there: the ToolCall precedes its ToolResolved in the ledger, so the ToolName re-derives on rehydrate.
-    Expect.contains (toolResults after.recent) (("search", Returned [ Text "a cat result" ])) "should contain"
+    Expect.contains (toolResults after.recent) ("search", Returned [ Text "a cat result" ]) "should contain"
 
 let ``a tool result's content survives a restart even when the window trimmed its ToolCall(attribution degrades gracefully)``
     ()
@@ -215,8 +212,8 @@ let ``one ModelResponse with several tool calls dispatches concurrently, not ser
     // Each tool call records when it STARTS and ENDS. Concurrent dispatch makes all four execution windows OVERLAP (they
     // run at once); serial dispatch would stagger them, each starting only after the previous finished. Asserting the
     // overlap is deterministic — it reads the structure of the dispatch, not a wall-clock total that flakes under load.
-    let windows = System.Collections.Concurrent.ConcurrentBag<int64 * int64>()
-    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let windows = Collections.Concurrent.ConcurrentBag<int64 * int64>()
+    let sw = Diagnostics.Stopwatch.StartNew()
 
     let toolsDelaying: Tools =
         { call =
@@ -227,7 +224,7 @@ let ``one ModelResponse with several tool calls dispatches concurrently, not ser
                     windows.Add(start, sw.ElapsedMilliseconds)
                     return Returned [ Text "ok" ]
                 }
-          catalog = (fun () -> { tools = [] }) }
+          catalog = fun () -> { tools = [] } }
 
     let toolCalls = [ for i in 1..4 -> call (sprintf "t%d" i) ]
     let model = modelReturning [ reply "" toolCalls; reply "done" [] ]
@@ -235,14 +232,14 @@ let ``one ModelResponse with several tool calls dispatches concurrently, not ser
     let live =
         (Loop.drive (env dir model ui toolsDelaying) s0 0 [ Input(msg "go") ]).Result
 
-    Expect.contains (said) ("done") "should contain" // the parallel join discharged, the next model call ran, and the loop surfaced the reply
+    Expect.contains said "done" "should contain" // the parallel join discharged, the next model call ran, and the loop surfaced the reply
     Expect.isTrue (Set.isEmpty live.state.pendingToolCalls) "should hold"
     Expect.isTrue (Store.readOutbox dir |> List.forall (fun e -> e.status = Done)) "should hold" // every concurrent tool call settled
     // Overlap proof: the latest start happens BEFORE the earliest finish → all four windows share an instant, so they
     // ran simultaneously. Serial dispatch would have the second start only after the first finished (latestStart ≥
     // earliestEnd). No absolute-time threshold, so commit/fsync cost and a loaded host can't make it flake.
     let w = windows |> List.ofSeq
-    Expect.equal (List.length w) (4) "all four tool calls should have run"
+    Expect.equal (List.length w) 4 "all four tool calls should have run"
 
     let latestStart, earliestEnd =
         w |> List.map fst |> List.max, w |> List.map snd |> List.min
@@ -300,7 +297,7 @@ let ``a Mark folds inertly — journaled and projected as a substrate fact, neve
         (Loop.drive (env dir (modelReturning []) ui (tools "ok")) s0 0 [ Mark "(process started — model: test)" ])
             .Result
 
-    Expect.isFalse (live.state.active) "should not hold"
+    Expect.isFalse live.state.active "should not hold"
 
     Expect.isTrue
         (live.recent
@@ -310,8 +307,8 @@ let ``a Mark folds inertly — journaled and projected as a substrate fact, neve
         "should hold"
 
     Expect.equal
-        ((Store.readLedgerAfter dir 0) |> List.map (fun r -> r.event))
-        ([ Mark "(process started — model: test)" ])
+        (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.event))
+        [ Mark "(process started — model: test)" ]
         "should be equal"
 
 let ``the trimmed view carries a mechanical elision mark — a partial view never presents itself as whole`` () =
@@ -341,7 +338,7 @@ let ``the trimmed view carries a mechanical elision mark — a partial view neve
 
     Expect.isFalse (hasMark seen.[0]) "should not hold" // nothing had dropped from the view at the first call
     Expect.isTrue (hasMark (Seq.last seen)) "should hold" // once trimming happened, every later view says so
-    Expect.isTrue (live.elided) "should hold"
+    Expect.isTrue live.elided "should hold"
 
 let ``the elision mark is mandatory view metadata — it is not trimmed as ordinary recent history`` () =
     let dir = tmpDir ()
@@ -384,10 +381,11 @@ let ``recovery never re-runs a crash-suspect external call — it resolves to an
 
     let recordingTools: Tools =
         { call =
-            (fun r ->
-                (let (ToolName n) = r.tool in invoked.Add n)
-                Task.FromResult(Returned [ Text "ran" ]))
-          catalog = (fun () -> { tools = [] }) }
+            fun r ->
+                let (ToolName n) = r.tool in
+                invoked.Add n
+                Task.FromResult(Returned [ Text "ran" ])
+          catalog = fun () -> { tools = [] } }
 
     Store.appendEvent dir 1 0L (Input(msg "go"))
 
@@ -621,10 +619,10 @@ let ``a message whose call is still awaited survives the char-trim, so a paralle
 
     let toolsByName: Tools =
         { call =
-            (fun (tc: ToolRequest) ->
+            fun (tc: ToolRequest) ->
                 let (ToolName name) = tc.tool in
-                Task.FromResult(Returned [ Text(if name = "big" then String.replicate 12000 "x" else "tiny") ]))
-          catalog = (fun () -> { tools = [] }) }
+                Task.FromResult(Returned [ Text(if name = "big" then String.replicate 12000 "x" else "tiny") ])
+          catalog = fun () -> { tools = [] } }
 
     let live =
         (Loop.drive (env dir model ui toolsByName) s0 0 [ Input(msg "go") ]).Result
@@ -654,9 +652,9 @@ let ``a hung port times out into an honest inability — the runtime never freez
             timeout = TimeSpan.FromMilliseconds 100.0 }
 
     let live = (Loop.drive e s0 0 [ Input(msg "hi") ]).Result // returns ~100ms, not 30s
-    Expect.isEmpty (said) "should be empty" // timed out → ModelError → rest, no fabricated reply
-    Expect.isFalse (live.state.active) "should not hold"
-    Expect.contains (notices) (ModelUnavailable) "should contain"
+    Expect.isEmpty said "should be empty" // timed out → ModelError → rest, no fabricated reply
+    Expect.isFalse live.state.active "should not hold"
+    Expect.contains notices ModelUnavailable "should contain"
 
 let ``a hung tool times out into an attributed refusal — the runtime never freezes`` () =
     let dir = tmpDir ()
@@ -664,12 +662,12 @@ let ``a hung tool times out into an attributed refusal — the runtime never fre
 
     let hangingTools: Tools =
         { call =
-            (fun _ ->
+            fun _ ->
                 task {
                     do! Task.Delay(TimeSpan.FromSeconds 30.0)
                     return Returned [ Text "too late" ]
-                })
-          catalog = (fun () -> { tools = [] }) }
+                }
+          catalog = fun () -> { tools = [] } }
 
     let model =
         modelReturning [ reply "" [ call "recall" ]; reply "I'll manage without it" [] ]
@@ -679,16 +677,16 @@ let ``a hung tool times out into an attributed refusal — the runtime never fre
             toolTimeout = TimeSpan.FromMilliseconds 100.0 } // a hung TOOL is bounded by the per-tool-call backstop (toolTimeout), not the model-call timeout
 
     let live = (Loop.drive e s0 0 [ Input(msg "look inward") ]).Result // returns ~100ms, not 30s
-    Expect.contains (said) ("I'll manage without it") "should contain" // the model continued past the tool refusal, never frozen
+    Expect.contains said "I'll manage without it" "should contain" // the model continued past the tool refusal, never frozen
     Expect.isTrue (Set.isEmpty live.state.pendingToolCalls) "should hold"
     // the hung tool surfaced as an attributed Refused result, never a fabricated success
     Expect.isTrue
         (toolResults live.recent
          |> List.exists (fun (tr, o) ->
              tr = "recall"
-             && (match o with
-                 | Refused _ -> true
-                 | _ -> false)))
+             && match o with
+                | Refused _ -> true
+                | _ -> false))
         "should hold"
 
 let ``a tool slower than the model-call timeout still completes — the tool-call backstop is separate and generous`` () =
@@ -697,12 +695,12 @@ let ``a tool slower than the model-call timeout still completes — the tool-cal
 
     let slowTool: Tools =
         { call =
-            (fun _ ->
+            fun _ ->
                 task {
                     do! Task.Delay(TimeSpan.FromMilliseconds 300.0) // longer than the 50ms MODEL-CALL timeout below, well under the tool backstop
                     return Returned [ Text "slow result" ]
-                })
-          catalog = (fun () -> { tools = [] }) }
+                }
+          catalog = fun () -> { tools = [] } }
 
     let model = modelReturning [ reply "" [ call "run" ]; reply "got it" [] ]
     // a SHORT model-call timeout but the default (generous) toolTimeout: a long tool must NOT be refused at the model-call deadline
@@ -713,17 +711,17 @@ let ``a tool slower than the model-call timeout still completes — the tool-cal
     let live = (Loop.drive e s0 0 [ Input(msg "do the slow thing") ]).Result
 
     Expect.contains
-        (said)
-        ("got it")
+        said
+        "got it"
         "the loop continued after the slow tool completed (not refused at the model-call timeout)"
     // the tool returned (Returned) — it would be a Refused "no answer" if the model-call timeout had wrongly bound it
     Expect.isTrue
         (toolResults live.recent
          |> List.exists (fun (tr, o) ->
              tr = "run"
-             && (match o with
-                 | Returned _ -> true
-                 | _ -> false)))
+             && match o with
+                | Returned _ -> true
+                | _ -> false))
         "the slow tool completed, attributed and successful"
 
 let ``a crash before the reply commits leaves the model step owed — recovery re-derives the call, not stranded`` () =
@@ -737,8 +735,8 @@ let ``a crash before the reply commits leaves the model step owed — recovery r
     let wm, st = Persistence.recover dir (fun () -> s0)
     Expect.isTrue (Decide.due st) "should hold" // the owed step re-derives from state — nothing durable tracks it
     let live = (Loop.drive e st wm []).Result // drive runs the due step
-    Expect.contains (said) ("back") "should contain" // ...and now resolves
-    Expect.isFalse (live.state.active) "should not hold"
+    Expect.contains said "back" "should contain" // ...and now resolves
+    Expect.isFalse live.state.active "should not hold"
 
 let ``run drives inbox messages to replies and shuts down cleanly on a closed inbox`` () =
     let dir = tmpDir ()
@@ -748,7 +746,7 @@ let ``run drives inbox messages to replies and shuts down cleanly on a closed in
     inbox.Writer.TryWrite(msg "hello") |> ignore
     inbox.Writer.Complete() // close after one message → run processes it, then shuts down
     (Loop.run (env dir model ui (tools "ok")) inbox.Reader s0 0).Wait() // completes, does not hang
-    Expect.contains (said) ("hi there") "should contain"
+    Expect.contains said "hi there" "should contain"
 
 let ``a committed clock input disarms the now-due wakes (post-commit), leaving future ones armed`` () =
     let dir = tmpDir ()
@@ -761,7 +759,7 @@ let ``a committed clock input disarms the now-due wakes (post-commit), leaving f
         .Result
     |> ignore
 
-    Expect.equal (Store.readWakes dir) ([ Instant 9000L ]) "should be equal" // only the due occasion was discharged
+    Expect.equal (Store.readWakes dir) [ Instant 9000L ] "should be equal" // only the due occasion was discharged
 
 let ``run fires a due armed wake as a clock input (fire-late), then disarms it`` () =
     let dir = tmpDir ()
@@ -772,7 +770,7 @@ let ``run fires a due armed wake as a clock input (fire-late), then disarms it``
     let inbox = Channel.CreateUnbounded<Sender * Part list>()
     inbox.Writer.Complete() // no inbound at all: the ONLY thing that can schedule the loop here is the due wake
     (Loop.run (env dir model ui (tools "ok")) inbox.Reader s0 0).Wait() // fires the wake, then exits on the closed inbox
-    Expect.contains (said) ("back, as I meant to be") "should contain" // the armed wake caused the loop to model call
+    Expect.contains said "back, as I meant to be" "should contain" // the armed wake caused the loop to model call
     Expect.isEmpty (Store.readWakes dir) "should be empty" // ...and it fired exactly once (disarmed)
 
 let ``the loop reports a live status snapshot for the status built-in`` () =
@@ -782,11 +780,11 @@ let ``the loop reports a live status snapshot for the status built-in`` () =
 
     let e =
         { env dir (modelReturning [ reply "hi" [] ]) ui (tools "ok") with
-            report = (fun rs -> captured.Value <- rs) }
+            report = fun rs -> captured.Value <- rs }
 
     (Loop.drive e s0 0 [ Input(msg "hello") ]).Result |> ignore
     Expect.isTrue (captured.Value.watermark > 0) "should hold" // a message committed (the input + the reply)
-    Expect.isTrue (captured.Value.idle) "should hold" // the loop rested at the end — nothing in flight
+    Expect.isTrue captured.Value.idle "should hold" // the loop rested at the end — nothing in flight
 
 
 let tests =

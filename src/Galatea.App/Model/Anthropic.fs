@@ -51,7 +51,7 @@ module Anthropic =
     let anthropicMessages (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
-            let entries = System.Collections.Generic.List<string * bool * obj[]>()
+            let entries = Collections.Generic.List<string * bool * obj[]>()
 
             for t in prepare recent do
                 match t.role with
@@ -80,9 +80,9 @@ module Anthropic =
                         Array.concat [ replayReasoning binding t; Array.concat textParts; List.toArray tus ]
                     )
                 | Tool ->
-                    let trs = System.Collections.Generic.List<obj>()
+                    let trs = Collections.Generic.List<obj>()
 
-                    for (id, _, o) in resultsOf t.content do
+                    for id, _, o in resultsOf t.content do
                         let! content = anthropicToolResultContent blobs o
 
                         trs.Add(
@@ -119,7 +119,7 @@ module Anthropic =
                             let otherContent =
                                 items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
 
-                            (toolContent @ otherContent) |> List.toArray
+                            toolContent @ otherContent |> List.toArray
 
                     box {| role = role; content = content |})
         }
@@ -141,7 +141,7 @@ module Anthropic =
         (url: string)
         (headers: (string * string) list)
         (body: string)
-        (ct: System.Threading.CancellationToken)
+        (ct: Threading.CancellationToken)
         : Task<ModelResponse> =
         task {
             let text = StringBuilder()
@@ -152,18 +152,15 @@ module Anthropic =
             let mutable failure = None
 
             let contentBlocks =
-                System.Collections.Generic.SortedDictionary<
-                    int,
-                    string * string ref * string ref * StringBuilder * string ref
-                 >()
+                Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
 
             let ensure idx kind name id =
                 match contentBlocks.TryGetValue idx with
                 | true, e -> e
                 | _ ->
-                    (let e = (kind, ref name, ref id, StringBuilder(), ref "") in
-                     contentBlocks.[idx] <- e
-                     e)
+                    let e = kind, ref name, ref id, StringBuilder(), ref "" in
+                    contentBlocks.[idx] <- e
+                    e
 
             let onData (payload: string) =
                 use d = JsonDocument.Parse payload
@@ -185,9 +182,9 @@ module Anthropic =
                 | "message_delta" ->
                     sawMessageDelta <- true
 
-                    (match tryProp root "usage" with
-                     | Some u -> usageOut <- intProp u "output_tokens"
-                     | None -> ())
+                    match tryProp root "usage" with
+                    | Some u -> usageOut <- intProp u "output_tokens"
+                    | None -> ()
 
                     match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
                     | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" ->
@@ -196,7 +193,7 @@ module Anthropic =
                 | "content_block_start" ->
                     match tryProp root "content_block" with
                     | Some cb ->
-                        let (_, _, _, acc, _) =
+                        let _, _, _, acc, _ =
                             ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
 
                         if strProp cb "type" "" = "tool_use" && strProp cb "name" "" = "" then
@@ -213,7 +210,7 @@ module Anthropic =
                             | true, e -> Some e
                             | _ -> None
 
-                        let (_, _, _, acc, sg) = ensure idx "" "" ""
+                        let _, _, _, acc, sg = ensure idx "" "" ""
 
                         match strProp delta "type" "" with
                         | "text_delta" ->
@@ -255,16 +252,16 @@ module Anthropic =
                              sprintf " cache_read=%d" cacheRead
                          else
                              "")
-                        + (if cacheWrite > 0 then
-                               sprintf " cache_write=%d" cacheWrite
-                           else
-                               "")
+                        + if cacheWrite > 0 then
+                              sprintf " cache_write=%d" cacheWrite
+                          else
+                              ""
 
                     reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
 
                 let toolCalls =
                     [ for kv in contentBlocks do
-                          let (k, n, _, acc, _) = kv.Value in
+                          let k, n, _, acc, _ = kv.Value in
 
                           if k = "tool_use" && n.Value <> "" then
                               yield
@@ -273,7 +270,7 @@ module Anthropic =
 
                 let thinkingEntries =
                     [ for kv in contentBlocks do
-                          let (k, _, _, acc, sg) = kv.Value
+                          let k, _, _, acc, sg = kv.Value
 
                           match k with
                           | "thinking" ->
@@ -293,9 +290,9 @@ module Anthropic =
                     { text = text.ToString()
                       toolCalls = toolCalls
                       reasoning =
-                        (match thinkingEntries with
-                         | [] -> None
-                         | xs -> Some("[" + String.concat "," xs + "]")) }
+                        match thinkingEntries with
+                        | [] -> None
+                        | xs -> Some("[" + String.concat "," xs + "]") }
         }
 
     let private cacheLastContentBlock (msgs: obj list) : obj list =
@@ -322,7 +319,7 @@ module Anthropic =
                                     | "thinking"
                                     | "redacted_thinking" -> box (el.Clone())
                                     | _ ->
-                                        let m = System.Collections.Generic.Dictionary<string, obj>()
+                                        let m = Collections.Generic.Dictionary<string, obj>()
 
                                         for p in el.EnumerateObject() do
                                             m.[p.Name] <- box (p.Value.Clone())
@@ -385,11 +382,11 @@ module Anthropic =
         | _ -> false
 
     let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
-        [ (if isOfficialAnthropic baseUrl then
-               ("x-api-key", key)
-           else
-               ("Authorization", "Bearer " + key))
-          ("anthropic-version", "2023-06-01") ]
+        [ if isOfficialAnthropic baseUrl then
+              "x-api-key", key
+          else
+              "Authorization", "Bearer " + key
+          "anthropic-version", "2023-06-01" ]
 
     let create
         (model: string)
@@ -424,7 +421,7 @@ module Anthropic =
                         anthropicStreamReply
                             stream
                             reportUsage
-                            (baseUrl.TrimEnd('/') + "/v1/messages")
+                            (baseUrl.TrimEnd '/' + "/v1/messages")
                             (anthropicAuth baseUrl k)
                             body
                             ct

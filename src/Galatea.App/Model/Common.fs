@@ -20,7 +20,7 @@ module ModelCommon =
                 PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
                 ConnectTimeout = TimeSpan.FromSeconds 10.0,
                 AllowAutoRedirect = false,
-                AutomaticDecompression = System.Net.DecompressionMethods.All
+                AutomaticDecompression = Net.DecompressionMethods.All
             ),
             Timeout = TimeSpan.FromSeconds 30.0
         )
@@ -46,9 +46,9 @@ module ModelCommon =
             match v.TryGetInt32() with
             | true, n -> n
             | _ ->
-                (match v.TryGetInt64() with
-                 | true, m -> int (min m (int64 Int32.MaxValue))
-                 | _ -> 0)
+                match v.TryGetInt64() with
+                | true, m -> int (min m (int64 Int32.MaxValue))
+                | _ -> 0
         | _ -> 0
 
     let arrProp (el: JsonElement) (name: string) =
@@ -71,9 +71,9 @@ module ModelCommon =
                 { prev with
                     content = prev.content @ t.content
                     reasoning =
-                        (match prev.reasoning with
-                         | Some _ as r -> r
-                         | None -> t.reasoning) }
+                        match prev.reasoning with
+                        | Some _ as r -> r
+                        | None -> t.reasoning }
                 :: rest
             | _ -> t :: acc)
         |> List.rev
@@ -262,10 +262,10 @@ module ModelCommon =
     let schemaObj (s: ToolDefinition) : obj =
         match s.schema with
         | Some j ->
-            (try
-                (use d = JsonDocument.Parse j in box (d.RootElement.Clone()))
-             with _ ->
-                 anyObj)
+            try
+                use d = JsonDocument.Parse j in box (d.RootElement.Clone())
+            with _ ->
+                anyObj
         | None -> anyObj
 
     let private retryBudget = TimeSpan.FromSeconds 20.0
@@ -275,22 +275,22 @@ module ModelCommon =
 
     let private isContextOverflow (code: int) (body: string) : bool =
         (code = 400 || code = 413)
-        && (let b = body.ToLowerInvariant() in
+        && let b = body.ToLowerInvariant() in
 
-            [ "context_length_exceeded"
-              "maximum context length"
-              "context window"
-              "prompt is too long"
-              "input is too long"
-              "reduce the length"
-              "request_too_large" ]
-            |> List.exists b.Contains)
+           [ "context_length_exceeded"
+             "maximum context length"
+             "context window"
+             "prompt is too long"
+             "input is too long"
+             "reduce the length"
+             "request_too_large" ]
+           |> List.exists b.Contains
 
     let private nextDelayMs (n: int) (after: TimeSpan option) : float =
         match after with
         | Some d when d > TimeSpan.Zero -> d.TotalMilliseconds
         | _ ->
-            let exp = min (baseDelayMs * (2.0 ** float (n - 1))) maxDelayMs
+            let exp = min (baseDelayMs * 2.0 ** float (n - 1)) maxDelayMs
             exp * (0.75 + 0.5 * Random.Shared.NextDouble())
 
     // Raised on a 401 so a caller holding a refreshable credential (the openai-chatgpt path) can refresh + retry once.
@@ -334,10 +334,10 @@ module ModelCommon =
                             let mins =
                                 (DateTimeOffset.FromUnixTimeSeconds s - DateTimeOffset.UtcNow).TotalMinutes in
 
-                            (if mins > 0.0 then
-                                 sprintf " (resets in ~%.0f min)" mins
-                             else
-                                 "")
+                            if mins > 0.0 then
+                                sprintf " (resets in ~%.0f min)" mins
+                            else
+                                ""
                         | _ -> ""
                     | _ -> ""
 
@@ -351,9 +351,9 @@ module ModelCommon =
     // zstd-compress a UTF-8 string; None if compression fails, so the caller falls back to sending it uncompressed.
     let zstdCompress (s: string) : byte[] option =
         try
-            use c = new ZstdSharp.Compressor(3)
+            use c = new ZstdSharp.Compressor 3
             // Wrap returns a Span into a pooled buffer; ToArray copies it out before the Compressor is disposed.
-            Some((c.Wrap(System.ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray())
+            Some((c.Wrap(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray())
         with _ ->
             None
 
@@ -362,7 +362,7 @@ module ModelCommon =
         (headers: (string * string) list)
         (body: string)
         (compress: bool)
-        (ct: System.Threading.CancellationToken)
+        (ct: Threading.CancellationToken)
         : Task<HttpResponseMessage> =
         // Optionally zstd-compress the request body (Content-Encoding: zstd) — a backend that accepts it (the ChatGPT Codex
         // endpoint) then decompresses; fall back to plain JSON if compression is unavailable, so it never blocks the call.
@@ -372,12 +372,12 @@ module ModelCommon =
             match compressed with
             | Some bytes ->
                 let c = new ByteArrayContent(bytes)
-                c.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                c.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
                 c.Headers.ContentEncoding.Add "zstd"
                 c
             | None -> new StringContent(body, Encoding.UTF8, "application/json")
 
-        let elapsed = System.Diagnostics.Stopwatch.StartNew()
+        let elapsed = Diagnostics.Stopwatch.StartNew()
 
         let rec attempt (n: int) : Task<HttpResponseMessage> =
             task {
@@ -386,7 +386,7 @@ module ModelCommon =
                         try
                             let req = new HttpRequestMessage(HttpMethod.Post, url)
 
-                            for (k, v) in headers do
+                            for k, v in headers do
                                 req.Headers.TryAddWithoutValidation(k, v) |> ignore
 
                             req.Content <- makeContent ()
@@ -409,13 +409,12 @@ module ModelCommon =
                                 // A hard usage/plan-limit 429 is NOT retried (retrying a hard limit is pointless); a
                                 // transient 429 still is, within the budget. Terminal 429s get a clearer surfaced message.
                                 let terminal429 = code = 429 && isTerminalRateLimit txt
-                                let retryable = code = 408 || code >= 500 || (code = 429 && not terminal429)
+                                let retryable = code = 408 || code >= 500 || code = 429 && not terminal429
 
                                 let msg =
-                                    if terminal429 then
-                                        usageLimitMessage txt
-                                    else
-                                        (if txt.Length > 300 then txt.Substring(0, 300) else txt)
+                                    if terminal429 then usageLimitMessage txt
+                                    else if txt.Length > 300 then txt.Substring(0, 300)
+                                    else txt
 
                                 return Error(code, retryable, after, msg)
                         with
@@ -457,12 +456,12 @@ module ModelCommon =
         (body: string)
         (compress: bool)
         (onData: string -> unit)
-        (ct: System.Threading.CancellationToken)
+        (ct: Threading.CancellationToken)
         : Task<unit> =
         task {
             use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body compress ct
             use! stream = resp.Content.ReadAsStreamAsync ct
-            use reader = new System.IO.StreamReader(stream)
+            use reader = new IO.StreamReader(stream)
             use idle = System.Threading.CancellationTokenSource.CreateLinkedTokenSource ct
             let mutable go = true
 
@@ -484,7 +483,7 @@ module ModelCommon =
 
     let cacheKeyOf (s: string) =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
-        |> Array.map (fun b -> b.ToString("x2"))
+        |> Array.map (fun b -> b.ToString "x2")
         |> String.concat ""
         |> fun h -> h.Substring(0, 32)
 

@@ -17,7 +17,7 @@ open Galatea.Runtime
 let parseArgs (argv: string[]) : Map<string, string> * string list =
     let rec go i flags pos =
         if i >= argv.Length then
-            (flags, List.rev pos)
+            flags, List.rev pos
         elif argv.[i].StartsWith("--", StringComparison.Ordinal) && i + 1 < argv.Length then
             go (i + 2) (Map.add (argv.[i].Substring 2) argv.[i + 1] flags) pos
         elif argv.[i].StartsWith("--", StringComparison.Ordinal) then
@@ -127,9 +127,9 @@ let main argv =
           Path.Combine(project, "galatea.config.json")
           Layout.configLocalFile ()
           Path.Combine(project, "galatea.config.local.json") ]
-        @ (match flag "config" with
-           | Some c when c <> "" -> [ Path.GetFullPath c ]
-           | _ -> [])
+        @ match flag "config" with
+          | Some c when c <> "" -> [ Path.GetFullPath c ]
+          | _ -> []
 
     let anyConfig = configLayers |> List.exists File.Exists // any layer present → a real config (else the no-config stub)
     let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
@@ -172,8 +172,8 @@ let main argv =
 
     let effectiveCfg, contextTarget =
         match resolvedModel with
-        | Some r -> (r.effectiveCfg, r.contextTarget)
-        | None -> ({ active = ""; providers = Map.empty }, None)
+        | Some r -> r.effectiveCfg, r.contextTarget
+        | None -> { active = ""; providers = Map.empty }, None
 
     // Initialize the attention char budget from the token target (a conservative chars/token estimate; adaptChars then
     // refines it from the provider's RETURNED usage each model call, and the reactive recovery catches any first-call overshoot).
@@ -181,7 +181,7 @@ let main argv =
     // int64 then clamp, so a huge (hostile-gateway) window cannot overflow int32 into a negative budget.
     effectiveChars.Value <-
         match contextTarget with
-        | Some t -> int (min (int64 t * 3L) (int64 System.Int32.MaxValue))
+        | Some t -> int (min (int64 t * 3L) (int64 Int32.MaxValue))
         | None -> 24000
 
     // The stub-vs-provider decision and its reason are made ONCE in ModelAdapter.resolve (r.canUseProvider / r.stubReason).
@@ -266,7 +266,7 @@ let main argv =
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
     let eventWindow = 64 // near-overflow signal spacing + ToolCallId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
-    let modelCallHardCap = System.Threading.Timeout.InfiniteTimeSpan
+    let modelCallHardCap = Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
     // The per-tool-call backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its configured
     // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
@@ -285,8 +285,8 @@ let main argv =
     // Best-effort: reap stale ephemeral spawn stores left by a prior crash (a normal spawn deletes its own on rest, so
     // this only bounds crash-leftovers). Age-gated (> 24h) so a concurrently-running instance's ACTIVE spawn store is never
     // swept out from under it.
-    (try
-        let cutoff = DateTime.UtcNow.AddHours(-24.0)
+    try
+        let cutoff = DateTime.UtcNow.AddHours -24.0
 
         for d in Directory.GetDirectories(Path.GetTempPath(), "galatea-spawn-*") do
             try
@@ -295,8 +295,8 @@ let main argv =
                     log (sprintf "swept a stale spawn store: %s" d)
             with _ ->
                 ()
-     with _ ->
-         ())
+    with _ ->
+        ()
 
     // Mount any MCP servers (blocking at startup: spawn + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -364,8 +364,8 @@ let main argv =
         (provisioned, mcpEntries)
         ||> List.fold (fun m (k, v) ->
             if Map.containsKey k m then
-                (log (sprintf "tool '%s' already provisioned — keeping the first" k)
-                 m)
+                log (sprintf "tool '%s' already provisioned — keeping the first" k)
+                m
             else
                 Map.add k v m)
     // spawn / skill, the bounded child tool set, and the inward built-ins are assembled by Wiring.buildTools below — the
@@ -392,11 +392,11 @@ let main argv =
         let (Instant nowMs) = clock.now ()
 
         let wakes =
-            (try
+            try
                 Store.readWakes dir
-                |> List.map (fun (Instant w) -> w.ToString(CultureInfo.InvariantCulture))
-             with _ ->
-                 [ "(unavailable)" ]) // never let status Fault on a transient substrate hiccup
+                |> List.map (fun (Instant w) -> w.ToString CultureInfo.InvariantCulture)
+            with _ ->
+                [ "(unavailable)" ] // never let status Fault on a transient substrate hiccup
 
         let sessions = Sessions.openSessions ()
 
@@ -415,25 +415,25 @@ let main argv =
                       [ "store: " + dir
                         "model: " + modelDesc
                         sprintf "now: %d (epoch ms)" nowMs
-                        "cadence: " + (if rs.idle then "at rest" else "active")
+                        "cadence: " + if rs.idle then "at rest" else "active"
                         sprintf "in-flight commands: %d (awaiting tool results: %d)" rs.inFlight rs.openToolCalls
                         "open sessions: "
-                        + (if List.isEmpty sessions then
-                               "none"
-                           else
-                               sessions
-                               |> List.map (fun (id, alive) -> id + (if alive then "" else " (exited)"))
-                               |> String.concat ", ")
+                        + if List.isEmpty sessions then
+                              "none"
+                          else
+                              sessions
+                              |> List.map (fun (id, alive) -> id + if alive then "" else " (exited)")
+                              |> String.concat ", "
                         "armed wakes: "
-                        + (if List.isEmpty wakes then
-                               "none"
-                           else
-                               String.concat ", " wakes)
+                        + if List.isEmpty wakes then
+                              "none"
+                          else
+                              String.concat ", " wakes
                         sprintf "watermark: %d" rs.watermark
                         "tokens (last model call): "
-                        + (match lastUsage.Value with
-                           | "" -> "n/a"
-                           | u -> u) // the provider's own count, observability only
+                        + match lastUsage.Value with
+                          | "" -> "n/a"
+                          | u -> u // the provider's own count, observability only
                         "substrate: disk " + disk ]
               ) ]
 
@@ -457,7 +457,7 @@ let main argv =
               timeout = modelCallHardCap
               toolTimeout = toolTimeout
               externalTools = externalEntries
-              toolAccess = (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
+              toolAccess = toolAccess |> List.filter (fun g -> g.kind <> "mcp")
               parentStore = dir
               skillsDir = skillsDir
               status = Some renderStatus
@@ -484,11 +484,11 @@ let main argv =
           eventWindow = eventWindow // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
           timeout = modelCallHardCap
           toolTimeout = toolTimeout
-          externalTool = (fun (ToolName n) -> Set.contains n externalToolNames)
+          externalTool = fun (ToolName n) -> Set.contains n externalToolNames
           pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
           constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each model call (the seed is read once, at genesis; editing it starts a new instance)
           pinned = fun () -> FileMemory.readPinned dir // the model-authored pinned entries (the reserved profile among them), furnished unconditionally, read fresh each model call
-          report = (fun rs -> statusSnapshot.Value <- rs) // the loop's live snapshot for the status built-in
+          report = fun rs -> statusSnapshot.Value <- rs // the loop's live snapshot for the status built-in
           notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
 
     let genesis () = State.initial
@@ -588,7 +588,7 @@ let main argv =
                                 // line, never escalating to the outer catch that closes the inbox (= EOF, ends the session).
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
-                                    let parts = Image blob :: (if caption = "" then [] else [ Text caption ])
+                                    let parts = Image blob :: if caption = "" then [] else [ Text caption ]
                                     inbox.Writer.TryWrite(who, parts) |> ignore
                                 with ex ->
                                     log ("could not read image " + path + ": " + ex.Message)
@@ -598,7 +598,7 @@ let main argv =
             inbox.Writer.Complete() // EOF or a stdin error always closes the inbox — never an orphaned loop
 
         // a background thread, so a blocking read can never keep the process alive after the loop rests.
-        System.Threading.Thread(System.Threading.ThreadStart readLoop, IsBackground = true).Start()
+        Threading.Thread(Threading.ThreadStart readLoop, IsBackground = true).Start()
 
         // The loop is the lifecycle owner; it ends on a closed inbox (EOF). The model governs cadence (rest /
         // scheduled wake); the process lifecycle is the runner's.

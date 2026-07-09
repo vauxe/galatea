@@ -85,7 +85,7 @@ module ModelRegistry =
     let discoverModel (kind: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
         task {
             try
-                let trimmed = baseUrl.TrimEnd('/')
+                let trimmed = baseUrl.TrimEnd '/'
 
                 let target =
                     match parseKind kind with
@@ -98,18 +98,18 @@ module ModelRegistry =
                     | None -> None
 
                 match target with
-                | None -> return (None, None)
+                | None -> return None, None
                 | Some(url, headers) ->
                     use req = new HttpRequestMessage(HttpMethod.Get, url)
 
-                    for (k, v) in headers do
+                    for k, v in headers do
                         req.Headers.TryAddWithoutValidation(k, v) |> ignore
 
-                    use cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+                    use cts = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
                     let! resp = http.SendAsync(req, cts.Token)
 
                     if not resp.IsSuccessStatusCode then
-                        return (None, None)
+                        return None, None
                     else
                         let! body = resp.Content.ReadAsStringAsync()
                         use doc = JsonDocument.Parse body
@@ -118,14 +118,14 @@ module ModelRegistry =
                         let intField (name: string) =
                             match root.TryGetProperty name with
                             | true, v when v.ValueKind = JsonValueKind.Number ->
-                                (match v.TryGetInt32() with
-                                 | true, n -> Some n
-                                 | _ -> None)
+                                match v.TryGetInt32() with
+                                | true, n -> Some n
+                                | _ -> None
                             | _ -> None
 
-                        return (intField "max_input_tokens", intField "max_tokens")
+                        return intField "max_input_tokens", intField "max_tokens"
             with _ ->
-                return (None, None)
+                return None, None
         }
 
     type ModelResolution =
@@ -160,7 +160,7 @@ module ModelRegistry =
 
                     let discIn, discOut =
                         if hasRequiredProviderShape activeProviderKind p then
-                            (None, None)
+                            None, None
                         else
                             (discoverModel kindName baseUrl key p.model).Result
 
@@ -171,7 +171,7 @@ module ModelRegistry =
 
                     let mt = p.maxTokens |> Option.orElse discOut
 
-                    ({ cfg with
+                    { cfg with
                         providers =
                             Map.add
                                 cfg.active
@@ -179,10 +179,10 @@ module ModelRegistry =
                                     contextWindow = cw
                                     maxTokens = mt }
                                 cfg.providers },
-                     cw)
-                | None -> (cfg, None)
+                    cw
+                | None -> cfg, None
             else
-                (cfg, None)
+                cfg, None
 
         let kindName = activeKindName effectiveCfg
 

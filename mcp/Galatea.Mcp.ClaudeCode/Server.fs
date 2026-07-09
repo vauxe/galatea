@@ -51,7 +51,7 @@ module Server =
         task {
             // UTF-8 (no BOM) streams; '\n'-terminated lines; one JSON-RPC message per line. Nothing else may touch
             // stdout — all diagnostics go to stderr — or the framing breaks.
-            let stdout = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding(false))
+            let stdout = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
             stdout.NewLine <- "\n"
             stdout.AutoFlush <- true
             let stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8)

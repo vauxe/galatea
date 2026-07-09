@@ -5,10 +5,7 @@ open Galatea.TestSupport
 
 open System
 open System.IO
-open System.Text.Json
-open System.Threading.Tasks
 open Galatea.Core
-open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
@@ -16,7 +13,7 @@ open Galatea.App.UnitTestSupport
 // ================= ConsoleUi =================
 
 let ``ConsoleUi.render gives each system Notice a distinct, non-empty line`` () =
-    Expect.stringContains (ConsoleUi.render ModelUnavailable) ("unreachable") "should contain"
+    Expect.stringContains (ConsoleUi.render ModelUnavailable) "unreachable" "should contain"
 
     for n in [ ModelUnavailable ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleUi.render n)) "should not hold"
@@ -98,9 +95,7 @@ let ``ToolAccess.within fully resolves an intermediate symlink — a path throug
     Expect.isFalse (ToolAccess.within [ work ] (Path.Combine(link, "state.sqlite"))) "should not hold" // through the link into the store: outside
 
 let ``ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem`` () =
-    if
-        System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform System.Runtime.InteropServices.OSPlatform.Linux
-    then
+    if Runtime.InteropServices.RuntimeInformation.IsOSPlatform Runtime.InteropServices.OSPlatform.Linux then
         skiptest "case-insensitive filesystem check requires macOS/Windows"
     else
         let dir = tmpDir ()
@@ -123,7 +118,7 @@ let ``Exec.run runs the program and returns its output`` () =
             timeout = TimeSpan.FromSeconds 10.0 }
 
     match (Exec.run access "/bin/echo" [ "hello-world" ] "").Result with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) ("hello-world") "should contain"
+    | Returned parts -> Expect.stringContains (Format.partsText parts) "hello-world" "should contain"
     | Refused e -> failwith ("expected output, got Refused: " + e)
 
 let ``Exec.run times out into an honest error (no answer), never hangs`` () =

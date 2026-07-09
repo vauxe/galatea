@@ -86,13 +86,13 @@ module Spawn =
     // Its store is deleted when it completes.
     let private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir =
-            Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString("N")) // a pure path; no IO yet
+            Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString "N") // a pure path; no IO yet
 
         task {
             // Get the child's init (dir creates + genesis fsyncs) and its drive OFF the single-writer loop thread —
             // the joined path is dispatched synchronously up to here, so a fan-out of spawns must not block the loop.
             do! Task.Yield()
-            let captured = System.Collections.Generic.List<string>()
+            let captured = Collections.Generic.List<string>()
             let gate = obj ()
 
             try
@@ -116,11 +116,11 @@ module Spawn =
 
                 let childUi: Ui =
                     { display =
-                        (fun s ->
+                        fun s ->
                             lock gate (fun () -> captured.Add s)
-                            Task.FromResult())
+                            Task.FromResult()
                       stream = ignore // child output is collected whole on completion, not streamed live
-                      notify = (fun _ -> Task.FromResult()) }
+                      notify = fun _ -> Task.FromResult() }
 
                 let childTools =
                     BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childExternalTools
@@ -137,10 +137,10 @@ module Spawn =
                       eventWindow = d.eventWindow
                       timeout = d.timeout
                       toolTimeout = d.toolTimeout
-                      pace = (fun () -> Task.FromResult())
-                      externalTool = (fun (ToolName n) -> Map.containsKey n childExternalTools)
-                      constitution = (fun () -> [])
-                      pinned = (fun () -> [])
+                      pace = fun () -> Task.FromResult()
+                      externalTool = fun (ToolName n) -> Map.containsKey n childExternalTools
+                      constitution = fun () -> []
+                      pinned = fun () -> []
                       report = ignore
                       notePromptChars = ignore } // a child is ephemeral — no budget calibration
 
@@ -148,10 +148,10 @@ module Spawn =
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
 
                 return
-                    (if out = "" then
-                         "(the spawned task produced no output)"
-                     else
-                         out)
+                    if out = "" then
+                        "(the spawned task produced no output)"
+                    else
+                        out
             finally
                 try
                     Directory.Delete(childDir, true)
@@ -183,10 +183,10 @@ module Spawn =
 
                         let brief =
                             brief0
-                            + (if context = "" then
-                                   ""
-                               else
-                                   "\n\nContext supplied:\n" + context)
+                            + if context = "" then
+                                  ""
+                              else
+                                  "\n\nContext supplied:\n" + context
 
                         if isTrue "background" args then
                             // async: a fresh flow at depth+1; its result is emitted to the parent as an Input when it finishes
@@ -204,7 +204,7 @@ module Spawn =
                                         emitter ("spawn " + id) (sprintf "(spawned task %s failed: %s)" id ex.Message)
                                 }
 
-                            Task.Run(work) |> ignore
+                            Task.Run work |> ignore
 
                             return
                                 Returned

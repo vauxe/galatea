@@ -81,7 +81,7 @@ module FileBlobStore =
 
     let private writeDurable (dir: string) (path: string) (bytes: byte[]) =
         let tmp =
-            Path.Combine(dir, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp")
+            Path.Combine(dir, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
 
         try
             use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
@@ -99,7 +99,7 @@ module FileBlobStore =
 
     let create (dir: string) : BlobStore =
         let blobs = blobDir dir
-        Directory.CreateDirectory(blobs) |> ignore
+        Directory.CreateDirectory blobs |> ignore
 
         { put =
             fun mediaType bytes ->
@@ -144,9 +144,9 @@ module FileMemory =
     let private validIdMessage = "memory id must match " + idPattern
 
     let private validIdChar c =
-        ('A' <= c && c <= 'Z')
-        || ('a' <= c && c <= 'z')
-        || ('0' <= c && c <= '9')
+        'A' <= c && c <= 'Z'
+        || 'a' <= c && c <= 'z'
+        || '0' <= c && c <= '9'
         || c = '_'
         || c = '-'
 
@@ -154,7 +154,7 @@ module FileMemory =
         not (isNull id)
         && id.Length >= 1
         && id.Length <= idMaxLength
-        && (id |> Seq.forall validIdChar)
+        && id |> Seq.forall validIdChar
 
     let private parseId (raw: string) : Result<MemoryId, string> =
         if validIdText raw then
@@ -194,7 +194,7 @@ module FileMemory =
 
         String.concat
             "\n"
-            ([ "---"; "id: " + id; "createdAt: " + c.ToString(CultureInfo.InvariantCulture) ]
+            ([ "---"; "id: " + id; "createdAt: " + c.ToString CultureInfo.InvariantCulture ]
              @ (if it.pinned then [ "pinned: true" ] else [])
              @ (if List.isEmpty images then
                     []
@@ -209,7 +209,7 @@ module FileMemory =
         // Split on '\n' WITHOUT normalizing CRLF: any trailing '\r' stays on the line, so a body authored with \r\n
         // round-trips VERBATIM (lossless, and the identical-content no-op holds). Frontmatter values are .Trim()'d
         // below, and the fence match is CR-tolerant, so this only preserves the body — never mangles parsing.
-        let lines = text.Split('\n')
+        let lines = text.Split '\n'
         let close = 1 + (lines.[1..] |> Array.findIndex (fun l -> l = "---" || l = "---\r")) // index of the closing fence
 
         let front =
@@ -228,10 +228,10 @@ module FileMemory =
         let images =
             match Map.tryFind "images" front with
             | Some s when s <> "" ->
-                s.Split(',')
+                s.Split ','
                 |> Array.toList
                 |> List.choose (fun part ->
-                    match part.Trim().Split(' ') with
+                    match part.Trim().Split ' ' with
                     | [| h; mt |] when h <> "" -> Some(Image { hash = h; mediaType = mt })
                     | _ -> None)
             | _ -> []
@@ -285,7 +285,7 @@ module FileMemory =
             |> Array.sortBy (fun i ->
                 let (Instant c) = i.createdAt in
                 let (MemoryId id) = i.id in
-                (c, id)) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
+                c, id) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
             |> List.ofArray
 
     let private writeDurable (path: string) (text: string) =
@@ -300,11 +300,11 @@ module FileMemory =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
 
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
                 None
             else
                 match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String -> Some(v.GetString())
+                | true, v when v.ValueKind = Text.Json.JsonValueKind.String -> Some(v.GetString())
                 | _ -> None
         with _ ->
             None
@@ -313,12 +313,12 @@ module FileMemory =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
 
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
                 Ok None
             else
                 match d.RootElement.TryGetProperty "id" with
                 | false, _ -> Ok None
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.String ->
+                | true, v when v.ValueKind = Text.Json.JsonValueKind.String ->
                     parseId (v.GetString()) |> Result.map Some
                 | _ -> Error validIdMessage
         with _ ->
@@ -328,12 +328,12 @@ module FileMemory =
         try
             use d = System.Text.Json.JsonDocument.Parse raw
 
-            if d.RootElement.ValueKind <> System.Text.Json.JsonValueKind.Object then
+            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
                 None
             else
                 match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.True -> Some true
-                | true, v when v.ValueKind = System.Text.Json.JsonValueKind.False -> Some false
+                | true, v when v.ValueKind = Text.Json.JsonValueKind.True -> Some true
+                | true, v when v.ValueKind = Text.Json.JsonValueKind.False -> Some false
                 | _ -> None
         with _ ->
             None
@@ -406,7 +406,7 @@ module FileMemory =
         |> List.sortBy (fun i ->
             let (Instant c) = i.createdAt in
             let (MemoryId id) = i.id in
-            (c, id))
+            c, id)
 
     let private foldEditState (events: (int64 * Event) list) : MemoryItem list * bool =
         let initial =
@@ -516,7 +516,7 @@ module FileMemory =
 
                   if not (agreesWith it path) then
                       writeDurable path (toMarkdown it)
-                      yield (let (MemoryId id) = it.id in id) ]
+                      yield let (MemoryId id) = it.id in id ]
 
         let unreconciled =
             let d = memDir dir
@@ -565,7 +565,7 @@ module FileMemory =
             |> Array.sortBy (fun i ->
                 let (Instant c) = i.createdAt in
                 let (MemoryId id) = i.id in
-                (c, id))
+                c, id)
             |> Array.toList
             |> List.mapi (fun i it ->
                 let header =
@@ -584,7 +584,7 @@ module FileMemory =
     let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
         let path = fileOf dir profileId
 
-        if not (File.Exists path) && not (System.String.IsNullOrWhiteSpace text) then
+        if not (File.Exists path) && not (String.IsNullOrWhiteSpace text) then
             Directory.CreateDirectory(memDir dir) |> ignore
             let (Instant ms) = clock.now ()
 

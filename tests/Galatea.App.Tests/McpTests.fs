@@ -8,7 +8,6 @@ open System.IO
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
-open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
@@ -47,9 +46,9 @@ let private fakeMcpServer () : Mcp.Transport =
                     let cursor =
                         match root.TryGetProperty "params" with
                         | true, p when p.ValueKind = JsonValueKind.Object ->
-                            (match p.TryGetProperty "cursor" with
-                             | true, c when c.ValueKind = JsonValueKind.String -> c.GetString()
-                             | _ -> "")
+                            match p.TryGetProperty "cursor" with
+                            | true, c when c.ValueKind = JsonValueKind.String -> c.GetString()
+                            | _ -> ""
                         | _ -> ""
 
                     let respond (resultJson: string) =
@@ -126,11 +125,11 @@ let private fakeMcpServer () : Mcp.Transport =
     serve () |> ignore
 
     { send =
-        (fun line ->
+        fun line ->
             toServer.Writer.TryWrite line |> ignore
-            Task.FromResult())
+            Task.FromResult()
       receive =
-        (fun () ->
+        fun () ->
             task {
                 let! ok = toClient.Reader.WaitToReadAsync().AsTask()
 
@@ -139,11 +138,11 @@ let private fakeMcpServer () : Mcp.Transport =
                 else
                     let! l = toClient.Reader.ReadAsync().AsTask()
                     return Some l
-            })
+            }
       dispose =
-        (fun () ->
+        fun () ->
             toServer.Writer.TryComplete() |> ignore
-            toClient.Writer.TryComplete() |> ignore) }
+            toClient.Writer.TryComplete() |> ignore }
 
 let private mountFake prefix =
     match
@@ -202,11 +201,11 @@ let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
     serve () |> ignore
 
     { send =
-        (fun line ->
+        fun line ->
             toServer.Writer.TryWrite line |> ignore
-            Task.FromResult())
+            Task.FromResult()
       receive =
-        (fun () ->
+        fun () ->
             task {
                 let! ok = toClient.Reader.WaitToReadAsync().AsTask()
 
@@ -215,11 +214,11 @@ let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
                 else
                     let! l = toClient.Reader.ReadAsync().AsTask()
                     return Some l
-            })
+            }
       dispose =
-        (fun () ->
+        fun () ->
             toServer.Writer.TryComplete() |> ignore
-            toClient.Writer.TryComplete() |> ignore) }
+            toClient.Writer.TryComplete() |> ignore }
 
 let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
     let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
@@ -276,11 +275,11 @@ let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
     serve () |> ignore
 
     { send =
-        (fun line ->
+        fun line ->
             toServer.Writer.TryWrite line |> ignore
-            Task.FromResult())
+            Task.FromResult()
       receive =
-        (fun () ->
+        fun () ->
             task {
                 let! ok = toClient.Reader.WaitToReadAsync().AsTask()
 
@@ -289,11 +288,11 @@ let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
                 else
                     let! l = toClient.Reader.ReadAsync().AsTask()
                     return Some l
-            })
+            }
       dispose =
-        (fun () ->
+        fun () ->
             toServer.Writer.TryComplete() |> ignore
-            toClient.Writer.TryComplete() |> ignore) }
+            toClient.Writer.TryComplete() |> ignore }
 
 let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)``
     ()
@@ -301,9 +300,9 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
-    Expect.contains (names) (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
-    Expect.contains (names) (ToolName "test.pic") "should contain"
-    Expect.contains (names) (ToolName "test.thread") "tools/list pagination should mount later pages"
+    Expect.contains names (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
+    Expect.contains names (ToolName "test.pic") "should contain"
+    Expect.contains names (ToolName "test.thread") "tools/list pagination should mount later pages"
 
     match
         (reg.call
@@ -311,7 +310,7 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
               args = Args "{\"msg\":\"hi\"}" })
             .Result
     with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) ("echoed") "should contain" // the result is quarantined as a Returned
+    | Returned parts -> Expect.stringContains (Format.partsText parts) "echoed" "should contain" // the result is quarantined as a Returned
     | Refused e -> failwith ("echo should return: " + e)
 
     match
@@ -346,8 +345,8 @@ let ``MCP client matches concurrent calls to their own responses by id`` () =
         | Returned ps -> Format.partsText ps
         | Refused r -> r
 
-    Expect.stringContains (txt a.Result) ("\"n\":1") "should contain" // each call got ITS OWN args back — responses matched by id, not crossed
-    Expect.stringContains (txt b.Result) ("\"n\":2") "should contain"
+    Expect.stringContains (txt a.Result) "\"n\":1" "should contain" // each call got ITS OWN args back — responses matched by id, not crossed
+    Expect.stringContains (txt b.Result) "\"n\":2" "should contain"
     client.dispose ()
 
 let ``MCP maps a tool's isError result to an opaque Returned (the tool's own failure), never a boundary Refused`` () =
@@ -360,7 +359,7 @@ let ``MCP maps a tool's isError result to an opaque Returned (the tool's own fai
               args = Args "{}" })
             .Result
     with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) ("the tool failed") "should contain" // the error is surfaced, attributed/untrusted
+    | Returned parts -> Expect.stringContains (Format.partsText parts) "the tool failed" "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
 
     client.dispose ()
@@ -439,12 +438,12 @@ let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / m
         | Returned p -> Format.partsText p
         | Refused e -> failwith e
 
-    Expect.stringContains (echoed "{\"a\":1}") ("\"a\":1") "a JSON object passes through to the server verbatim"
+    Expect.stringContains (echoed "{\"a\":1}") "\"a\":1" "a JSON object passes through to the server verbatim"
 
     for bad in [ ""; "not json"; "\"bare string\""; "[1,2]"; "{not valid" ] do
         Expect.stringContains
             (echoed bad)
-            ("echoed: {}")
+            "echoed: {}"
             (sprintf "non-object args (%s) must coerce to {} — the server validates, never a crash" bad)
 
     client.dispose ()
@@ -452,19 +451,19 @@ let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / m
 let ``Mcp.mount returns None (no hang) when the server never answers within the timeout`` () =
     // a transport whose server never responds — mount must time out to None, dispose the transport, and not hang.
     let silent: Mcp.Transport =
-        { send = (fun _ -> Task.FromResult())
+        { send = fun _ -> Task.FromResult()
           receive =
-            (fun () ->
+            fun () ->
                 task {
                     do! Task.Delay 60000
                     return None
-                }) // never delivers a line in time
-          dispose = (fun () -> ()) }
+                } // never delivers a line in time
+          dispose = fun () -> () }
 
     let r =
         (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent).Result
 
-    Expect.isTrue (Option.isNone r) ("a silent server must time out to None, never hang or mount")
+    Expect.isTrue (Option.isNone r) "a silent server must time out to None, never hang or mount"
 
 let ``Mcp.mount refuses repeated pagination cursors without spinning until timeout`` () =
     let listCalls = ref 0
@@ -514,14 +513,14 @@ let ``MCP call fails fast (does not hang) once the transport is closed`` () =
         with _ ->
             true
 
-    Expect.isTrue (failed) ("a call after the transport closed must fail, never hang")
+    Expect.isTrue failed "a call after the transport closed must fail, never hang"
 
 let ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
-    Expect.contains (names) (ToolName "test.resource") "should contain"
-    Expect.contains (names) (ToolName "test.prompt") "should contain"
+    Expect.contains names (ToolName "test.resource") "should contain"
+    Expect.contains names (ToolName "test.prompt") "should contain"
 
     let txt name args =
         match
@@ -534,27 +533,27 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
         | Refused e -> failwith e
 
     let resourceList = txt "test.resource" ""
-    Expect.stringContains (resourceList) ("file:///a") "should contain" // no arg → list
-    Expect.stringContains (resourceList) ("file:///b") "resources/list pagination should include later pages"
-    Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") ("resource body") "should contain" // uri → read
+    Expect.stringContains resourceList "file:///a" "should contain" // no arg → list
+    Expect.stringContains resourceList "file:///b" "resources/list pagination should include later pages"
+    Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") "resource body" "should contain" // uri → read
     let promptList = txt "test.prompt" ""
-    Expect.stringContains (promptList) ("greet") "should contain" // no arg → list
-    Expect.stringContains (promptList) ("bye") "prompts/list pagination should include later pages"
-    Expect.stringContains (txt "test.prompt" "{\"name\":\"greet\"}") ("hello from prompt") "should contain" // name → get
+    Expect.stringContains promptList "greet" "should contain" // no arg → list
+    Expect.stringContains promptList "bye" "prompts/list pagination should include later pages"
+    Expect.stringContains (txt "test.prompt" "{\"name\":\"greet\"}") "hello from prompt" "should contain" // name → get
     client.dispose ()
 
 // A tiny localhost HTTP MCP server: handshake (initialize / tools/list) over application/json, and tools/call
 // delegated to `onToolCall` so each test can exercise a different response shape (SSE-closed / held-open / non-2xx).
 let private freePort () =
-    use l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    use l = new Net.Sockets.TcpListener(Net.IPAddress.Loopback, 0)
     l.Start()
-    let p = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    let p = (l.LocalEndpoint :?> Net.IPEndPoint).Port
     l.Stop()
     p
 
-let private withHttpMcp (onToolCall: System.Net.HttpListenerResponse -> int -> unit) (body: string -> unit) =
+let private withHttpMcp (onToolCall: Net.HttpListenerResponse -> int -> unit) (body: string -> unit) =
     let port = freePort ()
-    use listener = new System.Net.HttpListener()
+    use listener = new Net.HttpListener()
     listener.Prefixes.Add(sprintf "http://127.0.0.1:%d/" port)
     listener.Start()
 
@@ -619,7 +618,7 @@ let private withHttpMcp (onToolCall: System.Net.HttpListenerResponse -> int -> u
     finally
         listener.Stop()
 
-let private sseResult (resp: System.Net.HttpListenerResponse) (id: int) (text: string) =
+let private sseResult (resp: Net.HttpListenerResponse) (id: int) (text: string) =
     let bytes =
         System.Text.Encoding.UTF8.GetBytes(
             sprintf
@@ -660,7 +659,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
                           args = Args "{}" })
                         .Result
                 with
-                | Returned p -> Expect.stringContains (Format.partsText p) ("pong-via-http") "should contain" // the SSE-carried result reached the model
+                | Returned p -> Expect.stringContains (Format.partsText p) "pong-via-http" "should contain" // the SSE-carried result reached the model
                 | Refused e -> failwith e
 
                 client.dispose ()
@@ -692,10 +691,10 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
 
                 Expect.isTrue
                     (call.Wait(TimeSpan.FromSeconds 8.0))
-                    ("the call must return on the SSE result, not block until the stream closes")
+                    "the call must return on the SSE result, not block until the stream closes"
 
                 match call.Result with
-                | Returned p -> Expect.stringContains (Format.partsText p) ("held-open-ok") "should contain"
+                | Returned p -> Expect.stringContains (Format.partsText p) "held-open-ok" "should contain"
                 | Refused e -> failwith e
 
                 client.dispose () // cancels the still-open read — no leaked connection
@@ -733,11 +732,11 @@ let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall
                     with _ ->
                         true // Wait throws on exception → settled
 
-                Expect.isTrue (settled) ("a non-2xx must settle the call within bound, never stall")
+                Expect.isTrue settled "a non-2xx must settle the call within bound, never stall"
 
                 Expect.isTrue
-                    (call.IsFaulted)
-                    ("...and it must FAULT (an honest transport error), never fabricate a success")
+                    call.IsFaulted
+                    "...and it must FAULT (an honest transport error), never fabricate a success"
 
                 client.dispose ()
             | None -> failwith "http mount should succeed")
@@ -752,7 +751,7 @@ let ``Mcp.stdioTransport serializes concurrent sends — no torn framing under t
         let sends =
             [| for i in 1..64 -> t.send (sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d}" i) :> Task |]
 
-        Task.WaitAll(sends) // must complete without an InvalidOperationException ("stream in use")
+        Task.WaitAll sends // must complete without an InvalidOperationException ("stream in use")
     finally
         t.dispose ()
 
@@ -776,7 +775,7 @@ let ``find_tool searches the external tool catalog by keyword — exact substrin
                h) ]
 
     let tools = BuiltinTools.registry mem clock ignore None None externalTools
-    Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) (BuiltinTools.findToolRef) "should contain" // always present
+    Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) BuiltinTools.findToolRef "should contain" // always present
 
     let find q =
         match
@@ -788,11 +787,11 @@ let ``find_tool searches the external tool catalog by keyword — exact substrin
         | Returned p -> Format.partsText p
         | Refused e -> failwith e
 
-    Expect.stringContains (find "{\"query\":\"weather\"}") ("weather.now") "should contain" // by name
-    Expect.stringContains (find "{\"query\":\"WEATHER\"}") ("weather.now") "should contain" // case-insensitive substring (the documented behavior)
-    Expect.stringContains (find "{\"query\":\"file\"}") ("files.read") "should contain" // by description
-    Expect.isFalse ((find "{\"query\":\"file\"}").Contains("weather")) "should not contain" // only the match
-    Expect.stringContains (find "{\"query\":\"zzzznope\"}") ("no tool matches") "should contain" // honest-empty
+    Expect.stringContains (find "{\"query\":\"weather\"}") "weather.now" "should contain" // by name
+    Expect.stringContains (find "{\"query\":\"WEATHER\"}") "weather.now" "should contain" // case-insensitive substring (the documented behavior)
+    Expect.stringContains (find "{\"query\":\"file\"}") "files.read" "should contain" // by description
+    Expect.isFalse ((find "{\"query\":\"file\"}").Contains "weather") "should not contain" // only the match
+    Expect.stringContains (find "{\"query\":\"zzzznope\"}") "no tool matches" "should contain" // honest-empty
 
 let ``mounted tools stay in the frame catalog and remain callable`` () =
     let h (tag: string) : ToolRegistry.Handler =
@@ -816,8 +815,8 @@ let ``mounted tools stay in the frame catalog and remain callable`` () =
     let inFrame =
         (tools.catalog ()).tools |> List.map (fun s -> let (ToolName t) = s.tool in t)
 
-    Expect.contains (inFrame) ("run") "should contain" // resident — in every frame
-    Expect.contains (inFrame) ("files.read") "should contain" // mounted tools are visible for native tool calling
+    Expect.contains inFrame "run" "should contain" // resident — in every frame
+    Expect.contains inFrame "files.read" "should contain" // mounted tools are visible for native tool calling
 
     match
         (tools.call
@@ -825,7 +824,7 @@ let ``mounted tools stay in the frame catalog and remain callable`` () =
               args = Args "" })
             .Result
     with
-    | Returned p -> Expect.stringContains (Format.partsText p) ("MCP-READ") "should contain"
+    | Returned p -> Expect.stringContains (Format.partsText p) "MCP-READ" "should contain"
     | Refused e -> failwith e
 
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
@@ -836,13 +835,13 @@ let ``Oversized.bound preserves a too-large output in a blob, returning preview 
 
     match (Oversized.bound blobs (Returned [ Text big ])).Result with
     | Returned [ Text t ] ->
-        Expect.stringContains (t) ("too large") "should contain"
-        Expect.isTrue (t.Length < big.Length) ("the folded view must be a preview, not the whole")
+        Expect.stringContains t "too large" "should contain"
+        Expect.isTrue (t.Length < big.Length) "the folded view must be a preview, not the whole"
         // the full output is recoverable from the blob the signal names (lossless, never silently truncated)
         let hash = t.Substring(t.IndexOf "preserved at blob " + 18, 64) // SHA-256 = 64 hex chars; anchored on the unique phrase
 
         match (blobs.get hash).Result with
-        | Some bytes -> Expect.equal (System.Text.Encoding.UTF8.GetString bytes) (big) "should be equal"
+        | Some bytes -> Expect.equal (System.Text.Encoding.UTF8.GetString bytes) big "should be equal"
         | None -> failwith "the full output must be preserved in the blob"
     | other -> failwithf "expected a bounded Returned, got %A" other
     // a small output passes through unchanged
@@ -857,7 +856,7 @@ let ``Oversized.bound is idempotent — bounding an already-bounded output chang
     let big = String.replicate 40000 "x"
     let once = (Oversized.bound blobs (Returned [ Text big ])).Result
     let twice = (Oversized.bound blobs once).Result
-    Expect.equal (twice) (once) "should be equal"
+    Expect.equal twice once "should be equal"
 
 
 let tests =

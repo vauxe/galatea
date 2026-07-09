@@ -104,9 +104,7 @@ module Config =
                                     | true, x when x > 0 -> Some x
                                     | _ ->
                                         match n.TryGetDouble() with
-                                        | true, d when
-                                            System.Double.IsFinite d && d > 0.0 && d <= float System.Int32.MaxValue
-                                            ->
+                                        | true, d when Double.IsFinite d && d > 0.0 && d <= float Int32.MaxValue ->
                                             Some(int d)
                                         | _ -> None
                                 | _ -> None
@@ -123,7 +121,7 @@ module Config =
                                         { kind = kind
                                           model = model
                                           baseUrl = baseUrl
-                                          keyEnv = (str "keyEnv" |> Option.defaultValue "")
+                                          keyEnv = str "keyEnv" |> Option.defaultValue ""
                                           maxTokens = num "maxTokens"
                                           reasoningEffort = str "reasoningEffort"
                                           contextWindow = num "contextWindow"
@@ -191,7 +189,7 @@ module Config =
                 | (:? JsonArray as tArr), (:? JsonArray as sArr) ->
                     // concat both, then keep the first occurrence of each distinct value (cc's uniq over the concatenation)
                     let merged = JsonArray()
-                    let seen = System.Collections.Generic.HashSet<string>()
+                    let seen = Collections.Generic.HashSet<string>()
 
                     let addAll (arr: JsonArray) =
                         for e in arr do
@@ -264,7 +262,7 @@ module Config =
                 // above any real agent task. (JSON parses an over-range literal like 1e400 to Infinity, not an error.)
                 let d = v.GetDouble()
 
-                if System.Double.IsFinite d && d > 0.0 then
+                if Double.IsFinite d && d > 0.0 then
                     min d 86400.0
                 else
                     600.0
@@ -327,12 +325,9 @@ module Config =
                                 // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
                                 // anything outside (0, 24h] as invalid and fall back to the default.
                                 timeoutSec =
-                                  (let t = num "timeout" 30.0 in
+                                  let t = num "timeout" 30.0 in
 
-                                   if System.Double.IsFinite t && t > 0.0 then
-                                       min t 86400.0
-                                   else
-                                       30.0)
+                                  if Double.IsFinite t && t > 0.0 then min t 86400.0 else 30.0
                                 command = str "command" ""
                                 commandArgs = strList "args"
                                 url = str "url" ""
@@ -394,7 +389,7 @@ module Layout =
     // addressable; a path is the escape hatch (a role kept anywhere). Forward-slash counts as a separator on every
     // platform (the config is hand-written and a user may type "/" on Windows).
     let looksLikePath (s: string) =
-        s.Contains(dirSep)
+        s.Contains dirSep
         || s.Contains "/"
         || s.StartsWith("~", StringComparison.Ordinal)
         || s.StartsWith(".", StringComparison.Ordinal)
@@ -416,9 +411,9 @@ module Layout =
             let leaf = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, '/'))
             // a degenerate path (e.g. "/") has no leaf — fall back to a sanitized token of the whole dir so the role
             // name (which keys the store) is never empty
-            ((if leaf = "" then sanitizeProject dir else leaf), dir)
+            (if leaf = "" then sanitizeProject dir else leaf), dir
         else
-            (roleArg, Path.Combine(rolesDir (), roleArg))
+            roleArg, Path.Combine(rolesDir (), roleArg)
 
     // The convention-derived store for a (roleName, projectDir): <stateHome>/<roleName>/<sanitized-project>. Re-running
     // the same role in the same project lands on the same store (continuity); another project is another instance; the same

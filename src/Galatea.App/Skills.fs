@@ -23,7 +23,7 @@ module Skills =
                 """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
 
     let handle (skillsDir: string) (raw: string) : ToolOutcome =
-        if System.String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
+        if String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
             Returned [ Text "(no skills — none provisioned)" ]
         else
             match Format.jsonFieldOrBare "name" raw with

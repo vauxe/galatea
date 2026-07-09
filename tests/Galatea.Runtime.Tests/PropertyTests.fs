@@ -8,7 +8,6 @@ open Expecto
 open Galatea.TestSupport
 open Galatea.Core
 open Galatea.Runtime
-open System.Threading.Tasks
 
 let tests =
     testList
