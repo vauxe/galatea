@@ -13,7 +13,7 @@ open Galatea.App.UnitTestSupport
 
 // ================= ConsoleUi =================
 
-let ``ConsoleUi.render gives each system Notice a distinct, non-empty line`` () =
+let ``ConsoleUi.render gives each runtime notice a distinct, non-empty line`` () =
     let unavailable = ModelUnavailable "unreachable"
     let overflow = FrameOverflowed { budgetChars = 10; requiredChars = 11 }
     let refused = InputRefused "conflicting id"
@@ -33,7 +33,7 @@ let ``ConsoleUi committed delivery carries its stable semantic sequence`` () =
 let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () =
     let writes = ref 0
 
-    let memory: Memory =
+    let memory: CuratedMemory =
         { validate = fun _ -> Threading.Tasks.Task.FromResult(Ok())
           commit =
             fun _ _ ->
@@ -52,7 +52,9 @@ let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () 
             (fun () -> Some catalog)
             memory
 
-    let result = guarded.validate (Set(None, [ Text "large" ], Some true)) |> _.Result
+    let result =
+        guarded.validate (Upsert(None, [ Text "large" ], Some true)) |> _.Result
+
     Expect.isError result "the edit is refused at admission"
 
     Expect.equal writes.Value 0 "memory was not changed before the fit decision"
@@ -78,7 +80,7 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
     let blobs = blobsIn ()
     let real = (blobs.put "image/png" [| 1uy; 2uy; 3uy |]).Result
 
-    let memory: Memory =
+    let memory: CuratedMemory =
         { validate = fun _ -> Threading.Tasks.Task.FromResult(Ok())
           commit =
             fun _ _ ->
@@ -96,7 +98,7 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
             memory
 
     let result =
-        guarded.validate (Set(None, [ Image { real with byteLength = 1L } ], Some true))
+        guarded.validate (Upsert(None, [ Image { real with byteLength = 1L } ], Some true))
         |> _.Result
 
     Expect.isError result "a claimed size cannot bypass admission"
@@ -106,18 +108,18 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
 // ================= boundary: owner-trusted process execution =================
 
 let ``Exec.run runs the program and returns its output`` () =
-    let access = { timeout = TimeSpan.FromSeconds 10.0 }
+    let timeout = TimeSpan.FromSeconds 10.0
 
-    match (Exec.run access "/bin/echo" [ "hello-world" ] "").Result with
+    match (Exec.run timeout "/bin/echo" [ "hello-world" ] "").Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "hello-world" "should contain"
     | Refused e -> failwith ("expected output, got Refused: " + refusalText e)
 
 let ``Exec.run times out into an honest error (no answer), never hangs`` () =
     // A timeout is no honest answer: it raises so an opened effect attempt can become Uncertain, never a fabricated
     // Refused/Returned and never a hang.
-    let access = { timeout = TimeSpan.FromMilliseconds 200.0 }
+    let timeout = TimeSpan.FromMilliseconds 200.0
 
-    let t = Exec.run access "/bin/sleep" [ "5" ] ""
+    let t = Exec.run timeout "/bin/sleep" [ "5" ] ""
 
     let ex =
         try
@@ -137,8 +139,8 @@ let tests =
         [ testList
               "unit"
               [ testCase
-                    "ConsoleUi.render gives each system Notice a distinct, non-empty line"
-                    ``ConsoleUi.render gives each system Notice a distinct, non-empty line``
+                    "ConsoleUi.render gives each runtime notice a distinct, non-empty line"
+                    ``ConsoleUi.render gives each runtime notice a distinct, non-empty line``
                 testCase
                     "ConsoleUi committed delivery carries its stable semantic sequence"
                     ``ConsoleUi committed delivery carries its stable semantic sequence``

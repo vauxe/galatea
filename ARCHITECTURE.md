@@ -14,29 +14,26 @@ evidence such as attempts, authority revisions, delivery, and provider
 artifacts. A pure core projects bounded model views and emits only `CallTool`;
 boundary adapters validate external data and report effects honestly.
 
-It is not a workflow engine, supervisor, shared multi-agent memory, or hidden
-semantic judge. Those may compose outside the substrate.
-
 ## Terminology
 
 | term | meaning |
 |---|---|
 | model | A provider-backed, stateless, probabilistic call over bounded context. |
 | semantic history | Append-only `Input`, `Reply`, and `ToolResolved` events defining agent experience. |
-| operational record | Durable runtime evidence that is not agent experience: attempts, authority, delivery, lifecycle, and provider artifacts. |
+| operational record | Authority-only durable runtime evidence: attempts, authority, delivery, lifecycle, and provider artifacts. |
 | authority store | One transaction domain containing genesis, semantic history, operational records, and their atomic links. |
 | loop | The single writer that folds events, opens attempts, records outcomes, and repeats when due. |
-| message | A model-facing projection of semantic history, never authoritative state. |
-| command | A pure-core dispatch request. The only command is `CallTool`; calling the model is cadence. |
+| message | A model-facing projection derived from semantic history. |
+| command | A pure-core dispatch request; the command algebra consists of `CallTool`, while model invocation is cadence. |
 | tool access | Owner-selected external reach whose enforcement strength is explicit in its adapter. |
 | provider authority | Owner permission to disclose a frame to a provider and incur its cost. |
-| provider artifact | Provider-private continuation data bound to one exact model-view lineage, outside semantic replies. |
-| product tool | Useful vocabulary such as memory, status, discovery, wake, skill, or spawn; not Semantic Core. |
+| provider artifact | Operational continuation data bound to one exact provider/model-view lineage. |
+| built-in tool | App-owned tool present independently of external tool configuration, such as memory, status, discovery, wake, skill, or spawn. |
 | management plane | Optional owner lifecycle, budgets, approvals, scheduling, and orchestration around required authority gates. |
 
 ## Design Premises
 
-Facts, not project choices:
+External facts:
 
 - **F1 Model:** a model call has no durable internal state, finite context,
   probabilistic output, and no inspectable truth channel. Generated reasoning is
@@ -53,42 +50,42 @@ Galatea's chosen stances:
 
 - **S1 Continuity:** one agent is one immutable genesis plus one gapless linear
   semantic history, surviving process and model replacement.
-- **S2 Witness:** provenance is preserved; claims are not promoted to truth;
-  failure is not success; ambiguity remains explicit.
+- **S2 Witness:** provenance and epistemic status remain explicit: claims remain
+  claims, failures remain failures, and ambiguity remains visible.
 - **S3 Sovereignty:** within owner authority and mechanical limits, semantic
   choices—what to say, do, remember, or leave unfinished—belong to the model.
-  Runtime policy cannot impersonate that choice.
+  Runtime policy governs authority and timing around those choices.
 
 ## Minimal Derivation
 
 1. F1 + S1 require genesis, durable history, and a recurrent host outside the
    model.
-2. Model replacement + S2 require provider-neutral semantic history rather than
-   provider sessions as authority.
+2. Model replacement + S2 place semantic authority in provider-neutral history;
+   provider sessions supply operational continuation only.
 3. F3 requires a deterministic fold, one writer, and durable operational
    evidence around every non-atomic action.
 4. F2 + S2 require three effect outcomes: completed (`Returned`), definitely not
    started (`Refused`), and possibly effected without an honest result
-   (`Uncertain`). Exactly-once cannot be promised generally.
+   (`Uncertain`).
 5. Concurrent, retrying input requires stable `InputId`; in-flight model calls
    require each reply to record the exact semantic frontier it observed. Append
    order alone is not causal visibility.
-6. F1 + S3 make `CallTool` the only command. Speaking is reply content; model
-   invocation is derived cadence; provider-private data is not semantic content.
+6. F1 + S3 require one command form: `CallTool`. Speaking is reply content,
+   model invocation is derived cadence, and provider-private data is operational.
 7. Finite context requires a bounded attributed projection, explicit elision,
-   content handles, and exact `recall`; hidden summarization is unnecessary.
+   content handles, and exact `recall`.
 8. F2 + F3 require an attempt to open durably before external IO. An open attempt
-   reconciles or becomes `Uncertain`; it is never blindly replayed.
+   reaches a terminal result through reconciliation or `Uncertain`.
 9. F4 requires owner authority at both tool and model-provider boundaries.
 10. Workflow, supervision, durable agendas, shared writable memory, critics, and
-    persona machinery are not forced by these premises and stay outside.
+    persona belong to optional application or management layers.
 
 ## Invariants
 
-- The agent is genesis plus semantic history; operational records never
-  masquerade as model- or world-authored experience.
-- Semantic history is append-only. Corrections add evidence; they do not erase
-  it.
+- Agent experience consists exactly of genesis plus semantic history.
+  Operational records remain authority-store evidence.
+- Semantic history is append-only. Corrections add evidence while earlier events
+  remain intact.
 - One store has one exclusive writer. Expected-head checks and storage
   constraints reject stale or conflicting commits.
 - Inputs commit idempotently by `(principal, inputId)` and the digest of the raw
@@ -99,24 +96,23 @@ Galatea's chosen stances:
   catalog revision.
 - `decide`, `due`, and `assemble` are pure and total. IO, time, persistence,
   providers, and tools remain in the shell.
-- `CallTool` is the only command. Calls in one reply form an ordered,
-  unconditional, non-transactional batch and execute one at a time.
-- `Returned` means the bound adapter completed and supplied content, not that
-  the content is true or the business goal succeeded.
+- Calls in one reply form an ordered, unconditional, non-transactional batch and
+  execute one at a time.
+- `Returned` records adapter completion and supplied content. Truth and business
+  success require their own evidence.
 - `Refused` requires proof that the target effect did not start. Once an attempt
   opens, missing proof is `Uncertain`.
 - Model and effect attempts open under current owner authority before external
-  IO. Revocation blocks unopened attempts; it cannot retract admitted effects.
+  IO. Revocation applies to unopened attempts; opened attempts retain their
+  admitted authority.
 - Model response validation is all-or-nothing. Only an accepted, committed reply
   becomes agent history.
-- The standing frame never silently trims mandatory material. Omitted history is
-  marked and exactly reachable through built-in bounded `recall`.
+- The standing frame includes all mandatory material. Omitted history carries an
+  explicit marker and remains exactly reachable through built-in bounded
+  `recall`.
 - Reply delivery starts only after semantic commit. Every delivery carries its
   stable semantic sequence; a crash may redeliver it, so consumers deduplicate
-  by that sequence. Default stdout is unambiguous JSONL and never presents
-  pre-commit provider deltas.
-- Runtime code contains no persona, semantic approver, critic, hidden summary,
-  completion judge, default heartbeat, step cap, or anti-repeat rule.
+  by that sequence. Default stdout emits committed replies as unambiguous JSONL.
 
 ## Runtime Shape
 
@@ -131,40 +127,45 @@ authenticated input
 
 ## Required Boundaries And Optional Management
 
-1. **Semantic Core:** `Event`, `State`, `decide`, `due`, and `assemble`. It knows
-   no SQLite, provider, shell, sandbox, scheduler, or approval mechanism.
+1. **Semantic Core:** `Event`, `State`, `decide`, `due`, and `assemble`; pure
+   values and functions define semantic state and derived commands.
 2. **Authority Runtime:** genesis, semantic history, operational records,
    attempts, snapshots, writer exclusion, delivery, and recovery in one
-   transaction domain. It orders facts without interpreting intent.
+   transaction domain; it records and orders facts.
 3. **Boundary Adapters:** authenticated ingress, model providers, tools, MCP,
    filesystem, process confinement, and committed output. They validate
    external data and enforce owner authority.
 
-The first three are required. An optional **management plane** may change
-authority and add lifecycle, budgets, approvals, durable tasks, scheduling,
-mailboxes, or observability. It may stop, pause, or refuse work; it cannot rewrite
-model decisions.
+The first three are required. An optional **management plane** owns lifecycle,
+budgets, approvals, durable tasks, scheduling, mailboxes, observability, and
+authority changes. Its controls can stop, pause, or refuse work while semantic
+decisions remain model-authored.
 
 ## Core Algebra
 
-The types below are conceptual contracts. Implementation types are authoritative
-for exact field representation.
+The types below define domain vocabulary and relationships. Implementation types
+and tests remain authoritative for concrete field representation and
+serialization. `Id` denotes stable identity, `Ref` a content-addressed reference,
+`Basis` the recorded context behind a reply, and `Outcome` a terminal tool
+result. Authority and catalog revisions are different types and cannot be
+substituted for one another.
 
 ```fsharp
 type SemanticSeq = SemanticSeq of int64
 type InputId = InputId of string
 type Principal = Principal of string
+type ToolArgs = ToolArgs of string
 type ToolCallId = ToolCallId of SemanticSeq * int
 
 type ContentPart =
     | Text of string
     | Image of BlobRef
 
-type TurnRef =
+type ReplyBasis =
     { basedOn: SemanticSeq
       frameDigest: Digest
       model: ModelIdentity
-      catalogRevision: Revision }
+      catalogRevision: CatalogRevision }
 
 type ToolContractRef =
     { name: ToolName
@@ -172,74 +173,78 @@ type ToolContractRef =
 
 [<RequireQualifiedAccess>]
 type ReplyPart =
-    | ReplyContent of ContentPart
-    | ToolCall of ToolCallId * ToolContractRef * Args
+    | Content of ContentPart
+    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
 
-type Refusal = Refusal of code:string * detail:string
+type ToolRefusal = { code: string; detail: string }
 
-type EffectStage = AttemptOpened | Dispatched | ResponseReceived | Cleanup
+type EffectAttemptStage = AttemptOpened | Dispatched | ResponseReceived | Cleanup
 
-type Uncertainty =
-    { stage: EffectStage
+type EffectUncertainty =
+    { stage: EffectAttemptStage
       code: string
       detail: string
       evidence: BlobRef option }
 
 type ToolOutcome =
     | Returned of ContentPart list
-    | Refused of Refusal
-    | Uncertain of Uncertainty
+    | Refused of ToolRefusal
+    | Uncertain of EffectUncertainty
 
 type Event =
     | Input of InputId * Principal * ContentPart list
-    | Reply of TurnRef * ReplyPart list
+    | Reply of ReplyBasis * ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
 
 type Command =
-    | CallTool of ToolCallId * ToolContractRef * Args
+    | CallTool of ToolCallId * ToolContractRef * ToolArgs
 
 val decide : State -> Event -> State * Command option
 val due : State -> bool
 
+type FrameBudget = { chars: int }
 type Assembly = Fit of Prompt | Overflow of FrameOverflow
-val assemble : Budget -> Genesis -> ToolCatalogView -> Event list -> Assembly
+val assemble : FrameBudget -> Genesis -> ToolCatalogView -> Event list -> Assembly
 ```
 
-Provenance follows event constructors: ordinary input and returned content cannot
-become tool calls or protocol parts. `Principal` comes from trusted ingress, not
-asserted text. The append boundary rejects duplicate/conflicting inputs, orphan
-or duplicate tool outcomes, conflicting replies, and calls absent from the
-recorded catalog view. Corrupt persisted history fails stop.
+Event constructors enforce provenance: input and returned content remain content,
+while tool calls and protocol parts require their dedicated constructors.
+Trusted ingress supplies `Principal`. The append boundary rejects
+duplicate/conflicting inputs, orphan or duplicate tool outcomes, conflicting
+replies, and calls absent from the recorded catalog view. Corrupt persisted
+history fails stop.
 
 `ToolCallId(s, k)` is the k-th call of the reply at semantic sequence `s`.
-`TurnRef.basedOn` is the frontier actually assembled, not the head when the reply
-later commits. Input arriving during a model attempt therefore remains unseen
-and keeps another model step due.
+`ReplyBasis.basedOn` is the frontier actually assembled, not the head when the
+reply later commits. Input arriving during a model attempt therefore remains
+unseen and keeps another model step due.
 
 ## Cadence
 
 The scheduler gives unresolved calls priority over another model invocation:
 
-1. Reconcile any open effect attempt; never invoke it again.
+1. Reconcile any open effect attempt to a terminal outcome without invoking the
+   target again.
 2. Otherwise execute the next accepted, unresolved call in reply order.
 3. When every call in that reply is terminal, the model is due.
 4. With no unresolved call, input newer than the latest reply's `basedOn`
    frontier makes the model due.
 5. Otherwise a call-free reply rests.
 
-An earlier `Refused` or `Uncertain` does not let the runtime cancel later calls
-from the same batch. Models express dependencies by waiting for results before
-issuing another call. Parallel effect execution would change world ordering and
-requires a future explicit protocol, not a deployment switch.
+Every call in the batch reaches a terminal outcome in order, including calls
+after `Refused` or `Uncertain`. Models express dependencies by waiting for
+results before issuing another call. Parallel effect execution would change
+world ordering and therefore requires an explicit protocol.
 
-A failed model attempt creates no semantic event and does not settle `due`.
-Backoff, budget, or pause controls retry of the still-owed step.
+Only a committed reply settles `due`. A failed model attempt remains operational
+evidence; backoff, budget, or pause controls retry of the still-owed step.
 
 ## Operational Records And Recovery
 
-Operational records share the authority store with semantic history but never
-project as agent experience. They cover model/effect attempts, authority and
-catalog revisions, delivery, product timers, snapshots, and provider artifacts.
+Operational records share the authority store with semantic history and remain
+an authority-only recovery layer. They cover model/effect attempts, authority
+and catalog revisions, delivery, wake timers, snapshots, and provider
+artifacts.
 
 ```text
 Effect: NoAttempt -> OpenAndInvoke -> Terminal
@@ -257,14 +262,14 @@ immutable binding precedes attempt opening. Authority validation and opening
 are one linearization transaction and occur before DNS, authentication refresh,
 process start, or any other external IO. An opened attempt may use trusted
 tool-specific reconciliation; bounded inconclusive reconciliation terminates as
-`Uncertain`. A pre-open refusal has no attempt to close.
+`Uncertain`. Pre-open refusal records the refusal directly.
 
 For model calls, the attempt binds semantic frontier, frame digest, provider,
 credential principal, disclosure authority, catalog revision, and budget. Reply
 acceptance, attempt closure, and provider-artifact binding commit atomically.
 
 Likewise, `ToolResolved` and closure of an opened effect attempt commit
-atomically. Product memory edits are intent until a matching successful
+atomically. Curated-memory edits are intent until a matching successful
 `ToolResolved` commits; the current memory view and its file projection advance
 from that event and its exact commit timestamp. An identical raw-payload retry
 reuses the existing semantic fact without creating model cadence, while
@@ -276,7 +281,7 @@ is its deduplication key.
 ## Standing Frame And Memory
 
 Every model call receives genesis, the presented tool-catalog view, mandatory
-provenance/elision metadata, any configured pinned product memory, and the recent
+provenance/elision metadata, any configured pinned curated memory, and the recent
 semantic tail that fits. `FrameFit` rejects changes that would make mandatory
 material unschedulable. Before any variable-sized semantic event commits, the
 loop tests the actual candidate frame. If necessary, it stores full content in a
@@ -285,8 +290,8 @@ structured content list becomes one composite blob and one handle, so its
 minimal representation has a fixed upper bound independent of the original part
 count. A mixed model response keeps calls in place and replaces each contiguous
 text run with a marker backed by one exact ordered-response blob.
-There is no guessed per-message threshold. If even the minimal lossless view
-cannot fit, the operation stops without inventing history.
+Admission uses the actual candidate frame rather than a guessed per-message
+threshold. If even the minimal lossless view cannot fit, the operation stops.
 
 Blob addresses bind media type and bytes; references also carry the derived byte
 length. Assembly charges a conservative size-derived image cost. Memory
@@ -294,7 +299,7 @@ admission and provider rendering resolve the complete reference through the
 verified store. Missing, corrupt, relabeled, or resized references stop instead
 of changing the committed frame behind its digest.
 
-A successful product-memory result changes the next standing frame. Before that
+A successful curated-memory result changes the next standing frame. Before that
 `ToolResolved` commits, outcome admission therefore tests the complete candidate
 group against the prospective pinned frame, including every remaining result
 reservation. A derived edit that cannot close is refused and never becomes
@@ -302,7 +307,7 @@ current memory.
 
 Exact, attributed, bounded `recall` is the only substrate memory requirement.
 Curated memory, pinning, checkpoints, literal or semantic search, and transparent
-memory files are product choices behind `CallTool`. Their contract is in
+memory files are application policy behind `CallTool`. Their contract is in
 [docs/memory.md](docs/memory.md).
 
 ## Provider Dialects
@@ -327,24 +332,24 @@ operationally and `due` remains.
 
 Provider-private continuation artifacts are content-addressed and bind to reply
 sequence, semantic frontier, frame digest, catalog/authority revisions, dialect,
-endpoint, model, and credential principal. They replay only for the same lineage,
-remain outside `Reply`, and are never semantic authority. OpenAI Responses uses
-`store:false`. Provider authentication and configuration are specified in
+endpoint, model, and credential principal. They replay only for the same lineage
+and remain operational data outside `Reply`; semantic authority stays with the
+committed reply. OpenAI Responses uses `store:false`. Provider authentication
+and configuration are specified in
 [docs/layout-and-config.md](docs/layout-and-config.md).
 
 ## Tool Access
 
-All acts other than speaking are tools behind `CallTool`. External configuration
-selects owner-authorized reach; it does not authorize model-provider disclosure.
+All acts other than speaking are tools behind `CallTool`. Tool reach and
+model-provider disclosure are separate owner authorities.
 The current build exposes only unconfined `run` and owner-trusted MCP adapters.
 It exposes no path-string `fs_*` capability: bounded filesystem reach waits for
 an OS-backed boundary that can actually enforce it. Exact `recall` is built in
 and cannot be hidden by external tool policy.
 
-Memory, status, discovery, wake, skill, and spawn are useful product tools, not
-Semantic Core. Spawn creates a separate child history and remains delegation,
-not a shared task graph. Their availability or quotas do not create new command
-types.
+The App layer owns memory, status, discovery, wake, skill, and spawn. Spawn
+creates a separate child history for delegation. Availability and quotas vary
+without changing the command algebra.
 
 Current configuration mechanics are in
 [docs/layout-and-config.md](docs/layout-and-config.md); process confinement is in
@@ -360,19 +365,18 @@ rebuildable projections; concrete layout is in
 [docs/layout-and-config.md](docs/layout-and-config.md).
 
 Recovery folds a semantic snapshot and tail, then consults operational attempts.
-A call with no opened attempt may execute after current binding and authority
-checks. An open effect is reconcile-only. A terminal call never executes again.
-An open model attempt has no accepted reply and leaves `due` unchanged.
+A call enters execution after current binding and authority checks open its
+attempt. Recovery reconciles open effects, preserves terminal calls, and keeps
+`due` unchanged for interrupted model attempts without an accepted reply.
 
 One process owns the store lock. Genesis, semantic append, attempts, outcomes,
-delivery, snapshot watermarks, and product wake state commit without
-contradictory durable combinations. Ephemeral process sessions are not durable
-substrate state. Projection failure is surfaced and repaired from SQLite; it
-never overrides authority.
+delivery, snapshot watermarks, and wake state commit without
+contradictory durable combinations. Process sessions remain ephemeral.
+Projection failure is surfaced and repaired from SQLite, which remains
+authoritative.
 
-Point-in-time rollback means cloning genesis and a semantic prefix into a new
-store, including referenced blobs. It never erases old history or undoes world
-effects.
+Point-in-time rollback clones genesis and a semantic prefix, including referenced
+blobs, into a new store. The source history and prior world effects remain.
 
 ## Non-Goals And Honest Limits
 

@@ -242,7 +242,7 @@ module FileBlobStore =
                     | Some _ -> return raise (InvalidDataException "blob reference does not match stored content")
                 } }
 
-// Ledger-derived Memory with one human-legible markdown projection per item under memory/. The live view is initialized
+// Ledger-derived curated memory with one human-legible markdown projection per item under memory/. The current view is initialized
 // from genesis + semantic events and never reads projection files as authority.
 module FileMemory =
 
@@ -475,8 +475,9 @@ module FileMemory =
             | Some c ->
                 match jsonObjectIdOpt rawArgs with
                 | Error reason -> Some(Error reason)
-                | Ok(Some id) -> Some(Ok(Set(Some id, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
-                | Ok None -> Some(Ok(Set(None, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
+                | Ok(Some id) ->
+                    Some(Ok(Upsert(Some id, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
+                | Ok None -> Some(Ok(Upsert(None, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
         | "retire" ->
             match jsonObjectIdOpt rawArgs with
             | Ok(Some id) -> Some(Ok(Retire id))
@@ -484,14 +485,14 @@ module FileMemory =
             | Error reason -> Some(Error reason)
         | _ -> None
 
-    // Materialize the product-memory view only from a successfully committed terminal effect. The loop invokes this
+    // Materialize the curated-memory view only from a successfully committed terminal effect. The loop invokes this
     // after ToolResolved and its attempt close share one transaction; replay uses the same parser and timestamp.
-    let projectResolved (memory: Memory) committedAt (attempt: EffectAttempt) outcome =
+    let projectResolved (memory: CuratedMemory) committedAt (attempt: EffectAttempt) outcome =
         task {
             match outcome with
             | Returned _ ->
                 let (ToolName tool) = attempt.contract.name
-                let (Args args) = attempt.args
+                let (ToolArgs args) = attempt.args
 
                 match parseEditOf tool args with
                 | Some(Ok edit) -> do! memory.commit committedAt edit
@@ -502,12 +503,12 @@ module FileMemory =
 
     // A memory edit changes the standing frame only if its terminal outcome is Returned. The loop uses this prospective
     // frame while admitting that terminal event, before the semantic commit makes the edit current.
-    let previewResolvedGenesis (memory: Memory) frameForPinned (attempt: EffectAttempt) outcome =
+    let previewResolvedGenesis (memory: CuratedMemory) frameForPinned (attempt: EffectAttempt) outcome =
         task {
             match outcome with
             | Returned _ ->
                 let (ToolName tool) = attempt.contract.name
-                let (Args args) = attempt.args
+                let (ToolArgs args) = attempt.args
 
                 match parseEditOf tool args with
                 | Some(Ok edit) ->
@@ -525,7 +526,7 @@ module FileMemory =
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
         match edit with
-        | Set(idOpt, content, pinOpt) ->
+        | Upsert(idOpt, content, pinOpt) ->
             let id = idOpt |> Option.defaultValue (idOf content)
             let (MemoryId key) = id
             let existing = Map.tryFind key state.current
@@ -606,7 +607,7 @@ module FileMemory =
                         (state.pendingEdits, parts)
                         ||> List.fold (fun pending part ->
                             match part with
-                            | ReplyPart.ToolCall(cid, contract, Args a) ->
+                            | ReplyPart.ToolCall(cid, contract, ToolArgs a) ->
                                 let (ToolName t) = contract.name
 
                                 match parseEditOf t a with
@@ -635,11 +636,11 @@ module FileMemory =
         sortedCurrent final.current, final.profileEdited
 
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
-    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Set remains
-    // idempotent-first; an id-carrying Set upserts in place; Retire removes. Failed/refused calls never become current memory.
+    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Upsert remains
+    // idempotent-first; an id-carrying Upsert updates in place; Retire removes. Failed/refused calls never become current memory.
     let foldEdits (events: (int64 * Event) list) : MemoryItem list = foldEditState None events |> fst
 
-    let current (genesis: GenesisAuthority) (events: (int64 * Event) list) : MemoryItem list =
+    let current (genesis: GenesisRecord) (events: (int64 * Event) list) : MemoryItem list =
         let initialProfile =
             genesis.profile
             |> Option.map (fun profile ->
@@ -676,7 +677,7 @@ module FileMemory =
     // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
-    let reconcile (dir: string) (genesis: GenesisAuthority) (events: (int64 * Event) list) : string list * string list =
+    let reconcile (dir: string) (genesis: GenesisRecord) (events: (int64 * Event) list) : string list * string list =
         let expectedHeads = current genesis events
 
         let expectedFiles =
@@ -719,7 +720,7 @@ module FileMemory =
 
         repaired, unreconciled
 
-    // Projection diagnostic used by persistence tests and operators. Runtime furnishing uses Memory.readAll over the
+    // Projection diagnostic used by persistence tests and operators. Runtime furnishing uses CuratedMemory.readAll over the
     // ledger-derived live view. A corrupt projected profile surfaces a marker rather than fabricated emptiness.
     let readPinned (dir: string) : ContentPart list =
         let d = memDir dir
@@ -746,7 +747,7 @@ module FileMemory =
             |> Array.toList
             |> pinnedParts
 
-    let createCurrent (dir: string) (clock: Clock) (initial: MemoryItem list) : Memory =
+    let createCurrent (dir: string) (clock: Clock) (initial: MemoryItem list) : CuratedMemory =
         Directory.CreateDirectory(memDir dir) |> ignore
 
         let gate = obj ()
@@ -761,7 +762,7 @@ module FileMemory =
                 task {
                     return
                         match edit with
-                        | Set(Some(MemoryId id), _, _)
+                        | Upsert(Some(MemoryId id), _, _)
                         | Retire(MemoryId id) when not (validIdText id) -> Error validIdMessage
                         | _ -> Ok()
                 }
@@ -772,11 +773,11 @@ module FileMemory =
                         lock gate (fun () ->
                             let id =
                                 match edit with
-                                | Set(Some id, _, _)
+                                | Upsert(Some id, _, _)
                                 | Retire id ->
                                     requireId id |> ignore
                                     Some id
-                                | Set(None, content, _) -> Some(idOf content)
+                                | Upsert(None, content, _) -> Some(idOf content)
 
                             let state =
                                 { current = current
@@ -792,7 +793,7 @@ module FileMemory =
                                 current <- next
 
                                 match edit, id with
-                                | Set _, Some memoryId ->
+                                | Upsert _, Some memoryId ->
                                     let (MemoryId key) = memoryId
                                     writeDurable (fileOf dir memoryId) (toMarkdown next.[key])
                                 | Retire memoryId, _ -> File.Delete(fileOf dir memoryId)
@@ -816,4 +817,4 @@ module FileMemory =
                     |> pinnedParts
                     |> Task.FromResult) }
 
-    let create (dir: string) (clock: Clock) : Memory = createCurrent dir clock []
+    let create (dir: string) (clock: Clock) : CuratedMemory = createCurrent dir clock []

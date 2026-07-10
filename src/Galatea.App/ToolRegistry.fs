@@ -8,7 +8,7 @@ open Galatea.Core
 open Galatea.Runtime
 
 module ToolRegistry =
-    type Handler = Args -> Task<ToolOutcome>
+    type Handler = ToolArgs -> Task<ToolOutcome>
 
     let private implementationDigest authorityRevision name contract (handler: Handler) =
         let moduleId =
@@ -16,7 +16,7 @@ module ToolRegistry =
 
         let handlerType = handler.GetType().FullName
         let (Digest contractDigest) = contract.contractDigest
-        let (Revision authority) = authorityRevision
+        let (AuthorityRevision authority) = authorityRevision
 
         let material =
             Canonical.fields [ moduleId; handlerType; name; contractDigest; authority ]
@@ -26,7 +26,10 @@ module ToolRegistry =
         |> String.concat ""
         |> Digest
 
-    let createWithAuthority (authorityRevision: Revision) (handlers: Map<string, ToolDefinition * Handler>) : Tools =
+    let createWithAuthority
+        (authorityRevision: AuthorityRevision)
+        (handlers: Map<string, ToolDefinition * Handler>)
+        : ToolRuntime =
         let publicCatalog =
             handlers
             |> Map.toList
@@ -39,7 +42,7 @@ module ToolRegistry =
             |> List.map (fun (name, (definition, handler)) ->
                 definition.contract, implementationDigest authorityRevision name definition.contract handler)
 
-        let (Revision publicRevision) = publicCatalog.revision
+        let (CatalogRevision publicRevision) = publicCatalog.revision
 
         let activationMaterial =
             publicRevision
@@ -52,7 +55,7 @@ module ToolRegistry =
         let catalog =
             { publicCatalog with
                 revision =
-                    Revision(
+                    CatalogRevision(
                         SHA256.HashData(Encoding.UTF8.GetBytes activationMaterial)
                         |> Array.map (fun value -> value.ToString "x2")
                         |> String.concat ""
@@ -74,9 +77,9 @@ module ToolRegistry =
           reconcile = fun _ -> Task.FromResult None }
 
     let create handlers =
-        createWithAuthority (Revision "unbound") handlers
+        createWithAuthority (AuthorityRevision "unbound") handlers
 
-    let bindings (tools: Tools) : (ToolContractRef * Digest) list =
+    let bindings (tools: ToolRuntime) : (ToolContractRef * Digest) list =
         (tools.catalog ()).tools
         |> List.map (fun definition ->
             match tools.resolve definition.contract with

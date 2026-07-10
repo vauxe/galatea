@@ -6,26 +6,26 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
 
-type Env =
-    { dir: string
-      model: Model
-      tools: Tools
-      ui: Ui
+type LoopEnv =
+    { storeDir: string
+      model: ModelClient
+      tools: ToolRuntime
+      output: OutputSink
       clock: Clock
-      budget: unit -> Budget
+      budget: unit -> FrameBudget
       genesis: unit -> Genesis
-      authorityRevision: Revision
+      authorityRevision: AuthorityRevision
       modelTimeout: TimeSpan
       toolTimeout: TimeSpan
       admitContent: (ContentPart list -> bool) -> ContentPart list -> Task<ContentPart list option>
       admitResponse: (ModelResponse -> bool) -> ModelResponse -> Task<ModelResponse option>
       admitOutcome: (ToolOutcome -> bool) -> ToolOutcome -> Task<ToolOutcome option>
       outcomeReservation: ToolOutcome
-      deferredEffectState: DeferredEffectState
+      outcomeProjection: ToolOutcomeProjection
       report: RuntimeStatus -> unit }
 
-type Live =
-    { state: State
+type LoopState =
+    { semanticState: State
       watermark: SemanticSeq
       modelPaused: bool }
 
@@ -38,14 +38,14 @@ module Loop =
         milliseconds
 
     let private status live =
-        { inFlight =
-            if List.isEmpty live.state.pendingToolCalls then
-                if live.state.callOwed then 1 else 0
+        { inFlightCommands =
+            if List.isEmpty live.semanticState.pendingToolCalls then
+                if live.semanticState.modelCallOwed then 1 else 0
             else
-                List.length live.state.pendingToolCalls
-          openToolCalls = List.length live.state.pendingToolCalls
+                List.length live.semanticState.pendingToolCalls
+          openToolCalls = List.length live.semanticState.pendingToolCalls
           watermark = live.watermark
-          idle = not live.state.active
+          idle = not live.semanticState.active
           modelPaused = live.modelPaused }
 
     let private report env live =
@@ -68,21 +68,21 @@ module Loop =
     let private replyText parts =
         parts
         |> List.choose (function
-            | ReplyPart.ReplyContent(Text text) -> Some text
+            | ReplyPart.Content(Text text) -> Some text
             | _ -> None)
         |> String.concat ""
 
     let private deliverPending env =
         task {
-            for delivery in Store.pendingDeliveries env.dir do
-                do! env.ui.deliver delivery.sequence delivery.text
-                Store.markDelivered env.dir delivery.sequence
+            for delivery in Store.pendingDeliveries env.storeDir do
+                do! env.output.deliver delivery.sequence delivery.text
+                Store.markDelivered env.storeDir delivery.sequence
         }
 
     let private compatibleArtifacts env catalog =
         let binding = env.model.binding ()
 
-        Store.readProviderArtifacts env.dir
+        Store.readProviderArtifacts env.storeDir
         |> List.choose (fun artifact ->
             if
                 artifact.model = binding.identity
@@ -99,7 +99,9 @@ module Loop =
 
     let private assemble env =
         let catalog = env.tools.catalog ()
-        let events = Store.readSemanticAfter env.dir (SemanticSeq 0L) |> List.map _.event
+
+        let events =
+            Store.readSemanticAfter env.storeDir (SemanticSeq 0L) |> List.map _.event
 
         match Assemble.assemble (env.budget ()) (env.genesis ()) catalog events with
         | Overflow overflow -> Overflow overflow
@@ -107,7 +109,10 @@ module Loop =
 
     let private fitCandidatesWith env genesis =
         let catalog = env.tools.catalog ()
-        let events = Store.readSemanticAfter env.dir (SemanticSeq 0L) |> List.map _.event
+
+        let events =
+            Store.readSemanticAfter env.storeDir (SemanticSeq 0L) |> List.map _.event
+
         let budget = env.budget ()
 
         fun extra ->
@@ -127,7 +132,7 @@ module Loop =
             match parts with
             | [] -> Ok(List.rev resolved)
             | ModelText "" :: rest -> resolve callIndex resolved rest
-            | ModelText text :: rest -> resolve callIndex (ReplyPart.ReplyContent(Text text) :: resolved) rest
+            | ModelText text :: rest -> resolve callIndex (ReplyPart.Content(Text text) :: resolved) rest
             | ModelToolCall request :: rest ->
                 match Map.tryFind request.tool offered with
                 | Some contract ->
@@ -139,7 +144,7 @@ module Loop =
 
         resolve 0 [] response.parts
 
-    let private openModelAttempt (env: Env) (prompt: Prompt) : ModelAttempt =
+    let private openModelAttempt (env: LoopEnv) (prompt: Prompt) : ModelAttempt =
         let binding = env.model.binding ()
 
         if binding.authorityRevision <> env.authorityRevision then
@@ -160,18 +165,18 @@ module Loop =
               error = None
               replySeq = None }
 
-        Store.openModelAttempt env.dir attempt
+        Store.openModelAttempt env.storeDir attempt
         attempt
 
     let private callModel
-        (env: Env)
-        (awaitResponse: Task<ModelResponse> -> Live -> Task<ModelResponse * Live>)
-        (live: Live)
+        (env: LoopEnv)
+        (awaitResponse: Task<ModelResponse> -> LoopState -> Task<ModelResponse * LoopState>)
+        (live: LoopState)
         =
         task {
             match assemble env with
             | Overflow overflow ->
-                do! env.ui.notify (FrameOverflowed overflow)
+                do! env.output.notify (FrameOverflowed overflow)
                 return { live with modelPaused = true }
             | Fit prompt ->
                 let attempt = openModelAttempt env prompt
@@ -189,7 +194,7 @@ module Loop =
                             let! raw, observed = awaitResponse response current
                             current <- observed
 
-                            let replySequence = SemanticSeq(sequenceValue current.state.head + 1L)
+                            let replySequence = SemanticSeq(sequenceValue current.semanticState.head + 1L)
 
                             let turn =
                                 { basedOn = prompt.basedOn
@@ -208,7 +213,7 @@ module Loop =
                                         |> List.choose (function
                                             | ReplyPart.ToolCall(callId, _, _) ->
                                                 Some(ToolResolved(callId, env.outcomeReservation))
-                                            | ReplyPart.ReplyContent _ -> None)
+                                            | ReplyPart.Content _ -> None)
 
                                     fitsCandidate (Reply(turn, parts) :: placeholders)
 
@@ -228,29 +233,29 @@ module Loop =
 
                             let event = Reply(turn, replyParts)
 
-                            if Decide.absorbs current.state event then
+                            if Decide.absorbs current.semanticState event then
                                 raise (InvalidOperationException "model reply is no longer admissible")
 
-                            let state', _ = Decide.decide current.state event
+                            let state', _ = Decide.decide current.semanticState event
 
                             let watermark =
-                                Store.acceptModelReply env.dir attempt.id (timestamp env) event state' raw.artifact
+                                Store.acceptModelReply env.storeDir attempt.id (timestamp env) event state' raw.artifact
 
                             return
                                 Ok
                                     { current with
-                                        state = state'
+                                        semanticState = state'
                                         watermark = watermark }
                         with error ->
-                            Store.failModelAttempt env.dir attempt.id (errorText error)
-                            do! env.ui.notify (ModelUnavailable(errorText error))
+                            Store.failModelAttempt env.storeDir attempt.id (errorText error)
+                            do! env.output.notify (ModelUnavailable(errorText error))
                             return Error { current with modelPaused = true }
                     }
 
                 match committed with
                 | Error paused -> return paused
                 | Ok live' ->
-                    // Delivery is downstream of the accepted semantic transaction. If it fails, its durable cursor stays
+                    // Reply delivery is downstream of the accepted semantic transaction. If it fails, its durable cursor stays
                     // pending for restart; an accepted model attempt must never be rewritten as a model failure.
                     do! deliverPending env
                     return live'
@@ -258,7 +263,7 @@ module Loop =
 
     let private outcomeFits reservation fitsCandidate live callId outcome =
         let remaining =
-            match live.state.pendingToolCalls with
+            match live.semanticState.pendingToolCalls with
             | current :: rest when current.id = callId -> rest
             | _ -> []
 
@@ -282,7 +287,7 @@ module Loop =
     let private admitEffectOutcome env live attempt stage outcome =
         task {
             try
-                let! prospectiveGenesis = env.deferredEffectState.previewGenesis attempt outcome
+                let! prospectiveGenesis = env.outcomeProjection.previewGenesis attempt outcome
 
                 try
                     return!
@@ -317,12 +322,12 @@ module Loop =
         task {
             let! outcome = admitOutcome env live callId (Refused { code = code; detail = detail })
             let event = ToolResolved(callId, outcome)
-            let state', _ = Decide.decide live.state event
-            let watermark = Store.commitPreOpenRefusal env.dir (timestamp env) event state'
+            let state', _ = Decide.decide live.semanticState event
+            let watermark = Store.commitPreOpenRefusal env.storeDir (timestamp env) event state'
 
             return
                 { live with
-                    state = state'
+                    semanticState = state'
                     watermark = watermark }
         }
 
@@ -347,18 +352,18 @@ module Loop =
 
             let! outcome = admitEffectOutcome env live attempt Cleanup outcome
             let event = ToolResolved(attempt.callId, outcome)
-            let state', _ = Decide.decide live.state event
+            let state', _ = Decide.decide live.semanticState event
 
             let committedAt = timestamp env
 
             let watermark =
-                Store.completeEffect env.dir committedAt attempt.callId outcome state'
+                Store.completeEffect env.storeDir committedAt attempt.callId outcome state'
 
-            do! env.deferredEffectState.commit committedAt attempt outcome
+            do! env.outcomeProjection.apply committedAt attempt outcome
 
             return
                 { live with
-                    state = state'
+                    semanticState = state'
                     watermark = watermark }
         }
 
@@ -366,15 +371,15 @@ module Loop =
         attempt.callId = callId && attempt.contract = contract && attempt.args = args
 
     let private invoke
-        (env: Env)
-        (live: Live)
+        (env: LoopEnv)
+        (live: LoopState)
         (callId: ToolCallId)
         (contract: ToolContractRef)
-        (args: Args)
+        (args: ToolArgs)
         (binding: ToolBinding)
         =
         task {
-            let catalogRevision = Store.readCallCatalogRevision env.dir callId
+            let catalogRevision = Store.readCallCatalogRevision env.storeDir callId
 
             let attempt =
                 { callId = callId
@@ -386,7 +391,7 @@ module Loop =
                   status = EffectOpen
                   outcome = None }
 
-            match Store.openEffectAttempt env.dir attempt with
+            match Store.openEffectAttempt env.storeDir attempt with
             | EffectAttemptExists existing -> return! reconcile env live existing
             | EffectBindingChanged(expected, actual) ->
                 return!
@@ -407,23 +412,23 @@ module Loop =
 
                 let! outcome = admitEffectOutcome env live attempt ResponseReceived outcome
                 let event = ToolResolved(callId, outcome)
-                let state', _ = Decide.decide live.state event
+                let state', _ = Decide.decide live.semanticState event
                 let committedAt = timestamp env
-                let watermark = Store.completeEffect env.dir committedAt callId outcome state'
-                do! env.deferredEffectState.commit committedAt attempt outcome
+                let watermark = Store.completeEffect env.storeDir committedAt callId outcome state'
+                do! env.outcomeProjection.apply committedAt attempt outcome
 
                 return
                     { live with
-                        state = state'
+                        semanticState = state'
                         watermark = watermark }
         }
 
-    let private executeNext (env: Env) (live: Live) =
+    let private executeNext (env: LoopEnv) (live: LoopState) =
         task {
-            match Decide.nextCommand live.state with
+            match Decide.nextCommand live.semanticState with
             | None -> return live
             | Some(CallTool(callId, contract, args)) ->
-                match Store.tryReadEffectAttempt env.dir callId with
+                match Store.tryReadEffectAttempt env.storeDir callId with
                 | Some attempt when attempt.status = EffectOpen && attemptMatches callId contract args attempt ->
                     return! reconcile env live attempt
                 | Some attempt when attempt.status = EffectOpen ->
@@ -461,7 +466,7 @@ module Loop =
                     | Some binding -> return! invoke env live callId contract args binding
         }
 
-    let private awaitDirect (operation: Task<ModelResponse>) (live: Live) =
+    let private awaitDirect (operation: Task<ModelResponse>) (live: LoopState) =
         task {
             let! response = operation
             return response, live
@@ -471,10 +476,10 @@ module Loop =
         task {
             if live.modelPaused then
                 return report env live
-            elif not (List.isEmpty live.state.pendingToolCalls) then
+            elif not (List.isEmpty live.semanticState.pendingToolCalls) then
                 let! next = executeNext env live
                 return! drainWith awaitResponse env next
-            elif Decide.due live.state then
+            elif Decide.due live.semanticState then
                 let! next = callModel env awaitResponse live
                 return! drainWith awaitResponse env next
             else
@@ -487,10 +492,10 @@ module Loop =
         task {
             let rawEvent = event
 
-            match Store.checkInput env.dir rawEvent with
+            match Store.checkInput env.storeDir rawEvent with
             | Some(ExistingDuplicate _) -> return live
             | Some ExistingConflict ->
-                do! env.ui.notify (InputRefused "principal/inputId was reused with different content")
+                do! env.output.notify (InputRefused "principal/inputId was reused with different content")
                 return live
             | None ->
                 let! admitted =
@@ -513,33 +518,33 @@ module Loop =
 
                 match admitted with
                 | Error reason ->
-                    do! env.ui.notify (InputRefused reason)
+                    do! env.output.notify (InputRefused reason)
                     return live
                 | Ok event ->
-                    if Decide.absorbs live.state event then
+                    if Decide.absorbs live.semanticState event then
                         failwith "input cannot be absorbed"
 
-                    let state', _ = Decide.decide live.state event
+                    let state', _ = Decide.decide live.semanticState event
 
-                    match Store.commitInput env.dir (timestamp env) rawEvent event state' with
+                    match Store.commitInput env.storeDir (timestamp env) rawEvent event state' with
                     | InputCommitted watermark ->
                         return
                             { live with
-                                state = state'
+                                semanticState = state'
                                 watermark = watermark
                                 modelPaused = false }
                     | InputDuplicate _ -> return live
                     | InputConflict ->
-                        do! env.ui.notify (InputRefused "principal/inputId was reused with different content")
+                        do! env.output.notify (InputRefused "principal/inputId was reused with different content")
                         return live
         }
 
-    let private recoverOpenEffects env live =
+    let private recoverOpenEffects env (live: LoopState) =
         task {
             let mutable current = live
 
-            for attempt in Store.readOpenEffectAttempts env.dir do
-                match current.state.pendingToolCalls |> List.tryHead with
+            for attempt in Store.readOpenEffectAttempts env.storeDir do
+                match current.semanticState.pendingToolCalls |> List.tryHead with
                 | Some pending when attemptMatches pending.id pending.contract pending.args attempt ->
                     let! next = reconcile env current attempt
                     current <- next
@@ -550,13 +555,13 @@ module Loop =
 
     let drive env state watermark events =
         task {
-            Store.interruptOpenModelAttempts env.dir |> ignore
+            Store.interruptOpenModelAttempts env.storeDir |> ignore
             do! deliverPending env
 
             let! recovered =
                 recoverOpenEffects
                     env
-                    { state = state
+                    { semanticState = state
                       watermark = watermark
                       modelPaused = false }
 
@@ -582,13 +587,13 @@ module Loop =
         task {
             let now = timestamp env
 
-            match Store.readWakes env.dir |> List.tryFind (fun (Instant wake) -> wake <= now) with
+            match Store.readWakes env.storeDir |> List.tryFind (fun (Instant wake) -> wake <= now) with
             | Some(Instant wake as instant) ->
                 let event =
                     Input(InputId(sprintf "wake:%d" wake), Principal "clock", [ Text "(a scheduled wake is due)" ])
 
                 let! accepted = acceptInput env live event
-                Store.disarmWake env.dir instant
+                Store.disarmWake env.storeDir instant
                 return Some accepted
             | None -> return None
         }
@@ -596,19 +601,19 @@ module Loop =
     let private nextWakeDelay env =
         let now = timestamp env
 
-        Store.readWakes env.dir
+        Store.readWakes env.storeDir
         |> List.tryHead
         |> Option.map (fun (Instant wake) -> Task.Delay(TimeSpan.FromMilliseconds(float (max 0L (wake - now)))))
 
-    let run env (inbox: ChannelReader<Ingress>) state watermark =
+    let run env (inbox: ChannelReader<AuthenticatedInput>) state watermark =
         task {
-            Store.interruptOpenModelAttempts env.dir |> ignore
+            Store.interruptOpenModelAttempts env.storeDir |> ignore
             do! deliverPending env
 
             let! recovered =
                 recoverOpenEffects
                     env
-                    { state = state
+                    { semanticState = state
                       watermark = watermark
                       modelPaused = false }
 
@@ -616,7 +621,7 @@ module Loop =
             let mutable running = true
             let mutable inboxOpen = true
 
-            let awaitResponse (operation: Task<ModelResponse>) (initial: Live) =
+            let awaitResponse (operation: Task<ModelResponse>) (initial: LoopState) =
                 task {
                     let mutable observed = initial
 
@@ -640,7 +645,7 @@ module Loop =
                             match waitRead with
                             | Some pending when Object.ReferenceEquals(completed, pending) ->
                                 if pending.Result then
-                                    let mutable ingress = Unchecked.defaultof<Ingress>
+                                    let mutable ingress = Unchecked.defaultof<AuthenticatedInput>
 
                                     while inbox.TryRead(&ingress) do
                                         let! accepted = acceptInput env observed (ingressEvent ingress)
@@ -671,7 +676,7 @@ module Loop =
 
                     if Object.ReferenceEquals(completed, waitRead) then
                         if waitRead.Result then
-                            let mutable ingress = Unchecked.defaultof<Ingress>
+                            let mutable ingress = Unchecked.defaultof<AuthenticatedInput>
 
                             while inbox.TryRead(&ingress) do
                                 let! accepted = acceptInput env live (ingressEvent ingress)

@@ -4,12 +4,12 @@ open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 
-// Console UI: display output to stdout, with runtime-origin Notice rendered distinctly. render is pure so the
+// Console output: display replies to stdout, with runtime notices rendered distinctly. render is pure so the
 // interpretation is testable without a console.
 module ConsoleUi =
 
-    // A runtime-origin status line. A closed match over Notice, so a new case must be rendered here.
-    let render (n: Notice) : string =
+    // A runtime-origin status line. A closed match over RuntimeNotice, so a new case must be rendered here.
+    let render (n: RuntimeNotice) : string =
         match n with
         | ModelUnavailable detail -> "the model is unavailable — " + detail
         | InputRefused detail -> "input refused — " + detail
@@ -25,7 +25,7 @@ module ConsoleUi =
     // Console output is downstream of the semantic commit. Provider deltas remain internal until the reply is accepted;
     // each JSONL record is unambiguous even when model text contains newlines or reply-like strings; sequence is the
     // stable idempotency key for redirected or machine-consumed output.
-    let create () : Ui =
+    let create () : OutputSink =
         { deliver = fun sequence text -> task { printfn "%s" (deliveryLine sequence text) }
           stream = ignore
           notify =

@@ -4,7 +4,7 @@ open System.Text.Json
 open System.Text.Json.Serialization
 
 // JSON payloads for semantic events, snapshots, attempts, delivery, genesis, and authority records use the generic
-// F# converter. Memory files remain an App projection. This development schema supports only the current vocabulary;
+// F# converter. Curated-memory files remain an App projection. This development schema supports only the current vocabulary;
 // payloads written under another vocabulary are unsupported and fail loud.
 module Json =
 

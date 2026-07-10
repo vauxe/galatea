@@ -75,14 +75,14 @@ let ``run executes a shell command via bash -lc (unconfined — sandbox set asid
 
     let reg = ToolRegistry.create tools
     // a shell command runs, with sequencing (a && b) in ONE call
-    match callTool reg (ToolName "run") (Args "{\"command\": \"echo hi && echo bye\"}") with
+    match callTool reg (ToolName "run") (ToolArgs "{\"command\": \"echo hi && echo bye\"}") with
     | Returned parts ->
         let t = Format.partsText parts
         Expect.stringContains t "hi" "should contain"
         Expect.stringContains t "bye" "should contain" // the && sequence ran in one round-trip
     | Refused e -> failwith ("run should execute, got Refused: " + refusalText e)
 
-    match callTool reg (ToolName "run") (Args "{}") with
+    match callTool reg (ToolName "run") (ToolArgs "{}") with
     | Refused msg -> Expect.stringContains (refusalText msg) "invalid_args" "should contain"
     | Returned _ -> failwith "run with no command must refuse"
 
@@ -106,12 +106,12 @@ let ``run reports a started command as Returned even when stderr looks denied`` 
     let work = tmpDir ()
     let marker = Path.Combine(work, "started.txt")
 
-    let access = { timeout = TimeSpan.FromSeconds 5.0 }
+    let timeout = TimeSpan.FromSeconds 5.0
 
     try
         match
             (Exec.run
-                access
+                timeout
                 "/bin/sh"
                 [ "-lc"
                   sprintf "printf touched > %s; printf 'permission denied' >&2; exit 1" marker ]

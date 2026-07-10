@@ -14,7 +14,7 @@ module Anthropic =
     let private anthropicToolResultContent (blobs: BlobStore) (o: ToolOutcome) : Task<obj> =
         task {
             match o with
-            | Refused(refusal: Refusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
+            | Refused(refusal: ToolRefusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
             | Uncertain uncertainty -> return box (ModelCommon.outcomeWireText (Uncertain uncertainty))
             | Returned ps when
                 ps
@@ -59,12 +59,12 @@ module Anthropic =
 
                     for part in t.content do
                         match part with
-                        | MessageContent content ->
+                        | MessagePart.Content content ->
                             let! rendered = partOf content
 
                             for block in rendered do
                                 blocks.Add block
-                        | PresentedCall(id, contract, Args args) ->
+                        | MessagePart.ToolCall(id, contract, ToolArgs args) ->
                             let (ToolName name) = contract.name
 
                             blocks.Add(
@@ -74,7 +74,7 @@ module Anthropic =
                                        name = name
                                        input = argsObj args |}
                             )
-                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
+                        | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
 
                     entries.Add("assistant", false, blocks.ToArray())
                 | Tool ->
@@ -266,7 +266,7 @@ module Anthropic =
                               yield
                                   ModelToolCall
                                       { tool = ToolName n.Value
-                                        args = Args(let a = acc.ToString() in if a = "" then "{}" else a) }
+                                        args = ToolArgs(let a = acc.ToString() in if a = "" then "{}" else a) }
                           | _ -> () ]
 
                 let thinkingEntries =
@@ -397,7 +397,7 @@ module Anthropic =
         (reasoningEffort: string option)
         (stream: string -> unit)
         (reportUsage: string -> unit)
-        : Model =
+        : ModelClient =
         let cacheSystem = isOfficialAnthropic baseUrl
 
         { binding = fun () -> modelBinding "anthropic" model baseUrl (key ())

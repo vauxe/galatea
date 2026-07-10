@@ -9,10 +9,6 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-// Execution control for the explicitly owner-trusted process adapter. Filesystem roots are not represented here:
-// path strings cannot enforce a filesystem capability, so bounded fs tools stay absent until an OS-backed boundary exists.
-type ToolAccess = { timeout: TimeSpan }
-
 // `run` executes UNCONFINED: the program has this process's full privileges. The owner opts into that authority explicitly.
 module Exec =
 
@@ -52,7 +48,7 @@ module Exec =
     // Run a program to completion, mapping its result to an honest ToolOutcome. A launch failure is Refused because
     // target code did not start. After Start, timeout or transport failure raises so the loop records Uncertain. A
     // nonzero exit is the tool's own opaque result (Returned). A future sandbox backend prepends its launcher here.
-    let run (access: ToolAccess) (program: string) (argv: string list) (cwd: string) : Task<ToolOutcome> =
+    let run (timeout: TimeSpan) (program: string) (argv: string list) (cwd: string) : Task<ToolOutcome> =
         task {
             let mutable started = false
 
@@ -76,7 +72,7 @@ module Exec =
                 started <- true
                 let outT = proc.StandardOutput.ReadToEndAsync()
                 let errT = proc.StandardError.ReadToEndAsync()
-                use cts = new CancellationTokenSource(access.timeout)
+                use cts = new CancellationTokenSource(timeout)
 
                 let! timedOut =
                     task {
@@ -96,7 +92,7 @@ module Exec =
                     with _ ->
                         ()
                     // No honest completion result exists after dispatch; the loop records Uncertain.
-                    return raise (TimeoutException(sprintf "timed out after %gs" access.timeout.TotalSeconds))
+                    return raise (TimeoutException(sprintf "timed out after %gs" timeout.TotalSeconds))
                 else
                     let! out = outT
                     let! err = errT
@@ -121,7 +117,7 @@ module Exec =
 //
 // The channel is PIPES, not a PTY. PTY-backed TTY semantics (so readline / prompts / full-screen TUIs behave, and a
 // literal \x03 becomes SIGINT) are a DEFERRED substrate refinement — symmetric with the OS-sandbox `run` defers: the
-// ToolAccess (long tasks, line-based interaction, the peer channel, output→Input) is delivered now; the TTY is
+// The built-in process-session capability (long tasks, line-based interaction, the peer channel, output→Input) is delivered now; the TTY is
 // built when load-bearing. Over a pipe, control bytes are just bytes (no signal); to stop a session, close it.
 module Sessions =
 
@@ -166,7 +162,7 @@ module Sessions =
 
     // Open a session: spawn `command` via the resolved shell (Exec.resolveShell — "" / [] = platform default),
     // stream coalesced output to the inbox (as Input), return the id. Unconfined, like sync `run` — there is no
-    // `ToolAccess` to wrap until the OS-sandbox backend lands (same deferral).
+    // enforcing boundary to wrap it until the OS-sandbox backend lands (same deferral).
     let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : ToolOutcome =
         if not wired then
             ToolOutcome.refused
@@ -333,7 +329,7 @@ module Sessions =
 
             Returned [ Text(sprintf "closed session %s" id) ]
 
-    // Live sessions for `status`: (id, alive). A finished session removes itself on Exited, so this is the open set.
+    // Active sessions for `status`: (id, alive). A finished session removes itself on Exited, so this is the open set.
     let openSessions () : (string * bool) list =
         [ for kv in sessions ->
               kv.Key,

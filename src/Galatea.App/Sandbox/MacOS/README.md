@@ -56,7 +56,7 @@ The spike evaluates, in order:
 1. a signed App Sandbox execution service, only if roots can vary without
    interactive UI or accumulated authority and descendants stay contained;
 2. generated Seatbelt policy, only if the mechanism is supportable across the
-   product OS matrix and passes the complete proof suite; and
+   supported OS matrix and passes the complete proof suite; and
 3. a Galatea-owned virtual machine with verified image, file sharing, network,
    lifecycle, and attestation.
 

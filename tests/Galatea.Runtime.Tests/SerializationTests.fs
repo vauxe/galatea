@@ -12,8 +12,8 @@ let ``semantic events and state round-trip without operational artifacts`` () =
         [ input "one" "hello"
           Reply(
               turn 1L,
-              [ ReplyPart.ReplyContent(Text "working")
-                ReplyPart.ToolCall(ToolCallId(seq 2L, 0), call.contract, Args "{}") ]
+              [ ReplyPart.Content(Text "working")
+                ReplyPart.ToolCall(ToolCallId(seq 2L, 0), call.contract, ToolArgs "{}") ]
           )
           ToolResolved(
               ToolCallId(seq 2L, 0),
@@ -51,7 +51,7 @@ let ``operational attempt records round-trip`` () =
     let effectAttempt =
         { callId = ToolCallId(seq 2L, 0)
           contract = (contract "first").contract
-          args = Args "{}"
+          args = ToolArgs "{}"
           implementationDigest = Digest "impl"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision

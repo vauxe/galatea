@@ -23,7 +23,7 @@ let tests =
                     "every fitted prompt respects its complete budget"
                     (fun (PositiveInt chars) (events: Event list) ->
                         let catalog =
-                            { revision = Revision "empty"
+                            { revision = CatalogRevision "empty"
                               tools = [] }
 
                         let genesis = { constitution = []; pinned = [] }

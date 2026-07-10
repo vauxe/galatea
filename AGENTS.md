@@ -25,7 +25,7 @@ Before changing design-sensitive code, preserve these guardrails:
 - One process owns one store. Genesis and semantic history are authoritative;
   files outside SQLite are content-addressed data or rebuildable projections.
 - Preserve `FrameFit`, explicit elision, and unhideable exact `recall`. Memory,
-  status, discovery, wake, skill, and spawn remain product tools behind
+  status, discovery, wake, skill, and spawn remain built-in tools behind
   `CallTool`, not Core concepts.
 - External tool config grants reach only; provider disclosure/spend is separate
   owner authority. `run` and MCP are owner-trusted until OS confinement exists;
@@ -39,7 +39,7 @@ Before changing design-sensitive code, preserve these guardrails:
 
 - `src/Galatea.Core`: semantic algebra, pure projection, `assemble`, `decide`, and `due`.
 - `src/Galatea.Runtime`: single-writer loop, authority store, operational attempts, persistence, and serialization.
-- `src/Galatea.App`: owner config, ingress/provider/effect adapters, product tools, MCP mounting, spawn, and process wiring.
+- `src/Galatea.App`: owner config, ingress/provider/effect adapters, built-in tools, MCP mounting, spawn, and process wiring.
 - `mcp/`: project-owned MCP servers. They are external adapters, not runtime core.
 - `seed/`: runtime seed material, not developer documentation.
 - `docs/`: detailed design notes that are not first-read entry points.
@@ -76,7 +76,7 @@ Test kinds:
 - `e2e`: whole wired runtime with scripted or fake model adapter.
 - `live`: ignored unless explicitly enabled, and spends real provider usage. Use `GALATEA_E2E_LLM=1` + `GALATEA_E2E_CONFIG=<abs path>` for provider tests, and `GALATEA_E2E_AGENTS=1` for Claude/Codex MCP tools.
 
-`run`/session tests use Unix shell commands and are ignored off Unix. Product shell resolution remains platform-aware.
+`run`/session tests use Unix shell commands and are ignored off Unix. Shell resolution remains platform-aware.
 Full App tests bind loopback fake servers; rerun them outside restricted sandboxes if `TcpListener` reports `SocketException (13)`.
 
 The .NET SDK is pinned by `global.json`; `Directory.Build.props` treats compiler warnings as errors.

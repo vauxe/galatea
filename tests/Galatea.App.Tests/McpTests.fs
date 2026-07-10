@@ -305,11 +305,11 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     Expect.contains names (ToolName "test.pic") "should contain"
     Expect.contains names (ToolName "test.thread") "tools/list pagination should mount later pages"
 
-    match callTool reg (ToolName "test.echo") (Args "{\"msg\":\"hi\"}") with
+    match callTool reg (ToolName "test.echo") (ToolArgs "{\"msg\":\"hi\"}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "echoed" "should contain" // the result is quarantined as a Returned
     | Refused e -> failwith ("echo should return: " + refusalText e)
 
-    match callTool reg (ToolName "test.pic") (Args "{}") with
+    match callTool reg (ToolName "test.pic") (ToolArgs "{}") with
     | Returned [ Image _ ] -> () // an image block becomes a native Image part
     | _ -> failwith "an image result must map to an Image part"
 
@@ -319,9 +319,9 @@ let ``MCP client matches concurrent calls to their own responses by id`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    let a = invokeTool reg (ToolName "t.echo") (Args "{\"n\":1}")
+    let a = invokeTool reg (ToolName "t.echo") (ToolArgs "{\"n\":1}")
 
-    let b = invokeTool reg (ToolName "t.echo") (Args "{\"n\":2}")
+    let b = invokeTool reg (ToolName "t.echo") (ToolArgs "{\"n\":2}")
 
     Task.WhenAll(a, b).Wait()
 
@@ -338,7 +338,7 @@ let ``MCP maps a tool's isError result to an opaque Returned (the tool's own fai
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    match callTool reg (ToolName "t.boom") (Args "{}") with
+    match callTool reg (ToolName "t.boom") (ToolArgs "{}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "the tool failed" "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
 
@@ -350,7 +350,7 @@ let ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just 
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    match callTool reg (ToolName "t.thread") (Args "{}") with
+    match callTool reg (ToolName "t.thread") (ToolArgs "{}") with
     | Returned parts ->
         let txt = Format.partsText parts
         Expect.stringContains txt "OK" "the content answer is surfaced"
@@ -367,7 +367,7 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
 
     let call name =
         task {
-            let! raw = invokeTool reg (ToolName name) (Args "{}")
+            let! raw = invokeTool reg (ToolName name) (ToolArgs "{}")
 
             return!
                 Oversized.admitOutcome
@@ -404,7 +404,7 @@ let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / m
     let reg = ToolRegistry.create (Map.ofList entries)
 
     let echoed (a: string) =
-        match callTool reg (ToolName "t.echo") (Args a) with
+        match callTool reg (ToolName "t.echo") (ToolArgs a) with
         | Returned p -> Format.partsText p
         | Refused e -> failwith (refusalText e)
 
@@ -473,7 +473,7 @@ let ``MCP call fails fast (does not hang) once the transport is closed`` () =
 
     let failed =
         try
-            callTool reg (ToolName "t.echo") (Args "{}") |> ignore
+            callTool reg (ToolName "t.echo") (ToolArgs "{}") |> ignore
 
             false
         with _ ->
@@ -489,7 +489,7 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
     Expect.contains names (ToolName "test.prompt") "should contain"
 
     let txt name args =
-        match callTool reg (ToolName name) (Args args) with
+        match callTool reg (ToolName name) (ToolArgs args) with
         | Returned p -> Format.partsText p
         | Refused e -> failwith (refusalText e)
 
@@ -614,7 +614,7 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
                     (ToolName "h.ping")
                     "should contain" // listed over HTTP
 
-                match callTool reg (ToolName "h.ping") (Args "{}") with
+                match callTool reg (ToolName "h.ping") (ToolArgs "{}") with
                 | Returned p -> Expect.stringContains (Format.partsText p) "pong-via-http" "should contain" // the SSE-carried result reached the model
                 | Refused e -> failwith (refusalText e)
 
@@ -640,7 +640,7 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
 
-                let call = invokeTool reg (ToolName "h.ping") (Args "{}")
+                let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
 
                 Expect.isTrue
                     (call.Wait(TimeSpan.FromSeconds 8.0))
@@ -674,7 +674,7 @@ let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
 
-                let call = invokeTool reg (ToolName "h.ping") (Args "{}")
+                let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
 
                 let settled =
                     try
@@ -727,7 +727,7 @@ let ``find_tool searches the external tool catalog by keyword — exact substrin
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) BuiltinTools.findToolRef "should contain" // always present
 
     let find q =
-        match callTool tools BuiltinTools.findToolRef (Args q) with
+        match callTool tools BuiltinTools.findToolRef (ToolArgs q) with
         | Returned p -> Format.partsText p
         | Refused e -> failwith (refusalText e)
 
@@ -762,7 +762,7 @@ let ``mounted tools stay in the frame catalog and remain callable`` () =
     Expect.contains inFrame "run" "should contain" // resident — in every frame
     Expect.contains inFrame "files.read" "should contain" // mounted tools are visible for native tool calling
 
-    match callTool tools (ToolName "files.read") (Args "") with
+    match callTool tools (ToolName "files.read") (ToolArgs "") with
     | Returned p -> Expect.stringContains (Format.partsText p) "MCP-READ" "should contain"
     | Refused e -> failwith (refusalText e)
 
@@ -837,7 +837,7 @@ let ``Oversized response admission preserves text and call order in its bounded 
             [ ModelText "before"
               ModelToolCall
                   { tool = ToolName "run"
-                    args = Args "{}" }
+                    args = ToolArgs "{}" }
               ModelText(String.replicate 20000 "a") ]
             None
 

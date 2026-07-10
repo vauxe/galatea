@@ -47,7 +47,7 @@ let waitUntil (pred: unit -> bool) =
 
 let blobsIn () = FileBlobStore.create (tmpDir ())
 
-let invokeTool (tools: Tools) (name: ToolName) (args: Args) =
+let invokeTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) =
     let contract =
         tools.catalog().tools
         |> List.tryFind (fun definition -> definition.tool = name)
@@ -61,13 +61,13 @@ let invokeTool (tools: Tools) (name: ToolName) (args: Args) =
     | None ->
         System.Threading.Tasks.Task.FromResult(ToolOutcome.refused "binding_unavailable" "tool binding is unavailable")
 
-let callTool (tools: Tools) (name: ToolName) (args: Args) = (invokeTool tools name args).Result
+let callTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) = (invokeTool tools name args).Result
 
 let refusalText = ToolOutcome.refusalText
 
-let memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : ToolOutcome =
+let memoryTool (memory: CuratedMemory) (armWake: Instant -> unit) (name: string) (args: string) : ToolOutcome =
     let _, handler = (BuiltinTools.memoryAndWakeTools memory clock armWake).[name]
-    let outcome = (handler (Args args)).Result
+    let outcome = (handler (ToolArgs args)).Result
 
     match outcome, FileMemory.parseEditOf name args with
     | Returned _, Some(Ok edit) ->
