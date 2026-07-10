@@ -7,6 +7,7 @@ open System
 open System.IO
 open Expecto
 open FsCheck
+open FsCheck.FSharp
 
 // --- cross-platform ---
 // The run / session tests drive Unix shell commands (echo, head, /dev/zero, sleep), so they are Unix-only.
@@ -93,7 +94,9 @@ let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
 // generator: a counterexample then always means a real defect rather than null noise.
 type Generators =
     static member String() =
-        Arb.Default.String() |> Arb.filter (fun (s: string) -> not (isNull s))
+        ArbMap.defaults
+        |> ArbMap.arbitrary<string>
+        |> Arb.filter (fun s -> not (isNull s))
 
 let fsConfig =
     { FsCheckConfig.defaultConfig with
