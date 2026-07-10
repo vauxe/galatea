@@ -1,10 +1,9 @@
 namespace Galatea.App
 
 open System
-open System.Net.Http
-open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 module ModelRegistry =
 
@@ -73,61 +72,6 @@ module ModelRegistry =
 
     let defaultBaseUrlForKind (kind: ProviderKind) : string = defaultBaseUrl (kindName kind)
 
-    let private hasRequiredProviderShape (kind: ProviderKind option) (p: ProviderConfig) =
-        p.contextWindow.IsSome
-        && match kind with
-           | Some AnthropicKind -> p.maxTokens.IsSome
-           | Some OpenAiChatKind
-           | Some OpenAiResponsesKind
-           | Some OpenAiChatGptKind -> true
-           | None -> false
-
-    let discoverModel (kind: string) (baseUrl: string) (key: string) (model: string) : Task<int option * int option> =
-        task {
-            try
-                let trimmed = baseUrl.TrimEnd '/'
-
-                let target =
-                    match parseKind kind with
-                    | Some AnthropicKind ->
-                        Some(trimmed + "/v1/models/" + Uri.EscapeDataString model, Anthropic.anthropicAuth baseUrl key)
-                    | Some OpenAiChatKind
-                    | Some OpenAiResponsesKind ->
-                        Some(trimmed + "/models/" + Uri.EscapeDataString model, [ "Authorization", "Bearer " + key ])
-                    | Some OpenAiChatGptKind -> None // the ChatGPT backend serves no models endpoint — contextWindow must be configured
-                    | None -> None
-
-                match target with
-                | None -> return None, None
-                | Some(url, headers) ->
-                    use req = new HttpRequestMessage(HttpMethod.Get, url)
-
-                    for k, v in headers do
-                        req.Headers.TryAddWithoutValidation(k, v) |> ignore
-
-                    use cts = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 10.0)
-                    let! resp = http.SendAsync(req, cts.Token)
-
-                    if not resp.IsSuccessStatusCode then
-                        return None, None
-                    else
-                        let! body = resp.Content.ReadAsStringAsync()
-                        use doc = JsonDocument.Parse body
-                        let root = doc.RootElement
-
-                        let intField (name: string) =
-                            match root.TryGetProperty name with
-                            | true, v when v.ValueKind = JsonValueKind.Number ->
-                                match v.TryGetInt32() with
-                                | true, n -> Some n
-                                | _ -> None
-                            | _ -> None
-
-                        return intField "max_input_tokens", intField "max_tokens"
-            with _ ->
-                return None, None
-        }
-
     type ModelResolution =
         { effectiveCfg: ModelConfig
           contextTarget: int option
@@ -147,42 +91,12 @@ module ModelRegistry =
             |> Option.map authAvailable
             |> Option.defaultValue false
 
-        let effectiveCfg, contextTarget =
-            if known && keyed then
-                match Config.activeProvider cfg with
-                | Some p ->
-                    let key = Config.resolveKey p |> Option.defaultValue ""
+        let effectiveCfg = cfg
 
-                    let kindName =
-                        activeProviderKind |> Option.map kindName |> Option.defaultValue cfg.active
-
-                    let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl kindName)
-
-                    let discIn, discOut =
-                        if hasRequiredProviderShape activeProviderKind p then
-                            None, None
-                        else
-                            (discoverModel kindName baseUrl key p.model).Result
-
-                    let cw =
-                        p.contextWindow
-                        |> Option.orElse (discIn |> Option.map (fun w -> w - w / 20))
-                        |> Option.filter (fun w -> w >= 1000)
-
-                    let mt = p.maxTokens |> Option.orElse discOut
-
-                    { cfg with
-                        providers =
-                            Map.add
-                                cfg.active
-                                { p with
-                                    contextWindow = cw
-                                    maxTokens = mt }
-                                cfg.providers },
-                    cw
-                | None -> cfg, None
-            else
-                cfg, None
+        let contextTarget =
+            Config.activeProvider cfg
+            |> Option.bind (fun p -> p.contextWindow)
+            |> Option.filter (fun w -> w >= 1000)
 
         let kindName = activeKindName effectiveCfg
 
@@ -219,14 +133,14 @@ module ModelRegistry =
             elif Option.isNone contextTarget then
                 Some(
                     sprintf
-                        "could not determine the context window for model '%s' on provider '%s' — its models endpoint did not report one; set contextWindow in your config to use the provider"
+                        "no valid contextWindow is configured for model '%s' on provider '%s' — set contextWindow to at least 1000 to use the provider"
                         modelName
                         label
                 )
             elif kindName = Some "anthropic" && Option.isNone effMaxTokens then
                 Some(
                     sprintf
-                        "could not determine the output cap (maxTokens) for model '%s' on provider 'anthropic' — the models endpoint did not report one; set maxTokens in your config to use the provider"
+                        "no maxTokens is configured for model '%s' on provider 'anthropic' — set maxTokens to use the provider"
                         modelName
                 )
             else
@@ -242,7 +156,14 @@ module ModelRegistry =
           canUseProvider = Option.isNone stubReason }
 
     let stub: Model =
-        { respond =
+        { binding =
+            fun () ->
+                { identity = ModelIdentity "stub"
+                  provider = "stub"
+                  endpoint = "local"
+                  credentialPrincipal = "none"
+                  authorityRevision = Revision "unbound" }
+          respond =
             fun prompt _ct ->
                 let last =
                     prompt.recent
@@ -259,10 +180,14 @@ module ModelRegistry =
                     else
                         "(stub model) last input: " + last
 
-                Task.FromResult
-                    { text = text
-                      toolCalls = []
-                      reasoning = None } }
+                Task.FromResult(ModelResponse.textOnly text None) }
+
+    let authorize (revision: Revision) (model: Model) : Model =
+        { model with
+            binding =
+                fun () ->
+                    { model.binding () with
+                        authorityRevision = revision } }
 
     let internal fromResolvedConfig
         (blobs: BlobStore)

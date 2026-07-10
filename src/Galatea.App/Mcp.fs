@@ -383,19 +383,16 @@ module Mcp =
         else
             fallback ()
 
-    // The server is owner-trusted to run, but its bytes are untrusted: bound what one result can ingest so a buggy
-    // or compromised server can't OOM the process or fill the disk. (Assemble trims what reaches the PROMPT, but not
-    // what lands in State/ledger/blobs — so the cap belongs here, at ingest.)
-    [<Literal>]
-    let private maxText = 262144 // 256 KiB of text per result
-
+    // The server is owner-trusted to run, but its bytes are untrusted. Text stays complete and flows through the one
+    // Oversized boundary that preserves it in a blob. Binary media has a hard ingest bound; crossing it is Uncertain,
+    // never a truncated or fabricated Returned result.
     [<Literal>]
     let private maxImageBytes = 8388608 // 8 MiB per decoded image
 
     // result.content is an array of content items: {type:"text",text} | {type:"image",data(base64),mimeType} | … . Text
-    // becomes a Text part; an image becomes a native Image part via the BlobStore port (the reason ToolOutcome is Part
-    // list). Unknown content item types are dropped. An MCP `isError:true` is the tool's OWN failure → still an opaque
-    // Returned (the model sees it, attributed/untrusted), never a fabricated success and never a boundary Refused.
+    // becomes Text content; an image becomes native Image content via the BlobStore port. An MCP `isError:true` is the
+    // tool's OWN failure and remains an opaque Returned. Unsupported/malformed/oversized content makes the received
+    // result Uncertain rather than silently dropping bytes.
     let private resultToOutcome (blobs: BlobStore) (res: JsonElement) : Task<ToolOutcome> =
         task {
             let contentItems =
@@ -403,8 +400,8 @@ module Mcp =
                 | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for b in arr.EnumerateArray() -> b ]
                 | _ -> []
 
-            let parts = ResizeArray<Part>()
-            let mutable textLen = 0
+            let parts = ResizeArray<ContentPart>()
+            let issues = ResizeArray<string>()
 
             for item in contentItems do
                 match item.TryGetProperty "type" with
@@ -412,18 +409,8 @@ module Mcp =
                     match ty.GetString() with
                     | "text" ->
                         match item.TryGetProperty "text" with
-                        | true, txt when txt.ValueKind = JsonValueKind.String && textLen < maxText ->
-                            let s = txt.GetString()
-
-                            let s =
-                                if textLen + s.Length > maxText then
-                                    s.Substring(0, maxText - textLen)
-                                else
-                                    s
-
-                            parts.Add(Text s)
-                            textLen <- textLen + s.Length
-                        | _ -> ()
+                        | true, txt when txt.ValueKind = JsonValueKind.String -> parts.Add(Text(txt.GetString()))
+                        | _ -> issues.Add "a text item had no string text"
                     | "image" ->
                         match item.TryGetProperty "data", item.TryGetProperty "mimeType" with
                         | (true, d), (true, mt) when
@@ -432,43 +419,44 @@ module Mcp =
                             try
                                 let s = d.GetString()
 
-                                if s.Length <= maxImageBytes / 3 * 4 + 8 then
+                                if s.Length > maxImageBytes / 3 * 4 + 8 then
+                                    issues.Add "an image exceeded the 8 MiB ingest bound"
+                                else
                                     let bytes = Convert.FromBase64String s
 
                                     if bytes.Length <= maxImageBytes then
                                         let! ref = blobs.put (mt.GetString()) bytes
                                         parts.Add(Image ref)
-                                else
-                                    ()
+                                    else
+                                        issues.Add "an image exceeded the 8 MiB ingest bound"
                             with _ ->
-                                () // undecodable image → drop it, never fabricate
-                        | _ -> ()
-                    | _ -> () // unknown content item type — drop
-                | _ -> ()
+                                issues.Add "an image item contained invalid base64"
+                        | _ -> issues.Add "an image item lacked data or mimeType"
+                    | kind -> issues.Add("unsupported MCP content type: " + kind)
+                | _ -> issues.Add "an MCP content item had no string type"
             // Some servers (e.g. the Codex MCP server) return machine-readable fields — a thread / session id to
             // continue the conversation, structured results — ONLY in `structuredContent`, not in `content`. Surface
             // it as a text part (bounded) so the model can read those fields; without this they'd be silently dropped.
             match res.TryGetProperty "structuredContent" with
-            | true, sc when sc.ValueKind = JsonValueKind.Object && textLen < maxText ->
-                let s = "\n" + sc.GetRawText() // leading newline: it renders glued to the content otherwise
+            | true, sc when sc.ValueKind = JsonValueKind.Object -> parts.Add(Text("\n" + sc.GetRawText())) // leading newline: it renders glued to content otherwise
+            | true, _ -> issues.Add "structuredContent was not an object"
+            | false, _ -> ()
 
-                parts.Add(
-                    Text(
-                        if textLen + s.Length > maxText then
-                            s.Substring(0, maxText - textLen)
+            if issues.Count > 0 then
+                return
+                    Uncertain
+                        { stage = ResponseReceived
+                          code = "mcp_result_not_ingested"
+                          detail = String.concat "; " issues
+                          evidence = None }
+            else
+                return
+                    Returned(
+                        if parts.Count = 0 then
+                            [ Text "(no content)" ]
                         else
-                            s
+                            List.ofSeq parts
                     )
-                )
-            | _ -> ()
-
-            let parts =
-                if parts.Count = 0 then
-                    [ Text "(no content)" ]
-                else
-                    List.ofSeq parts
-
-            return Returned parts
         }
 
     // ---- mounting ----
@@ -600,7 +588,7 @@ module Mcp =
             return List.ofSeq items
         }
 
-    // resources/read → its `contents` items (text, or a base64 blob → a native Image, else an honest marker), bounded.
+    // resources/read → complete text or a bounded native image. Unsupported/malformed/oversized binary is Uncertain.
     let private contentsToOutcome (blobs: BlobStore) (res: JsonElement) : Task<ToolOutcome> =
         task {
             let items =
@@ -608,22 +596,12 @@ module Mcp =
                 | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for x in arr.EnumerateArray() -> x ]
                 | _ -> []
 
-            let parts = ResizeArray<Part>()
-            let mutable textLen = 0
+            let parts = ResizeArray<ContentPart>()
+            let issues = ResizeArray<string>()
 
             for it in items do
                 match it.TryGetProperty "text" with
-                | true, t when t.ValueKind = JsonValueKind.String && textLen < maxText ->
-                    let s = t.GetString()
-
-                    let s =
-                        if textLen + s.Length > maxText then
-                            s.Substring(0, maxText - textLen)
-                        else
-                            s
-
-                    parts.Add(Text s)
-                    textLen <- textLen + s.Length
+                | true, t when t.ValueKind = JsonValueKind.String -> parts.Add(Text(t.GetString()))
                 | _ ->
                     match it.TryGetProperty "blob", it.TryGetProperty "mimeType" with
                     | (true, b), (true, mt) when
@@ -632,15 +610,8 @@ module Mcp =
                         try
                             let s = b.GetString()
 
-                            if s.Length > maxImageBytes / 3 * 4 + 8 then // bound the base64 STRING before decoding, so an oversized blob can't OOM the process
-                                parts.Add(
-                                    Text(
-                                        sprintf
-                                            "(oversized binary resource — ~%d bytes, %s)"
-                                            (s.Length / 4 * 3)
-                                            (mt.GetString())
-                                    )
-                                )
+                            if s.Length > maxImageBytes / 3 * 4 + 8 then
+                                issues.Add "a binary resource exceeded the 8 MiB ingest bound"
                             else
                                 let bytes = Convert.FromBase64String s
 
@@ -650,21 +621,29 @@ module Mcp =
                                 then
                                     let! ref = blobs.put (mt.GetString()) bytes
                                     parts.Add(Image ref)
+                                elif bytes.Length > maxImageBytes then
+                                    issues.Add "a binary resource exceeded the 8 MiB ingest bound"
                                 else
-                                    parts.Add(
-                                        Text(sprintf "(binary resource — %d bytes, %s)" bytes.Length (mt.GetString()))
-                                    )
+                                    issues.Add("unsupported binary resource media type: " + mt.GetString())
                         with _ ->
-                            ()
-                    | _ -> ()
+                            issues.Add "a binary resource contained invalid base64"
+                    | _ -> issues.Add "a resource item was neither text nor a typed blob"
 
-            return
-                Returned(
-                    if parts.Count = 0 then
-                        [ Text "(empty resource)" ]
-                    else
-                        List.ofSeq parts
-                )
+            if issues.Count > 0 then
+                return
+                    Uncertain
+                        { stage = ResponseReceived
+                          code = "mcp_resource_not_ingested"
+                          detail = String.concat "; " issues
+                          evidence = None }
+            else
+                return
+                    Returned(
+                        if parts.Count = 0 then
+                            [ Text "(empty resource)" ]
+                        else
+                            List.ofSeq parts
+                    )
         }
 
     // prompts/get → its `messages` flattened to attributed text (role: text).

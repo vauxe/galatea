@@ -17,6 +17,18 @@ module OpenAiChat =
             for t in prepare recent do
                 match t.role with
                 | Agent ->
+                    let mutable sawCall = false
+
+                    for part in t.content do
+                        match part with
+                        | PresentedCall _ -> sawCall <- true
+                        | MessageContent(Text _) when sawCall ->
+                            invalidOp "OpenAI Chat cannot represent assistant text after a tool call"
+                        | MessageContent(Image _) ->
+                            invalidOp "OpenAI Chat cannot represent an assistant-authored image"
+                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
+                        | MessageContent(Text _) -> ()
+
                     let toolCalls = callsOf t.content
 
                     let tc =
@@ -41,7 +53,7 @@ module OpenAiChat =
                                    tool_calls = List.toArray tc |}
                         )
                 | Tool ->
-                    for id, _, o in resultsOf t.content do
+                    for id, o in resultsOf t.content do
                         out.Add(
                             box
                                 {| role = "tool"
@@ -50,7 +62,7 @@ module OpenAiChat =
                         )
                 | User _ ->
                     let! parts =
-                        t.content
+                        contentOf t.content
                         |> List.map (partContent nativeText (openAiImg blobs))
                         |> List.toArray
                         |> Task.WhenAll
@@ -64,9 +76,9 @@ module OpenAiChat =
             return List.ofSeq out
         }
 
-    let openAiTools (catalog: ToolCatalog) : obj[] =
+    let openAiTools (catalog: ToolCatalogView) : obj[] =
         catalog.tools
-        |> List.map (fun s ->
+        |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
             box
@@ -216,12 +228,15 @@ module OpenAiChat =
                                     args = Args(a.ToString()) } ]
 
                 return
-                    { text = text.ToString()
-                      toolCalls = requests
-                      reasoning =
-                        match reasoning.ToString() with
-                        | "" -> None
-                        | r -> Some r }
+                    ModelResponse.ofParts
+                        ((if text.Length = 0 then
+                              []
+                          else
+                              [ ModelText(text.ToString()) ])
+                         @ (requests |> List.map ModelToolCall))
+                        (match reasoning.ToString() with
+                         | "" -> None
+                         | r -> Some r)
         }
 
     let create
@@ -233,7 +248,8 @@ module OpenAiChat =
         (stream: string -> unit)
         (reportUsage: string -> unit)
         : Model =
-        { respond =
+        { binding = fun () -> modelBinding "openai-chat" model baseUrl (key ())
+          respond =
             fun prompt ct ->
                 task {
                     let! msgs = openAiMessages blobs prompt.recent

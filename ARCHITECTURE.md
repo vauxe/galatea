@@ -28,7 +28,7 @@ semantic judge. Those may compose outside the substrate.
 | loop | The single writer that folds events, opens attempts, records outcomes, and repeats when due. |
 | message | A model-facing projection of semantic history, never authoritative state. |
 | command | A pure-core dispatch request. The only command is `CallTool`; calling the model is cadence. |
-| tool access | Owner-granted, mechanically enforceable external tool reach. |
+| tool access | Owner-selected external reach whose enforcement strength is explicit in its adapter. |
 | provider authority | Owner permission to disclose a frame to a provider and incur its cost. |
 | provider artifact | Provider-private continuation data bound to one exact model-view lineage, outside semantic replies. |
 | product tool | Useful vocabulary such as memory, status, discovery, wake, skill, or spawn; not Semantic Core. |
@@ -91,8 +91,10 @@ Galatea's chosen stances:
   it.
 - One store has one exclusive writer. Expected-head checks and storage
   constraints reject stale or conflicting commits.
-- Inputs commit idempotently by `(principal, inputId)`. Conflicting reuse is
-  refused.
+- Inputs commit idempotently by `(principal, inputId)` and the digest of the raw
+  authenticated payload. Context-dependent admission may replace that payload
+  with a lossless bounded view, but never changes retry identity. Conflicting
+  reuse is refused before another model cadence.
 - Replies record their actual observation frontier, frame digest, model, and
   catalog revision.
 - `decide`, `due`, and `assemble` are pure and total. IO, time, persistence,
@@ -109,8 +111,10 @@ Galatea's chosen stances:
   becomes agent history.
 - The standing frame never silently trims mandatory material. Omitted history is
   marked and exactly reachable through built-in bounded `recall`.
-- Committed replies are externally delivered idempotently. Pre-commit streams,
-  if shown, are explicitly provisional.
+- Reply delivery starts only after semantic commit. Every delivery carries its
+  stable semantic sequence; a crash may redeliver it, so consumers deduplicate
+  by that sequence. Default stdout is unambiguous JSONL and never presents
+  pre-commit provider deltas.
 - Runtime code contains no persona, semantic approver, critic, hidden summary,
   completion judge, default heartbeat, step cap, or anti-repeat rule.
 
@@ -235,8 +239,7 @@ Backoff, budget, or pause controls retry of the still-owed step.
 
 Operational records share the authority store with semantic history but never
 project as agent experience. They cover model/effect attempts, authority and
-catalog revisions, delivery, product timers/sessions, snapshots, and provider
-artifacts.
+catalog revisions, delivery, product timers, snapshots, and provider artifacts.
 
 ```text
 Effect: NoAttempt -> OpenAndInvoke -> Terminal
@@ -248,32 +251,54 @@ Model:  Due -> AttemptOpen -> ReplyAccepted
                       + failure -> Paused/Retryable
 ```
 
-For effects, validation and immutable implementation binding precede attempt
-opening. Authority validation and opening are one linearization transaction and
-occur before DNS, authentication refresh, process start, or any other external
-IO. An opened attempt may use trusted tool-specific reconciliation; bounded
-inconclusive reconciliation terminates as `Uncertain`. A pre-open refusal has no
-attempt to close.
+For effects, activating a catalog atomically records exactly one concrete
+adapter/configuration binding for each public contract. Validation against that
+immutable binding precedes attempt opening. Authority validation and opening
+are one linearization transaction and occur before DNS, authentication refresh,
+process start, or any other external IO. An opened attempt may use trusted
+tool-specific reconciliation; bounded inconclusive reconciliation terminates as
+`Uncertain`. A pre-open refusal has no attempt to close.
 
 For model calls, the attempt binds semantic frontier, frame digest, provider,
 credential principal, disclosure authority, catalog revision, and budget. Reply
 acceptance, attempt closure, and provider-artifact binding commit atomically.
 
 Likewise, `ToolResolved` and closure of an opened effect attempt commit
-atomically. Input acknowledgement follows commit; identical retry returns the
-original sequence, conflicting retry is refused. Open model attempts contain no
-accepted decision: recovery records interruption and leaves semantic `due`
-unchanged. Committed output uses a sequence-idempotent outbox or cursor read.
+atomically. Product memory edits are intent until a matching successful
+`ToolResolved` commits; the current memory view and its file projection advance
+from that event and its exact commit timestamp. An identical raw-payload retry
+reuses the existing semantic fact without creating model cadence, while
+conflicting reuse is refused. Open model attempts contain no accepted decision:
+recovery records interruption and leaves semantic `due` unchanged. Committed
+output is a durable cursor: delivery is at least once and the semantic sequence
+is its deduplication key.
 
 ## Standing Frame And Memory
 
 Every model call receives genesis, the presented tool-catalog view, mandatory
 provenance/elision metadata, any configured pinned product memory, and the recent
 semantic tail that fits. `FrameFit` rejects changes that would make mandatory
-material unschedulable. Oversized variable content is stored whole behind a
-content-addressed handle and receives a bounded deterministic projection;
-otherwise `assemble` returns `Overflow` and the runtime pauses without inventing
-history.
+material unschedulable. Before any variable-sized semantic event commits, the
+loop tests the actual candidate frame. If necessary, it stores full content in a
+typed content-addressed blob and admits the largest preview that really fits. A
+structured content list becomes one composite blob and one handle, so its
+minimal representation has a fixed upper bound independent of the original part
+count. A mixed model response keeps calls in place and replaces each contiguous
+text run with a marker backed by one exact ordered-response blob.
+There is no guessed per-message threshold. If even the minimal lossless view
+cannot fit, the operation stops without inventing history.
+
+Blob addresses bind media type and bytes; references also carry the derived byte
+length. Assembly charges a conservative size-derived image cost. Memory
+admission and provider rendering resolve the complete reference through the
+verified store. Missing, corrupt, relabeled, or resized references stop instead
+of changing the committed frame behind its digest.
+
+A successful product-memory result changes the next standing frame. Before that
+`ToolResolved` commits, outcome admission therefore tests the complete candidate
+group against the prospective pinned frame, including every remaining result
+reservation. A derived edit that cannot close is refused and never becomes
+current memory.
 
 Exact, attributed, bounded `recall` is the only substrate memory requirement.
 Curated memory, pinning, checkpoints, literal or semantic search, and transparent
@@ -282,7 +307,12 @@ memory files are product choices behind `CallTool`. Their contract is in
 
 ## Provider Dialects
 
-Semantic history is provider-neutral; adapters render it to native APIs.
+Semantic history is provider-neutral; adapters render it to native APIs. The
+provider boundary returns one ordered sequence of text and tool-call parts;
+validation preserves the dialect's logical order. Dialects with ordered sibling
+items preserve authored interleaving. OpenAI Chat defines assistant `content`
+and `tool_calls` as separate fields, so its logical order is content followed by
+calls; SSE chunk arrival does not create a stronger semantic order.
 
 | neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses |
 |---|---|---|---|
@@ -304,10 +334,12 @@ remain outside `Reply`, and are never semantic authority. OpenAI Responses uses
 
 ## Tool Access
 
-All acts other than speaking are tools behind `CallTool`. `ToolAccess` grants
-mechanically enforceable external reach for configured filesystem, process, and
-MCP tools; it does not authorize model-provider disclosure. Exact `recall` is
-built in and cannot be hidden by external tool policy.
+All acts other than speaking are tools behind `CallTool`. External configuration
+selects owner-authorized reach; it does not authorize model-provider disclosure.
+The current build exposes only unconfined `run` and owner-trusted MCP adapters.
+It exposes no path-string `fs_*` capability: bounded filesystem reach waits for
+an OS-backed boundary that can actually enforce it. Exact `recall` is built in
+and cannot be hidden by external tool policy.
 
 Memory, status, discovery, wake, skill, and spawn are useful product tools, not
 Semantic Core. Spawn creates a separate child history and remains delegation,
@@ -333,9 +365,10 @@ checks. An open effect is reconcile-only. A terminal call never executes again.
 An open model attempt has no accepted reply and leaves `due` unchanged.
 
 One process owns the store lock. Genesis, semantic append, attempts, outcomes,
-delivery, snapshot watermarks, and product wake/session state commit without
-contradictory durable combinations. Projection failure is surfaced and repaired
-from SQLite; it never overrides authority.
+delivery, snapshot watermarks, and product wake state commit without
+contradictory durable combinations. Ephemeral process sessions are not durable
+substrate state. Projection failure is surfaced and repaired from SQLite; it
+never overrides authority.
 
 Point-in-time rollback means cloning genesis and a semantic prefix into a new
 store, including referenced blobs. It never erases old history or undoes world
@@ -357,6 +390,6 @@ Galatea does not promise:
   compromised host;
 - infinite capacity. The rule is lossless-or-stop, never silent eviction.
 
-Provider/model drift, transport identity, OS confinement, bit-rot detection,
+Provider/model drift, transport identity, OS confinement, proactive bit-rot scrubbing,
 back-pressure, and durable timers remain explicit boundary concerns rather than
 claims of the Semantic Core.

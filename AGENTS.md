@@ -27,9 +27,10 @@ Before changing design-sensitive code, preserve these guardrails:
 - Preserve `FrameFit`, explicit elision, and unhideable exact `recall`. Memory,
   status, discovery, wake, skill, and spawn remain product tools behind
   `CallTool`, not Core concepts.
-- `ToolAccess` grants external tool reach only; provider disclosure/spend is
-  separate owner authority. Higher-precedence arrays replace earlier arrays so
-  reach can be revoked.
+- External tool config grants reach only; provider disclosure/spend is separate
+  owner authority. `run` and MCP are owner-trusted until OS confinement exists;
+  path-string `fs_*` tools stay absent. Higher-precedence arrays replace earlier
+  arrays so reach can be revoked.
 - Keep persona, semantic approval, critics, hidden summaries, workflow,
   supervision, agendas, and mailboxes out of the runtime Core. Full rationale is
   in [ARCHITECTURE.md](ARCHITECTURE.md).

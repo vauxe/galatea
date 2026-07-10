@@ -18,32 +18,37 @@ module OpenAiResponses =
             for t in prepare recent do
                 match t.role with
                 | Agent ->
-                    for r in replayReasoning binding t do
+                    for r in replayArtifact binding t do
                         out.Add r
 
-                    let text = textOf t.content
+                    for part in t.content do
+                        match part with
+                        | MessageContent(Text text) when text <> "" ->
+                            out.Add(
+                                box
+                                    {| ``type`` = "message"
+                                       role = "assistant"
+                                       content =
+                                        [| box
+                                               {| ``type`` = "output_text"
+                                                  text = text |} |] |}
+                            )
+                        | MessageContent(Text _) -> ()
+                        | MessageContent(Image _) ->
+                            invalidOp "OpenAI Responses cannot represent an assistant-authored image"
+                        | PresentedCall(id, contract, Args args) ->
+                            let (ToolName name) = contract.name
 
-                    if text <> "" then
-                        out.Add(
-                            box
-                                {| ``type`` = "message"
-                                   role = "assistant"
-                                   content =
-                                    [| box
-                                           {| ``type`` = "output_text"
-                                              text = text |} |] |}
-                        )
-
-                    for id, name, a in callsOf t.content do
-                        out.Add(
-                            box
-                                {| ``type`` = "function_call"
-                                   call_id = wireId id
-                                   name = name
-                                   arguments = a |}
-                        )
+                            out.Add(
+                                box
+                                    {| ``type`` = "function_call"
+                                       call_id = wireId id
+                                       name = name
+                                       arguments = args |}
+                            )
+                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
                 | Tool ->
-                    for id, _, o in resultsOf t.content do
+                    for id, o in resultsOf t.content do
                         out.Add(
                             box
                                 {| ``type`` = "function_call_output"
@@ -51,7 +56,7 @@ module OpenAiResponses =
                                    output = outcomeWireText o |}
                         )
                 | User _ ->
-                    let! parts = t.content |> List.map userPart |> List.toArray |> Task.WhenAll
+                    let! parts = contentOf t.content |> List.map userPart |> List.toArray |> Task.WhenAll
 
                     out.Add(
                         box
@@ -63,9 +68,9 @@ module OpenAiResponses =
             return List.ofSeq out
         }
 
-    let responsesTools (catalog: ToolCatalog) : obj[] =
+    let responsesTools (catalog: ToolCatalogView) : obj[] =
         catalog.tools
-        |> List.map (fun s ->
+        |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
             box
@@ -127,31 +132,35 @@ module OpenAiResponses =
         use doc = JsonDocument.Parse txt
         let output = arrProp doc.RootElement "output"
 
-        let text =
-            output
-            |> List.filter (fun it -> strProp it "type" "" = "message")
-            |> List.collect (fun it -> arrProp it "content")
-            |> List.filter (fun c -> strProp c "type" "" = "output_text")
-            |> List.map (fun c -> strProp c "text" "")
-            |> String.concat ""
+        let requiredCallString field (it: JsonElement) =
+            match tryProp it field with
+            | Some v when v.ValueKind = JsonValueKind.String ->
+                let value = v.GetString()
 
-        let toolCalls =
-            let requiredCallString field (it: JsonElement) =
-                match tryProp it field with
-                | Some v when v.ValueKind = JsonValueKind.String ->
-                    let value = v.GetString()
+                if System.String.IsNullOrWhiteSpace value then
+                    failwithf "responses function_call missing %s" field
+                else
+                    value
+            | _ -> failwithf "responses function_call missing %s" field
 
-                    if System.String.IsNullOrWhiteSpace value then
-                        failwithf "responses function_call missing %s" field
-                    else
-                        value
-                | _ -> failwithf "responses function_call missing %s" field
+        let parts =
+            [ for item in output do
+                  match strProp item "type" "" with
+                  | "message" ->
+                      let text =
+                          arrProp item "content"
+                          |> List.filter (fun content -> strProp content "type" "" = "output_text")
+                          |> List.map (fun content -> strProp content "text" "")
+                          |> String.concat ""
 
-            output
-            |> List.filter (fun it -> strProp it "type" "" = "function_call")
-            |> List.map (fun it ->
-                { tool = ToolName(requiredCallString "name" it)
-                  args = Args(requiredCallString "arguments" it) })
+                      if text <> "" then
+                          yield ModelText text
+                  | "function_call" ->
+                      yield
+                          ModelToolCall
+                              { tool = ToolName(requiredCallString "name" item)
+                                args = Args(requiredCallString "arguments" item) }
+                  | _ -> () ]
 
         let reasoning =
             output
@@ -175,9 +184,7 @@ module OpenAiResponses =
                 | [] -> None
                 | xs -> Some("[" + String.concat "," xs + "]")
 
-        { text = text
-          toolCalls = toolCalls
-          reasoning = reasoning }
+        { parts = parts; artifact = reasoning }
 
     let responsesStreamReply
         (stream: string -> unit)
@@ -368,10 +375,11 @@ module OpenAiResponses =
         (stream: string -> unit)
         (reportUsage: string -> unit)
         : Model =
-        { respond =
+        { binding = fun () -> modelBinding dialect model baseUrl (bindingKey ())
+          respond =
             fun prompt ct ->
                 task {
-                    let binding = reasoningBinding dialect model baseUrl (bindingKey ())
+                    let binding = artifactBinding dialect model baseUrl (bindingKey ())
                     let! input = responsesInput blobs binding prompt.recent
                     let instructions = renderSystem prompt
                     let cacheKey = promptCacheKey |> Option.defaultValue (cacheKeyOf instructions)
@@ -403,7 +411,7 @@ module OpenAiResponses =
                                 return! send ()
                         }
 
-                    return envelopeReasoning binding reply
+                    return envelopeArtifact binding reply
                 } }
 
     let create

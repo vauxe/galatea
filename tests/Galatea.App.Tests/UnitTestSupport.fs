@@ -35,7 +35,8 @@ let sessionIdOf (o: ToolOutcome) =
     | Returned parts ->
         let text = Format.partsText parts
         text.Substring(text.IndexOf "session " + 8).Split(' ').[0]
-    | Refused e -> failwith ("session open should succeed: " + e)
+    | Refused e -> failwith ("session open should succeed: " + ToolOutcome.refusalText e)
+    | Uncertain e -> failwith ("session open outcome was uncertain: " + e.detail)
 
 let waitUntil (pred: unit -> bool) =
     let mutable n = 0
@@ -46,6 +47,32 @@ let waitUntil (pred: unit -> bool) =
 
 let blobsIn () = FileBlobStore.create (tmpDir ())
 
+let invokeTool (tools: Tools) (name: ToolName) (args: Args) =
+    let contract =
+        tools.catalog().tools
+        |> List.tryFind (fun definition -> definition.tool = name)
+        |> Option.map _.contract
+        |> Option.defaultValue
+            { name = name
+              contractDigest = Digest "not-presented" }
+
+    match tools.resolve contract with
+    | Some binding -> binding.invoke args
+    | None ->
+        System.Threading.Tasks.Task.FromResult(ToolOutcome.refused "binding_unavailable" "tool binding is unavailable")
+
+let callTool (tools: Tools) (name: ToolName) (args: Args) = (invokeTool tools name args).Result
+
+let refusalText = ToolOutcome.refusalText
+
 let memoryTool (memory: Memory) (armWake: Instant -> unit) (name: string) (args: string) : ToolOutcome =
     let _, handler = (BuiltinTools.memoryAndWakeTools memory clock armWake).[name]
-    (handler (Args args)).Result
+    let outcome = (handler (Args args)).Result
+
+    match outcome, FileMemory.parseEditOf name args with
+    | Returned _, Some(Ok edit) ->
+        let (Instant committedAt) = clock.now ()
+        memory.commit committedAt edit |> _.GetAwaiter().GetResult()
+    | _ -> ()
+
+    outcome

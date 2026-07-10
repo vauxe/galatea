@@ -25,6 +25,7 @@
     <Compile Include="Model/Registry.fs" />
     <Compile Include="Model/Facade.fs" />
     <Compile Include="Genesis.fs" />
+    <Compile Include="FrameFit.fs" />
     <Compile Include="Spawn.fs" />
     <Compile Include="Wiring.fs" />
     <Compile Include="Program.fs" />

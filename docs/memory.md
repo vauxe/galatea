@@ -23,14 +23,18 @@ The model is stateless and the context window is finite. Therefore:
 | genesis baseline | authoritative SQLite copy of the constitution and optional initial profile, with source and digests |
 | semantic history | append-only `Input`, `Reply`, and `ToolResolved` events; the agent's experience |
 | operational records | attempts, authority/catalog revisions, provider artifacts, delivery, and runtime failure; not agent experience |
-| current memory set | a map of legible files under `memory/`, derived from the optional genesis profile plus journaled memory tools; each entry may be pinned into every frame |
+| current memory set | an in-memory map folded from the optional genesis profile plus successful journaled memory edits; each entry may be pinned into every frame |
 | projected messages | model-facing view derived from semantic events and their recorded frontiers |
 | recent window | bounded tail assembled for the next model call |
 | search index | deferred derived index; never source of truth |
 
-The file set is the current memory projection. SQLite holds genesis, semantic
-history, and the product memory edit evidence. A correction rewrites the current item
-through a journaled call; the old value remains reachable through history.
+SQLite genesis and semantic history determine the current memory set. Files under
+`memory/` are repaired human-readable projections only; deleting, corrupting, or
+editing one cannot change the live frame or recall view. A correction goes
+through a journaled tool call; the old value remains reachable through history.
+The call records intent; only its successful `ToolResolved` advances the current
+set, using the terminal event's commit timestamp. The live map and files are
+derived after that semantic commit and are rebuilt from the same fold on restart.
 
 ## Tools
 
@@ -47,8 +51,9 @@ through a journaled call; the old value remains reachable through history.
 - `retire`: remove a current curated item (its pin goes with it).
 - `recall`: read current memory items or raw history by exact filters.
 
-Raw fs access cannot edit the store or `memory/`; curation goes through memory
-tools so the authority store remains authoritative.
+The current build exposes no project-owned raw filesystem tool. Curation goes
+through memory tools so every accepted change has semantic evidence; an
+owner-mounted MCP adapter is separate external reach.
 
 ## Recall
 
@@ -65,16 +70,18 @@ tools so the authority store remains authoritative.
 - an exclusive `beforeSeq` cursor and `nextBeforeSeq` continuation; filters apply
   before the limit, so repeating the same query with the returned cursor reaches
   every matching record without gaps or duplicates,
-- blob-bearing records retain a selector made from semantic sequence and part
-  index; exact follow-up recall returns that image or bounded blob content with
-  offset continuation rather than replacing it with a summary,
+- blob-bearing records retain semantic sequence and part indexes plus their
+  content-addressed image/blob handle; `scope:blob` returns that image or bounded
+  text content with `nextOffset` continuation rather than replacing it with a
+  summary,
 - readable provider artifacts are recalled separately by reply sequence with
   their complete view-lineage binding and provenance; they are operational
   artifacts, not semantic reply content,
 - honest empty result when nothing matches.
 
 Under `scope:history`, each semantic event projects to one or more attributed
-records, and `source` names its origin. These are what a `kind:` / `source:`
+records, including an explicit record for an empty input, reply, or returned
+result. `source` names its origin. These are what a `kind:` / `source:`
 filter matches:
 
 | kind | semantic event | source |
@@ -95,31 +102,16 @@ when corrupt.
 
 ## Overflow
 
-Near the context budget, the runtime may append an idempotent substrate `Input`
-with a stable `InputId` and trusted substrate principal. The model may answer
-with a checkpoint as plain reply text: a synthesis of the current working
-context.
-
-The runtime does not create or identify checkpoint content. It only trims old
-verbatim from the prompt view, not from semantic history, and a trimmed view
-carries a mechanical elision mark. That mark is mandatory prompt metadata, not
-ordinary recent history, so it is not the first item lost when the ordinary tail
-fills the budget.
-
-The checkpoint is:
-
-- a normal `Reply` event,
-- model-authored,
-- not a tool call,
-- not a runtime summary,
-- not a template unless the seed asks for one.
-
-A checkpoint reply follows normal cadence: with no tool calls and no input newer
-than its observed frontier, it rests. A mid-task checkpoint therefore carries
-its continuation in the same reply through tool calls or an optional armed
-`wake` product tool.
-
-Microcompaction of bulky old tool output is deferred and should be cache-gated.
+The runtime trims only the projected recent tail, never semantic history. A
+trimmed view carries mandatory mechanical elision metadata and exact `recall`
+coordinates. The runtime creates no summary or checkpoint event. Every input,
+model response, and tool result is tested as an actual candidate frame before
+commit. Content that does not fit is stored behind typed content-addressed blobs;
+the loop then admits the largest preview that satisfies the real frame predicate.
+Structured content uses one typed composite blob and one handle, so the minimal
+view is bounded independently of the number of original parts. Mixed model
+responses retain calls between bounded text-run markers backed by one exact
+ordered-response blob. There is no fixed per-message threshold.
 
 ## Furnishing
 
@@ -130,12 +122,21 @@ decides what is pinned; the frame is never trimmed or ranked. The mechanical
 genesis, provider activation, catalog changes, and every edit to a resulting
 pinned entry. A change that would make the standing frame unschedulable is
 refused without changing memory.
-Only the recent tail shrinks to fit the budget. A single oversized newest
-message is stored whole behind a content handle and receives a bounded
-projection. If mandatory material still cannot fit, assembly returns `Overflow`
-and the runtime pauses without creating semantic history. The working context is
-not separately furnished; recent messages and any model-authored checkpoint
-carry it.
+Only the recent tail shrinks to fit the budget. A multi-tool reply reserves room
+for a minimal result for every accepted call; each real result is admitted while
+preserving that closed-group invariant. If even a handle-only candidate cannot
+fit, the operation stops without committing fabricated semantic history. The
+working context is not separately furnished; recent messages carry it.
+
+For a successful memory edit, the terminal result is also admitted against the
+prospective pinned frame and the complete current candidate group. The live map
+advances only after that exact `ToolResolved` commits; a fixed standing-frame
+reserve is not used as a substitute for this check.
+
+Blob addresses cover media type and bytes together; image handles also carry the
+derived byte length. Memory admission and provider rendering resolve the entire
+tuple through the verified store before use. Missing, corrupt, relabeled, or
+resized handles fail rather than changing what a recorded frame digest means.
 
 `spawn` children have separate genesis, semantic history, and memory sets.
 Parent memory is not implicitly shared.

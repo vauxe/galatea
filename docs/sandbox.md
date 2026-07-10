@@ -27,9 +27,11 @@ The final sandbox covers every local external process Galatea starts:
 - future local external-process tools mounted through `CallTool`.
 
 Built-in structured/product tools keep their own in-process contracts. Exact
-`recall` is substrate-required; bounded `fs_*`, memory, status, discovery, wake,
-skill, and spawn are Galatea product tools. Bounded `fs_*` tools must never
-expose the authority store.
+`recall` is substrate-required; memory, status, discovery, wake, skill, and spawn
+are Galatea product tools. The current build exposes no `fs_*` tool: path-string
+validation cannot prove filesystem confinement. Any future bounded filesystem
+tool belongs behind this managed OS boundary and must never expose an authority
+store.
 
 Streamable HTTP MCP endpoints are explicit network reach, not local processes.
 They use the endpoint policy below.

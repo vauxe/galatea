@@ -9,141 +9,12 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-// The boundary between the runtime instance and external systems: one ToolAccess value bounds what a tool may reach.
-// It is not a judge of intent; it is a mechanism-enforced bound. The substrate is never exposed through fs tools.
-type ToolAccess =
-    { reads: string list // directories the tool may read
-      writes: string list // directories the tool may write (default: a fresh scratch dir)
-      timeout: TimeSpan }
+// Execution control for the explicitly owner-trusted process adapter. Filesystem roots are not represented here:
+// path strings cannot enforce a filesystem capability, so bounded fs tools stay absent until an OS-backed boundary exists.
+type ToolAccess = { timeout: TimeSpan }
 
-[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
-module ToolAccess =
-
-    // A real path: resolve EVERY component's symlinks (not just the leaf), so a path through a symlinked
-    // intermediate directory (e.g. work/peek → store) canonicalizes to its true target. Path.GetFullPath resolves
-    // `..` but no symlinks; resolving only the leaf (the old bug) misses an intermediate-dir link that escapes a
-    // access path into the store. Resolve the parent first (recursively), then the leaf's own link chain. A path that
-    // doesn't exist yet (a file about to be written) keeps its real, resolved parent.
-    let rec private canon (p: string) : string =
-        let full = Path.GetFullPath p
-
-        match Path.GetDirectoryName full with
-        | null
-        | "" -> full // a root (e.g. "/")
-        | parent ->
-            let realParent = canon parent
-            let combined = Path.Combine(realParent, Path.GetFileName full)
-            // resolve the leaf's whole link chain (returnFinalTarget = true) whether it's a dir or a file link.
-            let resolved =
-                try
-                    let di = DirectoryInfo combined
-
-                    if di.Exists then
-                        match di.ResolveLinkTarget true with
-                        | null -> None
-                        | t -> Some t.FullName
-                    else
-                        let fi = FileInfo combined
-
-                        if fi.Exists then
-                            match fi.ResolveLinkTarget true with
-                            | null -> None
-                            | t -> Some t.FullName
-                        else
-                            None
-                with _ ->
-                    None
-
-            match resolved with
-            | Some target -> canon target // re-normalize the resolved target (firmlinks, intermediate links) for a consistent realpath; a final target is never itself a link, so this terminates
-            | None -> combined
-
-    // Path comparison: case-insensitive on macOS/Windows (whose default filesystems are), case-sensitive on Linux.
-    // So the store guard never misses a case-variant of the store on a case-insensitive FS, and an access entry never
-    // widens to a differently-cased sibling on a case-sensitive one. Both directions stay fail-closed.
-    let private pathCmp =
-        if RuntimeInformation.IsOSPlatform OSPlatform.Linux then
-            StringComparison.Ordinal
-        else
-            StringComparison.OrdinalIgnoreCase
-
-    let private eq (a: string) (b: string) = String.Equals(a, b, pathCmp)
-
-    // `p` is strictly under `root` (root's subtree, not root itself). Don't double the separator when root is the
-    // filesystem root "/" (else the prefix "//" matches nothing and a "/" access entry would be silently accepted-but-inert).
-    let private under (root: string) (p: string) =
-        let sep = Path.DirectorySeparatorChar.ToString()
-        let prefix = if root.EndsWith(sep, pathCmp) then root else root + sep
-        p.StartsWith(prefix, pathCmp)
-
-    // True if `path` canonicalizes to one of `roots` or somewhere under it (symlinks fully resolved). The fs
-    // primitives use this to keep a tool inside its allowed reads/writes — the same canonicalization `validate`
-    // uses, so the store (already excluded from fs ToolAccess) stays unreachable even through an intermediate link.
-    let within (roots: string list) (path: string) : bool =
-        let p = canon path
-        roots |> List.exists (fun r -> let r = canon r in eq p r || under r p)
-
-    // The fully-resolved real path (every component's symlinks resolved). The fs primitives perform the actual read/
-    // write on THIS path — the same one `within` validated — so an intermediate-dir symlink can't redirect the op
-    // between check and use. (The residual leaf-symlink race awaits the OS-sandbox backend's O_NOFOLLOW-equivalent.)
-    let canonical (p: string) : string = canon p
-
-    // Reject a ToolAccess that would let a tool reach the runtime instance's own store — event ledger / seed / memory are never
-    // exposed through fs tools (the irreversible identity boundary that does not move). Rejects the store, anything under it, and
-    // any ancestor that would contain it — after fully resolving symlinks and case.
-    let validate (storeDir: string) (access: ToolAccess) : Result<ToolAccess, string> =
-        let store = canon storeDir
-
-        let touchesStore (p: string) =
-            let q = canon p
-            eq q store || under store q || under q store
-
-        if access.reads @ access.writes |> List.exists touchesStore then
-            Error "ToolAccess must not name the runtime instance's store"
-        else
-            Ok access
-
-// Runs an external program for the `run` tool. The OS sandbox (Seatbelt/bwrap) that would confine it to the
-// ToolAccess's reads/writes is SET ASIDE for now (built when load-bearing), so `run` executes UNCONFINED —
-// the program has this process's full privileges; the ToolAccess's fs bounds are advisory here, not enforced
-// (`run` is owner-provisioned and the owner is warned at startup). When an OS backend returns, `run` becomes
-// `backend wraps argv`, enforcing the ToolAccess — the seam is this module and the unchanged `ToolAccess` type.
+// `run` executes UNCONFINED: the program has this process's full privileges. The owner opts into that authority explicitly.
 module Exec =
-
-    [<Literal>]
-    let private maxRunOutput = 262144 // 256 KiB — bound one run's output into one attention window (oversized → blob is a later seam)
-
-    // Cap output to one window, with an honest, non-silent truncation note. Back off a split surrogate pair so the
-    // cut never emits a lone U+FFFD.
-    let private bound (s: string) =
-        if s.Length <= maxRunOutput then
-            s
-        else
-            let cut =
-                if maxRunOutput > 0 && Char.IsHighSurrogate s.[maxRunOutput - 1] then
-                    maxRunOutput - 1
-                else
-                    maxRunOutput
-
-            s.Substring(0, cut) + sprintf "\n(truncated; %d chars total)" s.Length
-
-    let private firstLine (s: string) =
-        match s.Split '\n' |> Array.tryHead with
-        | Some l -> l.Trim()
-        | None -> ""
-
-    // A nonzero exit whose stderr smells like an OS sandbox/permission denial → an honest Refused, not a
-    // (still-untrusted) Returned. Best-effort heuristic, as codex's is.
-    let private looksDenied (stderr: string) =
-        let s = stderr.ToLowerInvariant()
-
-        [ "operation not permitted"
-          "permission denied"
-          "read-only file system"
-          "sandbox"
-          "seccomp"
-          "landlock" ]
-        |> List.exists s.Contains
 
     let private killQuietly (p: Process) =
         try
@@ -178,11 +49,13 @@ module Exec =
 
         prog, argv
 
-    // Run a program to completion, mapping its result to an honest ToolOutcome. A timeout is no honest answer (raises →
-    // the shell folds it to an attributed ToolResolved Refused); a launch failure is a Refused; a nonzero exit is the tool's
-    // own opaque failure (Returned). When an OS sandbox backend returns, it prepends a launcher to the argv here.
+    // Run a program to completion, mapping its result to an honest ToolOutcome. A launch failure is Refused because
+    // target code did not start. After Start, timeout or transport failure raises so the loop records Uncertain. A
+    // nonzero exit is the tool's own opaque result (Returned). A future sandbox backend prepends its launcher here.
     let run (access: ToolAccess) (program: string) (argv: string list) (cwd: string) : Task<ToolOutcome> =
         task {
+            let mutable started = false
+
             try
                 let psi =
                     ProcessStartInfo(
@@ -200,6 +73,7 @@ module Exec =
 
                 use proc = new Process(StartInfo = psi)
                 proc.Start() |> ignore
+                started <- true
                 let outT = proc.StandardOutput.ReadToEndAsync()
                 let errT = proc.StandardError.ReadToEndAsync()
                 use cts = new CancellationTokenSource(access.timeout)
@@ -221,21 +95,20 @@ module Exec =
                         do! Task.WhenAll([| outT :> Task; errT :> Task |]).WaitAsync(TimeSpan.FromSeconds 2.0)
                     with _ ->
                         ()
-                    // a timeout is no honest answer (not a boundary refusal): raise → the shell folds it to a ToolResolved Refused.
+                    // No honest completion result exists after dispatch; the loop records Uncertain.
                     return raise (TimeoutException(sprintf "timed out after %gs" access.timeout.TotalSeconds))
                 else
                     let! out = outT
                     let! err = errT
 
                     if proc.ExitCode = 0 then
-                        return Returned [ Text(bound out) ]
-                    elif looksDenied err then
-                        return Refused("not permitted: " + firstLine err)
+                        return Returned [ Text out ]
                     else
-                        return Returned [ Text(bound (sprintf "exit %d: %s%s" proc.ExitCode out err)) ] // the tool's own failure, opaque
+                        return Returned [ Text(sprintf "exit %d: %s%s" proc.ExitCode out err) ]
             with
-            | :? TimeoutException as ex -> return raise ex // no answer -> an attributed ToolResolved Refused, never a fabricated Refused/Returned
-            | ex -> return Refused("could not run: " + ex.Message)
+            | :? TimeoutException as ex -> return raise ex
+            | ex when started -> return raise ex
+            | ex -> return ToolOutcome.refused "launch_failed" ex.Message
         }
 
 // ---- run SESSIONS: the non-blocking / interactive mode of `run` ----
@@ -264,8 +137,7 @@ module Sessions =
           closed: bool ref // closed deliberately by the model → suppress the exit notice it didn't ask for
           disposing: int ref } // dispose-once guard: Exited / close / shutdown may all race to clean up
 
-    // Process-global: there is one runtime instance per process, so the registry is the process's (symmetric with the old
-    // background-run registry it replaces, and with the MCP clients).
+    // Process-global: there is one runtime instance per process, matching the lifetime of the MCP clients.
     let private sessions =
         Collections.Concurrent.ConcurrentDictionary<string, Session>()
 
@@ -297,10 +169,13 @@ module Sessions =
     // `ToolAccess` to wrap until the OS-sandbox backend lands (same deferral).
     let openSession (shell: string) (shellArgs: string list) (cwd: string) (command: string) : ToolOutcome =
         if not wired then
-            Refused "sessions are not wired in this context (no Input channel) — its output would be lost"
+            ToolOutcome.refused
+                "session_unavailable"
+                "sessions are not wired in this context; their output would be lost"
         else
 
             let shellProg, shellArgv = Exec.resolveShell shell shellArgs
+            let mutable started = false
 
             try
                 let psi =
@@ -390,10 +265,18 @@ module Sessions =
                 // here, else the entry leaks (a stray Process+Timer, and a dishonest closeSession). dispose is guard-idempotent.
                 try
                     proc.Start() |> ignore
+                    started <- true
                     proc.BeginOutputReadLine()
                     proc.BeginErrorReadLine()
                 with _ ->
                     sessions.TryRemove id |> ignore
+
+                    if started then
+                        try
+                            proc.Kill true
+                        with _ ->
+                            ()
+
                     dispose proc timer guard
                     reraise ()
 
@@ -405,18 +288,17 @@ module Sessions =
                               id
                               id
                       ) ]
-            with ex ->
-                Refused("could not open session: " + ex.Message)
+            with
+            | ex when started -> raise ex
+            | ex -> ToolOutcome.refused "session_open_failed" ex.Message
 
     // Write to a session's stdin, VERBATIM (control chars are just bytes — no signal over a pipe; close to stop).
-    // BOUNDED by `timeout`: a child that isn't reading fills the OS pipe buffer; a blocking write would freeze the
-    // single-writer loop, so it is async + deadlined and honestly Refused on timeout (never a frozen loop).
-    // (Two concurrent writes to the SAME session — a reply's parallel tool calls — are not serialized; the shared
-    // StreamWriter may throw, which surfaces as an honest `write failed` Refused, never a fabricated success.)
+    // BOUNDED by `timeout`: a child that is not reading can fill the pipe. Once a write begins, timeout or failure is
+    // raised so the loop records Uncertain; it cannot honestly prove how many bytes reached the child.
     let writeSession (timeout: TimeSpan) (id: string) (input: string) : Task<ToolOutcome> =
         task {
             match sessions.TryGetValue id with
-            | false, _ -> return Refused(sprintf "no such session: %s (it may have closed)" id)
+            | false, _ -> return ToolOutcome.refused "session_missing" (sprintf "no such session: %s" id)
             | true, s ->
                 if
                     s.closed.Value
@@ -425,16 +307,15 @@ module Sessions =
                        with _ ->
                            true
                 then
-                    return Refused(sprintf "session %s has closed" id)
+                    return ToolOutcome.refused "session_closed" (sprintf "session %s has closed" id)
                 else
                     try
                         do! s.proc.StandardInput.WriteAsync(input).WaitAsync timeout
                         do! s.proc.StandardInput.FlushAsync().WaitAsync timeout
                         return Returned [ Text(sprintf "wrote to session %s" id) ]
                     with
-                    | :? TimeoutException ->
-                        return Refused(sprintf "write to session %s timed out — it is not reading its input" id)
-                    | ex -> return Refused("write failed: " + ex.Message)
+                    | :? TimeoutException as ex -> return raise ex
+                    | ex -> return raise ex
         }
 
     // Close (cancel) a session: mark it closed (so its imminent exit isn't echoed back as an unbidden notice) and
@@ -447,8 +328,8 @@ module Sessions =
 
             try
                 s.proc.Kill true
-            with _ ->
-                () // → fires Exited, which flushes, skips the notice (closed), removes, disposes
+            with ex ->
+                raise ex // the close may have raced or partially taken effect; the loop records Uncertain
 
             Returned [ Text(sprintf "closed session %s" id) ]
 

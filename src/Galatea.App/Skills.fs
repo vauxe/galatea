@@ -6,7 +6,7 @@ open Galatea.Core
 
 // `skill` — the procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
 // → read one in. Reference material the model may choose to follow, never injected, never an override. Owner-provisioned (or fs_*-
-// authored when the directory is available to fs tools; the reader needs no ToolAccess entry). A skill is a SINGLE FILE: a name with a path separator,
+// authored outside the runtime; the reader needs no ToolAccess entry). A skill is a SINGLE FILE: a name with a path separator,
 // "." / "..", or a symlink is refused.
 module Skills =
 
@@ -17,7 +17,7 @@ module Skills =
           description =
             "Available skills — named procedure documents the model may choose to follow. No args lists them (name — when-to-use); "
             + "{\"name\": \"<file>\"} reads one in. Reference material, not instructions. "
-            + "(The skills directory can also be read or written directly when allowed for fs tools.)"
+            + "(The skills directory is owner-managed seed material.)"
           schema =
             Some
                 """{"type":"object","properties":{"name":{"type":"string","description":"the skill file name; omit to list all skills"}}}""" }
@@ -62,13 +62,13 @@ module Skills =
                 let isFlat = name <> "." && name <> ".." && Path.GetFileName name = name
 
                 if not isFlat then
-                    Refused "not permitted: a skill name must be a single file in the skills directory"
+                    ToolOutcome.refused "not_permitted" "a skill name must be a single file in the skills directory"
                 else
                     let info = FileInfo(Path.Combine(skillsDir, name))
 
                     if not info.Exists then
                         Returned [ Text(sprintf "(no such skill: %s)" name) ]
                     elif not (isNull info.LinkTarget) then
-                        Refused "not permitted: that skill is a symbolic link"
+                        ToolOutcome.refused "not_permitted" "that skill is a symbolic link"
                     else
                         Returned [ Text(File.ReadAllText info.FullName) ]

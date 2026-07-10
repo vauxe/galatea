@@ -1,699 +1,518 @@
 module Galatea.Runtime.StoreTests
 
+open System
 open Expecto
-
-open System.IO
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Runtime.UnitTestSupport
+open Microsoft.Data.Sqlite
 
+let private tableNames dir =
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+    use reader = command.ExecuteReader()
+    let names = ResizeArray<string>()
 
-let ``state.sqlite is created as the authoritative structured store`` () =
+    while reader.Read() do
+        names.Add(reader.GetString 0)
+
+    Set.ofSeq names
+
+let ``the only development schema separates semantic and operational records`` () =
     let dir = tmpDir ()
-    Expect.isTrue (File.Exists(Store.statePath dir)) "state.sqlite should exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "file-backed outbox directory should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "file-backed wakes directory should not exist"
+    let names = tableNames dir
 
-let ``init refuses a file-backed authority instead of creating an empty SQLite store`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-    File.WriteAllText(Path.Combine(dir, "ledger.jsonl"), "{}")
-    Expect.throws (fun () -> Store.init dir) "file-backed authority must not be silently replaced by state.sqlite"
+    for required in
+        [ "semantic_events"
+          "snapshots"
+          "inputs"
+          "model_attempts"
+          "effect_attempts"
+          "deliveries"
+          "provider_artifacts"
+          "genesis"
+          "authority_revisions"
+          "catalog_revisions"
+          "catalog_bindings" ] do
+        Expect.contains names required (required + " exists")
 
-let ``init refuses file-backed authority even when state.sqlite also exists`` () =
+    Expect.isFalse (Set.contains "events" names) "the old mixed event table is gone"
+    Expect.isFalse (Set.contains "outbox" names) "queued commands are derived, not a second authority"
+    Expect.equal (Store.schemaVersion dir) 1 "development keeps one current schema, not v2 compatibility"
+
+let ``input commit is idempotent by principal and InputId`` () =
     let dir = tmpDir ()
-    File.WriteAllText(Path.Combine(dir, "ledger.jsonl"), "{}")
-    Expect.throws (fun () -> Store.init dir) "coexisting file-backed and SQLite authorities must fail loudly"
+    let event = input "same" "hello"
+    let state1, _ = Decide.decide State.initial event
 
-let ``init refuses an empty state.sqlite instead of treating corruption as first boot`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-    File.WriteAllText(Store.statePath dir, "")
-    Expect.throws (fun () -> Store.init dir) "an empty state.sqlite is corruption, not first boot"
+    Expect.equal (Store.commitInput dir 1000L event event state1) (InputCommitted(seq 1L)) "first input commits"
 
-let ``init refuses SQLite WAL sidecars before opening the authority`` () =
+    Expect.equal
+        (Store.commitInput dir 1001L event event state1)
+        (InputDuplicate(seq 1L))
+        "identical retry returns its sequence"
+
+    let conflicting = input "same" "different"
+    let conflictState, _ = Decide.decide State.initial conflicting
+
+    Expect.equal
+        (Store.commitInput dir 1002L conflicting conflicting conflictState)
+        InputConflict
+        "conflicting reuse is refused"
+
+    Expect.equal (Store.readSemanticAfter dir (seq 0L) |> List.length) 1 "only one semantic event exists"
+
+let ``input identity is bound to the raw payload while semantic history stores the admitted view`` () =
     let dir = tmpDir ()
-    File.WriteAllText(Store.statePath dir + "-wal", "leftover wal")
-    Expect.throws (fun () -> Store.init dir) "a WAL sidecar is a second structured authority and must be refused"
+    let raw = input "large" (String.replicate 10000 "x")
+    let admitted = input "large" "content preview; full content: blob abc"
+    let state1, _ = Decide.decide State.initial admitted
 
-let ``init refuses a SQLite authority missing required schema`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
+    Expect.equal
+        (Store.commitInput dir 1000L raw admitted state1)
+        (InputCommitted(seq 1L))
+        "the raw identity and admitted semantic view commit together"
 
-    do
-        use conn = sqliteConnection dir
-        use create = conn.CreateCommand()
-        create.CommandText <- "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        create.ExecuteNonQuery() |> ignore
-        use insert = conn.CreateCommand()
-        insert.CommandText <- "INSERT INTO metadata(key, value) VALUES ('schema_version', '1');"
-        insert.ExecuteNonQuery() |> ignore
+    Expect.equal
+        (Store.checkInput dir raw)
+        (Some(ExistingDuplicate(seq 1L)))
+        "the same raw retry is recognized before context-sensitive admission"
 
-    Expect.throws (fun () -> Store.init dir) "a partial schema must fail loudly"
+    Expect.equal
+        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        [ admitted ]
+        "semantic history contains only the admitted lossless view"
 
-let ``event append then readLedgerAfter returns only events past the watermark`` () =
+    let differentRaw = input "large" (String.replicate 9999 "x")
+
+    Expect.equal
+        (Store.checkInput dir differentRaw)
+        (Some ExistingConflict)
+        "reusing the identity for different raw content is refused"
+
+let ``genesis is authoritative in SQLite`` () =
     let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(Sender "clock", [ Text "tick" ]))
-    Store.appendEvent dir 2 0L (Input(msg "a"))
-    Expect.equal (Store.readLedgerAfter dir 0).Length 2 "should be equal"
-    Expect.equal (Store.readLedgerAfter dir 1 |> List.map (fun r -> r.seq)) [ 2 ] "should be equal"
 
-let ``snapshot writes and reads back with its watermark`` () =
+    let record =
+        { roleIdentity = "default"
+          projectIdentity = "/project"
+          constitutionSource = "/role/constitution.md"
+          constitution = "constitution"
+          constitutionDigest = Digest "constitution-digest"
+          profileSource = Some "/role/profile.md"
+          profile = Some "profile"
+          profileDigest = Some(Digest "profile-digest")
+          createdAt = Instant 1000L }
+
+    Store.createGenesis dir record State.initial
+    Expect.equal (Store.readGenesis dir) (Some record) "the exact genesis record is authoritative"
+    Store.createGenesis dir record State.initial
+
+    let conflict =
+        { record with
+            projectIdentity = "/other" }
+
+    Expect.throws (fun () -> Store.createGenesis dir conflict State.initial) "conflicting genesis is refused"
+
+let ``model reply closes its attempt and binds artifact and delivery atomically`` () =
     let dir = tmpDir ()
+    let event = input "one" "hello"
+    let state1, _ = Decide.decide State.initial event
+    Store.commitInput dir 1000L event event state1 |> ignore
 
-    for i in 1..5 do
-        Store.appendEvent dir i 0L (Input(msg (string i)))
+    let attempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
 
-    Store.writeSnapshot dir 5 { s0 with callOwed = true }
+    Store.openModelAttempt dir attempt
+    let reply = Reply(turn 1L, [ ReplyPart.ReplyContent(Text "hello") ])
+    let state2, _ = Decide.decide state1 reply
 
-    match Store.readSnapshot dir with
-    | Some s ->
-        Expect.equal s.watermark 5 "should be equal"
-        Expect.isTrue s.state.callOwed "should hold"
-    | None -> failwith "no snapshot"
+    let sequence =
+        Store.acceptModelReply dir attempt.id 1001L reply state2 (Some "provider-private")
 
-let ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "hi"))
-    Store.writeSnapshot dir 1 s0
-    setSnapshotJson dir "{ corrupt -- not valid json"
+    Expect.equal sequence (seq 2L) "reply commits next"
 
-    let threw =
-        try
-            Store.readSnapshot dir |> ignore
-            false
-        with _ ->
-            true
+    let stored = Store.readModelAttempts dir |> List.exactlyOne
+    Expect.equal stored.status ModelAccepted "attempt is accepted"
+    Expect.equal stored.replySeq (Some(seq 2L)) "attempt points to its reply"
 
-    Expect.isTrue
-        threw
-        "a corrupt snapshot must fail loudly, not degrade to None (which would re-stage and redrive every pruned command)"
+    Expect.equal
+        (Store.tryReadProviderArtifact dir (seq 2L) |> Option.map _.artifact)
+        (Some "provider-private")
+        "artifact is operational"
 
-let ``snapshot state with pending calls but no owed model step fails loudly`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "hi"))
-    Store.writeSnapshot dir 1 s0
+    Expect.equal (Store.pendingDeliveries dir |> List.map _.sequence) [ seq 2L ] "delivery is owed after commit"
 
-    let impossible =
-        { callOwed = false
-          pendingToolCalls = Set.ofList [ ToolCallId(1, 0) ] }
+let ``model attempt opens only for the current due frontier`` () =
+    let attempt basedOn =
+        { id = Guid.NewGuid().ToString "N"
+          basedOn = basedOn
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
 
-    setSnapshotJson dir (Json.serialize impossible)
+    let resting = tmpDir ()
 
     Expect.throws
-        (fun () -> Store.readSnapshot dir |> ignore)
-        "a snapshot that would strand a completed tool join must fail loudly"
+        (fun () -> Store.openModelAttempt resting (attempt (seq 0L)))
+        "a resting state cannot acquire a model attempt"
 
-    Expect.throws (fun () -> Store.writeSnapshot dir 1 impossible) "the writer should reject the same impossible state"
-
-let ``readLedgerAfter fails loudly on a missing event seq`` () =
-    let dir = tmpDir ()
-
-    for i in 1..3 do
-        Store.appendEvent dir i 0L (Input(msg (string i)))
-
-    deleteEvent dir 2
+    let due = tmpDir ()
+    let event = input "one" "hello"
+    let state1, _ = Decide.decide State.initial event
+    Store.commitInput due 1000L event event state1 |> ignore
 
     Expect.throws
-        (fun () -> Store.readLedgerAfter dir 0 |> ignore)
-        "a gap in the append-only event ledger must fail loudly"
+        (fun () -> Store.openModelAttempt due (attempt (seq 0L)))
+        "an attempt cannot claim a stale observation frontier"
 
-let ``readSnapshot fails loudly when its watermark exceeds the event ledger`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "one"))
-    Store.writeSnapshot dir 1 s0
-    setSnapshotWatermark dir 2
-    Expect.throws (fun () -> Store.readSnapshot dir |> ignore) "an impossible snapshot watermark must fail loudly"
+    Store.openModelAttempt due (attempt (seq 1L))
 
-let ``readLedgerAfter validates the whole event sequence even when the watermark skips past a gap`` () =
-    let dir = tmpDir ()
+    Expect.throws
+        (fun () -> Store.openModelAttempt due (attempt (seq 1L)))
+        "one semantic step cannot have two simultaneous model attempts"
 
-    for i in 1..3 do
-        Store.appendEvent dir i 0L (Input(msg (string i)))
-
-    deleteEvent dir 2
-    Expect.throws (fun () -> Store.readLedgerAfter dir 2 |> ignore) "a high watermark must not hide an earlier gap"
-
-let ``init refuses event payload corruption`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "one"))
-    setEventJson dir 1 "{\"Case\":\"Nonsense\"}"
-    Expect.throws (fun () -> Store.init dir) "event payload corruption must fail at init"
-
-let ``init refuses snapshot payload corruption`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "one"))
-    Store.writeSnapshot dir 1 s0
-    setSnapshotJson dir "{ corrupt -- not valid json"
-    Expect.throws (fun () -> Store.init dir) "snapshot payload corruption must fail at init"
-
-let ``init refuses outbox payload corruption`` () =
-    let dir = tmpDir ()
-    appendEvents dir 1
-
-    Store.putOutboxIfAbsent
-        dir
-        { id = "1:0"
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Queued }
-
-    setOutboxCommandJson dir "1:0" "{\"Case\":\"Nonsense\"}"
-    Expect.throws (fun () -> Store.init dir) "outbox payload corruption must fail at init"
-
-let ``init refuses schema without the required primary keys`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE events(seq INTEGER, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
-            CREATE TABLE snapshots(id INTEGER, watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL);
-            CREATE TABLE wakes(ms INTEGER);
-            CREATE TABLE metadata(key TEXT, value TEXT NOT NULL);
-            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Expect.throws (fun () -> Store.init dir) "schema without required primary keys is unsupported"
-
-let ``init refuses schema without required not null constraints`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER, event_json TEXT);
-            CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER, state_json TEXT);
-            CREATE TABLE outbox(id TEXT PRIMARY KEY, seq INTEGER, idx INTEGER, command_json TEXT, status TEXT CHECK(status IN('Queued','Started','Done')));
-            CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
-            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
-            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Expect.throws (fun () -> Store.init dir) "schema with nullable durable fields is unsupported"
-
-let ``init refuses schema without required check constraints`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
-            CREATE TABLE snapshots(id INTEGER PRIMARY KEY, watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL);
-            CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
-            CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Expect.throws (fun () -> Store.init dir) "schema without required check constraints is unsupported"
-
-let ``init refuses fake check constraints that do not express the v1 invariant`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
-            CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id <> 2), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status <> 'Bogus'));
-            CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
-            CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Expect.throws (fun () -> Store.init dir) "sentinel-only fake constraints must not pass schema validation"
-
-let ``init accepts equivalent check constraint formatting`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE events(seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event_json TEXT NOT NULL);
-            CREATE TABLE snapshots(id INTEGER PRIMARY KEY CHECK(id=1), watermark INTEGER NOT NULL, state_json TEXT NOT NULL);
-            CREATE TABLE outbox(id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, idx INTEGER NOT NULL, command_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN('Queued','Started','Done')));
-            CREATE TABLE wakes(ms INTEGER PRIMARY KEY);
-            CREATE TABLE metadata(key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Store.init dir
-
-let ``init accepts mixed-case equivalent schema identifiers`` () =
-    let dir = rawTmpDir ()
-    Directory.CreateDirectory dir |> ignore
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-
-        cmd.CommandText <-
-            """
-            CREATE TABLE Events(Seq INTEGER PRIMARY KEY, Ts INTEGER NOT NULL, Event_Json TEXT NOT NULL);
-            CREATE TABLE Snapshots(Id INTEGER PRIMARY KEY CHECK(Id=1), Watermark INTEGER NOT NULL, State_Json TEXT NOT NULL);
-            CREATE TABLE Outbox(Id TEXT NOT NULL PRIMARY KEY, Seq INTEGER NOT NULL, Idx INTEGER NOT NULL, Command_Json TEXT NOT NULL, Status TEXT NOT NULL CHECK(Status IN('Queued','Started','Done')));
-            CREATE TABLE Wakes(Ms INTEGER PRIMARY KEY);
-            CREATE TABLE Metadata(Key TEXT NOT NULL PRIMARY KEY, Value TEXT NOT NULL);
-            INSERT INTO Metadata(Key, Value) VALUES ('schema_version', '1');
-            """
-
-        cmd.ExecuteNonQuery() |> ignore
-
-    Store.init dir
-
-
-let ``init refuses invalid stored outbox status`` () =
-    let dir = tmpDir ()
-    appendEvents dir 1
-
-    Store.putOutboxIfAbsent
-        dir
-        { id = "1:0"
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Queued }
-
-    do
-        use conn = sqliteConnection dir
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "PRAGMA ignore_check_constraints = ON;"
-        cmd.ExecuteNonQuery() |> ignore
-        use update = conn.CreateCommand()
-        update.CommandText <- "UPDATE outbox SET status = 'Bogus' WHERE id = '1:0';"
-        update.ExecuteNonQuery() |> ignore
-
-    Expect.throws (fun () -> Store.init dir) "invalid stored outbox status must fail at init"
-
-let ``init refuses snapshot watermark corruption`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "one"))
-    Store.writeSnapshot dir 1 s0
-    setSnapshotWatermark dir 2
-    Expect.throws (fun () -> Store.init dir) "snapshot watermark corruption must fail at init"
-
-let ``init refuses outbox id and stored order mismatch`` () =
-    let dir = tmpDir ()
-    appendEvents dir 2
-
-    Store.putOutboxIfAbsent
-        dir
-        { id = "2:0"
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Done }
-
-    setOutboxStoredOrder dir "2:0" 1 0
-    Expect.throws (fun () -> Store.init dir) "outbox id must match stored seq/index"
-
-let ``init refuses outbox rows whose event seq does not exist`` () =
-    let dir = tmpDir ()
-    appendEvents dir 1
-    insertRawOutbox dir "2:0" 2 0 (Json.serialize (CallTool(ToolCallId(0, 1), ToolName "t", Args ""))) "Queued"
-    Expect.throws (fun () -> Store.init dir) "outbox seq beyond max event seq must fail at init"
-
-let ``init refuses non-canonical outbox ids`` () =
-    let dir = tmpDir ()
-    appendEvents dir 1
-    insertRawOutbox dir "01:0" 1 0 (Json.serialize (CallTool(ToolCallId(0, 1), ToolName "t", Args ""))) "Queued"
-    Expect.throws (fun () -> Store.init dir) "outbox ids must be canonical seq:index keys"
-
-let ``outbox insert is idempotent — never resets an existing entry's status`` () =
-    let dir = tmpDir ()
-    appendEvents dir 1
-
-    let e =
-        { id = "1:0"
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Queued }
-
-    Store.putOutboxIfAbsent dir e
-    Store.updateOutbox dir { e with status = Done }
-    Store.putOutboxIfAbsent dir e // must NOT reset to Queued
-    Expect.equal (Store.readOutbox dir |> List.head).status Done "should be equal"
-
-let ``readOutbox returns entries in (seq, index) emission order, not filesystem order`` () =
-    let dir = tmpDir ()
-    appendEvents dir 10
-    // insert out of order, including a multi-digit seq that would mis-sort lexically (10 before 2)
-    for id in [ "1:1"; "1:0"; "10:0"; "2:0" ] do
-        Store.putOutboxIfAbsent
-            dir
-            { id = id
-              command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-              status = Queued }
-
-    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) [ "1:0"; "1:1"; "2:0"; "10:0" ] "should be equal"
-
-let ``structured store writes do not create file-backed authority artifacts`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "x"))
-    Store.writeSnapshot dir 1 s0
-
-    Store.putOutboxIfAbsent
-        dir
-        { id = "1:0"
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Queued }
-
-    Store.armWake dir (Instant 1000L)
-    Expect.isFalse (File.Exists(Path.Combine(dir, "ledger.jsonl"))) "file-backed ledger artifact should not exist"
-    Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.json"))) "file-backed snapshot artifact should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "outbox"))) "file-backed outbox directory should not exist"
-    Expect.isFalse (Directory.Exists(Path.Combine(dir, "wakes"))) "file-backed wakes directory should not exist"
-
-let ``structured store does not leave SQLite WAL sidecars as extra authority files`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "x"))
-    Store.writeSnapshot dir 1 s0
-    Store.armWake dir (Instant 1000L)
-    Expect.isFalse (File.Exists(Store.statePath dir + "-wal")) "WAL sidecar should not exist"
-    Expect.isFalse (File.Exists(Store.statePath dir + "-shm")) "WAL shared-memory sidecar should not exist"
-
-let ``pruneCompleted deletes only Done entries at-or-below the watermark`` () =
-    let dir = tmpDir ()
-    appendEvents dir 2
-
-    let mk id =
+let ``reply acceptance rejects malformed call ids and contracts absent from the recorded catalog`` () =
+    let attempt id =
         { id = id
-          command = CallTool(ToolCallId(0, 1), ToolName "t", Args "")
-          status = Queued }
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
 
-    Store.putOutboxIfAbsent dir (mk "1:0")
-    Store.putOutboxIfAbsent dir (mk "2:0")
-    Store.updateOutbox dir { mk "1:0" with status = Done }
-    Store.updateOutbox dir { mk "2:0" with status = Done }
-    Store.pruneCompleted dir 1 // only seq <= 1 is below the watermark and safe to drop
-    Expect.equal (Store.readOutbox dir |> List.map (fun e -> e.id)) [ "2:0" ] "should be equal"
+    let reject id part =
+        let dir = tmpDir ()
+        let inputEvent = input "one" "hello"
+        let state1, _ = Decide.decide State.initial inputEvent
+        Store.commitInput dir 1000L inputEvent inputEvent state1 |> ignore
+        let opened = attempt id
+        Store.openModelAttempt dir opened
+        let reply = Reply(turn 1L, [ part ])
+        let state2, _ = Decide.decide state1 reply
+        Expect.throws (fun () -> Store.acceptModelReply dir id 1001L reply state2 None |> ignore) "reply is refused"
+        Expect.equal (Store.readSemanticAfter dir (seq 0L) |> List.length) 1 "no invalid reply was appended"
+        Expect.equal (Store.readModelAttempts dir |> List.exactlyOne |> _.status) ModelOpen "attempt stays open"
 
-// ================= armed wakes (scheduled wake occasions) =================
+    let offered = contract "first"
+    reject "wrong-id" (ReplyPart.ToolCall(ToolCallId(seq 99L, 0), offered.contract, Args "{}"))
 
-let ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant`` () =
+    let absent = ToolDefinition.create (ToolName "absent") "not offered" None
+    reject "absent-contract" (ReplyPart.ToolCall(ToolCallId(seq 2L, 0), absent.contract, Args "{}"))
+
+let ``effect completion closes the open attempt with ToolResolved atomically`` () =
     let dir = tmpDir ()
-    Expect.isEmpty (Store.readWakes dir) "should be empty" // none armed
-    Store.armWake dir (Instant 3000L)
-    Store.armWake dir (Instant 1000L)
-    Store.armWake dir (Instant 3000L) // same Instant again — must not duplicate
-    Expect.equal (Store.readWakes dir) [ Instant 1000L; Instant 3000L ] "should be equal"
+    let inputEvent = input "one" "go"
+    let state1, _ = Decide.decide State.initial inputEvent
+    Store.commitInput dir 1000L inputEvent inputEvent state1 |> ignore
 
-let ``disarmWake removes one occasion, others remain; an absent disarm is a no-op`` () =
-    let dir = tmpDir ()
+    let definition = contract "first"
 
-    for ms in [ 1L; 2L; 3L ] do
-        Store.armWake dir (Instant ms)
+    let modelAttempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
 
-    Store.disarmWake dir (Instant 2L)
-    Expect.equal (Store.readWakes dir) [ Instant 1L; Instant 3L ] "should be equal"
-    Store.disarmWake dir (Instant 99L) // absent — a no-op, never throws
-    Expect.equal (Store.readWakes dir) [ Instant 1L; Instant 3L ] "should be equal"
+    Store.openModelAttempt dir modelAttempt
 
-let private owed = { State.initial with callOwed = true } // a model step owed — folding a Reply from it stages its tool calls
+    let callId = ToolCallId(seq 2L, 0)
 
-// ================= commit =================
-
-let ``commit appends the event, snapshots state', and stages every command to the outbox`` () =
-    let dir = tmpDir ()
-    let ev = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
-    let state', commands = Decide.decide owed ev // commands = [ its CallTool ]
-    let seq = Persistence.commit dir 0 0L ev state' commands
-    Expect.equal seq 1 "should be equal"
-    Expect.equal (Store.readLedgerAfter dir 0).Length 1 "should be equal"
-    Expect.equal (Store.readSnapshot dir |> Option.map (fun s -> s.watermark)) (Some 1) "should be equal"
-    Expect.equal (Store.readOutbox dir).Length commands.Length "should be equal"
-
-let ``commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)``
-    ()
-    =
-    let dir = tmpDir ()
-    // a reply that calls the `remember` memory tool: it stages as a CallTool, identical to any other tool — memory is a
-    // tool behind CallTool, never a special command the fold commits with it.
     let reply =
-        Reply([ ToolCall(ToolCallId(0, 1), ToolName "remember", Args "{}") ], None)
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{}") ])
 
-    let s2, e2 = Decide.decide owed reply
-    Persistence.commit dir 0 0L reply s2 e2 |> ignore
-    let outbox = Store.readOutbox dir
-    Expect.equal outbox.Length 1 "should be equal"
+    let state2, _ = Decide.decide state1 reply
+    Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
 
-    Expect.isTrue
-        (outbox
-         |> List.exists (fun e ->
-             match e.command with
-             | CallTool(_, ToolName "remember", _) -> true
-             | _ -> false))
-        "should hold"
+    let attempt =
+        { callId = callId
+          contract = definition.contract
+          args = Args "{}"
+          implementationDigest = Digest "implementation:first"
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          status = EffectOpen
+          outcome = None }
 
-// ================= recovery (the kill -9 story) =================
+    Expect.equal (Store.openEffectAttempt dir attempt) EffectAttemptOpened "attempt opens once"
+    Expect.equal (Store.openEffectAttempt dir attempt) (EffectAttemptExists attempt) "an open attempt is never reopened"
 
-let private genesis () = s0
+    let outcome = Returned [ Text "done" ]
+    let resolution = ToolResolved(callId, outcome)
+    let state3, _ = Decide.decide state2 resolution
+    Expect.equal (Store.completeEffect dir 1002L callId outcome state3) (seq 3L) "resolution commits next"
 
-let ``recover on genesis returns the genesis state at watermark 0`` () =
+    let terminal = Store.tryReadEffectAttempt dir callId |> Option.get
+    Expect.equal terminal.status EffectTerminal "attempt is terminal"
+    Expect.equal terminal.outcome (Some outcome) "the semantic and operational outcomes agree"
+
+let ``effect opening refuses a changed implementation binding before dispatch`` () =
     let dir = tmpDir ()
-    let wm, st = Persistence.recover dir genesis
-    Expect.equal wm 0 "should be equal"
-    Expect.equal st s0 "should be equal"
+    let definition = contract "first"
 
-let ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)`` () =
+    let inputEvent = input "one" "go"
+    let state1, _ = Decide.decide State.initial inputEvent
+    Store.commitInput dir 1000L inputEvent inputEvent state1 |> ignore
+
+    let modelAttempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
+
+    Store.openModelAttempt dir modelAttempt
+    let callId = ToolCallId(seq 2L, 0)
+
+    let reply =
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{}") ])
+
+    let state2, _ = Decide.decide state1 reply
+    Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
+
+    let attempt =
+        { callId = callId
+          contract = definition.contract
+          args = Args "{}"
+          implementationDigest = Digest "new-implementation"
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          status = EffectOpen
+          outcome = None }
+
+    Expect.equal
+        (Store.openEffectAttempt dir attempt)
+        (EffectBindingChanged(Digest "implementation:first", Digest "new-implementation"))
+        "a changed implementation is refused before an effect attempt opens"
+
+let ``effect attempt must match the authoritative pending call`` () =
     let dir = tmpDir ()
-    let ev1 = Input(msg "a")
-    let s1, e1 = Decide.decide s0 ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // full commit → snapshot at 1
-    // fold 2: simulate kill -9 AFTER the ledger append, BEFORE the snapshot
-    let ev2 = Input(msg "b")
-    let s2, _ = Decide.decide s1 ev2
-    Store.appendEvent dir 2 0L ev2 // event durable; snapshot still at 1
-    let wm, st = Persistence.recover dir genesis
-    Expect.equal wm 2 "should be equal" // tail re-folded
-    Expect.equal st s2 "should be equal" // state rebuilt to include fold 2 — nothing lost
+    let inputEvent = input "one" "go"
+    let state1, _ = Decide.decide State.initial inputEvent
+    Store.commitInput dir 1000L inputEvent inputEvent state1 |> ignore
 
-let ``recover preserves a Started outbox entry — re-staging never resets it`` () =
-    let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
-    let s1, e1 = Decide.decide owed ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
+    let modelAttempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
 
-    Store.updateOutbox
-        dir
-        { (Store.readOutbox dir |> List.head) with
-            status = Started }
+    Store.openModelAttempt dir modelAttempt
+    let definition = contract "first"
+    let callId = ToolCallId(seq 2L, 0)
 
-    Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
-    Persistence.recover dir genesis |> ignore
-    Expect.equal (Store.readOutbox dir |> List.head).status Started "should be equal" // re-staging never resets it
+    let reply =
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{\"expected\":true}") ])
 
-let ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)`` () =
-    let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
-    let s1, e1 = Decide.decide owed ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore
+    let state2, _ = Decide.decide state1 reply
+    Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
 
-    Store.updateOutbox
-        dir
-        { (Store.readOutbox dir |> List.head) with
-            status = Done } // the dispatcher ran it
-
-    Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
-    Persistence.recover dir genesis |> ignore
-    Expect.equal (Store.readOutbox dir |> List.head).status Done "should be equal" // re-emitting on replay preserves Done
-
-let ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries`` () =
-    let dir = tmpDir ()
-    let ev1 = Reply([ ToolCall(ToolCallId(0, 1), ToolName "t", Args "") ], None)
-    let s1, e1 = Decide.decide owed ev1
-    Persistence.commit dir 0 0L ev1 s1 e1 |> ignore // stages "1:0" (its CallTool)
-    let before = Store.readOutbox dir |> List.length
-    Store.writeSnapshot dir 0 s0 // roll back so recovery re-folds fold 1
-    Persistence.recover dir genesis |> ignore
-    Expect.equal (Store.readOutbox dir |> List.length) before "should be equal" // same id re-staged → idempotent, count unchanged
-
-// ================= persistence gaps: store lock · per-event ts · loud corruption =================
-
-let ``the store lock allows one holder, refuses a second, and frees on release`` () =
-    let dir = tmpDir ()
-
-    match Store.acquireLock dir with
-    | None -> failwith "the first lock must succeed"
-    | Some l1 ->
-        Expect.isTrue
-            (Option.isNone (Store.acquireLock dir))
-            "a second process must be refused while the first holds it"
-
-        l1.Dispose()
-
-        match Store.acquireLock dir with
-        | Some l2 -> l2.Dispose() // freed → re-acquirable
-        | None -> failwith "the lock must be re-acquirable after release"
-
-let ``a ledger event carries the per-event timestamp`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 1_700_000_000_000L (Input(msg "hi"))
-
-    match Store.readLedgerAfter dir 0 with
-    | [ r ] -> Expect.equal r.ts 1_700_000_000_000L "should be equal"
-    | other -> failwithf "expected one ledger event, got %d" (List.length other)
-
-let ``a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)`` () =
-    let dir = tmpDir ()
-    Store.appendEvent dir 1 0L (Input(msg "hi"))
-    setEventJson dir 1 "{\"Case\":\"Nonsense\"}"
+    let mismatched =
+        { callId = callId
+          contract = definition.contract
+          args = Args "{\"expected\":false}"
+          implementationDigest = Digest "impl"
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          status = EffectOpen
+          outcome = None }
 
     Expect.throws
-        (fun () -> Store.readLedgerAfter dir 0 |> ignore)
-        "an unknown event case must fail loudly, never be silently dropped"
+        (fun () -> Store.openEffectAttempt dir mismatched |> ignore)
+        "different arguments cannot become the attempt authority for the pending call"
 
+let ``delivery remains pending until its sequence is acknowledged`` () =
+    let dir = tmpDir ()
+    let event = input "one" "hello"
+    let state1, _ = Decide.decide State.initial event
+    Store.commitInput dir 1000L event event state1 |> ignore
+
+    let attempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
+
+    Store.openModelAttempt dir attempt
+    let reply = Reply(turn 1L, [ ReplyPart.ReplyContent(Text "hello") ])
+    let state2, _ = Decide.decide state1 reply
+    let replySeq = Store.acceptModelReply dir attempt.id 1001L reply state2 None
+    Store.markDelivered dir replySeq
+    Expect.isEmpty (Store.pendingDeliveries dir) "acknowledged output is not redelivered"
+
+let ``semantic reads fail stop on a sequence gap`` () =
+    let dir = tmpDir ()
+    let first = input "one" "first"
+    let state1, _ = Decide.decide State.initial first
+    Store.commitInput dir 1000L first first state1 |> ignore
+    let second = input "two" "second"
+    let state2, _ = Decide.decide state1 second
+    Store.commitInput dir 1001L second second state2 |> ignore
+
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "DELETE FROM inputs WHERE seq=1; DELETE FROM semantic_events WHERE seq=1;"
+    command.ExecuteNonQuery() |> ignore
+
+    Expect.throws
+        (fun () -> Store.readSemanticAfter dir (seq 0L) |> ignore)
+        "a gap cannot be presented as a continuous agent history"
+
+let ``recovery repairs a logically corrupt snapshot from semantic history`` () =
+    let dir = tmpDir ()
+    let event = input "one" "hello"
+    let correct, _ = Decide.decide State.initial event
+    Store.commitInput dir 1000L event event correct |> ignore
+
+    let corrupt = { correct with callOwed = false }
+
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "UPDATE snapshots SET state_json=@state WHERE id=1;"
+    command.Parameters.AddWithValue("@state", Json.serialize corrupt) |> ignore
+    command.ExecuteNonQuery() |> ignore
+
+    let watermark, recovered = Persistence.recover dir (fun () -> State.initial)
+    Expect.equal watermark (seq 1L) "recovery reaches the semantic head"
+    Expect.equal recovered correct "semantic history, not the snapshot projection, defines state"
+    Expect.equal (Store.readSnapshot dir |> Option.map _.state) (Some correct) "the projection is repaired"
+
+let ``operational status columns cannot contradict their durable records`` () =
+    let dir = tmpDir ()
+    let event = input "one" "hello"
+    let state1, _ = Decide.decide State.initial event
+    Store.commitInput dir 1000L event event state1 |> ignore
+
+    let attempt =
+        { id = "model-1"
+          basedOn = seq 1L
+          frameDigest = Digest "frame"
+          model = modelBinding.identity
+          provider = modelBinding.provider
+          endpoint = modelBinding.endpoint
+          credentialPrincipal = modelBinding.credentialPrincipal
+          authorityRevision = authorityRevision
+          catalogRevision = catalog.revision
+          budgetChars = 1000
+          status = ModelOpen
+          error = None
+          replySeq = None }
+
+    Store.openModelAttempt dir attempt
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "UPDATE model_attempts SET status='Failed' WHERE id='model-1';"
+    command.ExecuteNonQuery() |> ignore
+
+    Expect.throws (fun () -> Store.readModelAttempts dir |> ignore) "contradictory operational evidence must fail stop"
 
 let tests =
     testList
         "Galatea.Runtime.StoreTests"
         [ testList
-              "integration"
+              "unit"
               [ testCase
-                    "state.sqlite is created as the authoritative structured store"
-                    ``state.sqlite is created as the authoritative structured store``
+                    "the only development schema separates semantic and operational records"
+                    ``the only development schema separates semantic and operational records``
                 testCase
-                    "init refuses a file-backed authority instead of creating an empty SQLite store"
-                    ``init refuses a file-backed authority instead of creating an empty SQLite store``
+                    "input commit is idempotent by principal and InputId"
+                    ``input commit is idempotent by principal and InputId``
                 testCase
-                    "init refuses file-backed authority even when state.sqlite also exists"
-                    ``init refuses file-backed authority even when state.sqlite also exists``
+                    "input identity is bound to the raw payload while semantic history stores the admitted view"
+                    ``input identity is bound to the raw payload while semantic history stores the admitted view``
+                testCase "genesis is authoritative in SQLite" ``genesis is authoritative in SQLite``
                 testCase
-                    "init refuses an empty state.sqlite instead of treating corruption as first boot"
-                    ``init refuses an empty state.sqlite instead of treating corruption as first boot``
+                    "model reply closes its attempt and binds artifact and delivery atomically"
+                    ``model reply closes its attempt and binds artifact and delivery atomically``
                 testCase
-                    "init refuses SQLite WAL sidecars before opening the authority"
-                    ``init refuses SQLite WAL sidecars before opening the authority``
+                    "model attempt opens only for the current due frontier"
+                    ``model attempt opens only for the current due frontier``
                 testCase
-                    "init refuses a SQLite authority missing required schema"
-                    ``init refuses a SQLite authority missing required schema``
+                    "reply acceptance rejects malformed call ids and contracts absent from the recorded catalog"
+                    ``reply acceptance rejects malformed call ids and contracts absent from the recorded catalog``
                 testCase
-                    "event append then readLedgerAfter returns only events past the watermark"
-                    ``event append then readLedgerAfter returns only events past the watermark``
+                    "effect completion closes the open attempt with ToolResolved atomically"
+                    ``effect completion closes the open attempt with ToolResolved atomically``
                 testCase
-                    "snapshot writes and reads back with its watermark"
-                    ``snapshot writes and reads back with its watermark``
+                    "effect opening refuses a changed implementation binding before dispatch"
+                    ``effect opening refuses a changed implementation binding before dispatch``
                 testCase
-                    "a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero"
-                    ``a present-but-corrupt snapshot fails loudly — never a silent None that would replay from zero``
+                    "effect attempt must match the authoritative pending call"
+                    ``effect attempt must match the authoritative pending call``
                 testCase
-                    "snapshot state with pending calls but no owed model step fails loudly"
-                    ``snapshot state with pending calls but no owed model step fails loudly``
+                    "delivery remains pending until its sequence is acknowledged"
+                    ``delivery remains pending until its sequence is acknowledged``
+                testCase "semantic reads fail stop on a sequence gap" ``semantic reads fail stop on a sequence gap``
                 testCase
-                    "readLedgerAfter fails loudly on a missing event seq"
-                    ``readLedgerAfter fails loudly on a missing event seq``
+                    "recovery repairs a logically corrupt snapshot from semantic history"
+                    ``recovery repairs a logically corrupt snapshot from semantic history``
                 testCase
-                    "readSnapshot fails loudly when its watermark exceeds the event ledger"
-                    ``readSnapshot fails loudly when its watermark exceeds the event ledger``
-                testCase
-                    "readLedgerAfter validates the whole event sequence even when the watermark skips past a gap"
-                    ``readLedgerAfter validates the whole event sequence even when the watermark skips past a gap``
-                testCase "init refuses event payload corruption" ``init refuses event payload corruption``
-                testCase "init refuses snapshot payload corruption" ``init refuses snapshot payload corruption``
-                testCase "init refuses outbox payload corruption" ``init refuses outbox payload corruption``
-                testCase
-                    "init refuses schema without the required primary keys"
-                    ``init refuses schema without the required primary keys``
-                testCase
-                    "init refuses schema without required not null constraints"
-                    ``init refuses schema without required not null constraints``
-                testCase
-                    "init refuses schema without required check constraints"
-                    ``init refuses schema without required check constraints``
-                testCase
-                    "init refuses fake check constraints that do not express the v1 invariant"
-                    ``init refuses fake check constraints that do not express the v1 invariant``
-                testCase
-                    "init accepts equivalent check constraint formatting"
-                    ``init accepts equivalent check constraint formatting``
-                testCase
-                    "init accepts mixed-case equivalent schema identifiers"
-                    ``init accepts mixed-case equivalent schema identifiers``
-                testCase "init refuses invalid stored outbox status" ``init refuses invalid stored outbox status``
-                testCase "init refuses snapshot watermark corruption" ``init refuses snapshot watermark corruption``
-                testCase
-                    "init refuses outbox id and stored order mismatch"
-                    ``init refuses outbox id and stored order mismatch``
-                testCase
-                    "init refuses outbox rows whose event seq does not exist"
-                    ``init refuses outbox rows whose event seq does not exist``
-                testCase "init refuses non-canonical outbox ids" ``init refuses non-canonical outbox ids``
-                testCase
-                    "outbox insert is idempotent — never resets an existing entry's status"
-                    ``outbox insert is idempotent — never resets an existing entry's status``
-                testCase
-                    "readOutbox returns entries in (seq, index) emission order, not filesystem order"
-                    ``readOutbox returns entries in (seq, index) emission order, not filesystem order``
-                testCase
-                    "structured store writes do not create file-backed authority artifacts"
-                    ``structured store writes do not create file-backed authority artifacts``
-                testCase
-                    "structured store does not leave SQLite WAL sidecars as extra authority files"
-                    ``structured store does not leave SQLite WAL sidecars as extra authority files``
-                testCase
-                    "pruneCompleted deletes only Done entries at-or-below the watermark"
-                    ``pruneCompleted deletes only Done entries at-or-below the watermark``
-                testCase
-                    "armWake / readWakes round-trip, sorted; arming is idempotent by Instant"
-                    ``armWake / readWakes round-trip, sorted; arming is idempotent by Instant``
-                testCase
-                    "disarmWake removes one occasion, others remain; an absent disarm is a no-op"
-                    ``disarmWake removes one occasion, others remain; an absent disarm is a no-op``
-                testCase
-                    "commit appends the event, snapshots state', and stages every command to the outbox"
-                    ``commit appends the event, snapshots state', and stages every command to the outbox``
-                testCase
-                    "commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)"
-                    ``commit stages a memory-tool call to the outbox like any other CallTool (at-least-once, not committed-with-the-fold)``
-                testCase
-                    "recover on genesis returns the genesis state at watermark 0"
-                    ``recover on genesis returns the genesis state at watermark 0``
-                testCase
-                    "recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)"
-                    ``recover replays a committed-but-not-yet-snapshotted tail (crash between append and snapshot)``
-                testCase
-                    "recover preserves a Started outbox entry — re-staging never resets it"
-                    ``recover preserves a Started outbox entry — re-staging never resets it``
-                testCase
-                    "recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)"
-                    ``recover does not reset an already-done outbox entry (idempotent redrive, at-least-once)``
-                testCase
-                    "deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries"
-                    ``deterministic command ids: a re-folded tail re-emits the SAME outbox ids — no duplicate outbox entries``
-                testCase
-                    "the store lock allows one holder, refuses a second, and frees on release"
-                    ``the store lock allows one holder, refuses a second, and frees on release``
-                testCase
-                    "a ledger event carries the per-event timestamp"
-                    ``a ledger event carries the per-event timestamp``
-                testCase
-                    "a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)"
-                    ``a complete but unparseable ledger event fails loudly — never silently dropped (no lost message)`` ] ]
+                    "operational status columns cannot contradict their durable records"
+                    ``operational status columns cannot contradict their durable records`` ] ]
