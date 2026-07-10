@@ -15,9 +15,10 @@ to.
 Galatea wraps a stateless model in a runtime that provides continuity: a
 durable append-only event ledger, a pure decision and assembly core, an impure
 shell, honest tool outcomes, and a model-owned cadence. Every mechanism is
-derived in the [axioms](#axioms) and [derivation matrix](#derivation-matrix);
-the runtime adds no hidden judge, approver, persona slot, runtime-side
-summarizer, or default step cap.
+derived in the [axioms](#axioms) and [derivation matrix](#derivation-matrix),
+and its concrete representation is chosen in
+[Engineering Judgments](#engineering-judgments); the runtime adds no hidden
+judge, approver, persona slot, runtime-side summarizer, or default step cap.
 
 ## Terminology
 
@@ -43,7 +44,9 @@ Use the most specific term available. The concrete parts are below.
 The design is generated, not assembled: four facts about the substrate and
 three stances chosen by this project produce every mechanism below. Each
 mechanism resolves one conflict between a fact and a stance; the
-[derivation matrix](#derivation-matrix) is the map.
+[derivation matrix](#derivation-matrix) is the map. The axioms fix which
+mechanisms exist, not how they are represented; representation choices are
+collected in [Engineering Judgments](#engineering-judgments).
 
 Facts, properties of the substrate, not negotiable:
 
@@ -85,9 +88,9 @@ operational contracts.
 | F1: stateless, no next call | ledger outside the model; the agent is record plus runtime | - | cadence read from reply content; `wake` |
 | F1: bounded window | `recall`: anything recorded stays reachable | overflow never drops silently; derived text never poses as history | no-judge projection; pinned entries and checkpoint model-authored |
 | F1: interface is the type | - | claim and fact split in the event vocabulary; reasoning replay bound to credentials | runtime is a faithful interpreter; one action channel |
-| F2: irreversible, fallible, concurrent | one writer per ledger; parallelism is `spawn` | `Refused` outcomes; at-least-once stated, not hidden | - |
-| F3: crash, append | append-only events; pure core; replay recovery | recovery never commits contradictory state | - |
-| F4: ownership | provider-neutral ledger: models swap, history does not | seed presented as given, not as memory; unenforced bounds declared unenforced | inward tools ungated; external reach owner-granted; no approver in core |
+| F2: irreversible, fallible, concurrent | one writer per ledger; parallelism is `spawn` | `Refused` outcomes; at-least-once stated, not hidden | no approver in core; approval, if wanted, is deployment tooling outside it |
+| F3: crash, append | append-only events; pure core; replay recovery | recovery never commits contradictory state | crash-suspect external work refuses with the unknown outcome; re-issue is the model's call |
+| F4: ownership | provider-neutral ledger: models swap, history does not | seed presented as given, not as memory; unenforced bounds declared unenforced | inward tools ungated; external reach owner-granted |
 
 ## Derived Rules
 
@@ -131,17 +134,11 @@ operational contracts.
 ## Runtime Shape
 
 ```text
-lossless ledger
-  ^
-  | single writer
-loop: input -> decide -> dispatch tool commands -> fold results
-  | due: assemble prompt -> model call -> reply
-  | CallTool tools -> tool outcomes
-  | continue while replies call tools; rest when they do not
-  | pure core: decide + assemble
-  | impure shell: IO, persistence, providers, tools, UI
-  | honest boundary: fact vs claim; failure is never forged into success
-stateless model function
+input (person / peer / clock, fired wake)
+  -> fold into the append-only ledger (the loop is its single writer)
+  -> due: assemble prompt (pure) -> stateless model call -> commit Reply
+  -> reply tool calls -> dispatch CallTool -> fold tool outcomes -> due again
+  -> reply without tool calls -> rest until the next input or wake
 ```
 
 Core-facing ports are `Model`, `Tools`, `Ui`, `Clock`, and `BlobStore`. Runtime
@@ -168,7 +165,7 @@ and ToolOutcome =
 
 type Event =
     | Input of Sender * Part list
-    | Reply of Part list * string option
+    | Reply of Part list * string option // content parts + opaque model reasoning
     | ToolResolved of ToolCallId * ToolOutcome
     | ModelError of string
     | Mark of string
@@ -196,11 +193,12 @@ the model step is serial, and seq strictly increases, so a fresh id collides wit
 nothing in flight or in view — no counter is kept or scanned at boot. Adapters
 map it to provider-specific ids at the boundary; it is not itself a provider id.
 
-The model step is cadence, read off the folded state by `due`: owed by an input
-or a reply's open join, due once the join is empty. A crash before a reply commits
-leaves the step due again, tracked by nothing durable. The step is serial and needs
-no id; `CallTool` is parallel and correlated by `ToolCallId`. Cadence follows from
-the reply — tool calls continue after the join, no tool calls rests.
+The model step is cadence, read off the folded state by `due`: a step is owed
+after an input or while a reply's tool-call join is open, and becomes due once
+the join is empty. Nothing durable tracks it — a crash before a reply commits
+leaves the step due again on recovery. The step is serial and needs no id;
+`CallTool` is parallel and correlated by `ToolCallId`. Cadence follows from the
+reply — tool calls continue after the join, no tool calls rests.
 
 One naming convention: commands are imperative and verb-first (`CallTool`); parts
 are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the `CallTool`
@@ -225,8 +223,11 @@ runtime accepts only bounded safe key syntax at the tool boundary and uses that
 same key for the transparent projection. Pinned entries are furnished into every
 model call's frame; the reserved `profile` entry is the pinned standing
 self-entry whenever it exists, so a `pin:false` argument can unpin only
-non-profile entries. Boot reconciliation rebuilds missing or corrupt items from
-the ledger when possible.
+non-profile entries. Boot reconciliation rebuilds missing or corrupt items by
+replaying their journaled edits; the one entry that can predate the journal is
+the genesis-seeded `profile` (seed files are read once, at genesis), so until
+its first journaled edit it is not rebuildable, and damage there surfaces as a
+loud notice, never as silent emptiness.
 
 Bounded `fs_*` tools never expose the store, including `memory/`; curation must
 pass through the journaled tool path. Unconfined `run` and MCP are
@@ -240,27 +241,30 @@ Filters, the history projection, overflow, and rebuild design are in
 
 Every model call receives the constitution seed, the pinned memory entries, the
 current tool catalog, and the recent projected messages that fit the remaining
-prompt budget. Which pinned entries ride the frame is the model's decision, within
-the mechanical budget. Identity and use-shaping come from the seed and pinned
-entries; working context rides the recent messages and, near overflow, a
+prompt budget. The model decides what is pinned; the frame itself is never
+trimmed. Only the recent tail shrinks to fit, and a call that cannot fit even
+with the tail reduced to the newest message returns an honest `ModelError` —
+the runtime never ranks pinned entries to drop one, so an oversized frame is
+repaired by model curation (unpin, retire) or by the owner. Identity and
+use-shaping come from the seed and pinned entries; working context rides the
+recent messages and, near overflow, a
 model-written checkpoint. The elision mark and similar view metadata are mandatory
 prompt metadata, not ordinary recent history, so newest-tail trimming cannot drop
 them first.
 
 ## Provider Dialects
 
-The ledger is neutral. Adapters render it to native APIs:
+The ledger is neutral; adapters render it to native APIs. OpenAI Chat,
+Anthropic Messages, OpenAI Responses, and OpenAI ChatGPT-over-Responses are
+wired today.
 
-Only OpenAI Chat, Anthropic Messages, OpenAI Responses, and
-OpenAI ChatGPT-over-Responses are wired today.
-
-| neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses | future provider shape |
-|---|---|---|---|---|
-| assistant text | assistant content | assistant text block | output text | model/assistant content |
-| tool call | `tool_calls[].function` | `tool_use` | function/tool call item | function/tool use |
-| tool result | `role:"tool"` | `tool_result` first in next user message | function/tool output item | function response/result |
-| frame | system message | top-level `system` | instructions/input prefix | system instruction |
-| image | image content block | base64 source block | input image | image block |
+| neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses |
+|---|---|---|---|
+| assistant text | assistant content | assistant text block | output text |
+| tool call | `tool_calls[].function` | `tool_use` | function/tool call item |
+| tool result | `role:"tool"` | `tool_result` first in next user message | function/tool output item |
+| frame | system message | top-level `system` | instructions/input prefix |
+| image | image content block | base64 source block | input image |
 
 Adapters repair only at view time and only honestly: merge same-role messages where
 required, place tool results exactly where the provider requires them, synthesize
@@ -324,9 +328,9 @@ schema-checked and honest-failing. `ToolAccess` bounds enforceable external reac
 today that is filesystem reach for `fs_*` and the enforced `timeout`. Network
 confinement arrives with the OS sandbox backend, not before.
 
-`ToolAccess` does not gate inward tools. Memory, `recall`, `status`,
-`find_tool`, `wake`, and `skill` are built-ins; `spawn` is
-delegation with a separate ledger, not raw tool reach.
+`ToolAccess` does not gate the inward tools ([terminology](#terminology) lists
+them); among them `spawn` is delegation with a separate ledger, not raw tool
+reach.
 
 External tools are provided in this order. Current config mechanics are in
 [docs/layout-and-config.md](docs/layout-and-config.md); the target process
@@ -386,8 +390,10 @@ Recovery reads the last SQLite snapshot and re-folds the event tail past its
 watermark. In-flight tool commands come from the durable outbox (each entry
 `Queued`, `Started`, or `Done`); an owed model step is re-derived by `due` from
 the recovered state, never staged. `Queued` entries never ran, so they redrive.
-A crash-suspect `Started` inward tool redrives at-least-once — it is idempotent
-and a duplicate resolution is absorbed. A crash-suspect `Started` external call
+A crash-suspect `Started` inward tool redrives at-least-once — inward tools are
+idempotent by construction (an id-less `remember` derives a content-addressed
+id; arming an already-armed wake is a no-op) and a duplicate resolution is
+absorbed by the fold. A crash-suspect `Started` external call
 (or a `spawn`, whose re-run child would repeat external work) is left alone: the
 runtime cannot know whether the pre-crash attempt fired, so it resolves to an
 explicit `Refused` naming the unknown outcome, and the model decides whether to

@@ -195,10 +195,10 @@ type ManagedProcessBackend =
     abstract StopSession : BackendSession -> Task<CleanupOutcome>
 ```
 
-`Probe` returns a `SupportReport`: row, requested policy, effective primitive,
-unavoidable allowances, refusal reason, cleanup obligations, and backend/helper
-identity and version. It is asynchronous because behavioral probes may be
-required. `StartSession` allocates backend state such as temporary roots, ACLs,
+`Probe` returns a `SupportReport`: one `SupportCell` per profile row with the
+requested policy, effective primitive, unavoidable allowances, and refusal
+reason, plus cleanup obligations and backend/helper identity and version. It
+is asynchronous because behavioral probes may be required. `StartSession` allocates backend state such as temporary roots, ACLs,
 proxies, or cgroups and records the accepted profile id. `StartProcess` re-checks
 that identity and all mutable prerequisites before starting a child, then returns
 a contained handle with streams, stdin, wait, shutdown, and boundary-integrity
@@ -262,10 +262,9 @@ has its own process confinement.
 
 Every backend enforces the same `ProcessAuthorityProfile`, preserves the same
 Galatea-owned tool surface, and publishes a support/refusal matrix for each
-profile row. A matrix cell is `Enforced` or `Refused`; there is no
-supported-with-warnings or externally-enforced managed state. The report also
-lists unavoidable platform allowances such as required system IPC, service
-lookups, helper access, or pseudo-filesystems.
+profile row; there is no supported-with-warnings or externally-enforced managed
+state. The report also lists unavoidable platform allowances such as required
+system IPC, service lookups, helper access, or pseudo-filesystems.
 
 No child code runs before the backend applies the requested boundary. Backend
 probes include behavioral checks where install state is insufficient, such as
@@ -297,9 +296,6 @@ resource bounds, and process-tree cleanup. `no_new_privs`, seccomp, cgroups,
 rlimits, namespaces, or equivalent primitives are used only for rows they
 actually enforce. Landlock may add defense in depth but is not a backend by
 itself.
-
-Hosts without the required primitives refuse `Managed`; they do not select a
-weaker launcher.
 
 ### macOS
 
