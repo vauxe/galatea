@@ -25,7 +25,7 @@ module Genesis =
                 fs.Flush true
 
             writeTemp ()
-            File.Move(tmp, path)
+            AtomicFile.create tmp path
         with _ ->
             if File.Exists tmp then
                 try

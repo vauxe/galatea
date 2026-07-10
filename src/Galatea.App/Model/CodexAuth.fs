@@ -336,7 +336,7 @@ module CodexAuth =
                         fs.Flush true // fsync the data before the rename, so a crash can't leave a truncated credential file
 
                     writeTemp ()
-                    File.Move(tmp, path, true)
+                    AtomicFile.replace tmp path
                 finally
                     // on a write/rename failure the temp (holding a live credential) must not be left orphaned
                     if File.Exists tmp then
