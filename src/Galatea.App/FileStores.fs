@@ -84,9 +84,12 @@ module FileBlobStore =
             Path.Combine(dir, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
 
         try
-            use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-            fs.Write(bytes, 0, bytes.Length)
-            fs.Flush true
+            let writeTemp () =
+                use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+                fs.Write(bytes, 0, bytes.Length)
+                fs.Flush true
+
+            writeTemp ()
             File.Move(tmp, path, true)
         with _ ->
             if File.Exists tmp then
