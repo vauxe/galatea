@@ -24,11 +24,11 @@
       },
       "FsCheck": {
         "type": "Direct",
-        "requested": "[2.16.5, )",
-        "resolved": "2.16.5",
-        "contentHash": "Tw6Lb/UBqtmUj5porM1rRcAU5xT9NttSlFTaIQ8gn4Fsw2LiZavN/eMAZqSA63laV51t4HRJJAAGeYSWFFxRfA==",
+        "requested": "[3.3.3, )",
+        "resolved": "3.3.3",
+        "contentHash": "FtJSNzekCwoVTJPLZwK2In1cr9PhIo6WAX/RSM7BL/jQERgnO0111+hdcN14pcog9BByJmqehBrMbjjKpHZULg==",
         "dependencies": {
-          "FSharp.Core": "4.2.3"
+          "FSharp.Core": "5.0.2"
         }
       },
       "Microsoft.Data.Sqlite.Core": {
