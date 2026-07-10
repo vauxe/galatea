@@ -1,506 +1,362 @@
 # Architecture
 
-This document is the design contract for Galatea's core and runtime. It explains
-the terms, invariants, and trade-offs that the F# types implement. For commands,
-see [README.md](README.md). For contributor workflow, see [AGENTS.md](AGENTS.md).
-
-Read it in layers, and stop at the depth you need: [Summary](#summary) and
-[Terminology](#terminology) give the working model; [Design
-Premises](#design-premises) and the [Rationale Matrix](#rationale-matrix) show
-why each mechanism exists; [Operational Rules](#operational-rules) onward is
-the contract to hold code to.
+This is Galatea's design contract: why the substrate exists, what it guarantees,
+and which boundaries implementations must preserve. Exact code shape belongs in
+types and tests. Commands are in [README.md](README.md); contributor workflow is
+in [AGENTS.md](AGENTS.md); subsystem contracts are under [docs/](docs/README.md).
 
 ## Summary
 
-Galatea wraps a stateless model in a runtime that provides continuity: a
-durable append-only event ledger, a pure decision and assembly core, an impure
-shell, honest tool outcomes, and a model-owned cadence. Every mechanism is
-motivated by the [design premises](#design-premises) and located in the
-[rationale matrix](#rationale-matrix); the matrix records this project's chosen
-minimal mapping, not the only possible design. Concrete representations are
-collected in [Engineering Judgments](#engineering-judgments). The runtime adds
-no hidden judge, approver, persona slot, runtime-side summarizer, or default
-step cap.
+Galatea turns repeated calls to a stateless model into one continuous agent. The
+agent is immutable genesis plus a provider-neutral semantic history. One
+transactional authority store keeps that history distinct from operational
+evidence such as attempts, authority revisions, delivery, and provider
+artifacts. A pure core projects bounded model views and emits only `CallTool`;
+boundary adapters validate external data and report effects honestly.
+
+It is not a workflow engine, supervisor, shared multi-agent memory, or hidden
+semantic judge. Those may compose outside the substrate.
 
 ## Terminology
 
-Use the most specific term available. The concrete parts are below.
-
-| term | meaning | code anchor |
-|---|---|---|
-| runtime | The host around the model: loop, persistence, provider adapters, tool execution, and UI. | `Galatea.Runtime`, `Galatea.App` |
-| model | The provider-backed LLM call. It returns reply text, tool calls, and optional opaque reasoning. | `Model` port |
-| loop | The single writer that folds events, dispatches commands, records results, and repeats when needed. | `Loop` |
-| ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
-| store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and seed projections. | `Store` |
-| memory set | Current memory items derived from the authoritative genesis baseline and journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
-| pinned entry | A memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry whenever it exists. | `pinned`, `readPinned` |
-| message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
-| command | A dispatch request emitted by the pure core; the model step is cadence (`due`), never a command. | `CallTool` |
-| tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
-| inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, `skill` (reads configured skill documents), and `spawn`. | built-ins |
-| tool access | A mechanized bound on tool reach. It does not gate inward tools and cannot expose the store. | `ToolAccess` |
+| term | meaning |
+|---|---|
+| model | A provider-backed, stateless, probabilistic call over bounded context. |
+| semantic history | Append-only `Input`, `Reply`, and `ToolResolved` events defining agent experience. |
+| operational record | Durable runtime evidence that is not agent experience: attempts, authority, delivery, lifecycle, and provider artifacts. |
+| authority store | One transaction domain containing genesis, semantic history, operational records, and their atomic links. |
+| loop | The single writer that folds events, opens attempts, records outcomes, and repeats when due. |
+| message | A model-facing projection of semantic history, never authoritative state. |
+| command | A pure-core dispatch request. The only command is `CallTool`; calling the model is cadence. |
+| tool access | Owner-granted, mechanically enforceable external tool reach. |
+| provider authority | Owner permission to disclose a frame to a provider and incur its cost. |
+| provider artifact | Provider-private continuation data bound to one exact model-view lineage, outside semantic replies. |
+| product tool | Useful vocabulary such as memory, status, discovery, wake, skill, or spawn; not Semantic Core. |
+| management plane | Optional owner lifecycle, budgets, approvals, scheduling, and orchestration around required authority gates. |
 
 ## Design Premises
 
-The design starts from four facts about the substrate and three stances chosen
-by this project. Together they motivate the mechanisms below; they do not prove
-that these mechanisms are the only valid response. The [rationale
-matrix](#rationale-matrix) records the chosen mapping, while representation
-choices and rejected extra machinery are collected in [Engineering
-Judgments](#engineering-judgments).
+Facts, not project choices:
 
-Facts, properties of the substrate, not negotiable:
+- **F1 Model:** a model call has no durable internal state, finite context,
+  probabilistic output, and no inspectable truth channel. Generated reasoning is
+  content, not evidence of an internal causal process.
+- **F2 World:** external actions are fallible, concurrent, and often
+  irreversible. Local storage and arbitrary external effects share no universal
+  transaction.
+- **F3 Host:** the process may die between any two instructions. Durable atomic
+  commit is available; storage is finite but growable.
+- **F4 Ownership:** hardware, credentials, provider access, and every external
+  capability belong to the owner.
 
-- **F1 Model-as-function:** the model is a sampled function from a bounded
-  token sequence to a token distribution, and that type is its entire
-  interface. Nothing persists between calls, no channel exists besides tokens,
-  internals are unobservable, and nothing ties output to truth: visible
-  reasoning is generated content, not an inspectable runtime.
-- **F2 World:** external actions are irreversible and fallible; the world is
-  concurrent.
-- **F3 Substrate:** the process can die between any two instructions; the only
-  durable primitive is transactional append; storage is finite but growable.
-- **F4 Ownership:** process, hardware, keys, and all world reach belong to the
-  owner. The runtime's capabilities are a subset of what the owner provisions.
+Galatea's chosen stances:
 
-Stances, chosen by this project; changing one yields a different, possibly
-legitimate system (a bounded tool with mandatory approval changes S3):
+- **S1 Continuity:** one agent is one immutable genesis plus one gapless linear
+  semantic history, surviving process and model replacement.
+- **S2 Witness:** provenance is preserved; claims are not promoted to truth;
+  failure is not success; ambiguity remains explicit.
+- **S3 Sovereignty:** within owner authority and mechanical limits, semantic
+  choices—what to say, do, remember, or leave unfinished—belong to the model.
+  Runtime policy cannot impersonate that choice.
 
-- **S1 Continuity:** one agent, whose history is a single unbounded, gapless,
-  linear sequence that survives model replacement.
-- **S2 Witness:** the system asserts only what it witnessed, provenance
-  included. Failure is never presented as success; derived content is never
-  presented as original. The duty runs toward the model no less than toward
-  the owner. Retention of committed history is S1's duty, not S2's.
-- **S3 Sovereignty:** within the owner-provisioned and mechanically feasible
-  envelope, semantic decisions the facts do not force - what to say, what to do,
-  what to remember, when to rest - belong to the model. The owner sets authority
-  and resource bounds; the runtime enforces those bounds and substrate
-  invariants without judging the model's intent or content.
+## Minimal Derivation
 
-## Rationale Matrix
+1. F1 + S1 require genesis, durable history, and a recurrent host outside the
+   model.
+2. Model replacement + S2 require provider-neutral semantic history rather than
+   provider sessions as authority.
+3. F3 requires a deterministic fold, one writer, and durable operational
+   evidence around every non-atomic action.
+4. F2 + S2 require three effect outcomes: completed (`Returned`), definitely not
+   started (`Refused`), and possibly effected without an honest result
+   (`Uncertain`). Exactly-once cannot be promised generally.
+5. Concurrent, retrying input requires stable `InputId`; in-flight model calls
+   require each reply to record the exact semantic frontier it observed. Append
+   order alone is not causal visibility.
+6. F1 + S3 make `CallTool` the only command. Speaking is reply content; model
+   invocation is derived cadence; provider-private data is not semantic content.
+7. Finite context requires a bounded attributed projection, explicit elision,
+   content handles, and exact `recall`; hidden summarization is unnecessary.
+8. F2 + F3 require an attempt to open durably before external IO. An open attempt
+   reconciles or becomes `Uncertain`; it is never blindly replayed.
+9. F4 requires owner authority at both tool and model-provider boundaries.
+10. Workflow, supervision, durable agendas, shared writable memory, critics, and
+    persona machinery are not forced by these premises and stay outside.
 
-Each non-empty cell shows pressure between a fact and a stance and the minimal
-response Galatea chooses. A different project could satisfy the same premise
-with another mechanism; changing a row or column changes what Galatea is trying
-to preserve. The operational rules below make this project's choices precise.
+## Invariants
 
-| fact \ stance | S1 continuity | S2 witness | S3 sovereignty |
-|---|---|---|---|
-| F1: stateless, no next call | ledger outside the model; the agent is record plus runtime | - | cadence read from reply content; `wake` |
-| F1: bounded window | `recall`: anything recorded stays reachable | overflow never drops silently; derived text never poses as history | no-judge projection; pinned entries and checkpoint model-authored |
-| F1: interface is the type | - | claim and fact split in the event vocabulary; reasoning replay bound to credentials | runtime is a faithful interpreter; one action channel |
-| F2: irreversible, fallible, concurrent | one writer per ledger; parallelism is `spawn` | `Refused` outcomes; at-least-once stated, not hidden | no approver in core; approval, if wanted, is deployment tooling outside it |
-| F3: crash, append | append-only events; pure core; replay recovery | recovery never commits contradictory state | crash-suspect external work refuses with the unknown outcome; re-issue is the model's call |
-| F4: ownership | provider-neutral ledger: models swap, history does not | seed stored with source and digest, then presented as given rather than model-authored memory; unenforced bounds declared unenforced | inward tools available without `ToolAccess`; resource bounds owner-set; external reach owner-granted |
-
-## Operational Rules
-
-- **Continuity lives outside the model.** The persistent state is the ledger the
-  runtime keeps and re-feeds. The model is a swappable function over that ledger.
-- **The runtime is a loop.** Assemble context, call the model, interpret tokens,
-  dispatch commands, fold results into the ledger, repeat.
-- **The loop owns time.** The model has no next call. The loop runs when
-  input arrives or when a scheduled wake is due. There is no imposed
-  heartbeat.
-- **Work continues by re-calling the model.** A reply with tool calls continues
-  after the join; a reply with no tool calls rests. Step caps are deployment
-  knobs, not substrate defaults, so the substrate imposes no ceiling.
-- **The owner envelope is mechanical.** Provider spend, store growth, live
-  children, sessions, wakes, and tool output may be bounded by deployment
-  policy. Reaching a bound returns an honest refusal or stops losslessly; it
-  never authorizes a hidden semantic decision-maker.
-- **The window is bounded mechanically.** `assemble` provides the standing frame,
-  current tool catalog, and a recent tail within one prompt budget — no
-  summarizing, templating, or importance ranking. Near overflow the model is
-  signaled and may write a checkpoint as ordinary reply text; dropped verbatim
-  stays reachable through exact `recall`, and the trimmed view carries a
-  mechanical elision mark, so a partial view never presents itself as whole.
-- **The ledger is append-only.** A stateless model cannot recover deleted
-  experience. Corrections are journaled edits to the current memory set, never erasure
-  of history.
-- **The boundary is honest.** The ledger separates what happened from what the
-  model claimed. Missing, refused, timed-out, or throwing tools return
-  `ToolResolved(... Refused ...)`; a tool's own failed result remains
-  `ToolResolved(... Returned ...)`. Only a model call that gives no honest answer
-  returns `ModelError`. A `ModelError` settles the currently owed model step and
-  rests; it is visible to the UI and `status`, but does not project back as model
-  history. Only a later input or fired wake makes another model step due.
-- **Core is pure; shell is impure.** `decide` and `assemble` are pure and total.
-  IO, time, persistence, providers, and tools live in the shell. Replay is
-  possible because commands return as events.
-- **One interpreter table.** Outside speaking, every act is a tool behind
-  `CallTool`: tool reach, memory writes, `recall`, `status`, `find_tool`,
-  `wake`, `skill`, and `spawn`. Speaking is reply text surfaced by
-  the shell; it is not a command.
-- **One ledger has one writer.** Parallel work is delegated through `spawn`; a
-  child has a separate ledger and joins like any other tool.
-- **Disposition lives in the model and seed.** Persona, care, goals, and
-  presentation come from the model plus the constitution/profile seed; runtime
-  machinery carries none.
+- The agent is genesis plus semantic history; operational records never
+  masquerade as model- or world-authored experience.
+- Semantic history is append-only. Corrections add evidence; they do not erase
+  it.
+- One store has one exclusive writer. Expected-head checks and storage
+  constraints reject stale or conflicting commits.
+- Inputs commit idempotently by `(principal, inputId)`. Conflicting reuse is
+  refused.
+- Replies record their actual observation frontier, frame digest, model, and
+  catalog revision.
+- `decide`, `due`, and `assemble` are pure and total. IO, time, persistence,
+  providers, and tools remain in the shell.
+- `CallTool` is the only command. Calls in one reply form an ordered,
+  unconditional, non-transactional batch and execute one at a time.
+- `Returned` means the bound adapter completed and supplied content, not that
+  the content is true or the business goal succeeded.
+- `Refused` requires proof that the target effect did not start. Once an attempt
+  opens, missing proof is `Uncertain`.
+- Model and effect attempts open under current owner authority before external
+  IO. Revocation blocks unopened attempts; it cannot retract admitted effects.
+- Model response validation is all-or-nothing. Only an accepted, committed reply
+  becomes agent history.
+- The standing frame never silently trims mandatory material. Omitted history is
+  marked and exactly reachable through built-in bounded `recall`.
+- Committed replies are externally delivered idempotently. Pre-commit streams,
+  if shown, are explicitly provisional.
+- Runtime code contains no persona, semantic approver, critic, hidden summary,
+  completion judge, default heartbeat, step cap, or anti-repeat rule.
 
 ## Runtime Shape
 
 ```text
-input (person / peer / clock, fired wake)
-  -> fold into the append-only ledger (the loop is its single writer)
-  -> due: assemble prompt (pure) -> stateless model call -> commit Reply
-  -> reply tool calls -> dispatch CallTool -> fold tool outcomes -> due again
-  -> reply without tool calls -> rest until the next input or wake
+authenticated input
+  -> idempotently commit Input
+  -> due: assemble at semantic frontier -> open model attempt -> call model
+  -> validate whole response -> atomically commit Reply + close attempt
+  -> each call: authorize -> open effect attempt -> external IO -> ToolResolved
+  -> all calls terminal -> due again; no calls and no unseen input -> rest
 ```
 
-Core-facing ports are `Model`, `Tools`, `Ui`, `Clock`, and `BlobStore`. Runtime
-owns curated memory as tool vocabulary reached through `CallTool`; the core does
-not fold memory directly. The core depends on none of the port implementations.
-The shell implements the loop, persistence, provider adapters, tool execution,
-and UI surfaces.
+## Required Boundaries And Optional Management
+
+1. **Semantic Core:** `Event`, `State`, `decide`, `due`, and `assemble`. It knows
+   no SQLite, provider, shell, sandbox, scheduler, or approval mechanism.
+2. **Authority Runtime:** genesis, semantic history, operational records,
+   attempts, snapshots, writer exclusion, delivery, and recovery in one
+   transaction domain. It orders facts without interpreting intent.
+3. **Boundary Adapters:** authenticated ingress, model providers, tools, MCP,
+   filesystem, process confinement, and committed output. They validate
+   external data and enforce owner authority.
+
+The first three are required. An optional **management plane** may change
+authority and add lifecycle, budgets, approvals, durable tasks, scheduling,
+mailboxes, or observability. It may stop, pause, or refuse work; it cannot rewrite
+model decisions.
 
 ## Core Algebra
 
+The types below are conceptual contracts. Implementation types are authoritative
+for exact field representation.
+
 ```fsharp
-type ToolCallId = ToolCallId of int * int
-type Sender = Sender of string
+type SemanticSeq = SemanticSeq of int64
+type InputId = InputId of string
+type Principal = Principal of string
+type ToolCallId = ToolCallId of SemanticSeq * int
 
 type ContentPart =
     | Text of string
     | Image of BlobRef
 
+type TurnRef =
+    { basedOn: SemanticSeq
+      frameDigest: Digest
+      model: ModelIdentity
+      catalogRevision: Revision }
+
+type ToolContractRef =
+    { name: ToolName
+      contractDigest: Digest }
+
 [<RequireQualifiedAccess>]
 type ReplyPart =
     | ReplyContent of ContentPart
-    | ToolCall of ToolCallId * ToolName * Args
+    | ToolCall of ToolCallId * ToolContractRef * Args
 
-[<RequireQualifiedAccess>]
-type MessagePart =
-    | MessageContent of ContentPart
-    | ToolCall of ToolCallId * ToolName * Args
-    | ToolResult of ToolCallId * ToolName * ToolOutcome
+type Refusal = Refusal of code:string * detail:string
 
-and ToolOutcome =
+type EffectStage = AttemptOpened | Dispatched | ResponseReceived | Cleanup
+
+type Uncertainty =
+    { stage: EffectStage
+      code: string
+      detail: string
+      evidence: BlobRef option }
+
+type ToolOutcome =
     | Returned of ContentPart list
-    | Refused of string
+    | Refused of Refusal
+    | Uncertain of Uncertainty
 
 type Event =
-    | Input of Sender * ContentPart list
-    | Reply of ReplyPart list * string option // reply parts + opaque model reasoning
+    | Input of InputId * Principal * ContentPart list
+    | Reply of TurnRef * ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
-    | ModelError of string
-    | Mark of string
 
 type Command =
-    | CallTool of ToolCallId * ToolName * Args
+    | CallTool of ToolCallId * ToolContractRef * Args
 
-type Role = User of Sender | Agent | Tool
-type Message = { role: Role; content: MessagePart list; reasoning: string option }
-
-val decide : State -> Event -> State * Command list
+val decide : State -> Event -> State * Command option
 val due : State -> bool
-val assemble :
-    budget:Budget ->
-    constitution:ContentPart list ->
-    pinned:ContentPart list ->
-    recent:Message list ->
-    catalog:ToolCatalog ->
-    Prompt
+
+type Assembly = Fit of Prompt | Overflow of FrameOverflow
+val assemble : Budget -> Genesis -> ToolCatalogView -> Event list -> Assembly
 ```
 
-The event vocabulary makes protocol-invalid combinations unrepresentable:
-inbound input and returned tool content carry only `ContentPart`; a model reply
-may add tool calls but not tool results; only ledger projection creates
-`MessagePart.ToolResult`. Adapters reject duplicate or malformed provider calls
-before a `Reply` commits.
+Provenance follows event constructors: ordinary input and returned content cannot
+become tool calls or protocol parts. `Principal` comes from trusted ingress, not
+asserted text. The append boundary rejects duplicate/conflicting inputs, orphan
+or duplicate tool outcomes, conflicting replies, and calls absent from the
+recorded catalog view. Corrupt persisted history fails stop.
 
-`ToolCallId` is a derived coordinate: the k-th call of the reply committing at
-ledger seq `s` is `ToolCallId(s, k)`. The single writer knows `s` at formation,
-the model step is serial, and seq strictly increases, so a fresh id collides with
-nothing in flight or in view — no counter is kept or scanned at boot. Adapters
-map it to provider-specific ids at the boundary; it is not itself a provider id.
+`ToolCallId(s, k)` is the k-th call of the reply at semantic sequence `s`.
+`TurnRef.basedOn` is the frontier actually assembled, not the head when the reply
+later commits. Input arriving during a model attempt therefore remains unseen
+and keeps another model step due.
 
-The model step is cadence, read off the folded state by `due`: a step is owed
-after an input or while a reply's tool-call join is open, and becomes due once
-the join is empty. Nothing durable tracks it — a crash before a reply commits
-leaves the step due again on recovery. The step is serial and needs no id;
-`CallTool` is parallel and correlated by `ToolCallId`. Cadence follows from the
-reply — tool calls continue after the join, no tool calls rests. `ModelError`
-settles the owed step without inventing a reply, so recovery cannot enter an
-automatic retry loop.
+## Cadence
 
-One naming convention: commands are imperative and verb-first (`CallTool`);
-message parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the
-`CallTool` command are deliberately distinct.
+The scheduler gives unresolved calls priority over another model invocation:
 
-The model-facing `Message` list is a projection of the ledger (a `ModelError`
-event projects to none); tool calls and results re-pair by `ToolCallId` when
-rendered as provider-native requests.
+1. Reconcile any open effect attempt; never invoke it again.
+2. Otherwise execute the next accepted, unresolved call in reply order.
+3. When every call in that reply is terminal, the model is due.
+4. With no unresolved call, input newer than the latest reply's `basedOn`
+   frontier makes the model due.
+5. Otherwise a call-free reply rests.
 
-`Mark` records a runtime lifecycle fact: each process start journals the active
-model identity, so a reply's producer is the identity in the latest preceding mark,
-and consecutive differing marks show a model swap. It folds inertly and projects as
-a substrate-attributed message.
+An earlier `Refused` or `Uncertain` does not let the runtime cancel later calls
+from the same batch. Models express dependencies by waiting for results before
+issuing another call. Parallel effect execution would change world ordering and
+requires a future explicit protocol, not a deployment switch.
 
-## Memory
+A failed model attempt creates no semantic event and does not settle `due`.
+Backoff, budget, or pause controls retry of the still-owed step.
 
-The ledger is the lossless history. At genesis, SQLite stores the exact
-constitution and optional initial `profile` together with their digests and
-resolved role source in the same authoritative transaction as store identity.
-Those values are standing inputs, not model-authored memories. The current
-memory set under `memory/` is rebuilt from the optional genesis profile baseline
-and journaled memory tools — `remember` (an upsert carrying an optional id and a
-model-controlled pin) and `retire`. Explicit memory ids are opaque map keys, not
-filesystem paths; the runtime accepts only bounded safe key syntax at the tool
-boundary and uses that same key for the transparent projection. Pinned entries
-are furnished into every model call's frame; the reserved `profile` entry is the
-pinned standing self-entry whenever it exists, so a `pin:false` argument can
-unpin only non-profile entries. Boot reconciliation verifies seed projections
-against SQLite and rebuilds missing or corrupt constitution and memory files
-from the authoritative baseline plus journaled edits; silent seed drift is not
-valid recovery.
+## Operational Records And Recovery
 
-Bounded `fs_*` tools never expose the store, including `memory/`; curation must
-pass through the journaled tool path. Unconfined `run` and MCP are
-owner-trusted process reach until OS sandboxing exists. Reads go through exact
-`recall`; semantic `search` is a planned derived index, never the source.
+Operational records share the authority store with semantic history but never
+project as agent experience. They cover model/effect attempts, authority and
+catalog revisions, delivery, product timers/sessions, snapshots, and provider
+artifacts.
 
-Filters, the history projection, overflow, and rebuild design are in
+```text
+Effect: NoAttempt -> OpenAndInvoke -> Terminal
+                            |
+                            + crash -> ReconcileOnly -> Terminal
+
+Model:  Due -> AttemptOpen -> ReplyAccepted
+                      |
+                      + failure -> Paused/Retryable
+```
+
+For effects, validation and immutable implementation binding precede attempt
+opening. Authority validation and opening are one linearization transaction and
+occur before DNS, authentication refresh, process start, or any other external
+IO. An opened attempt may use trusted tool-specific reconciliation; bounded
+inconclusive reconciliation terminates as `Uncertain`. A pre-open refusal has no
+attempt to close.
+
+For model calls, the attempt binds semantic frontier, frame digest, provider,
+credential principal, disclosure authority, catalog revision, and budget. Reply
+acceptance, attempt closure, and provider-artifact binding commit atomically.
+
+Likewise, `ToolResolved` and closure of an opened effect attempt commit
+atomically. Input acknowledgement follows commit; identical retry returns the
+original sequence, conflicting retry is refused. Open model attempts contain no
+accepted decision: recovery records interruption and leaves semantic `due`
+unchanged. Committed output uses a sequence-idempotent outbox or cursor read.
+
+## Standing Frame And Memory
+
+Every model call receives genesis, the presented tool-catalog view, mandatory
+provenance/elision metadata, any configured pinned product memory, and the recent
+semantic tail that fits. `FrameFit` rejects changes that would make mandatory
+material unschedulable. Oversized variable content is stored whole behind a
+content-addressed handle and receives a bounded deterministic projection;
+otherwise `assemble` returns `Overflow` and the runtime pauses without inventing
+history.
+
+Exact, attributed, bounded `recall` is the only substrate memory requirement.
+Curated memory, pinning, checkpoints, literal or semantic search, and transparent
+memory files are product choices behind `CallTool`. Their contract is in
 [docs/memory.md](docs/memory.md).
-
-## Standing Frame
-
-Every model call receives the constitution seed, the pinned memory entries, the
-current tool catalog, and the recent projected messages that fit the remaining
-prompt budget. The model decides what is pinned; the frame itself is never
-trimmed. The mechanical `FrameFit` invariant reserves room for mandatory view
-metadata and a minimal repair turn after constitution, pinned entries, and the
-catalog. Genesis, provider activation, catalog changes, and every memory edit
-whose resulting entry is pinned are admitted only while `FrameFit` holds; an
-operation that would break it returns `Refused` before changing authority or
-memory. This is size admission, not importance ranking.
-
-Only the recent tail shrinks to fit. A particular call whose newest message is
-itself too large returns an honest `ModelError` and rests, but cannot permanently
-brick an otherwise valid standing frame. If an owner later selects a smaller
-model window that invalidates existing standing state, no model call is
-attempted: `status` reports the exact overage, and the owner must restore a
-compatible window or remove owner-mounted catalog entries. The runtime never
-drops a pinned entry on the model's behalf. Identity and use-shaping come from
-the seed and pinned entries; working context rides the recent messages and, near
-overflow, a model-written checkpoint. The elision mark and similar view metadata
-are mandatory prompt metadata, not ordinary recent history, so newest-tail
-trimming cannot drop them first.
 
 ## Provider Dialects
 
-The ledger is neutral; adapters render it to native APIs. OpenAI Chat,
-Anthropic Messages, OpenAI Responses, and OpenAI ChatGPT-over-Responses are
-wired today.
+Semantic history is provider-neutral; adapters render it to native APIs.
 
 | neutral | OpenAI Chat | Anthropic Messages | OpenAI Responses |
 |---|---|---|---|
 | assistant text | assistant content | assistant text block | output text |
 | tool call | `tool_calls[].function` | `tool_use` | function/tool call item |
-| tool result | `role:"tool"` | `tool_result` first in next user message | function/tool output item |
-| frame | system message | top-level `system` | instructions/input prefix |
-| image | image content block | base64 source block | input image |
+| tool result | `role:"tool"` | `tool_result` in the next user message | function/tool output item |
+| standing frame | system message | top-level `system` | instructions/input prefix |
 
-Adapters repair only at view time, deterministically from the ledger and the
-selected adapter contract. They may merge same-role messages and place tool
-results where the provider requires them. An orphaned call receives an explicit
-provider-facing interrupted result attributed as projection repair, never as a
-witnessed `ToolResolved` outcome. Semantic content is never silently dropped:
-an unrenderable part becomes mandatory substrate-attributed view metadata naming
-its ledger coordinate, or the call returns `ModelError` when even that cannot be
-represented honestly. Only provider-private replay material such as an invalid
-opaque reasoning signature may be omitted. Target the strictest first-party
-contract, not a lenient proxy; provider acceptance is not proof the model saw a
-part.
+View-time repair is deterministic and attributed. Semantic content is never
+silently dropped; if it cannot be represented honestly, the model attempt fails
+operationally and `due` remains.
 
-Reasoning is carried as an opaque string on assistant messages when a provider
-returns it: Anthropic thinking or redacted thinking, OpenAI Responses encrypted
-reasoning, Bedrock reasoning content, Gemini thought signatures, or nothing for
-providers that return none. Adapters replay it only for the same wire dialect,
-endpoint, model, and credential principal, omit it when that binding changes,
-and expose it to `recall` only where readable. The core never interprets it.
-
-Provider state is not authoritative. OpenAI Responses is used with
-`store:false`; other wired APIs are message-based. The neutral ledger remains the
-only source of state.
-
-A provider adapter authenticates by one of two modalities, never invented by the
-runtime. API-key kinds read a secret from the environment variable named by
-`keyEnv`. The `openai-chatgpt` kind instead reuses a ChatGPT subscription: it
-speaks the OpenAI Responses wire against the ChatGPT Codex backend, reading the
-owner's `codex login` session (`~/.codex/auth.json`) and refreshing that token as
-it nears expiry. The runtime does not log in or impersonate — the owner creates
-the session out of band, exactly as the codex/claude tool shims run whatever CLI
-the owner is logged into. The bearer token rotates on refresh, so reasoning replay
-is bound to the stable account id rather than the token. Reusing a subscription in
-a third-party harness is governed by the provider's terms; that is the owner's call.
-
-## Engineering Judgments
-
-These are deliberate choices, not forced by model mechanics alone:
-
-- **Coordinate `ToolCallId`:** `(reply seq, index)` keeps one ledger
-  provider-neutral across provider swaps, with nothing minted or scanned.
-- **Event ledger plus projected messages:** separates what happened from what the
-  model sees.
-- **`ToolOutcome = Returned | Refused`:** one honest tool outcome boundary is
-  enough. A tool outcome boundary refusal/no-answer is `Refused`; a tool-owned
-  failed result stays `Returned`. Returned content is `ContentPart`, not nested
-  protocol traffic.
-- **No core `StopReason`:** provider finish reasons are adapter details;
-  cadence follows from call presence.
-- **Reasoning as one opaque string:** durable enough for provider replay and
-  recovery without polluting content parts.
-- **No `Display` command:** words have no return event; the shell surfaces reply
-  text from `Reply`.
-
-## Default Interpreter Policy
-
-If the model rests, refuses, or decides, the interpreter follows; the core
-wires no guardrail, approver, reset path, or runtime-side profile setter. A
-deployment wanting a controlled tool adds approval outside the core, never as
-an override path that claims to be model-driven while contradicting the model.
+Provider-private continuation artifacts are content-addressed and bind to reply
+sequence, semantic frontier, frame digest, catalog/authority revisions, dialect,
+endpoint, model, and credential principal. They replay only for the same lineage,
+remain outside `Reply`, and are never semantic authority. OpenAI Responses uses
+`store:false`. Provider authentication and configuration are specified in
+[docs/layout-and-config.md](docs/layout-and-config.md).
 
 ## Tool Access
 
-Tool reach is data in the interpreter table: tools behind `CallTool`,
-schema-checked and honest-failing. `ToolAccess` bounds enforceable external reach;
-today that is filesystem reach for `fs_*` and the enforced `timeout`. Network
-confinement arrives with the OS sandbox backend, not before.
+All acts other than speaking are tools behind `CallTool`. `ToolAccess` grants
+mechanically enforceable external reach for configured filesystem, process, and
+MCP tools; it does not authorize model-provider disclosure. Exact `recall` is
+built in and cannot be hidden by external tool policy.
 
-`ToolAccess` does not gate the inward tools ([terminology](#terminology) lists
-them); among them `spawn` is delegation with a separate ledger, not raw tool
-reach. Mechanical deployment quotas may still refuse an inward operation at a
-resource boundary; that limits owner-provisioned capacity without hiding the
-tool or judging its purpose.
+Memory, status, discovery, wake, skill, and spawn are useful product tools, not
+Semantic Core. Spawn creates a separate child history and remains delegation,
+not a shared task graph. Their availability or quotas do not create new command
+types.
 
-External tools are provided in this order. Current config mechanics are in
-[docs/layout-and-config.md](docs/layout-and-config.md); the target process
-sandbox boundary is in [docs/sandbox.md](docs/sandbox.md).
-
-- **`run`:** the universal local actuator through the platform shell,
-  synchronous or as a session.
-- **Structured `fs` tools:** `fs_read`, `fs_write`, and `fs_edit` for bounded IO
-  where shell text is too noisy or unsafe to escape.
-- **MCP mounts:** external tools/resources/prompts over stdio or Streamable
-  HTTP. Mount sparingly: tool schemas consume frame budget. `find_tool` searches
-  mounted tool names and descriptions; it does not change the catalog.
-
-A `run` session opens a process and streams output back as tagged `Input`
-events. Interactive peers, REPLs, debuggers, and another instance are all
-sessions. Pipes are current substrate; PTY support is deferred.
-
-`spawn` creates a fresh child instance with a separate ledger. The parent
-supplies only a brief and any explicit context; default is isolated. Joined
-children return like parallel tool calls; background children report through
-`Input` (the same inbound path a `run` session uses, but a background child fires
-once and is not an interactive session).
-
-`recall` reads the past. `status` reads the present: model/store identity, time,
-cadence, in-flight commands, sessions, wakes, watermark, and substrate notices. It
-is current-instance condition only; detailed system queries go through `run`.
-`find_tool` searches mounted tools by name/description; `skill` keeps skill
-documents out of the standing frame until requested.
+Current configuration mechanics are in
+[docs/layout-and-config.md](docs/layout-and-config.md); process confinement is in
+[docs/sandbox.md](docs/sandbox.md). Until that sandbox exists, unconfined `run`
+and MCP are owner-trusted process reach.
 
 ## Persistence And Recovery
 
-The invariant is append-only event sourcing. The authoritative core store should
-be embedded SQLite, while the store remains a directory so transparent
-projections, blobs, and logs stay inspectable. SQLite is the authority/control
-plane; filesystem artifacts outside it are either content-addressed large
-content or rebuildable views.
+The authority store is one durable transaction domain. Semantic history is
+append-only; operational records preserve the evidence needed to recover it.
+SQLite is authoritative. Files outside it are content-addressed blobs or
+rebuildable projections; concrete layout is in
+[docs/layout-and-config.md](docs/layout-and-config.md).
 
-A store contains:
+Recovery folds a semantic snapshot and tail, then consults operational attempts.
+A call with no opened attempt may execute after current binding and authority
+checks. An open effect is reconcile-only. A terminal call never executes again.
+An open model attempt has no accepted reply and leaves `due` unchanged.
 
-- `state.sqlite`: the authoritative structured store. It contains append-only
-  `events`, recovery `snapshots`, durable `outbox` commands, durable `wakes`,
-  schema/metadata, the complete store identity, exact genesis constitution and
-  optional profile baseline with source/digests, and the snapshot's recovery
-  watermark.
-- `memory/`: human-readable current memory items rebuilt from journaled memory edits.
-  These files are transparent current projections, not a second source of truth.
-- `blobs/`: content-addressed media, large tool outputs, and oversized
-  reasoning.
-- `logs/`: operational logs and optional prompt/provider request snapshots for
-  debugging. These are not authority.
-- `constitution.md`: a readable projection of the authoritative genesis seed;
-  existing stores do not follow later role edits.
+One process owns the store lock. Genesis, semantic append, attempts, outcomes,
+delivery, snapshot watermarks, and product wake/session state commit without
+contradictory durable combinations. Projection failure is surfaced and repaired
+from SQLite; it never overrides authority.
 
-The role, project, config, seed, and store layout is specified in
-[docs/layout-and-config.md](docs/layout-and-config.md). A role must resolve
-explicitly or through the configured role directory; a store is either explicit
-or derived from `(role, project)`.
+Point-in-time rollback means cloning genesis and a semantic prefix into a new
+store, including referenced blobs. It never erases old history or undoes world
+effects.
 
-Recovery reads the last SQLite snapshot and re-folds the event tail past its
-watermark. In-flight tool commands come from the durable outbox (each entry
-`Queued`, `Started`, or `Done`); an owed model step is re-derived by `due` from
-the recovered state, never staged. `Queued` entries never ran, so they redrive.
-A crash-suspect `Started` inward tool redrives at-least-once — inward tools are
-idempotent by construction (an id-less `remember` derives a content-addressed
-id; arming an already-armed wake is a no-op) and a duplicate resolution is
-absorbed by the fold. A crash-suspect `Started` external call
-(or a `spawn`, whose re-run child would repeat external work) is left alone: the
-runtime cannot know whether the pre-crash attempt fired, so it resolves to an
-explicit `Refused` naming the unknown outcome, and the model decides whether to
-re-issue. `run` sessions do not survive restart, and writes to a dead session are
-refused. A wake stays armed until its fired `Input` commits, so a crash makes a
-wake late, never lost.
+## Non-Goals And Honest Limits
 
-Point-in-time state is a fold over a ledger prefix plus the authoritative genesis
-baseline. Going back means cloning that baseline and prefix to a new store,
-including the referenced blobs, never erasing the old store. This does not undo
-already-committed external actions.
+Galatea does not promise:
 
-Implementation contract:
+- true model prose, verified tool claims, or access to model internals;
+- exactly-once external effects, automatic compensation, or blind retry of
+  uncertainty;
+- perfect recall by the model merely because history remains reachable;
+- semantic approval, completion judgment, hidden summaries, or runtime persona;
+- shared writable history, generic workflows, supervisors, agendas, mailboxes,
+  or implicit parallelism;
+- immediate revocation of already admitted effects;
+- protection from a malicious provider, tool adapter, kernel, owner, or
+  compromised host;
+- infinite capacity. The rule is lossless-or-stop, never silent eviction.
 
-- `decide` and `assemble` stay pure and total.
-- External input enters only as `Event`; runtime work leaves only as `Command`.
-- Each dispatched command resolves to exactly one return event.
-- Stored `ToolCallId`s are read, not regenerated.
-- One process owns one store lock.
-- Genesis identity, constitution, optional profile baseline, and their digests
-  commit atomically before the store is usable.
-- Authoritative writes to `state.sqlite` are transactional and durable. Event
-  append, outbox staging, snapshot watermark movement, and wake state changes
-  must not leave contradictory committed state.
-- Filesystem projections and blobs use fsync and atomic rename discipline.
-  Projection write failure is surfaced and repaired by regeneration; it does not
-  override SQLite authority.
-
-## Honest Limits
-
-The runtime must state its real limits:
-
-- **Model opacity:** the runtime cannot inspect weights, verify internal causes,
-  or distinguish reliable reasoning from generated explanation.
-  Provider-returned reasoning is only what the provider exposes.
-- **Reach is fallible:** the archive can be lossless while the agent still fails
-  to ask the right `recall` query.
-- **Rest is not process control:** rest is not a seal. The runner can stop the
-  process; the agent can only remain at rest.
-- **Owner and provider are outside runtime authority:** owners can kill, copy,
-  seed, and provision; providers produce model output and may drift.
-- **Sender identity is transport-level:** `Sender` is trusted as given until an
-  authenticated bus exists.
-- **Hardware is finite:** the rule is lossless-or-stop, never silent eviction.
-  Tiered archival storage is the agency-preserving answer; deliberate
-  retirement must be model/owner directed and accounted for.
-- **Named substrate refinements remain:** bit-rot detection, better mid-run
-  memory corruption surfacing, bounded replay snapshots,
-  per-projection watermarks (so memory/status rebuilds need not replay from
-  genesis), back-pressure for input floods, cancel-one for async `run`, and
-  durable handling of missed timers.
-
-## Beyond The Core
-
-Extensions compose at existing boundaries:
-
-- **UI:** CLI, web, and future 3D surfaces render output. Streaming tokens
-  are provisional; the committed ledger event is the completed `Reply` message.
-- **Peer instances:** independent instances run their own stores on their own hardware.
-  They reach each other as peers through messages, initially via `run` sessions
-  and later through an authenticated bus.
-- **Provider wires:** new providers are adapters. They add dialect rendering and
-  response parsing, not core concepts.
+Provider/model drift, transport identity, OS confinement, bit-rot detection,
+back-pressure, and durable timers remain explicit boundary concerns rather than
+claims of the Semantic Core.
