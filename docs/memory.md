@@ -1,15 +1,17 @@
 # Memory Design
 
-This note records the current memory model: one lossless event log, a
-model-curated current memory set, and exact derived reads.
+This note specifies the memory contract and records implementation status: one
+lossless event log, an authoritative genesis baseline, a model-curated current
+memory set, and exact derived reads.
 
 ## Principle
 
 The model is stateless and the context window is finite. Therefore:
 
 - deleted experience cannot be recovered by the model,
-- the ledger is the lossless source,
-- the current memory set must be rebuildable from journaled edits,
+- the ledger is the lossless history,
+- the current memory set must be rebuildable from the authoritative genesis
+  baseline plus journaled edits,
 - reads must return real content or honest emptiness,
 - the runtime must not summarize or rank importance on the model's behalf.
 
@@ -17,15 +19,16 @@ The model is stateless and the context window is finite. Therefore:
 
 | layer | role |
 |---|---|
+| genesis baseline | authoritative SQLite copy of the constitution and optional initial profile, with source and digests |
 | ledger | append-only event log; every event and every memory-editing tool call |
-| current memory set | a journaled map of legible files under `memory/`, each entry optionally pinned into every frame, authored through memory tools |
+| current memory set | a map of legible files under `memory/`, derived from the optional genesis profile plus journaled memory tools; each entry may be pinned into every frame |
 | projected messages | model-facing view derived from ledger events |
 | recent window | bounded tail assembled for the next model call |
 | search index | deferred derived index; never source of truth |
 
-The file set is the current memory set. The ledger is the edit history. A correction
-rewrites the current item through a journaled call; the old value remains reachable
-through history.
+The file set is the current memory projection. SQLite holds the genesis baseline
+and the ledger is the edit history. A correction rewrites the current item
+through a journaled call; the old value remains reachable through history.
 
 ## Tools
 
@@ -36,7 +39,9 @@ through history.
   idempotent upsert. Explicit ids are opaque memory keys,
   not path fragments; accepted ids use only letters, digits, `_`, and `-`, with
   a bounded length. The reserved id `profile` is the pinned standing self-entry
-  whenever it exists; `pin:false` can unpin only non-profile entries.
+  whenever it exists; `pin:false` can unpin only non-profile entries. Any memory
+  edit whose resulting entry is pinned is refused before commit if it would
+  violate `FrameFit`.
 - `retire`: remove a current curated item (its pin goes with it).
 - `recall`: read current memory items or raw history by exact filters.
 
@@ -51,6 +56,16 @@ tools so the ledger remains authoritative.
 - `scope:history` for memory-edit calls and transcript history,
 - filters by id, keyword query, time range, limit, and, for `scope:history`, kind
   or source,
+- current-memory records ordered by id, with exclusive `afterId` and
+  `nextAfterId` cursors for a bounded full traversal,
+- history records ordered by descending ledger sequence, with their sequence
+  included in every result,
+- an exclusive `beforeSeq` cursor and `nextBeforeSeq` continuation; filters apply
+  before the limit, so repeating the same query with the returned cursor reaches
+  every matching record without gaps or duplicates,
+- blob-bearing records retain a selector made from ledger sequence and part
+  index; exact follow-up recall returns that image or bounded blob content with
+  offset continuation rather than replacing it with a summary,
 - honest empty result when nothing matches.
 
 Under `scope:history`, each ledger event projects to one model-facing `kind`, and
@@ -100,11 +115,16 @@ Microcompaction of bulky old tool output is deferred and should be cache-gated.
 
 The standing frame furnishes every pinned entry, so a new or resumed model call
 receives its standing facts without depending on a first recall. The model
-decides what is pinned; the frame is never trimmed. Only the recent tail
-shrinks to fit the budget, and a call whose frame cannot fit even beside the
-newest message returns an honest `ModelError` — the runtime never ranks pinned
-entries to drop one. The working context is not separately furnished; recent
-messages and any model-authored checkpoint carry it.
+decides what is pinned; the frame is never trimmed or ranked. The mechanical
+`FrameFit` invariant reserves a minimal repair turn and is checked before
+genesis, provider activation, catalog changes, and every edit to a resulting
+pinned entry. A change that would make the standing frame unschedulable is
+refused without changing memory.
+Only the recent tail shrinks to fit the budget. A single oversized newest
+message may still produce an honest `ModelError`, but a later bounded input can
+proceed because the standing frame remains valid. The working context is not
+separately furnished; recent messages and any model-authored checkpoint carry
+it.
 
 `spawn` children have a separate ledger and memory set. Parent memory is not
 implicitly shared.
@@ -113,10 +133,9 @@ implicitly shared.
 
 - Memory edit calls are journaled.
 - `recall scope:history` surfaces memory-edit content.
-- `FileMemory.foldEdits` / `reconcile` rebuild missing or corrupt curated files
-  at boot by replaying journaled edits; only the genesis-seeded profile predates
-  the journal until its first edit, so it alone is not rebuildable before then.
-- Corrupt profile state surfaces as a notice instead of silent emptiness.
+- Missing or corrupt curated files are rebuilt by replaying journaled edits;
+  a genesis profile that predates its first edit is currently detected rather
+  than silently treated as empty.
 - No side-channel runtime summarization is implemented.
 - Near-overflow substrate signaling is implemented and rate-limited.
 - Overflow still has the mechanical floor: trim oldest whole messages by recency,
@@ -124,6 +143,15 @@ implicitly shared.
 - A trimmed view carries a mechanical elision mark.
 - Entries carry a model-controlled pin; pinned entries are furnished into
   every frame.
+
+## Contract Alignment Required
+
+- Store the exact constitution and optional initial profile authoritatively at
+  genesis so every seed projection is rebuildable and verifiable.
+- Apply the `FrameFit` admission rule described above to genesis, pinned-entry
+  changes, tool catalog changes, and model-window changes.
+- Add stable sequence cursors and exact blob retrieval to `recall` so repeated
+  bounded reads can reach every matching record.
 
 ## Deferred
 
