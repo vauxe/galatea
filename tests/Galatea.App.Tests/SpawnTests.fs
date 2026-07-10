@@ -4,6 +4,7 @@ open Expecto
 
 open System
 open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -304,7 +305,7 @@ let ``spawn writes child tool-output blobs into the parent blob store before del
                           toolCalls = []
                           reasoning = None }
                 | None ->
-                    let args = Args(sprintf """{"path":"%s"}""" imagePath)
+                    let args = Args(sprintf """{"path":%s}""" (JsonSerializer.Serialize imagePath))
 
                     Task.FromResult
                         { text = ""
