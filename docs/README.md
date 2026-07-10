@@ -11,4 +11,5 @@ Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear.
   and store layout.
 - [memory.md](memory.md) - memory items, ledger replay, recall, overflow, and
   rebuild design.
-- [sandbox.md](sandbox.md) - target sandbox boundary for external process tools.
+- [sandbox.md](sandbox.md) - portable sandbox contract and platform backend
+  proof documents for external process tools.
