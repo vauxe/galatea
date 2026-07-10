@@ -61,6 +61,10 @@ stores.
 
 ## Atomic Launch
 
+The Authority Runtime opens the generic effect attempt before invoking helper
+setup. Recovery of an open attempt may inspect journaled cgroup/helper identity,
+but must never cross the launch barrier a second time.
+
 `StartSession` allocates the private temp root and session cgroup and journals
 their identity. `StartProcess` then:
 
@@ -98,7 +102,9 @@ failure, and integrity failure share this path.
 Startup recovery acts only on journaled cgroups, mounts, and temp roots whose
 identity still matches. Ambiguous state remains for owner-visible repair. An
 unconfirmed empty process set or incomplete cleanup returns `CleanupUncertain`
-and makes the session unusable.
+and makes the session unusable. If target code started, that process outcome maps
+to `ToolOutcome.Uncertain`, not `Refused`; if start cannot be ruled out after an
+attempt opened, it is likewise `Uncertain`.
 
 ## Required Proofs
 

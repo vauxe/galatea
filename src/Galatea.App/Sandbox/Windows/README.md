@@ -76,6 +76,10 @@ Lexical paths are never the boundary, and broad deny ACL rewrites are forbidden.
 
 ## Atomic Setup and Launch
 
+The Authority Runtime opens the generic effect attempt before broker/session
+setup for that call. Recovery may inspect matching journaled objects but never
+resume or recreate the target for an already-open attempt.
+
 Session setup is a recoverable transaction:
 
 1. create and journal the unique LPAC profile and private storage;
@@ -117,7 +121,9 @@ Cleanup reverses authority in this order: empty the Job, remove desktop/Job
 state, remove WFP filters, remove only matching session ACEs, delete private
 storage and AppContainer profile, then tombstone the moniker. Recovery acts only
 when journaled object identity still matches. Anything uncertain returns
-`CleanupUncertain` and the session is never reused.
+`CleanupUncertain` and the session is never reused. If target code started, that
+process outcome maps to `ToolOutcome.Uncertain`, not `Refused`; if start cannot
+be ruled out after an attempt opened, it is likewise `Uncertain`.
 
 ## Required Proofs
 

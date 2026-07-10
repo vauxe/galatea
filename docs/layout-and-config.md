@@ -7,7 +7,8 @@ changes is listed in the root README. The owning code lives in `Config.fs` and
 
 Positional arguments are invalid. Use `--project <dir>` to select a project and
 `--store <dir>` to select a store. Resolving a project does not grant file or
-process access. External reach is configured only through `tools`.
+process access. External tool reach is configured through `tools`; model-provider
+disclosure/spend is separate owner authority.
 
 ## Boundaries
 
@@ -15,9 +16,11 @@ process access. External reach is configured only through `tools`.
   contain `profile.md` and `skills/`. It must not contain provider keys,
   provider choices, or machine paths.
 - `store`: one agent instance. It has one writer and is self-contained:
-  `state.sqlite`, memory and seed projections, blobs, logs, and lock state.
+  `state.sqlite` contains genesis, semantic history, and operational records;
+  memory/seed projections, blobs, logs, and lock state remain in the directory.
 - `config`: owner wiring. It names providers, key environment variables, tool
-  access, paths, and CLI overrides. It stores secret names, never secret values.
+  access, disclosure destinations, paths, resource bounds, and CLI overrides.
+  It stores secret names, never secret values.
 - `project`: the directory whose project config is read and whose absolute path
   keys the derived store.
 
@@ -33,8 +36,8 @@ process access. External reach is configured only through `tools`.
     skills/                  # optional procedure documents
 
 ~/.local/state/galatea/<role-slug>-<role-id>/<project-slug>-<project-id>/
-  state.sqlite               # authority, including identity and genesis seed
-  memory/                    # projection rebuilt from genesis plus the ledger
+  state.sqlite               # genesis, semantic history, operational authority
+  memory/                    # product projection rebuilt from genesis + history
   blobs/
   logs/
   constitution.md            # projection of the authoritative genesis seed
@@ -106,8 +109,16 @@ Path resolution and config loading do not authorize tools.
 - `run` is shell/process reach and is skipped unless `unconfined: true`.
 - `mcp` is owner-trusted stdio or Streamable HTTP reach. Use exactly one of
   `command` or `url`; `args` applies only to `command`.
-- Inward tools do not go through `ToolAccess`; see
+- Exact `recall` does not go through `ToolAccess`. Other product tools still use
+  `CallTool` but are not external reach; see
   [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
+
+The final catalog assigns every exposed tool schema a content-addressed
+`ToolContractRef`. A model call records the exact catalog revision it saw; an
+accepted call retains that ref. Opening an effect attempt additionally pins the
+concrete implementation binding digest. If the implementation presented by the
+recorded catalog is gone or changed before the attempt opens, execution is
+refused rather than silently rebound by name.
 
 Example entries:
 
@@ -142,17 +153,25 @@ See [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access) for the
 current trust boundary and [sandbox.md](sandbox.md) for the target process
 sandbox design.
 
+## Provider Authority
+
+`ToolAccess` never authorizes sending history to a model provider. Selecting an
+active provider profile is an owner decision to disclose the assembled frame to
+that profile's endpoint and credential principal and to incur its cost. Before
+external provider IO, the runtime records a model attempt bound to the semantic
+frontier, frame digest, catalog revision, provider/credential identity,
+authority revision, and budget reservation.
+
+Changing provider, endpoint, credential principal, or model is a new authority
+and disclosure decision. Provider-private artifacts from an older binding do
+not replay across it. Finer disclosure scopes and dynamic budget policy belong
+to contract-alignment work; raw provider credentials remain environment-only.
+
 ## Resource Envelope
 
 `ToolAccess` grants authority; it is not a quota system. Deployment policy may
 separately bound provider spend, store growth, live children, sessions, wakes,
-and tool output. These bounds apply mechanically to inward and external tools
-without hiding either tool class. Saturation returns an attributed `Refused` or
-stops losslessly where no individual call can be refused. Galatea has no default
-semantic step cap or runtime approver.
-
-## Code
-
-- `Config.fs`: JSONC loading, merge rules, and `Layout` path derivation.
-- `Program.fs`: CLI parsing, resolution, config merge, genesis seeding, and tool
-  access validation.
+and tool output. These bounds apply mechanically to product and external tools.
+Saturation returns an attributed `Refused`, pauses an owed model step, or stops
+losslessly where no individual call can be refused. It never creates a semantic
+failure/rest event. Galatea has no default semantic step cap or runtime approver.

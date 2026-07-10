@@ -26,9 +26,10 @@ The final sandbox covers every local external process Galatea starts:
 - stdio MCP servers, including discovery and the whole server lifetime; and
 - future local external-process tools mounted through `CallTool`.
 
-Built-in structured tools keep their own in-process contracts. This includes
-bounded `fs_*`, memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`,
-and `spawn`. Bounded `fs_*` tools must never expose the runtime store.
+Built-in structured/product tools keep their own in-process contracts. Exact
+`recall` is substrate-required; bounded `fs_*`, memory, status, discovery, wake,
+skill, and spawn are Galatea product tools. Bounded `fs_*` tools must never
+expose the authority store.
 
 Streamable HTTP MCP endpoints are explicit network reach, not local processes.
 They use the endpoint policy below.
@@ -37,6 +38,14 @@ They use the endpoint policy below.
 
 Owner configuration grants capabilities. Model tool calls do not grant or expand
 authority.
+
+For each accepted process call, the Authority Runtime validates the immutable
+tool binding and current authority, then commits `EffectAttemptOpened` before
+any helper setup, authentication, DNS, process start, or other external IO. That
+commit is the authority linearization point: later revocation blocks future
+attempts but cannot retroactively withdraw this one. The sandbox backend reports
+whether target code crossed its execution barrier so the runtime can close the
+attempt honestly.
 
 Each local process entry selects one `ProcessConfinement`. Existing `ToolAccess`
 entries and future sandbox fields compile into a
@@ -80,8 +89,10 @@ the tool catalog must still be visible through `status` or an equivalent
 diagnostic notice with the refusal reason. Absence must not be the only signal.
 
 Managed backends fail closed. Missing enforcement dependencies, an unenforced
-profile row, ambiguous path authority, setup failure, or lost boundary integrity
-returns `Refused`. Warning-only downgrade is not a managed sandbox outcome.
+profile row, ambiguous path authority, setup failure, or boundary-integrity loss
+returns `Refused` only when non-execution and cleanup are proven. Once an attempt
+is open, missing proof returns `Uncertain` even if target start was not observed.
+Warning-only downgrade is not a managed sandbox outcome.
 
 ## Model-Facing Contract
 
@@ -95,8 +106,10 @@ The model-facing language stays stable:
   untracked sessions return `Refused`.
 - The model never receives a sandbox-specific replacement tool, reduced MCP
   schema, rewritten argument schema, or alternate command syntax.
+- The shared tool-result envelope remains `Returned | Refused | Uncertain` under
+  both confinement modes; the sandbox does not invent a separate outcome type.
 - Stale sessions, unavailable configured tools, MCP startup failures, and backend
-  refusal are visible through `status`, `find_tool`, or an equivalent diagnostic
+  refusal are visible through optional `status`, `find_tool`, or an equivalent diagnostic
   notice. Those notices explain availability; they do not ask the model to manage
   sandbox policy.
 - Command parsing is never a security boundary. It may render owner-visible
@@ -198,14 +211,22 @@ type ManagedProcessBackend =
 `Probe` returns a `SupportReport`: one `SupportCell` per profile row with the
 requested policy, effective primitive, unavoidable allowances, and refusal
 reason, plus cleanup obligations and backend/helper identity and version. It
-is asynchronous because behavioral probes may be required. `StartSession` allocates backend state such as temporary roots, ACLs,
-proxies, or cgroups and records the accepted profile id. `StartProcess` re-checks
-that identity and all mutable prerequisites before starting a child, then returns
-a contained handle with streams, stdin, wait, shutdown, and boundary-integrity
-evidence. `StopProcess` and `StopSession` release backend state and report whether
-cleanup was confirmed. Probe and start cancellation cleans any partial setup;
-stop operations have their own bounded cleanup deadline so caller cancellation
-cannot silently abandon backend state.
+is asynchronous because behavioral probes may be required. An `Enforced` cell
+may report only allowances already permitted by the requested row; an allowance
+outside that row makes the cell `Refused`. `StartSession` allocates backend state
+such as temporary roots, ACLs, proxies, or cgroups and records the accepted
+profile id. `StartProcess` re-checks that identity and all mutable prerequisites
+before starting a child, then returns a contained handle with streams, stdin,
+wait, shutdown, and boundary-integrity evidence. `StopProcess` and `StopSession`
+release backend state and report whether cleanup was confirmed. Probe and start
+cancellation cleans any partial setup; stop operations have their own bounded
+cleanup deadline so caller cancellation cannot silently abandon backend state.
+
+The managed backend does not own the semantic outcome or durable attempt state.
+The Authority Runtime opens the attempt first, invokes this interface, then
+atomically commits `ToolResolved` with attempt closure. On restart an open
+attempt may call a non-effecting backend reconciliation operation, never
+`StartProcess` again.
 
 Authority changes require a new profile and normally a new backend session.
 Existing processes never gain authority in place.
@@ -216,11 +237,15 @@ Tool boundaries stay honest:
 
 - `Returned`: the process completed before timeout and the backend kept the
   requested boundary in force.
-- `Refused`: the process did not produce an honest completed result.
+- `Refused`: the runtime/backend can prove target code did not start and any
+  partial setup was contained and cleaned.
+- `Uncertain`: the effect attempt is open and the boundary cannot prove a
+  completed result or the absence of target effects, whether or not a start was
+  observed.
 
-Profile compilation, probe, session setup, or launch can return a typed refusal:
-unsupported profile, invalid grant, backend unavailable, setup failure, or launch
-failure before an honest process result exists.
+Profile compilation and probe occur without target effects. Session setup or
+launch can still return a typed refusal only when the backend proves target code
+did not run and cleanup completed; otherwise the opened attempt is uncertain.
 
 After launch, the process layer records machine-readable outcome detail before
 mapping it to the tool boundary:
@@ -234,16 +259,18 @@ type ProcessOutcome =
 ```
 
 `Completed` maps to `Returned`, including a nonzero exit caused by an in-boundary
-`EACCES`. Every refusal or post-launch outcome that cannot prove an honest
-completed result maps to `Refused`. Partial stdout or stderr from a timed-out or
-cleanup-failed process is diagnostic only; stderr text is never boundary
-evidence.
+`EACCES`. A typed failure maps to `Refused` only with proof of non-execution and
+cleanup. `TimedOut`, `CleanupUncertain`, and `BackendIntegrityFailure` after the
+attempt opens map to typed `Uncertain` whenever that proof is absent; partial
+stdout or stderr is diagnostic evidence, never a completed result or proof that
+effects did not occur. Stderr text is never boundary evidence.
 
 ## Architecture Boundary
 
 The sandbox belongs in `Galatea.App`, beside local process startup for `run`,
 run sessions, stdio MCP, endpoint policy, and owner configuration.
-`Galatea.Core` and `Galatea.Runtime` do not learn platform sandbox mechanisms.
+`Galatea.Core` does not learn platform sandbox mechanisms. `Galatea.Runtime`
+knows only the generic effect-attempt lifecycle, not platform primitives.
 `decide` and `assemble` stay pure and total. The command algebra stays
 `CallTool`-only.
 
@@ -283,77 +310,11 @@ implementations:
 
 The platform documents may refuse a portable row; they may not redefine it.
 
-### Linux
-
-Linux is the first managed backend because its primitives can express the closed
-v1 profile directly. It uses a Galatea-owned fixed-protocol helper. The helper
-may use system primitives and audited helper binaries, but its protocol and
-support report are Galatea's contract.
-
-The v1 support matrix covers private filesystem and `/proc` views, explicit
-read/write grants, user/PID/network isolation, descriptor allowlists, IPC denial,
-resource bounds, and process-tree cleanup. `no_new_privs`, seccomp, cgroups,
-rlimits, namespaces, or equivalent primitives are used only for rows they
-actually enforce. Landlock may add defense in depth but is not a backend by
-itself.
-
-### macOS
-
-The candidate macOS host-process backend uses a signed native helper plus either
-a supported App Sandbox execution service or a generated Seatbelt profile.
-`/usr/bin/sandbox-exec` availability is not proof of a supported backend.
-
-Its support matrix must independently prove every v1 row, including filesystem
-alias resistance, Mach/XPC and Unix-socket denial, environment and descriptor
-allowlists, descendant cleanup, and resource limits. Authority the complete
-backend cannot express is refused. Managed v1 currently remains `Refused` because
-no kernel-backed hostile-descendant/process-count boundary has been selected.
-
-### Windows
-
-The candidate Windows host-process backend uses a fixed-protocol native broker,
-a unique Less Privileged AppContainer identity per session, scoped filesystem
-grants, explicit handle inheritance, a non-interactive desktop, Job objects, and
-Windows Filtering Platform when an independent egress fence is required.
-
-A single long-lived SID cannot safely carry concurrent distinct profiles: each
-process would see the union of filesystem and network grants keyed to that SID.
-Session identities are therefore unique and never reused. The same identity
-boundary governs filesystem and egress policy.
-
-The target starts suspended with LPAC identity, explicit handles, desktop,
-process mitigations, Job containment without breakaway, and egress fencing in
-force before it resumes. Host ACL mutation is setup support, not the whole
-sandbox; it must be scoped, auditable, reversible, and recoverable after crashes.
-Managed v1 currently remains `Refused` until hard handle-count and private-temp
-bounds are selected and the complete matrix passes behavioral probes.
-
 ## Network and Endpoint Policy
 
-Managed v1 supports only `Denied`. Later profiles may select:
-
-- `MediatedAllowlist` blocks direct egress and sends approved traffic through a
-  host proxy or equivalent mediator.
-- `FullDirect` grants direct network reach and is logged as such.
-
-For mediated traffic:
-
-- the process cannot bypass the mediator, even after removing proxy environment
-  variables;
-- each connection canonicalizes the destination, resolves all addresses, applies
-  deny-before-allow rules to every result, and connects only to a validated
-  address; redirects repeat the same checks;
-- loopback, link-local, private and reserved ranges, IPv4/IPv6, DNS rebinding,
-  and proxy bypass attempts fail closed unless explicitly granted;
-- proxy access has per-session attribution and unknown credentials fail closed;
-  and
-- opaque `CONNECT`, SOCKS, and generic TCP are limited to enforceable destination
-  policy unless a protocol-aware mediator is configured.
-
-TLS termination, protocol-aware filtering, and broker credential injection are
-optional future rows. When enabled, credentials are injected only for exact
-configured destinations over verified paths; real credentials are never exposed
-inside the sandbox as a fallback.
+Managed v1 supports only `Denied`. Mediated allowlists, direct network reach,
+protocol-aware filtering, and credential brokering require separate future
+contracts; they do not weaken v1.
 
 Streamable HTTP MCP endpoints use endpoint policy instead of local process
 policy. The same connection-time DNS and redirect rules apply to initialize,
@@ -375,30 +336,10 @@ remain owner-trusted unless Galatea controls and verifies the remote enforcement
 contract. MCP-provided sandbox metadata is advisory; it is not the boundary.
 
 Galatea passes through server-provided schemas and handles dynamic catalog
-changes as MCP behavior, not sandbox policy. Manifest pinning, if added, is a
-separate catalog/versioning feature.
-
-## Implementation Path
-
-1. Add `ProcessConfinement`, `ProcessAuthorityProfile`, `SupportReport`, typed
-   refusals, `ProcessOutcome`, and the asynchronous backend interface in
-   `Galatea.App`.
-2. Introduce one local-process runner and route synchronous `run`, run sessions,
-   and stdio MCP through it while preserving current `Unconfined` behavior and
-   model-facing schemas.
-3. Lock the shared contract with tests for streams, exit status, timeout,
-   process-tree cleanup, profile identity, refusal, and owner-visible reporting.
-4. Implement Linux `Managed v1` for `run`. Remove the current stderr denial
-   heuristic when process outcomes come from the backend.
-5. Move stdio MCP managed startup onto the proven Linux backend.
-6. Run the macOS and Windows proof increments independently. Promote one to a
-   production backend only after it proves every v1 row; until then that platform
-   returns `Refused` for `Managed` and never downgrades.
-7. Add mediated network, HTTP endpoint policy, credentials, and optional resource
-   rows as separate increments after the local process boundary is proven.
-
-The interface is cross-platform from the first increment; Linux is only the
-first enforcing backend.
+changes as MCP behavior, not sandbox policy. The content-addressed
+`ToolContractRef` and concrete binding digest required by the architecture are a
+separate catalog/versioning boundary; the sandbox must preserve, not redefine,
+them.
 
 ## Validation
 
@@ -410,6 +351,12 @@ Tests must prove:
   schemas;
 - no downgrade: unsupported managed profiles return `Refused` and never change
   schema, warn open, or fall back to unconfined execution;
+- outcome honesty: every pre-execution rejection is `Refused`, while timeout,
+  response loss, cleanup uncertainty, or integrity loss after attempt open is
+  `Uncertain` unless non-execution and cleanup are proven, with machine-readable
+  stage and evidence;
+- attempt recovery: open process attempts reconcile only, never start the target
+  again, and bounded inconclusive reconciliation terminates as `Uncertain`;
 - filesystem confinement: every protected store is rejected, and aliases,
   symlinks, hardlinks, bind mounts, reparse points, junctions, case behavior, and
   denied-path creation cannot escape a grant;
