@@ -112,8 +112,8 @@ Path resolution and config loading do not authorize tools.
 - `run` is shell/process reach and is skipped unless `unconfined: true`.
 - `mcp` is owner-trusted stdio or Streamable HTTP reach. Use exactly one of
   `command` or `url`; `args` applies only to `command`.
-- Inward/delegation tools (`recall`, `status`, `find_tool`, memory tools,
-  `wake`, `skill`, `spawn`) do not go through `ToolAccess`.
+- Inward tools do not go through `ToolAccess`; see
+  [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
 
 Example entries:
 

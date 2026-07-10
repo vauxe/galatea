@@ -31,7 +31,9 @@ through history.
 
 - `remember`: append or update a memory entry. An optional `id` upserts in
   place; an optional `pin` furnishes the entry into every model call's frame
-  (omitted keeps the entry's current pin). Explicit ids are opaque memory keys,
+  (omitted keeps the entry's current pin). An omitted id is content-addressed —
+  identical content yields the identical id — so a redriven call is an
+  idempotent upsert. Explicit ids are opaque memory keys,
   not path fragments; accepted ids use only letters, digits, `_`, and `-`, with
   a bounded length. The reserved id `profile` is the pinned standing self-entry
   whenever it exists; `pin:false` can unpin only non-profile entries.
@@ -88,15 +90,21 @@ The checkpoint is:
 - not a runtime summary,
 - not a template unless the seed asks for one.
 
+A checkpoint reply follows normal cadence: with no tool calls, it rests. A
+mid-task checkpoint therefore carries its continuation in the same reply — tool
+calls beside the checkpoint text, or an armed `wake`.
+
 Microcompaction of bulky old tool output is deferred and should be cache-gated.
 
 ## Furnishing
 
 The standing frame furnishes every pinned entry, so a new or resumed model call
-receives its standing facts without depending on a first recall. Which entries
-ride the frame is the model's decision, subject to the mechanical budget.
-The working context is not separately furnished; recent messages and any
-model-authored checkpoint carry it.
+receives its standing facts without depending on a first recall. The model
+decides what is pinned; the frame is never trimmed. Only the recent tail
+shrinks to fit the budget, and a call whose frame cannot fit even beside the
+newest message returns an honest `ModelError` — the runtime never ranks pinned
+entries to drop one. The working context is not separately furnished; recent
+messages and any model-authored checkpoint carry it.
 
 `spawn` children have a separate ledger and memory set. Parent memory is not
 implicitly shared.
@@ -106,7 +114,8 @@ implicitly shared.
 - Memory edit calls are journaled.
 - `recall scope:history` surfaces memory-edit content.
 - `FileMemory.foldEdits` / `reconcile` rebuild missing or corrupt curated files
-  at boot when possible.
+  at boot by replaying journaled edits; only the genesis-seeded profile predates
+  the journal until its first edit, so it alone is not rebuildable before then.
 - Corrupt profile state surfaces as a notice instead of silent emptiness.
 - No side-channel runtime summarization is implemented.
 - Near-overflow substrate signaling is implemented and rate-limited.
