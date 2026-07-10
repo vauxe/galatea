@@ -11,7 +11,7 @@ open Galatea.App.UnitTestSupport
 
 
 // ================= memory + scheduled wake tools (remember / retire / wake handlers) =================
-// Memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryAndWakeTools), called like
+// Curated-memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryAndWakeTools), called like
 // any tool — there is no adapter-side "toIntent" mapping. These pin each handler's write to memory / the wake-arm.
 
 let ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
@@ -147,7 +147,7 @@ let ``the retire tool retires a memory by id; an empty id is invalid and writes 
     Expect.isEmpty (mem.readAll ()).Result "the item was retired"
 
 let ``memory tools return Refused when preflight proves an edit cannot start`` () =
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate =
             fun edit ->
                 match edit with
@@ -164,7 +164,7 @@ let ``memory tools return Refused when preflight proves an edit cannot start`` (
 let ``memory tools report success from the edit itself, without rereading memory`` () =
     let wrote = ref false
 
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate =
             fun _ ->
                 wrote.Value <- true

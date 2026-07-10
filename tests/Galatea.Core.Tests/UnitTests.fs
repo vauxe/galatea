@@ -12,13 +12,13 @@ let private contract name =
       contractDigest = Digest("contract:" + name) }
 
 let private call replySeq index name =
-    ReplyPart.ToolCall(ToolCallId(seq replySeq, index), contract name, Args "{}")
+    ReplyPart.ToolCall(ToolCallId(seq replySeq, index), contract name, ToolArgs "{}")
 
 let private turn basedOn =
     { basedOn = seq basedOn
       frameDigest = Digest "frame"
       model = ModelIdentity "model"
-      catalogRevision = Revision "catalog" }
+      catalogRevision = CatalogRevision "catalog" }
 
 let private input n text =
     Input(inputId n, principal "person", [ Text text ])
@@ -37,7 +37,7 @@ let ``a call-free reply rests when it observed the current frontier`` () =
     let state1, _ = Decide.decide State.initial (input "one" "hello")
 
     let state2, command =
-        Decide.decide state1 (reply 1L [ ReplyPart.ReplyContent(Text "done") ])
+        Decide.decide state1 (reply 1L [ ReplyPart.Content(Text "done") ])
 
     Expect.equal state2.head (seq 2L) "the reply commits next"
     Expect.isFalse (Decide.due state2) "nothing newer than the observed frontier is owed"
@@ -50,7 +50,7 @@ let ``input appended after a model frontier remains due after its reply`` () =
         Decide.decide state1 (input "two" "arrived while the model was running")
 
     let state3, _ =
-        Decide.decide state2 (reply 1L [ ReplyPart.ReplyContent(Text "answer to first") ])
+        Decide.decide state2 (reply 1L [ ReplyPart.Content(Text "answer to first") ])
 
     Expect.isTrue (Decide.due state3) "the reply cannot settle input it did not observe"
 
@@ -62,7 +62,7 @@ let ``calls in one reply execute serially in reply order`` () =
 
     Expect.equal
         first
-        (Some(CallTool(ToolCallId(seq 2L, 0), contract "first", Args "{}")))
+        (Some(CallTool(ToolCallId(seq 2L, 0), contract "first", ToolArgs "{}")))
         "only the first call is dispatched"
 
     let state3, second =
@@ -70,7 +70,7 @@ let ``calls in one reply execute serially in reply order`` () =
 
     Expect.equal
         second
-        (Some(CallTool(ToolCallId(seq 2L, 1), contract "second", Args "{}")))
+        (Some(CallTool(ToolCallId(seq 2L, 1), contract "second", ToolArgs "{}")))
         "the second call starts only after the first is terminal"
 
     let state4, third =
@@ -87,7 +87,7 @@ let ``calls in one reply execute serially in reply order`` () =
 
     Expect.equal
         third
-        (Some(CallTool(ToolCallId(seq 2L, 2), contract "third", Args "{}")))
+        (Some(CallTool(ToolCallId(seq 2L, 2), contract "third", ToolArgs "{}")))
         "uncertainty does not cancel later unconditional calls"
 
     let state5, none =
@@ -116,7 +116,7 @@ let ``an out-of-order tool outcome is absorbed`` () =
     Expect.isNone command "no later call can skip the open head call"
 
 let private emptyCatalog =
-    { revision = Revision "empty"
+    { revision = CatalogRevision "empty"
       tools = [] }
 
 let private genesis constitution pinned =
@@ -133,7 +133,7 @@ let ``assemble trims only whole old messages and marks elision`` () =
     let events =
         [ input "one" "old"
           input "two" "new"
-          reply 2L [ ReplyPart.ReplyContent(Text "answer") ] ]
+          reply 2L [ ReplyPart.Content(Text "answer") ] ]
 
     match Assemble.assemble { chars = 120 } (genesis [] []) emptyCatalog events with
     | Overflow _ -> failtest "the bounded tail should fit"
@@ -158,21 +158,21 @@ let ``assemble keeps a tool call and outcome in one closed window`` () =
         Expect.isTrue
             (parts
              |> List.exists (function
-                 | PresentedCall(id, _, _) -> id = callId
+                 | MessagePart.ToolCall(id, _, _) -> id = callId
                  | _ -> false))
             "call is present"
 
         Expect.isTrue
             (parts
              |> List.exists (function
-                 | PresentedResult(id, _) -> id = callId
+                 | MessagePart.ToolResult(id, _) -> id = callId
                  | _ -> false))
             "outcome is present"
 
         Expect.isFalse
             (parts
              |> List.exists (function
-                 | MessageContent(Text text) -> text = String.replicate 500 "x"
+                 | MessagePart.Content(Text text) -> text = String.replicate 500 "x"
                  | _ -> false))
             "old content is elided"
 
@@ -240,8 +240,7 @@ let ``uncertain outcome projection preserves stage code detail and evidence`` ()
     | parts -> failtestf "unexpected projection: %A" parts
 
 let ``provider artifacts change the exact frame digest without becoming semantic content`` () =
-    let events =
-        [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
 
     match Assemble.assemble { chars = 1000 } (genesis [] []) emptyCatalog events with
     | Overflow _ -> failtest "the prompt should fit"
@@ -254,12 +253,11 @@ let ``provider artifacts change the exact frame digest without becoming semantic
 
         Expect.equal
             events
-            [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+            [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
             "semantic input is unchanged"
 
 let ``artifact absence and an explicitly empty artifact have distinct frame digests`` () =
-    let events =
-        [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
 
     match Assemble.assemble { chars = 1000 } (genesis [] []) emptyCatalog events with
     | Overflow _ -> failtest "the prompt should fit"

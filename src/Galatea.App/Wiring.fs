@@ -8,21 +8,21 @@ open Galatea.Runtime
 // between them. Given the owner's provisioned external tools (+ any mounted MCP, already merged by the caller), it
 // layers `spawn` and `skill` on and puts the inward built-ins (recall / status / find_tool) on top. The loop applies
 // the one outcome bound after invocation/reconciliation. Caller-supplied boundaries — ui, model, status / recall
-// readers, the Env record itself — stay with each caller (and the Env's fields are compiler-checked, so they can't
+// readers, the LoopEnv record itself — stay with each caller (and its fields are compiler-checked, so they can't
 // silently drift the way the assembly logic below could).
 module Wiring =
 
-    type Tooling =
+    type ToolDependencies =
         { blobs: BlobStore
-          memory: Memory
-          spawnModel: Model // the model a spawned child uses (the same model as the parent)
+          memory: CuratedMemory
+          spawnModel: ModelClient // the model client a spawned child uses (the same client as the parent)
           clock: Clock
           armWake: Instant -> unit // arm a durable scheduled wake (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
-          budget: unit -> Budget
+          budget: unit -> FrameBudget
           frameForPinned: ContentPart list -> Genesis
           modelTimeout: TimeSpan
-          toolTimeout: TimeSpan // the generous per-tool-call backstop (Loop.Env.toolTimeout), passed to a spawned child's loop
-          authorityRevision: Revision
+          toolTimeout: TimeSpan // the generous per-tool-call backstop (LoopEnv.toolTimeout), passed to a spawned child's loop
+          authorityRevision: AuthorityRevision
           authorityPayload: string
           externalTools: Map<string, ToolDefinition * ToolRegistry.Handler> // provisioned run (+ mcp), merged by the caller
           toolAccess: ToolAccessConfig list // external entries provisioned independently for each child
@@ -32,9 +32,9 @@ module Wiring =
 
     let private toolAccessToolNames = Set.singleton "run"
 
-    // `spawn` is always available. Parent handlers are wrapped once below; a child re-provisions ToolAccess tools against
+    // `spawn` is always available. Parent handlers are wrapped once below; a child re-provisions external tools against
     // its own store before wrapping them.
-    let buildTools (t: Tooling) : Tools =
+    let buildTools (t: ToolDependencies) : ToolRuntime =
         let catalog = ref None
 
         let memory =
@@ -43,7 +43,7 @@ module Wiring =
         let spawnSharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref =
             ref Map.empty
 
-        let spawnDeps: Spawn.Deps =
+        let spawnDependencies: Spawn.Dependencies =
             { model = t.spawnModel
               blobs = t.blobs
               clock = t.clock
@@ -56,10 +56,13 @@ module Wiring =
               sharedTools = spawnSharedTools }
 
         let withSpawn =
-            Map.add "spawn" (Spawn.schema, Spawn.handler spawnDeps) t.externalTools
+            Map.add "spawn" (Spawn.schema, Spawn.handler spawnDependencies) t.externalTools
 
         let withSkill =
-            Map.add "skill" (Skills.schema, (fun (Args raw) -> task { return Skills.handle t.skillsDir raw })) withSpawn
+            Map.add
+                "skill"
+                (Skills.schema, (fun (ToolArgs raw) -> task { return Skills.handle t.skillsDir raw }))
+                withSpawn
 
         spawnSharedTools.Value <-
             withSkill

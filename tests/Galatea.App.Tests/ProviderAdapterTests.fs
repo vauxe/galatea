@@ -41,12 +41,12 @@ let private testContract (name: ToolName) =
     |> fun definition -> definition.contract
 
 let private presentedCall (id, name, args) =
-    PresentedCall(id, testContract name, args)
+    MessagePart.ToolCall(id, testContract name, args)
 
-let private presentedResult (id, _name, outcome) = PresentedResult(id, outcome)
+let private presentedResult (id, _name, outcome) = MessagePart.ToolResult(id, outcome)
 
-let private messageText text = MessageContent(Text text)
-let private messageImage image = MessageContent(Image image)
+let private messageText text = MessagePart.Content(Text text)
+let private messageImage image = MessagePart.Content(Image image)
 
 let private userMessage who text : Message =
     { source = None
@@ -73,7 +73,7 @@ let ``openAiMessages lays out native multi-message and pairs a ToolCall to its T
             role = Agent
             content =
               [ messageText "ok"
-                presentedCall (testCallId (0, 7), ToolName "search", Args "{\"q\":\"cats\"}") ]
+                presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{\"q\":\"cats\"}") ]
             artifact = None }
           { source = None
             role = Tool
@@ -104,7 +104,7 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
             role = Agent
             content =
               [ messageText "ok"
-                presentedCall (testCallId (0, 7), ToolName "search", Args "{}") ]
+                presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{}") ]
             artifact = None }
           { source = None
             role = Tool
@@ -218,7 +218,7 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
 
     let externalTools, _ = ExternalTools.provision toolAccess
 
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
           readAll = fun () -> Task.FromResult []
@@ -391,7 +391,7 @@ let ``Anthropic merges a tool-result message adjacent to a user message into one
         [ userMessage "ada" "look"
           { source = None
             role = Agent
-            content = [ presentedCall (testCallId (0, 1), ToolName "search", Args "{}") ]
+            content = [ presentedCall (testCallId (0, 1), ToolName "search", ToolArgs "{}") ]
             artifact = None }
           { source = None
             role = Tool
@@ -445,7 +445,7 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
         [ userMessage "ada" "look"
           { source = None
             role = Agent
-            content = [ presentedCall (testCallId (0, 1), ToolName "pic", Args "{}") ]
+            content = [ presentedCall (testCallId (0, 1), ToolName "pic", ToolArgs "{}") ]
             artifact = None }
           { source = None
             role = Tool
@@ -508,7 +508,7 @@ let ``provider adapters reject an orphaned tool call instead of fabricating a re
         [ userMessage "ada" "go"
           { source = None
             role = Agent
-            content = [ presentedCall (testCallId (0, 5), ToolName "search", Args "{}") ]
+            content = [ presentedCall (testCallId (0, 5), ToolName "search", ToolArgs "{}") ]
             artifact = None } ]
 
     Expect.throws
@@ -523,7 +523,7 @@ let ``anthropic reasoning is replayed only to the same model and credential`` ()
     let asst: Message =
         { source = None
           role = Agent
-          content = [ presentedCall (testCallId (0, 7), ToolName "search", Args "{}") ]
+          content = [ presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{}") ]
           artifact =
             Some(
                 sprintf
@@ -778,7 +778,7 @@ let ``extractResponses reads assistant text from output_text, function_call, and
 
     Expect.equal (responseText r) "hi" "assistant text comes from the message item's output_text part"
     let expectedTool = ToolName "run"
-    let expectedArgs = Args """{"command":"ls"}"""
+    let expectedArgs = ToolArgs """{"command":"ls"}"""
 
     Expect.equal
         (responseCalls r)
@@ -839,7 +839,7 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
             role = Agent
             content =
               [ messageText "ok"
-                presentedCall (testCallId (0, 7), ToolName "search", Args "{\"q\":\"cats\"}") ]
+                presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{\"q\":\"cats\"}") ]
             artifact = None }
           { source = None
             role = Tool
@@ -981,7 +981,7 @@ let ``responses reasoning item is replayed only to the same model and credential
     let asst: Message =
         { source = None
           role = Agent
-          content = [ presentedCall (testCallId (0, 7), ToolName "search", Args "{}") ]
+          content = [ presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{}") ]
           artifact =
             Some(
                 sprintf
@@ -1036,7 +1036,7 @@ let ``reasoning is not replayed across wire dialects on a shared gateway (same m
     let asst: Message =
         { source = None
           role = Agent
-          content = [ presentedCall (testCallId (0, 7), ToolName "search", Args "{}") ]
+          content = [ presentedCall (testCallId (0, 7), ToolName "search", ToolArgs "{}") ]
           artifact =
             Some(
                 sprintf

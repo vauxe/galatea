@@ -35,7 +35,7 @@ disclosure/spend is separate owner authority.
 
 ~/.local/state/galatea/<role-slug>-<role-id>/<project-slug>-<project-id>/
   state.sqlite               # genesis, semantic history, operational authority
-  memory/                    # product projection rebuilt from genesis + history
+  memory/                    # curated-memory projection rebuilt from genesis + history
   blobs/
   logs/
   constitution.md            # projection of the authoritative genesis seed
@@ -93,7 +93,7 @@ Existing layers merge in this order; later layers override earlier ones:
 ```
 
 Objects deep-merge; scalars and arrays replace the earlier value. An empty array
-therefore explicitly clears an inherited list. `ToolAccess` entries are atomic:
+therefore explicitly clears an inherited list. `ToolAccessConfig` entries are atomic:
 entries are never deep-merged across layers, and the complete final list is
 validated only after the stack merges. Extending an earlier list requires
 repeating the entries the later layer still authorizes. There is no walk-up
@@ -109,7 +109,7 @@ Path resolution and config loading do not authorize tools.
 - `run` is shell/process reach and is skipped unless `unconfined: true`.
 - `mcp` is owner-trusted stdio or Streamable HTTP reach. Use exactly one of
   `command` or `url`; `args` applies only to `command`.
-- Exact `recall` does not go through `ToolAccess`. Other product tools still use
+- Exact `recall` does not go through external tool access. Other built-in tools still use
   `CallTool` but are not external reach; see
   [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
 
@@ -154,7 +154,7 @@ sandbox design.
 
 ## Provider Authority
 
-`ToolAccess` never authorizes sending history to a model provider. Selecting an
+External tool access never authorizes sending history to a model provider. Selecting an
 active provider profile is an owner decision to disclose the assembled frame to
 that profile's endpoint and credential principal and to incur its cost. Before
 external provider IO, the runtime records a model attempt bound to the semantic

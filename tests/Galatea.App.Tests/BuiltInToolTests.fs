@@ -15,13 +15,13 @@ let private historyContract name =
     |> fun definition -> definition.contract
 
 let private historyCall index name args =
-    ReplyPart.ToolCall(ToolCallId(SemanticSeq 2L, index), historyContract name, Args args)
+    ReplyPart.ToolCall(ToolCallId(SemanticSeq 2L, index), historyContract name, ToolArgs args)
 
 let private historyTurn =
     { basedOn = SemanticSeq 1L
       frameDigest = Digest "history-frame"
       model = ModelIdentity "history-model"
-      catalogRevision = Revision "history-catalog" }
+      catalogRevision = CatalogRevision "history-catalog" }
 
 
 let ``ToolRegistry calls a known tool, lists it, and refuses an unknown one honestly`` () =
@@ -31,14 +31,17 @@ let ``ToolRegistry calls a known tool, lists it, and refuses an unknown one hone
           schema = None }
 
     let handler: ToolRegistry.Handler =
-        fun (Args a) -> Task.FromResult(Returned [ Text("echoed: " + a) ])
+        fun (ToolArgs a) -> Task.FromResult(Returned [ Text("echoed: " + a) ])
 
     let tools = ToolRegistry.create (Map.ofList [ "echo", (schema, handler) ])
     Expect.equal (tools.catalog ()).tools [ schema ] "should be equal"
 
-    Expect.equal (callTool tools (ToolName "echo") (Args "hello")) (Returned [ Text "echoed: hello" ]) "should be equal"
+    Expect.equal
+        (callTool tools (ToolName "echo") (ToolArgs "hello"))
+        (Returned [ Text "echoed: hello" ])
+        "should be equal"
 
-    match callTool tools (ToolName "nope") (Args "") with
+    match callTool tools (ToolName "nope") (ToolArgs "") with
     | Refused miss -> Expect.stringContains (refusalText miss) "binding_unavailable" "should contain"
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
 
@@ -46,9 +49,15 @@ let ``ToolRegistry activation binds the same public contract to owner authority`
     let definition = ToolDefinition.create (ToolName "echo") "echo" None
     let handler: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "ok" ])
     let entries = Map.ofList [ "echo", (definition, handler) ]
-    let first = ToolRegistry.createWithAuthority (Revision "authority-a") entries
-    let same = ToolRegistry.createWithAuthority (Revision "authority-a") entries
-    let changed = ToolRegistry.createWithAuthority (Revision "authority-b") entries
+
+    let first =
+        ToolRegistry.createWithAuthority (AuthorityRevision "authority-a") entries
+
+    let same =
+        ToolRegistry.createWithAuthority (AuthorityRevision "authority-a") entries
+
+    let changed =
+        ToolRegistry.createWithAuthority (AuthorityRevision "authority-b") entries
 
     Expect.equal (first.catalog ()) (same.catalog ()) "the same operational binding is stable"
 
@@ -82,16 +91,16 @@ let ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole 
 let ``the recall tool lists in the catalog and returns the whole memory`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.commit 1000L (Set(None, [ Text "I belong to no one." ], None))).Wait()
+    (mem.commit 1000L (Upsert(None, [ Text "I belong to no one." ], None))).Wait()
     let tools = BuiltinTools.registry mem clock ignore None None Map.empty
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) BuiltinTools.recallRef "should contain"
 
-    match callTool tools BuiltinTools.recallRef (Args "") with
+    match callTool tools BuiltinTools.recallRef (ToolArgs "") with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "I belong to no one." "should contain"
     | Refused _ -> failwith "the recall must return the memory"
 
 let ``the recall tool returns remembered images as native Image parts with copyable handles`` () =
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
           readAll =
@@ -110,7 +119,7 @@ let ``the recall tool returns remembered images as native Image parts with copya
 
     let tools = BuiltinTools.registry mem clock ignore None None Map.empty
 
-    match callTool tools BuiltinTools.recallRef (Args "") with
+    match callTool tools BuiltinTools.recallRef (ToolArgs "") with
     | Returned parts ->
         let hash = String.replicate 64 "d"
 
@@ -132,7 +141,7 @@ let ``the recall tool returns remembered images as native Image parts with copya
 
 // a recall whose readAll returns fixed memory items at known createdAt times, for filter assertions
 let private recallOver (items: MemoryItem list) =
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
           readAll = fun () -> Task.FromResult items
@@ -141,7 +150,7 @@ let private recallOver (items: MemoryItem list) =
     let tools = BuiltinTools.registry mem clock ignore None None Map.empty
 
     fun (args: string) ->
-        match callTool tools BuiltinTools.recallRef (Args args) with
+        match callTool tools BuiltinTools.recallRef (ToolArgs args) with
         | Returned parts -> Format.partsText parts
         | Refused e -> failwith ("the recall must never refuse: " + refusalText e)
 
@@ -225,7 +234,7 @@ let private records events =
 let private histEvents =
     records
         [ 100L, Input(InputId "kai:1", Principal "kai", [ Text "is it raining?" ])
-          150L, Reply(historyTurn, [ ReplyPart.ReplyContent(Text "yes, since dawn"); historyCall 1 "weather" "{}" ])
+          150L, Reply(historyTurn, [ ReplyPart.Content(Text "yes, since dawn"); historyCall 1 "weather" "{}" ])
           200L, ToolResolved(ToolCallId(SemanticSeq 2L, 1), Returned [ Text "weather: rain" ])
           250L, Input(InputId "mara:1", Principal "mara", [ Text "thanks" ]) ]
 
@@ -402,14 +411,14 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
         "query reaches the edit content"
 
 let ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories`` () =
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
           readAll = fun () -> Task.FromResult memoryItems
           previewPinned = fun _ -> Task.FromResult [] }
 
-    let call (t: Tools) args =
-        match callTool t BuiltinTools.recallRef (Args args) with
+    let call (t: ToolRuntime) args =
+        match callTool t BuiltinTools.recallRef (ToolArgs args) with
         | Returned p -> Format.partsText p
         | Refused e -> failwith (refusalText e)
 
@@ -469,8 +478,8 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
           provider = "responses"
           endpoint = "local"
           credentialPrincipal = "principal"
-          authorityRevision = Revision "authority"
-          catalogRevision = Revision "catalog"
+          authorityRevision = AuthorityRevision "authority"
+          catalogRevision = CatalogRevision "catalog"
           artifactDigest = Digest(Format.hex (System.Text.Encoding.UTF8.GetBytes text))
           artifact = text }
 
@@ -486,7 +495,7 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
         Expect.stringContains text "nextBeforeSeq: 4" "the next page cursor is explicit"
 
 let ``every inward built-in is un-gateable: a external tool of the same name cannot shadow it`` () =
-    let mem: Memory =
+    let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
           readAll = fun () -> Task.FromResult memoryItems
@@ -508,7 +517,7 @@ let ``every inward built-in is un-gateable: a external tool of the same name can
         BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "REAL-STATUS" ])) None shadow
 
     let inv (ref: ToolName) =
-        match callTool tools ref (Args "") with
+        match callTool tools ref (ToolArgs "") with
         | Returned p -> Format.partsText p
         | Refused e -> failwith (refusalText e)
 
@@ -528,7 +537,7 @@ let ``status is always an un-gateable inward built-in and reports when no reader
     let tools = BuiltinTools.registry mem clock ignore (Some reader) None Map.empty
     Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) BuiltinTools.statusRef "should contain"
 
-    match callTool tools BuiltinTools.statusRef (Args "") with
+    match callTool tools BuiltinTools.statusRef (ToolArgs "") with
     | Returned p -> Expect.stringContains (Format.partsText p) "cadence" "should contain"
     | Refused e -> failwith (refusalText e)
 
@@ -539,7 +548,7 @@ let ``status is always an un-gateable inward built-in and reports when no reader
         BuiltinTools.statusRef
         "status remains in the inward catalog"
 
-    match callTool toolsNone BuiltinTools.statusRef (Args "") with
+    match callTool toolsNone BuiltinTools.statusRef (ToolArgs "") with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "unavailable" "absence is explicit"
     | other -> failwithf "expected an honest unavailable status, got %A" other
 

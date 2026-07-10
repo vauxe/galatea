@@ -138,7 +138,7 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
           replySeq = None }
 
     Store.openModelAttempt dir attempt
-    let reply = Reply(turn 1L, [ ReplyPart.ReplyContent(Text "hello") ])
+    let reply = Reply(turn 1L, [ ReplyPart.Content(Text "hello") ])
     let state2, _ = Decide.decide state1 reply
 
     let sequence =
@@ -224,10 +224,10 @@ let ``reply acceptance rejects malformed call ids and contracts absent from the 
         Expect.equal (Store.readModelAttempts dir |> List.exactlyOne |> _.status) ModelOpen "attempt stays open"
 
     let offered = contract "first"
-    reject "wrong-id" (ReplyPart.ToolCall(ToolCallId(seq 99L, 0), offered.contract, Args "{}"))
+    reject "wrong-id" (ReplyPart.ToolCall(ToolCallId(seq 99L, 0), offered.contract, ToolArgs "{}"))
 
     let absent = ToolDefinition.create (ToolName "absent") "not offered" None
-    reject "absent-contract" (ReplyPart.ToolCall(ToolCallId(seq 2L, 0), absent.contract, Args "{}"))
+    reject "absent-contract" (ReplyPart.ToolCall(ToolCallId(seq 2L, 0), absent.contract, ToolArgs "{}"))
 
 let ``effect completion closes the open attempt with ToolResolved atomically`` () =
     let dir = tmpDir ()
@@ -257,7 +257,7 @@ let ``effect completion closes the open attempt with ToolResolved atomically`` (
     let callId = ToolCallId(seq 2L, 0)
 
     let reply =
-        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{}") ])
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, ToolArgs "{}") ])
 
     let state2, _ = Decide.decide state1 reply
     Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
@@ -265,7 +265,7 @@ let ``effect completion closes the open attempt with ToolResolved atomically`` (
     let attempt =
         { callId = callId
           contract = definition.contract
-          args = Args "{}"
+          args = ToolArgs "{}"
           implementationDigest = Digest "implementation:first"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
@@ -311,7 +311,7 @@ let ``effect opening refuses a changed implementation binding before dispatch`` 
     let callId = ToolCallId(seq 2L, 0)
 
     let reply =
-        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{}") ])
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, ToolArgs "{}") ])
 
     let state2, _ = Decide.decide state1 reply
     Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
@@ -319,7 +319,7 @@ let ``effect opening refuses a changed implementation binding before dispatch`` 
     let attempt =
         { callId = callId
           contract = definition.contract
-          args = Args "{}"
+          args = ToolArgs "{}"
           implementationDigest = Digest "new-implementation"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
@@ -357,7 +357,7 @@ let ``effect attempt must match the authoritative pending call`` () =
     let callId = ToolCallId(seq 2L, 0)
 
     let reply =
-        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{\"expected\":true}") ])
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, ToolArgs "{\"expected\":true}") ])
 
     let state2, _ = Decide.decide state1 reply
     Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
@@ -365,7 +365,7 @@ let ``effect attempt must match the authoritative pending call`` () =
     let mismatched =
         { callId = callId
           contract = definition.contract
-          args = Args "{\"expected\":false}"
+          args = ToolArgs "{\"expected\":false}"
           implementationDigest = Digest "impl"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
@@ -398,7 +398,7 @@ let ``delivery remains pending until its sequence is acknowledged`` () =
           replySeq = None }
 
     Store.openModelAttempt dir attempt
-    let reply = Reply(turn 1L, [ ReplyPart.ReplyContent(Text "hello") ])
+    let reply = Reply(turn 1L, [ ReplyPart.Content(Text "hello") ])
     let state2, _ = Decide.decide state1 reply
     let replySeq = Store.acceptModelReply dir attempt.id 1001L reply state2 None
     Store.markDelivered dir replySeq
@@ -429,7 +429,7 @@ let ``recovery repairs a logically corrupt snapshot from semantic history`` () =
     let correct, _ = Decide.decide State.initial event
     Store.commitInput dir 1000L event event correct |> ignore
 
-    let corrupt = { correct with callOwed = false }
+    let corrupt = { correct with modelCallOwed = false }
 
     use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
     connection.Open()

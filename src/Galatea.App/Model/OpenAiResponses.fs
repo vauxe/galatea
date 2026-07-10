@@ -23,7 +23,7 @@ module OpenAiResponses =
 
                     for part in t.content do
                         match part with
-                        | MessageContent(Text text) when text <> "" ->
+                        | MessagePart.Content(Text text) when text <> "" ->
                             out.Add(
                                 box
                                     {| ``type`` = "message"
@@ -33,10 +33,10 @@ module OpenAiResponses =
                                                {| ``type`` = "output_text"
                                                   text = text |} |] |}
                             )
-                        | MessageContent(Text _) -> ()
-                        | MessageContent(Image _) ->
+                        | MessagePart.Content(Text _) -> ()
+                        | MessagePart.Content(Image _) ->
                             invalidOp "OpenAI Responses cannot represent an assistant-authored image"
-                        | PresentedCall(id, contract, Args args) ->
+                        | MessagePart.ToolCall(id, contract, ToolArgs args) ->
                             let (ToolName name) = contract.name
 
                             out.Add(
@@ -46,7 +46,7 @@ module OpenAiResponses =
                                        name = name
                                        arguments = args |}
                             )
-                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
+                        | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
                 | Tool ->
                     for id, o in resultsOf t.content do
                         out.Add(
@@ -159,7 +159,7 @@ module OpenAiResponses =
                       yield
                           ModelToolCall
                               { tool = ToolName(requiredCallString "name" item)
-                                args = Args(requiredCallString "arguments" item) }
+                                args = ToolArgs(requiredCallString "arguments" item) }
                   | _ -> () ]
 
         let reasoning =
@@ -374,7 +374,7 @@ module OpenAiResponses =
         (reasoningEffort: string option)
         (stream: string -> unit)
         (reportUsage: string -> unit)
-        : Model =
+        : ModelClient =
         { binding = fun () -> modelBinding dialect model baseUrl (bindingKey ())
           respond =
             fun prompt ct ->
@@ -423,7 +423,7 @@ module OpenAiResponses =
         (reasoningEffort: string option)
         (stream: string -> unit)
         (reportUsage: string -> unit)
-        : Model =
+        : ModelClient =
         makeModel
             "openai-responses"
             model
@@ -455,7 +455,7 @@ module OpenAiResponses =
         (reasoningEffort: string option)
         (stream: string -> unit)
         (reportUsage: string -> unit)
-        : Model =
+        : ModelClient =
         makeModel
             dialect
             model

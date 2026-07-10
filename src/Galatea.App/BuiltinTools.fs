@@ -157,7 +157,7 @@ module BuiltinTools =
     // model reaches them through. (Multimodal memory authoring — attaching an input image — rides through `remember`'s
     // optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
     let memoryAndWakeTools
-        (memory: Memory)
+        (memory: CuratedMemory)
         (clock: Clock)
         (armWake: Instant -> unit)
         : Map<string, ToolDefinition * ToolRegistry.Handler> =
@@ -179,7 +179,7 @@ module BuiltinTools =
             [ mk
                   "remember"
                   "Append or update a memory item kept across runs: {\"content\": \"...\"}. Optional: {\"id\": \"<an id shown in recall>\"} updates that item in place; {\"pin\": true} furnishes the item into every model call's frame (false unpins; omitted keeps its pin); {\"images\": [\"<paste an [image ...] handle from context>\"]} keeps an input image with it. The reserved id \"profile\" is the pinned standing self-entry."
-                  (fun (Args raw) ->
+                  (fun (ToolArgs raw) ->
                       task {
                           match FileMemory.parseEditOf "remember" raw with
                           | None -> return ToolOutcome.refused "invalid_args" "remember requires non-empty content"
@@ -189,7 +189,7 @@ module BuiltinTools =
               mk
                   "retire"
                   "Retire a memory by its id — it stops appearing in recall (and leaves the frame if pinned); the ledger keeps the edit history underneath: {\"id\": \"<the bracketed id shown in recall>\"}."
-                  (fun (Args raw) ->
+                  (fun (ToolArgs raw) ->
                       task {
                           match FileMemory.parseEditOf "retire" raw with
                           | None -> return ToolOutcome.refused "invalid_args" "retire requires an id"
@@ -199,7 +199,7 @@ module BuiltinTools =
               mk
                   "wake"
                   "Schedule the next wake: rest now and receive a wake input later: {\"seconds\": <number from now>}."
-                  (fun (Args raw) ->
+                  (fun (ToolArgs raw) ->
                       task {
                           match numField "seconds" raw with
                           | Some s when Double.IsFinite s && s >= 0.0 && s * 1000.0 < 9.0e18 ->
@@ -287,9 +287,8 @@ module BuiltinTools =
                             parts
                             |> List.mapi (fun index part ->
                                 match part with
-                                | ReplyPart.ReplyContent content ->
-                                    Some(index, "said", "I", Format.partsText [ content ])
-                                | ReplyPart.ToolCall(_, contract, Args args) ->
+                                | ReplyPart.Content content -> Some(index, "said", "I", Format.partsText [ content ])
+                                | ReplyPart.ToolCall(_, contract, ToolArgs args) ->
                                     let (ToolName name) = contract.name
                                     Some(index, "called", name, args))
                             |> List.choose id
@@ -303,7 +302,7 @@ module BuiltinTools =
                             else
                                 parts
                                 |> List.mapi (fun index part -> index, "noted", tool, Format.partsText [ part ])
-                        | Refused(refusal: Refusal) ->
+                        | Refused(refusal: ToolRefusal) ->
                             [ 0, "noted", tool, "refused — " + ToolOutcome.refusalText refusal ]
                         | Uncertain uncertainty ->
                             [ 0, "noted", tool, Format.partsText (ToolOutcome.project (Uncertain uncertainty)) ]
@@ -385,8 +384,8 @@ module BuiltinTools =
             let (SemanticSeq basedOn) = artifact.basedOn
             let (Digest frameDigest) = artifact.frameDigest
             let (ModelIdentity model) = artifact.model
-            let (Revision authorityRevision) = artifact.authorityRevision
-            let (Revision catalogRevision) = artifact.catalogRevision
+            let (AuthorityRevision authorityRevision) = artifact.authorityRevision
+            let (CatalogRevision catalogRevision) = artifact.catalogRevision
             let (Digest artifactDigest) = artifact.artifactDigest
 
             sprintf
@@ -450,7 +449,7 @@ module BuiltinTools =
 
     // recall = the inward read of curated memory or an explicitly selected durable scope supplied by the shell.
     let handlers
-        (memory: Memory)
+        (memory: CuratedMemory)
         (clock: Clock)
         (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
@@ -468,7 +467,7 @@ module BuiltinTools =
                     """{"type":"object","properties":{"scope":{"type":"string","enum":["memories","history","artifacts","blob"]},"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"inclusive epoch-ms lower bound"},"until":{"type":"number","description":"inclusive epoch-ms upper bound"},"limit":{"type":"integer","minimum":1,"description":"bounded page size"},"id":{"type":"string","description":"exact memory id"},"afterId":{"type":"string","description":"exclusive memory cursor"},"beforeSeq":{"type":"integer","description":"exclusive history/artifact cursor"},"replySeq":{"type":"integer","description":"exact provider-artifact reply sequence"},"kind":{"type":"string","enum":["heard","said","called","noted"]},"source":{"type":"string"},"hash":{"type":"string","description":"scope:blob SHA-256 hash"},"offset":{"type":"integer","minimum":0,"description":"scope:blob character offset"}}}""" }
 
         let handler: ToolRegistry.Handler =
-            fun (Args raw) ->
+            fun (ToolArgs raw) ->
                 task {
                     let f = parseRecallFilter raw
 
@@ -516,7 +515,7 @@ module BuiltinTools =
                     """{"type":"object","properties":{"query":{"type":"string","description":"keyword to match against mounted tool names and descriptions"}},"required":["query"]}""" }
 
         let findHandler: ToolRegistry.Handler =
-            fun (Args raw) ->
+            fun (ToolArgs raw) ->
                 let q = (Format.jsonFieldOrBare "query" raw).ToLowerInvariant()
 
                 let body =
@@ -559,13 +558,13 @@ module BuiltinTools =
         (inward, memoryAndWakeTools memory clock armWake)
         ||> Map.fold (fun acc k v -> Map.add k v acc)
 
-    // A Tools registry carrying the inward built-ins (recall + find_tool + status) plus any extra external handlers.
+    // A tool runtime carrying the inward built-ins (recall + find_tool + status) plus any extra external handlers.
     let registry
-        (memory: Memory)
+        (memory: CuratedMemory)
         (clock: Clock)
         (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
         (recallStored: (RecallFilter -> Task<ToolOutcome>) option)
         (extra: Map<string, ToolDefinition * ToolRegistry.Handler>)
-        : Tools =
+        : ToolRuntime =
         ToolRegistry.create (handlers memory clock armWake statusReader recallStored extra)

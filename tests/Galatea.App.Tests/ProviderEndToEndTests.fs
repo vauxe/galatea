@@ -121,19 +121,19 @@ let private prompt =
       recent =
         [ { source = Some(SemanticSeq 1L)
             role = User(Principal "tester")
-            content = [ MessageContent(Text "hello") ]
+            content = [ MessagePart.Content(Text "hello") ]
             artifact = None } ]
       catalog = ToolCatalog.create []
       basedOn = SemanticSeq 1L
       frameDigest = Digest "frame" }
 
-let private run (model: Model) : ModelResponse =
+let private run (model: ModelClient) : ModelResponse =
     model.respond prompt CancellationToken.None |> _.GetAwaiter().GetResult()
 
 let private withWiredChat script assertion =
     withServer script (fun baseUrl requests ->
         let dir = tmpDir ()
-        let authority = Revision "provider-e2e-authority"
+        let authority = AuthorityRevision "provider-e2e-authority"
         Store.init dir
 
         Store.createGenesis
@@ -182,11 +182,11 @@ let private withWiredChat script assertion =
         Store.registerCatalogBindings dir (tools.catalog ()) (ToolRegistry.bindings tools)
         let delivered = ConcurrentQueue<SemanticSeq * string>()
 
-        let env: Env =
-            { dir = dir
+        let env: LoopEnv =
+            { storeDir = dir
               model = model
               tools = tools
-              ui =
+              output =
                 { deliver =
                     fun sequence text ->
                         delivered.Enqueue(sequence, text)
@@ -206,12 +206,12 @@ let private withWiredChat script assertion =
               admitResponse = Oversized.admitResponse blobs
               admitOutcome = Oversized.admitOutcome blobs
               outcomeReservation = Oversized.reservedOutcome
-              deferredEffectState =
+              outcomeProjection =
                 { previewGenesis =
                     FileMemory.previewResolvedGenesis memory (fun pinned ->
                         { constitution = [ Text "be exact" ]
                           pinned = pinned })
-                  commit = FileMemory.projectResolved memory }
+                  apply = FileMemory.projectResolved memory }
               report = ignore }
 
         let live =

@@ -6,7 +6,7 @@ open System.Text
 open Galatea.Core
 open Galatea.Runtime
 
-// SQLite owns genesis. Files beside it are rebuildable projections for people and product tools; they never decide
+// SQLite owns genesis. Files beside it are rebuildable projections for people and built-in tools; they never decide
 // which seed belongs to an existing store.
 module Genesis =
 
@@ -27,7 +27,7 @@ module Genesis =
         (projectIdentity: string)
         (roleDir: string)
         (createdAt: Instant)
-        : GenesisAuthority =
+        : GenesisRecord =
         let constitutionPath = Path.Combine(roleDir, "constitution.md")
         let constitution = readRequired constitutionPath
         let profilePath = Path.Combine(roleDir, "profile.md")
@@ -58,8 +58,8 @@ module Genesis =
         (roleDir: string)
         (dir: string)
         (createdAt: Instant)
-        (admit: GenesisAuthority -> unit)
-        : GenesisAuthority =
+        (admit: GenesisRecord -> unit)
+        : GenesisRecord =
         match Store.readGenesis dir with
         | Some existing ->
             if
@@ -77,8 +77,8 @@ module Genesis =
             Store.createGenesis dir created State.initial
             created
 
-    let frame (authority: GenesisAuthority) (pinned: ContentPart list) : Genesis =
-        { constitution = [ Text authority.constitution ]
+    let frame (record: GenesisRecord) (pinned: ContentPart list) : Genesis =
+        { constitution = [ Text record.constitution ]
           pinned = pinned }
 
     let private writeProjection (dir: string) (name: string) (text: string) =
@@ -100,5 +100,5 @@ module Genesis =
                 if File.Exists tmp then
                     File.Delete tmp
 
-    let project (dir: string) (authority: GenesisAuthority) =
-        writeProjection dir "constitution.md" authority.constitution
+    let project (dir: string) (record: GenesisRecord) =
+        writeProjection dir "constitution.md" record.constitution

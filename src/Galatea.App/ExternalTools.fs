@@ -11,7 +11,7 @@ module ExternalTools =
     // ---- arg parsing: run accepts a JSON object only ----
 
     // Read one field without treating a bare command as structured arguments.
-    let private field (name: string) (Args a) : string =
+    let private field (name: string) (ToolArgs a) : string =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then
@@ -30,7 +30,7 @@ module ExternalTools =
     let private arg name args = field name args
 
     // A boolean field (for run's interactive / close). Only an explicit JSON `true` counts.
-    let private argBool (name: string) (Args a) : bool =
+    let private argBool (name: string) (ToolArgs a) : bool =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then
@@ -45,7 +45,7 @@ module ExternalTools =
         else
             false
 
-    // ---- run: a shell command (UNCONFINED — the OS sandbox is set aside; the ToolAccess is advisory here) ----
+    // ---- run: a shell command (UNCONFINED — no OS sandbox is active) ----
     // Three forms, one tool: `run` sync OR session.
     //   sync     {command [, cwd]}                  → wait via the resolved shell; the loop admits the result against its real frame.
     //   session  {command, interactive:true [, cwd]} → open a long / interactive process; returns its id at once; its
@@ -53,7 +53,7 @@ module ExternalTools =
     //   write    {session, input}                   → write to a session's stdin, verbatim.
     //   close    {session, close:true}              → close (cancel) a session.
 
-    let run (allowSessions: bool) (access: ToolAccess) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
+    let run (allowSessions: bool) (timeout: TimeSpan) (shell: string) (shellArgs: string list) : ToolRegistry.Handler =
         let shellProg, shellArgv = Exec.resolveShell shell shellArgs // resolve once at build time; the same shell for sync + session
 
         fun args ->
@@ -78,7 +78,7 @@ module ExternalTools =
                                     "invalid_args"
                                     "expected {session, input} (verbatim) or {session, close:true}"
                         else
-                            return! Sessions.writeSession access.timeout session input
+                            return! Sessions.writeSession timeout session input
                 elif command = "" then
                     return
                         ToolOutcome.refused
@@ -89,7 +89,7 @@ module ExternalTools =
                 elif argBool "interactive" args then
                     return Sessions.openSession shellProg shellArgv (arg "cwd" args) command // non-blocking; output returns as Input
                 else
-                    return! Exec.run access shellProg (shellArgv @ [ command ]) (arg "cwd" args)
+                    return! Exec.run timeout shellProg (shellArgv @ [ command ]) (arg "cwd" args)
             }
 
 
@@ -112,7 +112,7 @@ module ExternalTools =
         let entriesFor (g: ToolAccessConfig) : (string * (ToolDefinition * ToolRegistry.Handler)) list =
             match g.kind with
             | "run" ->
-                let access = { timeout = TimeSpan.FromSeconds g.timeoutSec }
+                let timeout = TimeSpan.FromSeconds g.timeoutSec
 
                 // No OS sandbox exists, so only an explicit owner opt-in can expose the process adapter.
                 if not g.unconfined then
@@ -129,7 +129,7 @@ module ExternalTools =
                           "Run a shell command (UNCONFINED — no OS sandbox; the owner opted in). Covers search / network / processes / text / sequencing. Sync: {\"command\": \"a && b | c\"} waits for the result. For a long or interactive process, open a SESSION: {\"command\": \"...\", \"interactive\": true} returns an id at once and streams output as it arrives; write to it with {\"session\": \"id\", \"input\": \"...\"} (verbatim) and close it with {\"session\": \"id\", \"close\": true}. An optional \"cwd\" sets the working directory."
                           (Some
                               """{"type":"object","properties":{"command":{"type":"string","description":"shell command; sync by default, or opens a session with interactive:true"},"interactive":{"type":"boolean","description":"open a non-blocking session instead of blocking"},"session":{"type":"string","description":"an open session id to write to or close"},"input":{"type":"string","description":"verbatim input for the named session"},"close":{"type":"boolean","description":"close the named session"},"cwd":{"type":"string","description":"working directory"}}}""")
-                          (run allowSessions access g.shell g.shellArgs) ]
+                          (run allowSessions timeout g.shell g.shellArgs) ]
             | other ->
                 warnings.Add(sprintf "tool kind '%s' is unavailable without an enforcing boundary — skipped" other)
                 []

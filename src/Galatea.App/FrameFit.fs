@@ -9,7 +9,7 @@ module FrameFit =
     [<Literal>]
     let repairReserveChars = 2000
 
-    let check (budget: Budget) (genesis: Genesis) (catalog: ToolCatalogView) =
+    let check (budget: FrameBudget) (genesis: Genesis) (catalog: ToolCatalogView) =
         let admitted = { chars = max 0 (budget.chars - repairReserveChars) }
 
         match Assemble.assemble admitted genesis catalog [] with
@@ -30,11 +30,11 @@ module FrameFit =
 
     let guardMemory
         (blobs: BlobStore)
-        (budget: unit -> Budget)
+        (budget: unit -> FrameBudget)
         (frameForPinned: ContentPart list -> Genesis)
         (catalog: unit -> ToolCatalogView option)
-        (memory: Memory)
-        : Memory =
+        (memory: CuratedMemory)
+        : CuratedMemory =
         let rec validateImages parts =
             task {
                 match parts with
@@ -58,7 +58,7 @@ module FrameFit =
                         | Ok() ->
                             let content =
                                 match edit with
-                                | Set(_, parts, _) -> parts
+                                | Upsert(_, parts, _) -> parts
                                 | Retire _ -> []
 
                             match! validateImages content with

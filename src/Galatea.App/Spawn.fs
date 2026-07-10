@@ -24,21 +24,21 @@ module Spawn =
 
     let private depth = AsyncLocal<int>() // per spawn-chain (flows through the child's loop), so it bounds nesting depth
 
-    // The shell-supplied deps the child needs. `sharedTools` is a REF to break the registry cycle: spawn lives in the
+    // The shell-supplied dependencies the child needs. `sharedTools` is a REF to break the registry cycle: spawn lives in the
     // shared tool map, and needs that same map (incl. spawn) to build the child's registry — so a child can act and spawn.
-    type Deps =
-        { model: Model
+    type Dependencies =
+        { model: ModelClient
           blobs: BlobStore
           clock: Clock
           toolAccess: ToolAccessConfig list
-          budget: unit -> Budget
+          budget: unit -> FrameBudget
           modelTimeout: TimeSpan
           toolTimeout: TimeSpan
-          authorityRevision: Revision
+          authorityRevision: AuthorityRevision
           authorityPayload: string
           sharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref }
 
-    let private str (name: string) (Args a) : string =
+    let private str (name: string) (ToolArgs a) : string =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then
@@ -55,7 +55,7 @@ module Spawn =
         else
             ""
 
-    let private isTrue (name: string) (Args a) : bool =
+    let private isTrue (name: string) (ToolArgs a) : bool =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then
@@ -79,10 +79,10 @@ module Spawn =
                 """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"}},"required":["task"]}""" }
 
     // Run a child to completion on a fresh ephemeral store, seeded with the brief as its first Input; collect its
-    // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). ToolAccess
+    // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). External-tool
     // entries are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
     // Its store is deleted when it completes.
-    let rec private runChild (d: Deps) (brief: string) : Task<string> =
+    let rec private runChild (d: Dependencies) (brief: string) : Task<string> =
         let childDir =
             Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString "N") // a pure path; no IO yet
 
@@ -97,7 +97,7 @@ module Spawn =
                 Store.init childDir
                 let createdAt = d.clock.now ()
 
-                let childGenesis: GenesisAuthority =
+                let childGenesis: GenesisRecord =
                     { roleIdentity = "spawn"
                       projectIdentity = childDir
                       constitutionSource = "spawn"
@@ -110,7 +110,7 @@ module Spawn =
 
                 Store.createGenesis childDir childGenesis State.initial
                 Store.registerAuthority childDir d.authorityRevision d.authorityPayload
-                // ONE memory: the child's own (isolated). Its recall sees only this. Live status is explicitly unavailable
+                // ONE memory: the child's own (isolated). Its recall sees only this. Runtime status is explicitly unavailable
                 // because the child is ephemeral; external tools are provisioned anew rather than inheriting live handlers.
                 // Shared external adapters (incl. spawn -> recursion and mounted MCP) come from `sharedTools`. Tool-output blobs
                 // use the parent's blob store: the child uses the parent model adapter, and its final result is joined
@@ -132,7 +132,7 @@ module Spawn =
                 let admittedMemory =
                     FrameFit.guardMemory d.blobs d.budget childFrame (fun () -> childCatalog.Value) childMem
 
-                let childUi: Ui =
+                let childOutput: OutputSink =
                     { deliver =
                         fun _ s ->
                             lock gate (fun () -> captured.Add s)
@@ -149,15 +149,15 @@ module Spawn =
                 FrameFit.require (d.budget ()) (childFrame []) catalog
                 Store.registerCatalogBindings childDir catalog (ToolRegistry.bindings childTools)
 
-                let deferredEffectState =
+                let outcomeProjection =
                     { previewGenesis = FileMemory.previewResolvedGenesis childMem childFrame
-                      commit = FileMemory.projectResolved childMem }
+                      apply = FileMemory.projectResolved childMem }
 
-                let childEnv: Env =
-                    { dir = childDir
+                let childEnv: LoopEnv =
+                    { storeDir = childDir
                       model = d.model
                       tools = childTools
-                      ui = childUi
+                      output = childOutput
                       clock = d.clock
                       budget = d.budget
                       genesis =
@@ -172,7 +172,7 @@ module Spawn =
                       admitResponse = Oversized.admitResponse d.blobs
                       admitOutcome = Oversized.admitOutcome d.blobs
                       outcomeReservation = Oversized.reservedOutcome
-                      deferredEffectState = deferredEffectState
+                      outcomeProjection = outcomeProjection
                       report = ignore }
 
                 let input = Input(InputId "spawn:brief", Principal "spawn", [ Text brief ])
@@ -191,7 +191,7 @@ module Spawn =
                     ()
         }
 
-    and handler (d: Deps) : ToolRegistry.Handler =
+    and handler (d: Dependencies) : ToolRegistry.Handler =
         fun args ->
             task {
                 let brief0 = str "task" args

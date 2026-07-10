@@ -12,7 +12,8 @@ module Store =
     let statePath (dir: string) = Path.Combine(dir, "state.sqlite")
 
     let private sequenceValue (SemanticSeq sequence) = sequence
-    let private revisionValue (Revision revision) = revision
+    let private authorityRevisionValue (AuthorityRevision revision) = revision
+    let private catalogRevisionValue (CatalogRevision revision) = revision
 
     let private callIdText (ToolCallId(SemanticSeq sequence, index)) = sprintf "%d:%d" sequence index
 
@@ -263,7 +264,7 @@ module Store =
         parameter command "@state" (Json.serialize state)
         command.ExecuteNonQuery() |> ignore
 
-    let readSnapshot (dir: string) : Snapshot option =
+    let readSnapshot (dir: string) : SemanticSnapshot option =
         use connection = openConnection dir
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id=1;"
@@ -415,7 +416,7 @@ module Store =
             sequence
         | _ -> invalidArg "event" "only a pre-open Refused tool outcome can commit without an attempt"
 
-    let private insertRevision (table: string) (revision: Revision) (payload: string) (dir: string) =
+    let private insertRevision (table: string) (revision: string) (payload: string) (dir: string) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         use read = connection.CreateCommand()
@@ -430,7 +431,7 @@ module Store =
                      "catalog_json")
                 table
 
-        parameter read "@revision" (revisionValue revision)
+        parameter read "@revision" revision
         let existing = read.ExecuteScalar()
 
         if isNull existing then
@@ -444,16 +445,16 @@ module Store =
                     "catalog_json"
 
             insert.CommandText <- sprintf "INSERT INTO %s(revision, %s) VALUES (@revision, @payload);" table column
-            parameter insert "@revision" (revisionValue revision)
+            parameter insert "@revision" revision
             parameter insert "@payload" payload
             insert.ExecuteNonQuery() |> ignore
         elif unbox<string> existing <> payload then
-            failwithf "revision %s was reused with conflicting content" (revisionValue revision)
+            failwithf "revision %s was reused with conflicting content" revision
 
         transaction.Commit()
 
-    let registerAuthority (dir: string) (revision: Revision) (payload: string) =
-        insertRevision "authority_revisions" revision payload dir
+    let registerAuthority (dir: string) (revision: AuthorityRevision) (payload: string) =
+        insertRevision "authority_revisions" (authorityRevisionValue revision) payload dir
 
     let registerCatalogBindings (dir: string) (catalog: ToolCatalogView) (bindings: (ToolContractRef * Digest) list) =
         let expected = catalog.tools |> List.map _.contract |> Set.ofList
@@ -467,7 +468,7 @@ module Store =
         use readCatalog = connection.CreateCommand()
         readCatalog.Transaction <- transaction
         readCatalog.CommandText <- "SELECT catalog_json FROM catalog_revisions WHERE revision=@revision;"
-        parameter readCatalog "@revision" (revisionValue catalog.revision)
+        parameter readCatalog "@revision" (catalogRevisionValue catalog.revision)
         let catalogJson = Json.serialize catalog
 
         match readCatalog.ExecuteScalar() with
@@ -478,11 +479,11 @@ module Store =
             insertCatalog.CommandText <-
                 "INSERT INTO catalog_revisions(revision, catalog_json) VALUES (@revision, @catalog);"
 
-            parameter insertCatalog "@revision" (revisionValue catalog.revision)
+            parameter insertCatalog "@revision" (catalogRevisionValue catalog.revision)
             parameter insertCatalog "@catalog" catalogJson
             insertCatalog.ExecuteNonQuery() |> ignore
         | existing when unbox<string> existing = catalogJson -> ()
-        | _ -> failwithf "revision %s was reused with conflicting content" (revisionValue catalog.revision)
+        | _ -> failwithf "revision %s was reused with conflicting content" (catalogRevisionValue catalog.revision)
 
         for contract, implementation in bindings do
             let (Digest contractDigest) = contract.contractDigest
@@ -493,7 +494,7 @@ module Store =
             read.CommandText <-
                 "SELECT implementation_digest FROM catalog_bindings WHERE revision=@revision AND contract_digest=@contract;"
 
-            parameter read "@revision" (revisionValue catalog.revision)
+            parameter read "@revision" (catalogRevisionValue catalog.revision)
             parameter read "@contract" contractDigest
 
             match read.ExecuteScalar() with
@@ -504,7 +505,7 @@ module Store =
                 insert.CommandText <-
                     "INSERT INTO catalog_bindings(revision, contract_digest, implementation_digest) VALUES (@revision, @contract, @implementation);"
 
-                parameter insert "@revision" (revisionValue catalog.revision)
+                parameter insert "@revision" (catalogRevisionValue catalog.revision)
                 parameter insert "@contract" contractDigest
                 parameter insert "@implementation" implementationDigest
                 insert.ExecuteNonQuery() |> ignore
@@ -517,17 +518,17 @@ module Store =
         (connection: SqliteConnection)
         (transaction: SqliteTransaction)
         (table: string)
-        (revision: Revision)
+        (revision: string)
         =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- sprintf "SELECT COUNT(*) FROM %s WHERE revision=@revision;" table
-        parameter command "@revision" (revisionValue revision)
+        parameter command "@revision" revision
 
         if Convert.ToInt64(command.ExecuteScalar()) <> 1L then
-            failwithf "unknown %s revision %s" table (revisionValue revision)
+            failwithf "unknown %s revision %s" table revision
 
-    let createGenesis (dir: string) (genesis: GenesisAuthority) (state: State) =
+    let createGenesis (dir: string) (genesis: GenesisRecord) (state: State) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         use read = connection.CreateCommand()
@@ -551,14 +552,14 @@ module Store =
 
         transaction.Commit()
 
-    let readGenesis (dir: string) : GenesisAuthority option =
+    let readGenesis (dir: string) : GenesisRecord option =
         use connection = openConnection dir
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT genesis_json FROM genesis WHERE id=1;"
 
         match command.ExecuteScalar() with
         | null -> None
-        | json -> Some(Json.deserialize<GenesisAuthority> (unbox<string> json))
+        | json -> Some(Json.deserialize<GenesisRecord> (unbox<string> json))
 
     let private modelStatus (status: ModelAttemptStatus) =
         match status with
@@ -597,8 +598,9 @@ module Store =
         if Convert.ToInt64(openCount.ExecuteScalar()) <> 0L then
             failwith "the current semantic step already has an open model attempt"
 
-        requireRevision connection transaction "authority_revisions" attempt.authorityRevision
-        requireRevision connection transaction "catalog_revisions" attempt.catalogRevision
+        requireRevision connection transaction "authority_revisions" (authorityRevisionValue attempt.authorityRevision)
+
+        requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- "INSERT INTO model_attempts(id, status, attempt_json) VALUES (@id, 'Open', @attempt);"
@@ -708,7 +710,7 @@ module Store =
         use catalogCommand = connection.CreateCommand()
         catalogCommand.Transaction <- transaction
         catalogCommand.CommandText <- "SELECT catalog_json FROM catalog_revisions WHERE revision=@revision;"
-        parameter catalogCommand "@revision" (revisionValue attempt.catalogRevision)
+        parameter catalogCommand "@revision" (catalogRevisionValue attempt.catalogRevision)
 
         let catalog =
             match catalogCommand.ExecuteScalar() with
@@ -724,7 +726,7 @@ module Store =
                 parts
                 |> List.choose (function
                     | ReplyPart.ToolCall(id, contract, _) -> Some(id, contract)
-                    | ReplyPart.ReplyContent _ -> None)
+                    | ReplyPart.Content _ -> None)
             | _ -> []
 
         calls
@@ -780,7 +782,7 @@ module Store =
             | Reply(_, parts) ->
                 parts
                 |> List.choose (function
-                    | ReplyPart.ReplyContent(Text value) -> Some value
+                    | ReplyPart.Content(Text value) -> Some value
                     | _ -> None)
                 |> String.concat ""
             | _ -> ""
@@ -870,7 +872,7 @@ module Store =
                     |> List.exists (function
                         | ReplyPart.ToolCall(id, contract, args) ->
                             id = attempt.callId && contract = attempt.contract && args = attempt.args
-                        | ReplyPart.ReplyContent _ -> false)
+                        | ReplyPart.Content _ -> false)
 
                 if not exactCall then
                     failwith "effect attempt does not match a call in its semantic reply"
@@ -890,7 +892,7 @@ module Store =
                 parts
                 |> List.exists (function
                     | ReplyPart.ToolCall(id, _, _) -> id = callId
-                    | ReplyPart.ReplyContent _ -> false)
+                    | ReplyPart.Content _ -> false)
                 ->
                 turn.catalogRevision
             | _ -> failwith "tool call does not belong to its semantic reply"
@@ -910,8 +912,14 @@ module Store =
 
         if not (reader.Read()) then
             reader.Close()
-            requireRevision connection transaction "authority_revisions" attempt.authorityRevision
-            requireRevision connection transaction "catalog_revisions" attempt.catalogRevision
+
+            requireRevision
+                connection
+                transaction
+                "authority_revisions"
+                (authorityRevisionValue attempt.authorityRevision)
+
+            requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
             let (Digest contractDigest) = attempt.contract.contractDigest
             use binding = connection.CreateCommand()
             binding.Transaction <- transaction
@@ -919,7 +927,7 @@ module Store =
             binding.CommandText <-
                 "SELECT implementation_digest FROM catalog_bindings WHERE revision=@revision AND contract_digest=@contract;"
 
-            parameter binding "@revision" (revisionValue attempt.catalogRevision)
+            parameter binding "@revision" (catalogRevisionValue attempt.catalogRevision)
             parameter binding "@contract" contractDigest
             let (Digest actualDigest) = attempt.implementationDigest
 
@@ -1042,12 +1050,12 @@ module Store =
 
         List.ofSeq artifacts
 
-    let pendingDeliveries (dir: string) : Delivery list =
+    let pendingDeliveries (dir: string) : PendingDelivery list =
         use connection = openConnection dir
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT seq, text FROM deliveries WHERE status='Pending' ORDER BY seq;"
         use reader = command.ExecuteReader()
-        let deliveries = ResizeArray<Delivery>()
+        let deliveries = ResizeArray<PendingDelivery>()
 
         while reader.Read() do
             deliveries.Add

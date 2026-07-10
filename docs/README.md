@@ -9,7 +9,7 @@ Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear.
 
 - [layout-and-config.md](layout-and-config.md) - role, project, config, seed,
   and store layout.
-- [memory.md](memory.md) - semantic-history recall, product memory, overflow,
+- [memory.md](memory.md) - semantic-history recall, curated memory, overflow,
   and rebuild design.
 - [sandbox.md](sandbox.md) - portable sandbox contract and platform backend
   proof documents for external process tools.

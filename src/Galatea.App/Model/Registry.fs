@@ -155,14 +155,14 @@ module ModelRegistry =
           stubReason = stubReason
           canUseProvider = Option.isNone stubReason }
 
-    let stub: Model =
+    let stub: ModelClient =
         { binding =
             fun () ->
                 { identity = ModelIdentity "stub"
                   provider = "stub"
                   endpoint = "local"
                   credentialPrincipal = "none"
-                  authorityRevision = Revision "unbound" }
+                  authorityRevision = AuthorityRevision "unbound" }
           respond =
             fun prompt _ct ->
                 let last =
@@ -182,7 +182,7 @@ module ModelRegistry =
 
                 Task.FromResult(ModelResponse.textOnly text None) }
 
-    let authorize (revision: Revision) (model: Model) : Model =
+    let authorize (revision: AuthorityRevision) (model: ModelClient) : ModelClient =
         { model with
             binding =
                 fun () ->
@@ -194,7 +194,7 @@ module ModelRegistry =
         (stream: string -> unit)
         (reportUsage: string -> unit)
         (cfg: ModelConfig)
-        : Model =
+        : ModelClient =
         match Config.activeProvider cfg with
         | Some p when authAvailable p ->
             match providerKind p with
@@ -243,7 +243,7 @@ module ModelRegistry =
         (stream: string -> unit)
         (reportUsage: string -> unit)
         (cfg: ModelConfig)
-        : Model =
+        : ModelClient =
         let resolved = resolve cfg
 
         if resolved.canUseProvider then

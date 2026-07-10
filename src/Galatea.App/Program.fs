@@ -144,13 +144,13 @@ let main argv =
     let mergedCfg = Config.mergeFiles configLayers // the merged JSON text every Config.parse* below reads
 
     let clock = SystemClock.create ()
-    let ui = ConsoleUi.create ()
+    let output = ConsoleUi.create ()
     let lastUsage = ref "" // the server's own token usage of the last model call (in=/out=) — shown by the `status` tool; display-only, never a budget
     let mcpTimeoutSec = Config.parseMcpTimeoutSec mergedCfg
     // A conservative character envelope derived from the configured input-token limit. This is framing policy, not a
     // tokenizer claim; the provider remains authoritative and can reject a frame its own accounting cannot accept.
     let effectiveChars = ref 24000
-    let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
+    let budget: unit -> FrameBudget = fun () -> { chars = effectiveChars.Value }
 
     // Resolve only owner-provided configuration before committing genesis. Provider IO starts only inside a recorded
     // model attempt; startup never performs an unrecorded metadata request.
@@ -184,7 +184,7 @@ let main argv =
 
     Store.init dir
 
-    let genesisAuthority =
+    let genesisRecord =
         Genesis.openOrCreate
             explicitStore.IsNone
             roleIdentity
@@ -200,10 +200,10 @@ let main argv =
 
                 FrameFit.require (budget ()) (Genesis.frame candidate initialPinned) (ToolCatalog.create []))
 
-    Genesis.project dir genesisAuthority
+    Genesis.project dir genesisRecord
 
     let genesisRoleDir =
-        match Path.GetDirectoryName genesisAuthority.constitutionSource with
+        match Path.GetDirectoryName genesisRecord.constitutionSource with
         | null
         | "" -> roleDir
         | sourceDir -> sourceDir
@@ -218,7 +218,7 @@ let main argv =
 
     // Semantic history plus genesis is authoritative. Repair the memory projection before provider/tool activation so
     // a missing or corrupt pinned file cannot make an unschedulable standing frame look empty.
-    let repaired, unreconciled = FileMemory.reconcile dir genesisAuthority memoryEvents
+    let repaired, unreconciled = FileMemory.reconcile dir genesisRecord memoryEvents
 
     if not (List.isEmpty repaired) then
         log (
@@ -237,7 +237,7 @@ let main argv =
     // The live view is derived from the authority ledger once, then advanced only by committed tool execution.
     // memory/*.md remains a repaired human-readable projection and is never read as runtime authority.
     let memory =
-        FileMemory.createCurrent dir clock (FileMemory.current genesisAuthority memoryEvents)
+        FileMemory.createCurrent dir clock (FileMemory.current genesisRecord memoryEvents)
 
     // The stub-vs-provider decision and its reason are made ONCE in ModelAdapter.resolve (r.canUseProvider / r.stubReason).
     // The log line, the `status` model label, and the adapter selection all read that one result, so they can never
@@ -264,7 +264,7 @@ let main argv =
 
                 ModelAdapter.fromResolvedConfig
                     blobs
-                    ui.stream
+                    output.stream
                     (fun u ->
                         lastUsage.Value <- u
                         ())
@@ -289,7 +289,7 @@ let main argv =
     let authorityRevision =
         Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes authorityPayload)
         |> Format.hex
-        |> Revision
+        |> AuthorityRevision
 
     Store.registerAuthority dir authorityRevision authorityPayload
     let model = ModelAdapter.authorize authorityRevision rawModel
@@ -310,14 +310,14 @@ let main argv =
         log w
 
     // Shell tunables shared by the parent loop and spawned children. modelCallHardCap is
-    // the OPTIONAL hard wall-clock cap on a single Model (LLM) call — none by default (ARCHITECTURE: no ceiling; the loop
+    // the OPTIONAL hard wall-clock cap on a single model call — none by default (ARCHITECTURE: no ceiling; the loop
     // may continue until the model rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
     // stream errors), which never cuts a long-but-active model call; a deployment that wants a hard cap for cost/latency sets a
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
     let modelCallHardCap = Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
-    // The per-tool-call backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its configured
+    // The per-tool-call backstop (LoopEnv.toolTimeout): generous enough that a tool with its own bounds (run via its configured
     // timeout, mcp via mcpTimeoutSec) is never preempted — it only catches a genuinely HUNG tool. Scaled to the largest
     // configured tool timeout (independent of the model call cap, which is unbounded by default).
     let toolTimeout =
@@ -465,7 +465,10 @@ let main argv =
                         "model: " + modelDesc
                         sprintf "now: %d (epoch ms)" nowMs
                         "cadence: " + if rs.idle then "at rest" else "active"
-                        sprintf "in-flight commands: %d (awaiting tool results: %d)" rs.inFlight rs.openToolCalls
+                        sprintf
+                            "in-flight commands: %d (awaiting tool results: %d)"
+                            rs.inFlightCommands
+                            rs.openToolCalls
                         "open sessions: "
                         + if List.isEmpty sessions then
                               "none"
@@ -503,7 +506,7 @@ let main argv =
               clock = clock
               armWake = Store.armWake dir
               budget = budget
-              frameForPinned = Genesis.frame genesisAuthority
+              frameForPinned = Genesis.frame genesisRecord
               modelTimeout = modelCallHardCap
               toolTimeout = toolTimeout
               authorityRevision = authorityRevision
@@ -523,22 +526,22 @@ let main argv =
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
-    let deferredEffectState =
-        { previewGenesis = FileMemory.previewResolvedGenesis memory (Genesis.frame genesisAuthority)
-          commit = FileMemory.projectResolved memory }
+    let outcomeProjection =
+        { previewGenesis = FileMemory.previewResolvedGenesis memory (Genesis.frame genesisRecord)
+          apply = FileMemory.projectResolved memory }
 
-    let env: Env =
-        { dir = dir
+    let env: LoopEnv =
+        { storeDir = dir
           model = model
           tools = tools
-          ui = ui
+          output = output
           clock = clock
           budget = budget
           genesis =
             fun () ->
                 memory.readAll().GetAwaiter().GetResult()
                 |> FileMemory.pinnedParts
-                |> Genesis.frame genesisAuthority
+                |> Genesis.frame genesisRecord
           authorityRevision = authorityRevision
           modelTimeout = modelCallHardCap
           toolTimeout = toolTimeout
@@ -546,7 +549,7 @@ let main argv =
           admitResponse = Oversized.admitResponse blobs
           admitOutcome = Oversized.admitOutcome blobs
           outcomeReservation = Oversized.reservedOutcome
-          deferredEffectState = deferredEffectState
+          outcomeProjection = outcomeProjection
           report = fun rs -> statusSnapshot.Value <- rs }
 
     (task {
@@ -556,7 +559,7 @@ let main argv =
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-        let inbox = Channel.CreateUnbounded<Ingress>()
+        let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
 
         let ingress id principal content =
             { inputId = InputId id

@@ -9,7 +9,7 @@ module Decide =
             head = SemanticSeq(value state.head + 1L) }
 
     let due (state: State) =
-        state.callOwed && List.isEmpty state.pendingToolCalls
+        state.modelCallOwed && List.isEmpty state.pendingToolCalls
 
     let nextCommand (state: State) =
         state.pendingToolCalls
@@ -24,7 +24,7 @@ module Decide =
                     { id = id
                       contract = contract
                       args = args }
-            | ReplyPart.ReplyContent _ -> None)
+            | ReplyPart.Content _ -> None)
 
     let absorbs (state: State) (event: Event) =
         match event with
@@ -40,7 +40,10 @@ module Decide =
             state, None
         else
             match event with
-            | Input _ -> { advance state with callOwed = true }, None
+            | Input _ ->
+                { advance state with
+                    modelCallOwed = true },
+                None
 
             | Reply(turn, parts) ->
                 let calls = callsOf parts
@@ -48,7 +51,7 @@ module Decide =
                 let state' =
                     { advance state with
                         pendingToolCalls = calls
-                        callOwed = not (List.isEmpty calls) || value turn.basedOn < value state.head }
+                        modelCallOwed = not (List.isEmpty calls) || value turn.basedOn < value state.head }
 
                 state', nextCommand state'
 

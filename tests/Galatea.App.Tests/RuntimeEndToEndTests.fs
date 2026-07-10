@@ -12,7 +12,7 @@ open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
-let private authority = Revision "e2e-authority"
+let private authority = AuthorityRevision "e2e-authority"
 
 let private response text calls artifact =
     ModelResponse.ofParts
@@ -40,18 +40,18 @@ let private genesis createdAt =
 
 let private createEnv
     (dir: string)
-    (model: Model)
-    (tools: Tools)
+    (model: ModelClient)
+    (tools: ToolRuntime)
     (delivered: ConcurrentQueue<SemanticSeq * string>)
-    : Env =
+    : LoopEnv =
     Store.registerAuthority dir authority "e2e-authority"
     Store.registerCatalogBindings dir (tools.catalog ()) (ToolRegistry.bindings tools)
     let blobs = FileBlobStore.create dir
 
-    { dir = dir
+    { storeDir = dir
       model = model
       tools = tools
-      ui =
+      output =
         { deliver =
             fun sequence text ->
                 delivered.Enqueue(sequence, text)
@@ -71,7 +71,7 @@ let private createEnv
       admitResponse = Oversized.admitResponse blobs
       admitOutcome = Oversized.admitOutcome blobs
       outcomeReservation = Oversized.reservedOutcome
-      deferredEffectState = DeferredEffectState.none
+      outcomeProjection = ToolOutcomeProjection.none
       report = ignore }
 
 let ``whole wired runtime executes an inward tool then delivers the following reply`` () =
@@ -81,7 +81,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
     let memory = FileMemory.create dir clock
     let calls = ref 0
 
-    let model: Model =
+    let model: ModelClient =
         { binding = modelBinding
           respond =
             fun _ _ ->
@@ -92,7 +92,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
                         response
                             ""
                             [ { tool = ToolName "remember"
-                                args = Args "{\"content\":\"e2e fact\"}" } ]
+                                args = ToolArgs "{\"content\":\"e2e fact\"}" } ]
                             None
                     )
                 else
@@ -122,12 +122,12 @@ let ``whole wired runtime executes an inward tool then delivers the following re
 
     let env =
         { createEnv dir model tools delivered with
-            deferredEffectState =
+            outcomeProjection =
                 { previewGenesis =
                     FileMemory.previewResolvedGenesis memory (fun pinned ->
                         { constitution = [ Text "be exact" ]
                           pinned = pinned })
-                  commit =
+                  apply =
                     fun committedAt attempt outcome ->
                         task {
                             let terminal = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.last
@@ -194,7 +194,7 @@ let ``input committed during a model attempt stays unseen and keeps the next mod
 
     let calls = ref 0
 
-    let model: Model =
+    let model: ModelClient =
         { binding = modelBinding
           respond =
             fun _ _ ->
@@ -209,7 +209,7 @@ let ``input committed during a model attempt stays unseen and keeps the next mod
     let tools = ToolRegistry.create Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
-    let inbox = Channel.CreateUnbounded<Ingress>()
+    let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
     let running = Loop.run env inbox.Reader State.initial (SemanticSeq 0L)
 
     inbox.Writer.TryWrite
@@ -253,7 +253,7 @@ let ``an oversized model reply is committed only as a lossless view that fits th
     Store.createGenesis dir (genesis now0) State.initial
     let full = String.replicate 50000 "x"
 
-    let model: Model =
+    let model: ModelClient =
         { binding = modelBinding
           respond = fun _ _ -> Task.FromResult(response full [] None) }
 
@@ -301,7 +301,7 @@ let ``an identical oversized input retry is deduplicated by its raw payload befo
     Store.createGenesis dir (genesis now0) State.initial
     let calls = ref 0
 
-    let model: Model =
+    let model: ModelClient =
         { binding = modelBinding
           respond =
             fun _ _ ->
@@ -317,7 +317,10 @@ let ``an identical oversized input retry is deduplicated by its raw payload befo
 
     let first = Loop.drive env State.initial (SemanticSeq 0L) [ input ] |> _.Result
     let before = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length
-    let second = Loop.drive env first.state first.watermark [ input ] |> _.Result
+
+    let second =
+        Loop.drive env first.semanticState first.watermark [ input ] |> _.Result
+
     let after = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length
 
     Expect.equal after before "the duplicate adds no differently projected semantic event"
@@ -340,7 +343,7 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
 
     let tools = ToolRegistry.create (Map.ofList [ "many_parts", (definition, handler) ])
 
-    let model: Model =
+    let model: ModelClient =
         { binding = modelBinding
           respond =
             fun _ _ ->
@@ -351,7 +354,7 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
                         response
                             ""
                             [ { tool = ToolName "many_parts"
-                                args = Args "{}" } ]
+                                args = ToolArgs "{}" } ]
                             None
                     )
                 else

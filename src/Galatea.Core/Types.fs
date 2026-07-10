@@ -9,10 +9,11 @@ type SemanticSeq = SemanticSeq of int64
 type InputId = InputId of string
 type Principal = Principal of string
 type Digest = Digest of string
-type Revision = Revision of string
+type AuthorityRevision = AuthorityRevision of string
+type CatalogRevision = CatalogRevision of string
 type ModelIdentity = ModelIdentity of string
 type ToolName = ToolName of string
-type Args = Args of string
+type ToolArgs = ToolArgs of string
 type ToolCallId = ToolCallId of SemanticSeq * int
 
 type BlobRef =
@@ -61,7 +62,7 @@ type ToolDefinition =
             |> Digest }
 
 type ToolCatalogView =
-    { revision: Revision
+    { revision: CatalogRevision
       tools: ToolDefinition list }
 
 module private ContentAddress =
@@ -96,44 +97,44 @@ module ToolCatalog =
 
         let (Digest revision) = ContentAddress.digest material
 
-        { revision = Revision revision
+        { revision = CatalogRevision revision
           tools = ordered }
 
-type TurnRef =
+type ReplyBasis =
     { basedOn: SemanticSeq
       frameDigest: Digest
       model: ModelIdentity
-      catalogRevision: Revision }
+      catalogRevision: CatalogRevision }
 
 [<RequireQualifiedAccess>]
 type ReplyPart =
-    | ReplyContent of ContentPart
-    | ToolCall of ToolCallId * ToolContractRef * Args
+    | Content of ContentPart
+    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
 
-type Refusal = { code: string; detail: string }
+type ToolRefusal = { code: string; detail: string }
 
-type EffectStage =
+type EffectAttemptStage =
     | AttemptOpened
     | Dispatched
     | ResponseReceived
     | Cleanup
 
-type Uncertainty =
-    { stage: EffectStage
+type EffectUncertainty =
+    { stage: EffectAttemptStage
       code: string
       detail: string
       evidence: BlobRef option }
 
 type ToolOutcome =
     | Returned of ContentPart list
-    | Refused of Refusal
-    | Uncertain of Uncertainty
+    | Refused of ToolRefusal
+    | Uncertain of EffectUncertainty
 
 module ToolOutcome =
     let refused code detail =
         Refused { code = code; detail = detail }
 
-    let refusalText (refusal: Refusal) =
+    let refusalText (refusal: ToolRefusal) =
         if String.IsNullOrWhiteSpace refusal.code then
             refusal.detail
         elif String.IsNullOrWhiteSpace refusal.detail then
@@ -176,24 +177,25 @@ module ToolOutcome =
 
 type Event =
     | Input of InputId * Principal * ContentPart list
-    | Reply of TurnRef * ReplyPart list
+    | Reply of ReplyBasis * ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
 
-type Command = CallTool of ToolCallId * ToolContractRef * Args
+type Command = CallTool of ToolCallId * ToolContractRef * ToolArgs
 
-type Role =
+type MessageRole =
     | User of Principal
     | Agent
     | Tool
 
+[<RequireQualifiedAccess>]
 type MessagePart =
-    | MessageContent of ContentPart
-    | PresentedCall of ToolCallId * ToolContractRef * Args
-    | PresentedResult of ToolCallId * ToolOutcome
+    | Content of ContentPart
+    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
+    | ToolResult of ToolCallId * ToolOutcome
 
 type Message =
     { source: SemanticSeq option
-      role: Role
+      role: MessageRole
       content: MessagePart list
       artifact: string option }
 
@@ -201,7 +203,7 @@ type Genesis =
     { constitution: ContentPart list
       pinned: ContentPart list }
 
-type Budget = { chars: int }
+type FrameBudget = { chars: int }
 
 type Prompt =
     { system: ContentPart list
@@ -217,20 +219,20 @@ type Assembly =
     | Fit of Prompt
     | Overflow of FrameOverflow
 
-type PendingCall =
+type PendingToolCall =
     { id: ToolCallId
       contract: ToolContractRef
-      args: Args }
+      args: ToolArgs }
 
 type State =
     { head: SemanticSeq
-      pendingToolCalls: PendingCall list
-      callOwed: bool }
+      pendingToolCalls: PendingToolCall list
+      modelCallOwed: bool }
 
-    member this.active = this.callOwed || not (List.isEmpty this.pendingToolCalls)
+    member this.active = this.modelCallOwed || not (List.isEmpty this.pendingToolCalls)
 
 module State =
     let initial =
         { head = SemanticSeq 0L
           pendingToolCalls = []
-          callOwed = false }
+          modelCallOwed = false }

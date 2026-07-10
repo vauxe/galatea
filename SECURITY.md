@@ -10,7 +10,7 @@ depends on the reach and provider access configured by the owner.
 - External tool reach is opt-in. Selecting a model provider is separate: it
   authorizes provider cost and disclosure of the assembled frame, not tool reach.
 - Configured skill directories are explicit local reads available to the `skill`
-  product tool; they are not `ToolAccess` grants.
+  built-in tool; they are not external-tool access grants.
 - Galatea exposes no built-in raw filesystem tool. Path-string checks are not a
   security boundary; any future project-owned filesystem tool requires OS-backed
   confinement. An owner-mounted MCP server may still expose filesystem reach
