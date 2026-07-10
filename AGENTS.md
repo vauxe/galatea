@@ -14,25 +14,31 @@ Keep the architecture in one place: if a rule needs a full explanation, put it i
 
 Before changing design-sensitive code, preserve these guardrails:
 
-- `decide` and `assemble` stay pure and total.
-- The command algebra stays `CallTool`-only; the model step is the loop's cadence (`Decide.due`), never a command. Add external reach as tools behind `CallTool`, not as new commands.
-- Inbound input and returned tool content stay content-only; provider protocol parts enter only through validated replies and ledger projection.
-- The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
-- The loop is the single writer for a store. Parallel work goes through `spawn`.
-- Genesis identity and seed stay authoritative in SQLite; files outside it are content-addressed data or rebuildable projections.
-- The standing frame preserves `FrameFit`; genesis, provider/catalog changes, and edits to resulting pinned entries must refuse before making it unschedulable.
-- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`. Mechanical owner-set quotas may refuse work at capacity without hiding tools.
-- `ToolAccess` gates explicit external reach only. Bounded `fs_*` tools never expose the store; unconfined `run` and MCP are owner-trusted process reach until OS sandboxing exists.
-- Higher-precedence config arrays replace lower-precedence arrays; `ToolAccess` entries remain atomic so later layers can revoke inherited reach.
-- Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
-- The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.
-- Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.
+- `decide`, `due`, and `assemble` stay pure and total; `CallTool` stays the only
+  command and model invocation stays cadence.
+- Semantic `Input` / `Reply` / `ToolResolved` history stays distinct from
+  operational attempts, authority, delivery, lifecycle, and provider artifacts
+  inside one transactional authority store.
+- Preserve causal and effect honesty: idempotent input, reply observation
+  frontiers, ordered serial calls, `Returned | Refused | Uncertain`, and
+  attempt-before-external-IO recovery without blind replay.
+- One process owns one store. Genesis and semantic history are authoritative;
+  files outside SQLite are content-addressed data or rebuildable projections.
+- Preserve `FrameFit`, explicit elision, and unhideable exact `recall`. Memory,
+  status, discovery, wake, skill, and spawn remain product tools behind
+  `CallTool`, not Core concepts.
+- `ToolAccess` grants external tool reach only; provider disclosure/spend is
+  separate owner authority. Higher-precedence arrays replace earlier arrays so
+  reach can be revoked.
+- Keep persona, semantic approval, critics, hidden summaries, workflow,
+  supervision, agendas, and mailboxes out of the runtime Core. Full rationale is
+  in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Code Boundaries
 
-- `src/Galatea.Core`: algebra, ports, `assemble`, `decide`.
-- `src/Galatea.Runtime`: loop, store, persistence, serialization.
-- `src/Galatea.App`: config, provider adapters, built-in and external tools, MCP mounting, spawn, and process wiring.
+- `src/Galatea.Core`: semantic algebra, pure projection, `assemble`, `decide`, and `due`.
+- `src/Galatea.Runtime`: single-writer loop, authority store, operational attempts, persistence, and serialization.
+- `src/Galatea.App`: owner config, ingress/provider/effect adapters, product tools, MCP mounting, spawn, and process wiring.
 - `mcp/`: project-owned MCP servers. They are external adapters, not runtime core.
 - `seed/`: runtime seed material, not developer documentation.
 - `docs/`: detailed design notes that are not first-read entry points.
@@ -42,7 +48,7 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Documentation
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
-- Say model, loop, ledger, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
+- Say model, loop, semantic history, operational record, authority store, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
 - `seed/constitution.md` is repository seed material: it may use first-person
   agent text, but it is not an implicit runtime default.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
@@ -79,4 +85,7 @@ Formatting is Fantomas, pinned in `.config/dotnet-tools.json` and configured by 
 
 Static analysis is the G-Research F# analyzers, run out-of-band by the `fsharp-analyzers` CLI (also pinned in the tool manifest) — they are not the F# compiler and do not run at build time. The analyzer DLLs come from an analyzers-only `PackageReference` on each production project. Run them with the CLI, pointing `--analyzers-path` at the restored package (`~/.nuget/packages/g-research.fsharp.analyzers/*/analyzers/dotnet/fs`); CI does this in the `lint` job. The `lint` job promotes `GRA-STRING-001`/`GRA-STRING-002` (culture-sensitive `String.StartsWith`/`EndsWith`) to blocking errors via `--treat-as-error`; every other finding stays an advisory warning. The `lint` job also runs the Fantomas check.
 
-Provider API keys are read only from environment variables named by `keyEnv`. The `openai-chatgpt` provider kind is the non-key auth modality; see ARCHITECTURE.md § Provider Dialects. Project-local `galatea.config.json` is ignored by this repo and must never contain raw secrets.
+Provider API keys are read only from environment variables named by `keyEnv`.
+The `openai-chatgpt` provider kind is the non-key auth modality; see
+[Provider Authority](docs/layout-and-config.md#provider-authority). Project-local
+`galatea.config.json` is ignored by this repo and must never contain raw secrets.

@@ -1,14 +1,15 @@
 # Galatea
 
-Galatea is a self-hosted agent runtime for stateless large language models. It
-keeps durable state, builds each model prompt, dispatches tools, records tool and
-model outcomes, and surfaces replies through a UI such as the CLI.
+Galatea is a self-hosted minimal continuous-agent substrate for stateless large
+language models. One transactional authority store keeps semantic history and
+operational evidence distinct; a pure core assembles model views and dispatches
+authorized tools with honest effect outcomes.
 
 In the default runtime, the model remains the only component that chooses what to
 say or which tools to call. The runtime supplies continuity, persistence, tool
 execution, and honest failure reporting. Prefer precise terms such as
-**runtime**, **loop**, **ledger**, **store**, **tool reach**, **tool access**, or
-**provider adapter**.
+**runtime**, **loop**, **semantic history**, **operational record**, **authority
+store**, **tool reach**, **tool access**, or **provider adapter**.
 
 ## Read First
 
@@ -45,13 +46,12 @@ Runtime input:
 ## Architecture At A Glance
 
 ```text
-person / peer / clock
-        |
-        v
-append-only event ledger -> assemble prompt -> model
-        ^                         |
-        |                         v
-tool results <- CallTool tools <- model reply
+authenticated input -> semantic history -> pure assemble -> model
+                            ^                         |
+                            |                         v
+                     honest outcome <- effect gate <- CallTool
+
+operational records: model/effect attempts, authority, delivery, artifacts
 ```
 
 Core invariants and their rationale are specified in
@@ -63,7 +63,7 @@ Core invariants and their rationale are specified in
 Implemented:
 
 - Core/runtime/app test suites.
-- Append-only event ledger, snapshots, blobs, outbox, wakes, and
+- Append-only event history, snapshots, blobs, outbox, wakes, and
   model-curated memory files.
 - `recall`, `status`, `wake`, `remember` (an upsert with an optional id and a
   model-controlled pin), `retire`, and near-overflow checkpoint signaling.
@@ -80,8 +80,17 @@ Design-contract alignment to verify separately from this documentation change:
 - Authoritative genesis constitution/profile baselines and rebuildable seed
   projections.
 - `FrameFit` admission for seed, model-window, catalog, and pinned-entry changes.
-- Content-only input/tool outcomes, explicit `ModelError` rest semantics, and
-  provenance-preserving provider view repair.
+- Three-case semantic history (`Input`, `Reply`, `ToolResolved`) separated from
+  operational attempts and lifecycle in one ACID authority store.
+- Idempotent `InputId`, authenticated `Principal`, and reply `TurnRef` frontier
+  so append order never fabricates model visibility.
+- Content-addressed tool-contract refs, ordered serial call batches, and model/
+  effect attempts opened under owner authority before external IO.
+- Typed `Returned` / `Refused` / `Uncertain` outcomes with bounded
+  reconciliation and no blind replay of an open effect.
+- Provider-private continuation artifacts stored outside semantic `Reply`
+  events and bound to the exact frame/catalog/authority lineage.
+- Commit-before-delivery replies with sequence-idempotent outbox or cursor read.
 - Replacing config arrays so a higher-precedence layer can revoke inherited
   tool reach.
 - Stable recall cursors, exact blob retrieval, and owner-set resource-envelope
@@ -94,10 +103,19 @@ Deferred:
 - Authenticated peer bus.
 - Rich web / 3D UIs.
 
+Outside the minimal substrate:
+
+- Durable workflow, supervisor, agenda, and multi-agent mailbox control planes.
+  A deployment may add them without changing the semantic Core.
+- Curated memory/pinning, status, discovery, wake, skill, spawn, and any explicit
+  concurrency protocol are Galatea product capabilities, not substrate invariants.
+
 ## Configuration
 
-Provider keys are read only from environment variables named by `keyEnv`. Never
-commit raw secrets. Project-local overrides live at
+Provider keys are read only from environment variables named by `keyEnv`. A
+provider selection authorizes both spend and disclosure of the assembled frame;
+it is separate from external `ToolAccess`. Never commit raw secrets.
+Project-local overrides live at
 `<project>/galatea.config.local.json` and are ignored by this repo; XDG config
 files must be excluded from any dotfiles or backup repository separately.
 
