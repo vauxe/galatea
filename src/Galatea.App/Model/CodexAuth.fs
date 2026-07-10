@@ -328,12 +328,14 @@ module CodexAuth =
                     opts.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
                 try
-                    use fs = new FileStream(tmp, opts)
-                    use w = new StreamWriter(fs)
-                    w.Write json
-                    w.Flush()
-                    fs.Flush true // fsync the data before the rename, so a crash can't leave a truncated credential file
+                    let writeTemp () =
+                        use fs = new FileStream(tmp, opts)
+                        use w = new StreamWriter(fs)
+                        w.Write json
+                        w.Flush()
+                        fs.Flush true // fsync the data before the rename, so a crash can't leave a truncated credential file
 
+                    writeTemp ()
                     File.Move(tmp, path, true)
                 finally
                     // on a write/rename failure the temp (holding a live credential) must not be left orphaned
