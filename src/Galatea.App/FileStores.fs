@@ -7,6 +7,27 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
+// Windows scanners/indexers can briefly open a newly fsynced temp file before its atomic promotion. Retry only the
+// sharing/lock violations that are known to be transient; every other IO failure keeps its original fail-fast behavior.
+module internal AtomicFile =
+
+    let private transientSharingViolation (ex: IOException) =
+        let win32Code = ex.HResult &&& 0xFFFF
+        OperatingSystem.IsWindows() && (win32Code = 32 || win32Code = 33)
+
+    let private move (overwrite: bool) (source: string) (target: string) =
+        let rec attempt (remaining: int) (delayMs: int) =
+            try
+                File.Move(source, target, overwrite)
+            with :? IOException as ex when remaining > 0 && transientSharingViolation ex ->
+                System.Threading.Thread.Sleep delayMs
+                attempt (remaining - 1) (min 100 (delayMs * 2))
+
+        attempt 8 10 // at most 550 ms of bounded backoff
+
+    let create source target = move false source target
+    let replace source target = move true source target
+
 // Wall-clock time — stamps memory createdAt and due wake times.
 module SystemClock =
     let create () : Clock =
@@ -90,7 +111,7 @@ module FileBlobStore =
                 fs.Flush true
 
             writeTemp ()
-            File.Move(tmp, path, true)
+            AtomicFile.replace tmp path
         with _ ->
             if File.Exists tmp then
                 try
