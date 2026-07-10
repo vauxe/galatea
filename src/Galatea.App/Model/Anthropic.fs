@@ -14,7 +14,8 @@ module Anthropic =
     let private anthropicToolResultContent (blobs: BlobStore) (o: ToolOutcome) : Task<obj> =
         task {
             match o with
-            | Refused why -> return box ("refused — " + why)
+            | Refused(refusal: Refusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
+            | Uncertain uncertainty -> return box (ModelCommon.outcomeWireText (Uncertain uncertainty))
             | Returned ps when
                 ps
                 |> List.exists (function
@@ -35,11 +36,6 @@ module Anthropic =
                                            {| ``type`` = "text"
                                               text = imageMarker im |}
                                        native |]
-                            | _ ->
-                                return
-                                    [| box
-                                           {| ``type`` = "text"
-                                              text = Format.partsText [ b ] |} |]
                         })
                     |> List.toArray
                     |> Task.WhenAll
@@ -56,33 +52,35 @@ module Anthropic =
             for t in prepare recent do
                 match t.role with
                 | Agent ->
-                    let! textParts =
-                        t.content
-                        |> List.choose (function
-                            | Text _ as part -> Some part
-                            | _ -> None)
-                        |> List.map partOf
-                        |> List.toArray
-                        |> Task.WhenAll
+                    let blocks = Collections.Generic.List<obj>()
 
-                    let tus =
-                        callsOf t.content
-                        |> List.map (fun (id, name, a) ->
-                            box
-                                {| ``type`` = "tool_use"
-                                   id = wireId id
-                                   name = name
-                                   input = argsObj a |})
+                    for artifact in replayArtifact binding t do
+                        blocks.Add artifact
 
-                    entries.Add(
-                        "assistant",
-                        false,
-                        Array.concat [ replayReasoning binding t; Array.concat textParts; List.toArray tus ]
-                    )
+                    for part in t.content do
+                        match part with
+                        | MessageContent content ->
+                            let! rendered = partOf content
+
+                            for block in rendered do
+                                blocks.Add block
+                        | PresentedCall(id, contract, Args args) ->
+                            let (ToolName name) = contract.name
+
+                            blocks.Add(
+                                box
+                                    {| ``type`` = "tool_use"
+                                       id = wireId id
+                                       name = name
+                                       input = argsObj args |}
+                            )
+                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
+
+                    entries.Add("assistant", false, blocks.ToArray())
                 | Tool ->
                     let trs = Collections.Generic.List<obj>()
 
-                    for id, _, o in resultsOf t.content do
+                    for id, o in resultsOf t.content do
                         let! content = anthropicToolResultContent blobs o
 
                         trs.Add(
@@ -94,7 +92,7 @@ module Anthropic =
 
                     entries.Add("user", true, trs.ToArray())
                 | User _ ->
-                    let! parts = t.content |> List.map partOf |> List.toArray |> Task.WhenAll
+                    let! parts = contentOf t.content |> List.map partOf |> List.toArray |> Task.WhenAll
                     entries.Add("user", false, Array.concat parts)
 
             let groups =
@@ -124,9 +122,9 @@ module Anthropic =
                     box {| role = role; content = content |})
         }
 
-    let anthropicTools (catalog: ToolCatalog) : obj[] =
+    let anthropicTools (catalog: ToolCatalogView) : obj[] =
         catalog.tools
-        |> List.map (fun s ->
+        |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
             box
@@ -144,7 +142,6 @@ module Anthropic =
         (ct: Threading.CancellationToken)
         : Task<ModelResponse> =
         task {
-            let text = StringBuilder()
             let mutable usageIn, usageOut = 0, 0
             let mutable cacheRead, cacheWrite = 0, 0
             let mutable completed = false
@@ -215,9 +212,9 @@ module Anthropic =
                         match strProp delta "type" "" with
                         | "text_delta" ->
                             match current with
-                            | Some(k, _, _, _, _) when k = "text" ->
+                            | Some(k, _, _, acc, _) when k = "text" ->
                                 let t = strProp delta "text" "" in
-                                text.Append t |> ignore
+                                acc.Append t |> ignore
                                 stream t
                             | _ -> failure <- Some "anthropic text delta without text block"
                         | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
@@ -259,14 +256,18 @@ module Anthropic =
 
                     reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
 
-                let toolCalls =
+                let parts =
                     [ for kv in contentBlocks do
                           let k, n, _, acc, _ = kv.Value in
 
-                          if k = "tool_use" && n.Value <> "" then
+                          match k with
+                          | "text" when acc.Length > 0 -> yield ModelText(acc.ToString())
+                          | "tool_use" when n.Value <> "" ->
                               yield
-                                  { tool = ToolName n.Value
-                                    args = Args(let a = acc.ToString() in if a = "" then "{}" else a) } ]
+                                  ModelToolCall
+                                      { tool = ToolName n.Value
+                                        args = Args(let a = acc.ToString() in if a = "" then "{}" else a) }
+                          | _ -> () ]
 
                 let thinkingEntries =
                     [ for kv in contentBlocks do
@@ -287,9 +288,8 @@ module Anthropic =
                           | _ -> () ]
 
                 return
-                    { text = text.ToString()
-                      toolCalls = toolCalls
-                      reasoning =
+                    { parts = parts
+                      artifact =
                         match thinkingEntries with
                         | [] -> None
                         | xs -> Some("[" + String.concat "," xs + "]") }
@@ -400,11 +400,12 @@ module Anthropic =
         : Model =
         let cacheSystem = isOfficialAnthropic baseUrl
 
-        { respond =
+        { binding = fun () -> modelBinding "anthropic" model baseUrl (key ())
+          respond =
             fun prompt ct ->
                 task {
                     let k = key ()
-                    let binding = reasoningBinding "anthropic" model baseUrl k
+                    let binding = artifactBinding "anthropic" model baseUrl k
                     let! msgs = anthropicMessages blobs binding prompt.recent
 
                     let body =
@@ -426,5 +427,5 @@ module Anthropic =
                             body
                             ct
 
-                    return envelopeReasoning binding reply
+                    return envelopeArtifact binding reply
                 } }

@@ -6,6 +6,7 @@ open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 module ModelCommon =
 
@@ -25,7 +26,7 @@ module ModelCommon =
             Timeout = TimeSpan.FromSeconds 30.0
         )
 
-    let wireId (ToolCallId(s, k)) = sprintf "call_%d_%d" s k
+    let wireId (ToolCallId(SemanticSeq sequence, index)) = sprintf "call_%d_%d" sequence index
 
     let tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then
@@ -67,13 +68,10 @@ module ModelCommon =
         ([], recent)
         ||> List.fold (fun acc t ->
             match acc with
-            | prev :: rest when sameClass prev.role t.role ->
+            | prev :: rest when sameClass prev.role t.role && prev.artifact.IsNone && t.artifact.IsNone ->
                 { prev with
                     content = prev.content @ t.content
-                    reasoning =
-                        match prev.reasoning with
-                        | Some _ as r -> r
-                        | None -> t.reasoning }
+                    source = t.source }
                 :: rest
             | _ -> t :: acc)
         |> List.rev
@@ -84,81 +82,59 @@ module ModelCommon =
         let callIds =
             allParts
             |> List.choose (function
-                | ToolCall(c, _, _) -> Some c
+                | PresentedCall(c, _, _) -> Some c
                 | _ -> None)
             |> Set.ofList
 
         let resultIds =
             allParts
             |> List.choose (function
-                | ToolResult(c, _, _) -> Some c
+                | PresentedResult(c, _) -> Some c
                 | _ -> None)
             |> Set.ofList
 
+        if callIds <> resultIds then
+            invalidOp "the assembled view split a tool call from its outcome"
+
         recent
-        |> List.collect (fun t ->
-            match t.role with
-            | Agent ->
-                if List.isEmpty t.content then
-                    []
-                else
-                    let synth =
-                        t.content
-                        |> List.choose (function
-                            | ToolCall(c, tr, _) when not (Set.contains c resultIds) ->
-                                Some
-                                    { role = Tool
-                                      content =
-                                        [ ToolResult(
-                                              c,
-                                              tr,
-                                              Refused "no result — the tool call's result is outside the current view"
-                                          ) ]
-                                      reasoning = None }
-                            | _ -> None)
-
-                    t :: synth
-            | Tool ->
-                let paired =
-                    t.content
-                    |> List.filter (function
-                        | ToolResult(c, _, _) -> Set.contains c callIds
-                        | _ -> true)
-
-                if List.isEmpty paired then
-                    []
-                else
-                    [ { t with content = paired } ]
-            | User _ -> [ t ])
 
     let imageMarker (b: BlobRef) =
-        sprintf "[image %s %s]" b.hash b.mediaType
+        sprintf "[image %s %s %d]" b.hash b.mediaType b.byteLength
+
+    let private imageBytes (blobs: BlobStore) (b: BlobRef) =
+        task {
+            match! blobs.get b with
+            | Some bytes -> return bytes
+            | None -> return raise (InvalidOperationException "image blob is missing")
+        }
 
     let private prefixSenders (recent: Message list) : Message list =
         recent
         |> List.map (fun t ->
             match t.role with
-            | User(Sender who) when who <> "" ->
+            | User(Principal who) when who <> "" ->
                 match t.content with
-                | Text first :: rest ->
+                | MessageContent(Text first) :: rest ->
                     { t with
-                        content = Text(who + ": " + first) :: rest }
+                        content = MessageContent(Text(who + ": " + first)) :: rest }
                 | content ->
                     { t with
-                        content = Text(who + ": ") :: content }
+                        content = MessageContent(Text(who + ": ")) :: content }
             | _ -> t)
 
     let private ensureNonEmpty (recent: Message list) : Message list =
         match recent with
         | [] ->
-            [ { role = User(Sender "")
-                content = [ Text "(continuing)" ]
-                reasoning = None } ]
+            [ { source = None
+                role = User(Principal "")
+                content = [ MessageContent(Text "(continuing)") ]
+                artifact = None } ]
         | _ -> recent
 
     let prepare (recent: Message list) : Message list =
         recent
         |> repairPairs
+        |> List.filter (fun message -> not (List.isEmpty message.content))
         |> ensureNonEmpty
         |> prefixSenders
         |> mergeAdjacentMessages
@@ -168,84 +144,81 @@ module ModelCommon =
     let nativeInputText (x: string) : obj =
         box {| ``type`` = "input_text"; text = x |}
 
-    let imageUnavailable: obj = nativeText "[image unavailable]"
-
     let openAiImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
-            match! blobs.get b.hash with
-            | Some bytes ->
-                return
-                    box
-                        {| ``type`` = "image_url"
-                           image_url =
-                            {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
-            | None -> return imageUnavailable
+            let! bytes = imageBytes blobs b
+
+            return
+                box
+                    {| ``type`` = "image_url"
+                       image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
         }
 
     let anthropicImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
-            match! blobs.get b.hash with
-            | Some bytes ->
-                return
-                    box
-                        {| ``type`` = "image"
-                           source =
-                            {| ``type`` = "base64"
-                               media_type = b.mediaType
-                               data = Convert.ToBase64String bytes |} |}
-            | None -> return imageUnavailable
+            let! bytes = imageBytes blobs b
+
+            return
+                box
+                    {| ``type`` = "image"
+                       source =
+                        {| ``type`` = "base64"
+                           media_type = b.mediaType
+                           data = Convert.ToBase64String bytes |} |}
         }
 
     let responsesImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
         task {
-            match! blobs.get b.hash with
-            | Some bytes ->
-                return
-                    box
-                        {| ``type`` = "input_image"
-                           image_url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |}
-            | None -> return nativeInputText "[image unavailable]"
+            let! bytes = imageBytes blobs b
+
+            return
+                box
+                    {| ``type`` = "input_image"
+                       image_url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |}
         }
 
-    let partContent (textPart: string -> obj) (img: BlobRef -> Task<obj>) (part: Part) : Task<obj[]> =
+    let partContent (textPart: string -> obj) (img: BlobRef -> Task<obj>) (part: ContentPart) : Task<obj[]> =
         task {
             match part with
             | Text x -> return [| textPart x |]
             | Image im ->
                 let! native = img im
                 return [| textPart (imageMarker im); native |]
-            | _ -> return [||]
         }
 
-    let textOf (parts: Part list) =
+    let contentOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | Text t -> Some t
+            | MessageContent part -> Some part
+            | _ -> None)
+
+    let textOf (parts: MessagePart list) =
+        parts
+        |> List.choose (function
+            | MessageContent(Text text) -> Some text
             | _ -> None)
         |> String.concat ""
 
-    let callsOf (parts: Part list) =
+    let callsOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | ToolCall(id, ToolName t, Args a) -> Some(id, t, a)
+            | PresentedCall(id, contract, Args args) ->
+                let (ToolName name) = contract.name
+                Some(id, name, args)
             | _ -> None)
 
-    let resultsOf (parts: Part list) =
+    let resultsOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | ToolResult(id, ToolName t, o) -> Some(id, t, o)
+            | PresentedResult(id, outcome) -> Some(id, outcome)
             | _ -> None)
 
     let outcomeWireText (o: ToolOutcome) : string =
-        match o with
-        | Refused why -> "refused — " + why
-        | Returned ps ->
-            ps
-            |> List.map (function
-                | Text t -> t
-                | Image b -> imageMarker b
-                | b -> Format.partsText [ b ])
-            |> String.concat ""
+        ToolOutcome.project o
+        |> List.map (function
+            | Text t -> t
+            | Image b -> imageMarker b)
+        |> String.concat ""
 
     let argsObj (a: string) : obj =
         try
@@ -441,7 +414,7 @@ module ModelCommon =
                                 elapsed.Elapsed.TotalSeconds
                                 msg
                     elif isContextOverflow code msg then
-                        return raise (ContextWindowExceeded msg)
+                        return raise (InvalidOperationException("context window exceeded: " + msg))
                     elif code = 401 then
                         return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" msg))
                     else
@@ -491,26 +464,33 @@ module ModelCommon =
     // the key, so this is safe to store in the ledger. Folded into the reasoning binding below.
     let credFingerprint (baseUrl: string) (key: string) : string = cacheKeyOf (baseUrl + "\n" + key)
 
+    let modelBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : ModelBinding =
+        { identity = ModelIdentity model
+          provider = dialect
+          endpoint = baseUrl.TrimEnd '/'
+          credentialPrincipal = credFingerprint baseUrl key
+          authorityRevision = Revision "unbound" }
+
     // The identity opaque reasoning is bound to: the provider WIRE DIALECT + model + the credential fingerprint. Reasoning
     // is replayed only where this matches exactly, so it is dropped on a dialect, model, OR credential change (ARCHITECTURE
     // § Provider dialects: replay only under the same provider/model/key). A key rotation or endpoint change (e.g. official
     // Anthropic -> a Bearer-auth proxy) changes the fingerprint; switching kind on a shared gateway (same baseUrl+key+model
     // serving both the Anthropic and OpenAI Responses wires) changes the dialect — either way the stored reasoning no longer
     // matches, so a thinking block is never replayed into a request of the wrong dialect (which the provider would reject).
-    let reasoningBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : string =
+    let artifactBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : string =
         dialect + "\n" + model + "\n" + credFingerprint baseUrl key
 
-    let replayReasoning (binding: string) (t: Message) : obj[] =
+    let replayArtifact (binding: string) (t: Message) : obj[] =
         let hasTools =
             t.content
             |> List.exists (function
-                | ToolCall _ -> true
+                | PresentedCall _ -> true
                 | _ -> false)
 
         if not hasTools then
             [||]
         else
-            match t.reasoning with
+            match t.artifact with
             | Some env ->
                 try
                     use doc = JsonDocument.Parse env
@@ -527,9 +507,9 @@ module ModelCommon =
                     [||]
             | None -> [||]
 
-    let envelopeReasoning (binding: string) (reply: ModelResponse) : ModelResponse =
+    let envelopeArtifact (binding: string) (reply: ModelResponse) : ModelResponse =
         { reply with
-            reasoning =
-                reply.reasoning
+            artifact =
+                reply.artifact
                 |> Option.map (fun entries ->
                     sprintf "{\"id\":%s,\"entries\":%s}" (JsonSerializer.Serialize binding) entries) }

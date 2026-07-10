@@ -43,6 +43,10 @@ Runtime input:
 - Use `@image <path> [caption]` for image input.
 - Send Ctrl-D to end input; the loop ends and the process exits.
 
+Committed replies are written to stdout as one JSONL record with `sequence` and
+`text`; embedded newlines remain escaped inside that record. Operational logs
+and notices use stderr.
+
 ## Architecture At A Glance
 
 ```text
@@ -63,42 +67,47 @@ Core invariants and their rationale are specified in
 Implemented:
 
 - Core/runtime/app test suites.
-- Append-only event history, snapshots, blobs, outbox, wakes, and
-  model-curated memory files.
+- One SQLite authority domain with append-only semantic history, snapshots,
+  model/effect attempts, genesis, authority/catalog revisions, delivery,
+  provider artifacts, and wakes. The current development schema is version 1;
+  older development stores are intentionally unsupported.
+- Collision-resistant derived store paths with full role/project identity
+  verification, authoritative genesis constitution/profile baselines, and
+  rebuildable file projections.
+- Idempotent `InputId`, trusted `Principal`, causal `TurnRef`, and input
+  acceptance while a model attempt is in flight. Retry identity binds the raw
+  authenticated payload, not its context-dependent admitted projection.
+- Content-addressed tool contracts, authority-bound catalog activations, serial
+  ordered calls, pre-I/O attempts, typed `Returned` / `Refused` / `Uncertain`
+  outcomes, and reconcile-only recovery for open effects.
+- Provider-private continuation artifacts outside semantic replies, bound to
+  exact provider/frame/catalog/authority lineage and verified by content digest.
+- Commit-before-delivery replies with a durable at-least-once cursor and stable
+  sequence deduplication key, plus replacing config arrays so
+  higher-precedence layers can revoke inherited reach.
+- Candidate-frame admission for every input, model reply, and tool result;
+  `FrameFit` also protects genesis, catalog activation, and pinned-memory edits.
+  Content that needs projection is preserved in a typed, verified blob first;
+  structured content lists reduce to one bounded composite handle, while mixed
+  model responses retain text/call order through one ordered-response blob.
+- Stable, bounded `recall` traversal for memories and semantic history, exact
+  provider-artifact inspection, and content-addressed blob reads with explicit
+  continuations.
 - `recall`, `status`, `wake`, `remember` (an upsert with an optional id and a
-  model-controlled pin), `retire`, and near-overflow checkpoint signaling.
-- Tools behind `CallTool`: explicit external reach through `run`, `fs_read`, `fs_write`,
-  `fs_edit`, and MCP mounts; inward/context/delegation tools through `recall`,
+  model-controlled pin), and `retire`.
+- Tools behind `CallTool`: explicit external reach through owner-trusted `run`
+  and MCP mounts; inward/context/delegation tools through `recall`,
   `status`, `find_tool`, memory tools, `wake`, `skill`, and `spawn`.
 - Native provider adapters for OpenAI Chat Completions, Anthropic Messages,
   OpenAI Responses, and OpenAI ChatGPT-over-Responses (a ChatGPT subscription
   via `codex login`, no API key).
 
-Design-contract alignment to verify separately from this documentation change:
-
-- Collision-resistant derived store identity with full identity verification.
-- Authoritative genesis constitution/profile baselines and rebuildable seed
-  projections.
-- `FrameFit` admission for seed, model-window, catalog, and pinned-entry changes.
-- Three-case semantic history (`Input`, `Reply`, `ToolResolved`) separated from
-  operational attempts and lifecycle in one ACID authority store.
-- Idempotent `InputId`, authenticated `Principal`, and reply `TurnRef` frontier
-  so append order never fabricates model visibility.
-- Content-addressed tool-contract refs, ordered serial call batches, and model/
-  effect attempts opened under owner authority before external IO.
-- Typed `Returned` / `Refused` / `Uncertain` outcomes with bounded
-  reconciliation and no blind replay of an open effect.
-- Provider-private continuation artifacts stored outside semantic `Reply`
-  events and bound to the exact frame/catalog/authority lineage.
-- Commit-before-delivery replies with sequence-idempotent outbox or cursor read.
-- Replacing config arrays so a higher-precedence layer can revoke inherited
-  tool reach.
-- Stable recall cursors, exact blob retrieval, and owner-set resource-envelope
-  enforcement.
-
 Deferred:
 
-- OS sandbox for `run`.
+- Owner-set resource-envelope enforcement beyond the existing effect deadlines,
+  actual-frame content admission, and spawn-depth guard.
+- OS sandbox for `run` and any future bounded filesystem tool. Path-string
+  `fs_*` tools remain absent until an OS-backed boundary can enforce them.
 - Semantic `search` and large-scale recall indexing.
 - Authenticated peer bus.
 - Rich web / 3D UIs.
@@ -119,9 +128,9 @@ Project-local overrides live at
 `<project>/galatea.config.local.json` and are ignored by this repo; XDG config
 files must be excluded from any dotfiles or backup repository separately.
 
-OpenAI provider kinds require `contextWindow` because their models endpoint does
-not report one. Anthropic can discover the input window. `maxTokens` is an
-output cap and can be set manually when discovery is unavailable.
+Every external provider requires an owner-set `contextWindow`; Anthropic also
+requires `maxTokens`. Provider resolution is local and performs no unrecorded
+startup request. `maxTokens` remains optional for OpenAI provider kinds.
 
 Tool access entries are opt-in. The configuration contract is in
 [docs/layout-and-config.md](docs/layout-and-config.md); the target process
@@ -138,8 +147,7 @@ The repository `seed/constitution.md` is seed material an owner may copy into a
 role. The design contract requires genesis to record the exact role constitution
 and optional initial profile authoritatively in SQLite with their source and
 digests, then write readable projections. Existing stores do not follow later
-role edits. After genesis, the model curates pinned entries through memory tools;
-implementation alignment is listed under Current Status above.
+role edits. After genesis, the model curates pinned entries through memory tools.
 
 ## License
 

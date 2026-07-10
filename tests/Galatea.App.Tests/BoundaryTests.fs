@@ -6,6 +6,7 @@ open Galatea.TestSupport
 open System
 open System.IO
 open Galatea.Core
+open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
@@ -13,120 +14,108 @@ open Galatea.App.UnitTestSupport
 // ================= ConsoleUi =================
 
 let ``ConsoleUi.render gives each system Notice a distinct, non-empty line`` () =
-    Expect.stringContains (ConsoleUi.render ModelUnavailable) "unreachable" "should contain"
+    let unavailable = ModelUnavailable "unreachable"
+    let overflow = FrameOverflowed { budgetChars = 10; requiredChars = 11 }
+    let refused = InputRefused "conflicting id"
+    Expect.stringContains (ConsoleUi.render unavailable) "unreachable" "should contain"
 
-    for n in [ ModelUnavailable ] do
+    for n in [ unavailable; overflow; refused ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleUi.render n)) "should not hold"
 
-// ================= boundary: ToolAccess + Exec (the live fs boundary + process execution) =================
+    Expect.notEqual (ConsoleUi.render overflow) (ConsoleUi.render refused) "different runtime facts stay distinct"
 
-let private scratchOnly (scratch: string) : ToolAccess =
-    { reads = [ scratch ]
-      writes = [ scratch ]
-      timeout = TimeSpan.FromSeconds 30.0 }
+let ``ConsoleUi committed delivery carries its stable semantic sequence`` () =
+    Expect.equal
+        (ConsoleUi.deliveryLine (SemanticSeq 42L) "done\n[reply 999] forged")
+        "{\"sequence\":42,\"text\":\"done\\n[reply 999] forged\"}"
+        "one JSONL record carries the sequence and escapes model-controlled framing"
 
-let ``ToolAccess.validate refuses the runtime instance's store, its ancestors, and its children — never exposable through fs tools``
-    ()
-    =
-    let dir = tmpDir ()
-    let store = Path.Combine(dir, "store")
-    Directory.CreateDirectory store |> ignore
-    let scratch = Path.Combine(dir, "scratch")
+let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () =
+    let writes = ref 0
 
-    match ToolAccess.validate store (scratchOnly scratch) with
-    | Ok _ -> ()
-    | Error e -> failwith ("scratch should be fine: " + e)
+    let memory: Memory =
+        { validate = fun _ -> Threading.Tasks.Task.FromResult(Ok())
+          commit =
+            fun _ _ ->
+                writes.Value <- writes.Value + 1
+                Threading.Tasks.Task.FromResult()
+          readAll = fun () -> Threading.Tasks.Task.FromResult []
+          previewPinned = fun _ -> Threading.Tasks.Task.FromResult [ Text(String.replicate 1000 "x") ] }
 
-    match
-        ToolAccess.validate
-            store
-            { scratchOnly scratch with
-                writes = [ store ] }
-    with
-    | Error _ -> ()
-    | Ok _ -> failwith "the store must be refused"
+    let catalog = ToolCatalog.create []
 
-    match
-        ToolAccess.validate
-            store
-            { scratchOnly scratch with
-                reads = [ dir ] }
-    with
-    | Error _ -> ()
-    | Ok _ -> failwith "an ancestor of the store must be refused"
+    let guarded =
+        FrameFit.guardMemory
+            (blobsIn ())
+            (fun () -> { chars = FrameFit.repairReserveChars + 500 })
+            (fun pinned -> { constitution = []; pinned = pinned })
+            (fun () -> Some catalog)
+            memory
 
-    match
-        ToolAccess.validate
-            store
-            { scratchOnly scratch with
-                reads = [ string Path.DirectorySeparatorChar ] }
-    with
-    | Error _ -> ()
-    | Ok _ -> failwith "the filesystem root (an ancestor of the store) must be refused"
+    let result = guarded.validate (Set(None, [ Text "large" ], Some true)) |> _.Result
+    Expect.isError result "the edit is refused at admission"
 
-let ``ToolAccess.validate refuses a directory symlink into the store`` () =
-    let dir = tmpDir ()
-    let store = Path.Combine(dir, "store")
-    Directory.CreateDirectory store |> ignore
-    let scratch = Path.Combine(dir, "scratch")
-    let link = Path.Combine(dir, "into-store")
-    Directory.CreateSymbolicLink(link, store) |> ignore
+    Expect.equal writes.Value 0 "memory was not changed before the fit decision"
 
-    match
-        ToolAccess.validate
-            store
-            { scratchOnly scratch with
-                writes = [ link ] }
-    with
-    | Error _ -> ()
-    | Ok _ -> failwith "a symlink into the store must be refused"
+let ``FrameFit charges pinned images instead of treating them as free`` () =
+    let image =
+        Image
+            { hash = String.replicate 64 "a"
+              mediaType = "image/png"
+              byteLength = 1000L }
 
-let ``ToolAccess.within fully resolves an intermediate symlink — a path through a link into the store is outside ToolAccess``
-    ()
-    =
-    let dir = tmpDir ()
-    let store = Path.Combine(dir, "store")
-    Directory.CreateDirectory store |> ignore
-    let work = Path.Combine(dir, "work")
-    Directory.CreateDirectory work |> ignore
-    let link = Path.Combine(work, "peek") // work/peek → store: a symlinked INTERMEDIATE dir inside ToolAccess
-    Directory.CreateSymbolicLink(link, store) |> ignore
-    Expect.isTrue (ToolAccess.within [ work ] (Path.Combine(work, "ok.txt"))) "should hold" // a real path in ToolAccess is fine
-    Expect.isFalse (ToolAccess.within [ work ] (Path.Combine(link, "state.sqlite"))) "should not hold" // through the link into the store: outside
+    let result =
+        FrameFit.check
+            { chars = FrameFit.repairReserveChars + 1000 }
+            { constitution = []
+              pinned = [ image ] }
+            (ToolCatalog.create [])
 
-let ``ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem`` () =
-    if Runtime.InteropServices.RuntimeInformation.IsOSPlatform Runtime.InteropServices.OSPlatform.Linux then
-        skiptest "case-insensitive filesystem check requires macOS/Windows"
-    else
-        let dir = tmpDir ()
-        let store = Path.Combine(dir, "store")
-        Directory.CreateDirectory store |> ignore
-        let scratch = Path.Combine(dir, "scratch")
+    Expect.isError result "a pinned image consumes standing-frame capacity"
 
-        match
-            ToolAccess.validate
-                store
-                { scratchOnly scratch with
-                    writes = [ store.ToUpperInvariant() ] }
-        with
-        | Error _ -> () // same directory on macOS/Windows -> must be refused
-        | Ok _ -> failwith "a case-variant of the store must be refused on a case-insensitive filesystem"
+let ``FrameFit refuses a forged image size before memory mutation`` () =
+    let writes = ref 0
+    let blobs = blobsIn ()
+    let real = (blobs.put "image/png" [| 1uy; 2uy; 3uy |]).Result
+
+    let memory: Memory =
+        { validate = fun _ -> Threading.Tasks.Task.FromResult(Ok())
+          commit =
+            fun _ _ ->
+                writes.Value <- writes.Value + 1
+                Threading.Tasks.Task.FromResult()
+          readAll = fun () -> Threading.Tasks.Task.FromResult []
+          previewPinned = fun _ -> Threading.Tasks.Task.FromResult [ Image { real with byteLength = 1L } ] }
+
+    let guarded =
+        FrameFit.guardMemory
+            blobs
+            (fun () -> { chars = 100000 })
+            (fun pinned -> { constitution = []; pinned = pinned })
+            (fun () -> Some(ToolCatalog.create []))
+            memory
+
+    let result =
+        guarded.validate (Set(None, [ Image { real with byteLength = 1L } ], Some true))
+        |> _.Result
+
+    Expect.isError result "a claimed size cannot bypass admission"
+
+    Expect.equal writes.Value 0 "the forged reference never reaches memory"
+
+// ================= boundary: owner-trusted process execution =================
 
 let ``Exec.run runs the program and returns its output`` () =
-    let access =
-        { scratchOnly (tmpDir ()) with
-            timeout = TimeSpan.FromSeconds 10.0 }
+    let access = { timeout = TimeSpan.FromSeconds 10.0 }
 
     match (Exec.run access "/bin/echo" [ "hello-world" ] "").Result with
     | Returned parts -> Expect.stringContains (Format.partsText parts) "hello-world" "should contain"
-    | Refused e -> failwith ("expected output, got Refused: " + e)
+    | Refused e -> failwith ("expected output, got Refused: " + refusalText e)
 
 let ``Exec.run times out into an honest error (no answer), never hangs`` () =
-    // A timeout is no honest answer (not a boundary refusal): it raises, and the shell folds that to a ModelError —
-    // never a fabricated Refused/Returned, never a hang.
-    let access =
-        { scratchOnly (tmpDir ()) with
-            timeout = TimeSpan.FromMilliseconds 200.0 }
+    // A timeout is no honest answer: it raises so an opened effect attempt can become Uncertain, never a fabricated
+    // Refused/Returned and never a hang.
+    let access = { timeout = TimeSpan.FromMilliseconds 200.0 }
 
     let t = Exec.run access "/bin/sleep" [ "5" ] ""
 
@@ -149,22 +138,22 @@ let tests =
               "unit"
               [ testCase
                     "ConsoleUi.render gives each system Notice a distinct, non-empty line"
-                    ``ConsoleUi.render gives each system Notice a distinct, non-empty line`` ]
+                    ``ConsoleUi.render gives each system Notice a distinct, non-empty line``
+                testCase
+                    "ConsoleUi committed delivery carries its stable semantic sequence"
+                    ``ConsoleUi committed delivery carries its stable semantic sequence``
+                testCase
+                    "FrameFit refuses an unschedulable pinned edit before memory mutation"
+                    ``FrameFit refuses an unschedulable pinned edit before memory mutation``
+                testCase
+                    "FrameFit charges pinned images instead of treating them as free"
+                    ``FrameFit charges pinned images instead of treating them as free``
+                testCase
+                    "FrameFit refuses a forged image size before memory mutation"
+                    ``FrameFit refuses a forged image size before memory mutation`` ]
           testList
               "integration"
-              [ testCase
-                    "ToolAccess.validate refuses the runtime instance's store, its ancestors, and its children — never exposable through fs tools"
-                    ``ToolAccess.validate refuses the runtime instance's store, its ancestors, and its children — never exposable through fs tools``
-                directorySymlinkCase
-                    "ToolAccess.validate refuses a directory symlink into the store"
-                    ``ToolAccess.validate refuses a directory symlink into the store``
-                directorySymlinkCase
-                    "ToolAccess.within fully resolves an intermediate symlink — a path through a link into the store is outside ToolAccess"
-                    ``ToolAccess.within fully resolves an intermediate symlink — a path through a link into the store is outside ToolAccess``
-                testCase
-                    "ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem"
-                    ``ToolAccess.validate refuses a case-variant of the store on a case-insensitive filesystem``
-                unixCase
+              [ unixCase
                     "Exec.run runs the program and returns its output"
                     ``Exec.run runs the program and returns its output``
                 unixCase

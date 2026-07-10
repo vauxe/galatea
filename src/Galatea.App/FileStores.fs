@@ -1,8 +1,10 @@
 namespace Galatea.App
 
 open System
+open System.Buffers.Binary
 open System.Globalization
 open System.IO
+open System.Runtime.InteropServices
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -33,35 +35,67 @@ module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-// Compute pacing: a minimum interval (ms) between model steps — slows scheduled wake model calls, never forbids
-// it (and never bounds the NUMBER of steps, only their rate, so an arbitrarily long task still runs). 0 = off.
-module Pace =
-    let minInterval (clock: Clock) (ms: int64) : unit -> Task<unit> =
-        if ms <= 0L then
-            fun () -> Task.FromResult()
-        else
-            let last = ref 0L
-
-            fun () ->
-                task {
-                    let (Instant now) = clock.now ()
-                    let wait = last.Value + ms - now
-
-                    if wait > 0L then
-                        do! Task.Delay(int (min wait (int64 Int32.MaxValue)))
-
-                    let (Instant t) = clock.now ()
-                    last.Value <- t
-                }
-
-// Content-addressed blob store for input media: bytes named by their SHA-256 under blobs/; only the small
-// BlobRef enters the ledger / State. Content-addressing gives free dedup and idempotent writes. Durable (fsync)
-// before the referencing event is journaled, so replay never points at absent bytes.
+// Content-addressed blob store for input media. The address covers media type and bytes together, so a BlobRef is
+// a verifiable typed capability rather than an untrusted label attached to raw bytes.
 module FileBlobStore =
+
+    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
+    extern int private openDirectory(string path, int flags)
+
+    [<DllImport("libc", EntryPoint = "fsync", SetLastError = true)>]
+    extern int private fsyncDirectory(int fd)
+
+    [<DllImport("libc", EntryPoint = "close", SetLastError = true)>]
+    extern int private closeDirectory(int fd)
+
+    [<DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)>]
+    extern bool private moveFileDurable(string source, string target, int flags)
+
+    [<Literal>]
+    let private replaceExisting = 0x1
+
+    [<Literal>]
+    let private writeThrough = 0x8
 
     let private blobDir (dir: string) = Path.Combine(dir, "blobs")
 
-    let private hashOf (bytes: byte[]) = Format.hex bytes
+    let private magic = Text.Encoding.ASCII.GetBytes "GALATEA-BLOB\000"
+
+    let private envelope (mediaType: string) (bytes: byte[]) =
+        if String.IsNullOrWhiteSpace mediaType || mediaType.Length > 1024 then
+            invalidArg "mediaType" "blob media type must contain 1-1024 characters"
+
+        let media = Text.Encoding.UTF8.GetBytes mediaType
+
+        let encoded =
+            Array.zeroCreate<byte> (magic.Length + 4 + media.Length + bytes.Length)
+
+        Buffer.BlockCopy(magic, 0, encoded, 0, magic.Length)
+        BinaryPrimitives.WriteInt32LittleEndian(encoded.AsSpan(magic.Length, 4), media.Length)
+        Buffer.BlockCopy(media, 0, encoded, magic.Length + 4, media.Length)
+        Buffer.BlockCopy(bytes, 0, encoded, magic.Length + 4 + media.Length, bytes.Length)
+        encoded
+
+    let private decode (encoded: byte[]) =
+        if
+            encoded.Length < magic.Length + 4
+            || not (encoded.AsSpan(0, magic.Length).SequenceEqual magic)
+        then
+            raise (InvalidDataException "blob envelope is invalid")
+
+        let mediaLength =
+            BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(magic.Length, 4))
+
+        let contentOffset = magic.Length + 4 + mediaLength
+
+        if mediaLength < 1 || mediaLength > 1024 || contentOffset > encoded.Length then
+            raise (InvalidDataException "blob envelope media type is invalid")
+
+        let mediaType = Text.Encoding.UTF8.GetString(encoded, magic.Length + 4, mediaLength)
+        let bytes = encoded.[contentOffset..]
+        mediaType, bytes
+
+    let private hashOf (encoded: byte[]) = Format.hex encoded
 
     let private sameBytes (path: string) (bytes: byte[]) =
         if not (File.Exists path) then
@@ -100,6 +134,38 @@ module FileBlobStore =
             | :? IOException
             | :? UnauthorizedAccessException -> false
 
+    let private syncDirectory (dir: string) =
+        if not (OperatingSystem.IsWindows()) then
+            let descriptor = openDirectory (dir, 0)
+
+            if descriptor < 0 then
+                raise (ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "could not open blob directory"))
+
+            try
+                if fsyncDirectory descriptor <> 0 then
+                    raise (ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "could not flush blob directory"))
+            finally
+                closeDirectory descriptor |> ignore
+
+    let private promoteDurable source target =
+        if OperatingSystem.IsWindows() then
+            let rec attempt (remaining: int) (delayMs: int) =
+                if moveFileDurable (source, target, replaceExisting ||| writeThrough) then
+                    ()
+                else
+                    let code = Marshal.GetLastWin32Error()
+
+                    if remaining > 0 && (code = 32 || code = 33) then
+                        Threading.Thread.Sleep delayMs
+                        attempt (remaining - 1) (min 100 (delayMs * 2))
+                    else
+                        raise (ComponentModel.Win32Exception(code, "could not promote durable blob"))
+
+            attempt 8 10
+        else
+            AtomicFile.replace source target
+            syncDirectory (Path.GetDirectoryName target)
+
     let private writeDurable (dir: string) (path: string) (bytes: byte[]) =
         let tmp =
             Path.Combine(dir, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
@@ -111,7 +177,7 @@ module FileBlobStore =
                 fs.Flush true
 
             writeTemp ()
-            AtomicFile.replace tmp path
+            promoteDurable tmp path
         with _ ->
             if File.Exists tmp then
                 try
@@ -125,34 +191,59 @@ module FileBlobStore =
         let blobs = blobDir dir
         Directory.CreateDirectory blobs |> ignore
 
-        { put =
-            fun mediaType bytes ->
-                task {
-                    let hash = hashOf bytes
-                    let path = Path.Combine(blobs, hash)
-
-                    if not (sameBytes path bytes) then
-                        writeDurable blobs path bytes
-
-                    return { hash = hash; mediaType = mediaType }
-                }
-          get =
-            fun hash ->
+        let find hash =
+            task {
                 if not (Format.isBlobHash hash) then
-                    Task.FromResult None
+                    return None
                 else
                     let path = Path.Combine(blobs, hash)
 
-                    Task.FromResult(
-                        if File.Exists path then
-                            Some(File.ReadAllBytes path)
-                        else
-                            None
-                    ) }
+                    if not (File.Exists path) then
+                        return None
+                    else
+                        let encoded = File.ReadAllBytes path
 
-// File-backed Memory: one human-legible markdown file per item under memory/. Lossless — the runtime NEVER evicts;
-// Retire removes the active item; the ledger keeps the history. readAll provides full memory visibility, and the
-// model reaches memory deterministically through the recall built-in.
+                        if hashOf encoded <> hash then
+                            raise (InvalidDataException "blob content does not match its address")
+
+                        let mediaType, bytes = decode encoded
+
+                        return
+                            Some(
+                                { hash = hash
+                                  mediaType = mediaType
+                                  byteLength = int64 bytes.Length },
+                                bytes
+                            )
+            }
+
+        { put =
+            fun mediaType bytes ->
+                task {
+                    let encoded = envelope mediaType bytes
+                    let hash = hashOf encoded
+                    let path = Path.Combine(blobs, hash)
+
+                    if not (sameBytes path encoded) then
+                        writeDurable blobs path encoded
+
+                    return
+                        { hash = hash
+                          mediaType = mediaType
+                          byteLength = int64 bytes.Length }
+                }
+          find = find
+          get =
+            fun requested ->
+                task {
+                    match! find requested.hash with
+                    | None -> return None
+                    | Some(actual, bytes) when actual = requested -> return Some bytes
+                    | Some _ -> return raise (InvalidDataException "blob reference does not match stored content")
+                } }
+
+// Ledger-derived Memory with one human-legible markdown projection per item under memory/. The live view is initialized
+// from genesis + semantic events and never reads projection files as authority.
 module FileMemory =
 
     let private memDir (dir: string) = Path.Combine(dir, "memory")
@@ -197,14 +288,14 @@ module FileMemory =
         | true, v -> v
         | _ -> 0L
 
-    let private bodyOf (parts: Part list) =
+    let private bodyOf (parts: ContentPart list) =
         parts
         |> List.choose (function
             | Text t -> Some t
             | _ -> None)
         |> String.concat "\n"
 
-    let private imagesOf (parts: Part list) =
+    let private imagesOf (parts: ContentPart list) =
         parts
         |> List.choose (function
             | Image b -> Some b
@@ -224,7 +315,9 @@ module FileMemory =
                     []
                 else
                     [ "images: "
-                      + (images |> List.map (fun b -> b.hash + " " + b.mediaType) |> String.concat ", ") ])
+                      + (images
+                         |> List.map (fun b -> sprintf "%s %s %d" b.hash b.mediaType b.byteLength)
+                         |> String.concat ", ") ])
              @ [ "---"; bodyOf it.content ])
 
     // Parse a markdown item back. Frontmatter is between the first two --- fences; the body (which may itself
@@ -256,7 +349,16 @@ module FileMemory =
                 |> Array.toList
                 |> List.choose (fun part ->
                     match part.Trim().Split ' ' with
-                    | [| h; mt |] when h <> "" -> Some(Image { hash = h; mediaType = mt })
+                    | [| h; mt; length |] when h <> "" ->
+                        match Int64.TryParse length with
+                        | true, byteLength when byteLength > 0L ->
+                            Some(
+                                Image
+                                    { hash = h
+                                      mediaType = mt
+                                      byteLength = byteLength }
+                            )
+                        | _ -> None
                     | _ -> None)
             | _ -> []
 
@@ -272,12 +374,12 @@ module FileMemory =
 
     // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
     // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
-    let private idOf (content: Part list) : MemoryId =
+    let private idOf (content: ContentPart list) : MemoryId =
         let material =
             bodyOf content
             + "\n"
             + (imagesOf content
-               |> List.map (fun b -> b.hash + " " + b.mediaType)
+               |> List.map (fun b -> sprintf "%s %s %d" b.hash b.mediaType b.byteLength)
                |> String.concat ",")
 
         MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
@@ -291,32 +393,31 @@ module FileMemory =
         with _ ->
             None
 
-    // All stored items, oldest first. A single unreadable file is skipped — one corrupt memory must not hide
-    // the rest.
-    let private items (dir: string) : MemoryItem list =
-        let d = memDir dir
-
-        if not (Directory.Exists d) then
-            []
-        else
-            Directory.GetFiles(d, "*.md")
-            |> Array.choose (fun f ->
-                try
-                    Some(ofMarkdown (File.ReadAllText f))
-                with ex ->
-                    eprintfn "galatea: skipping unreadable memory %s (%s)" (Path.GetFileName f) ex.Message
-                    None)
-            |> Array.sortBy (fun i ->
-                let (Instant c) = i.createdAt in
-                let (MemoryId id) = i.id in
-                c, id) // tiebreak by (content-addressed) id: deterministic order even when two memories share a millisecond (unstable sort + fs-order GetFiles)
-            |> List.ofArray
-
     let private writeDurable (path: string) (text: string) =
-        use fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)
-        let bytes = Text.Encoding.UTF8.GetBytes text
-        fs.Write(bytes, 0, bytes.Length)
-        fs.Flush true // a formed memory is durable before the referencing event is journaled
+        let directory = Path.GetDirectoryName path
+
+        if String.IsNullOrEmpty directory then
+            invalidArg "path" "a memory path must have a directory"
+
+        Directory.CreateDirectory directory |> ignore
+
+        let temp =
+            Path.Combine(directory, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
+
+        try
+            use fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+            let bytes = Text.Encoding.UTF8.GetBytes text
+            fs.Write(bytes, 0, bytes.Length)
+            fs.Flush true
+            AtomicFile.replace temp path // the old projection remains intact until the new one is durable
+        with error ->
+            if File.Exists temp then
+                try
+                    File.Delete temp
+                with _ ->
+                    ()
+
+            raise error
 
     // Strict JSON-object field readers for current memory edits.
     // Bare strings are not memory-edit schema; they stay a convention for other inward tools that explicitly use it.
@@ -383,6 +484,40 @@ module FileMemory =
             | Error reason -> Some(Error reason)
         | _ -> None
 
+    // Materialize the product-memory view only from a successfully committed terminal effect. The loop invokes this
+    // after ToolResolved and its attempt close share one transaction; replay uses the same parser and timestamp.
+    let projectResolved (memory: Memory) committedAt (attempt: EffectAttempt) outcome =
+        task {
+            match outcome with
+            | Returned _ ->
+                let (ToolName tool) = attempt.contract.name
+                let (Args args) = attempt.args
+
+                match parseEditOf tool args with
+                | Some(Ok edit) -> do! memory.commit committedAt edit
+                | _ -> ()
+            | Refused _
+            | Uncertain _ -> ()
+        }
+
+    // A memory edit changes the standing frame only if its terminal outcome is Returned. The loop uses this prospective
+    // frame while admitting that terminal event, before the semantic commit makes the edit current.
+    let previewResolvedGenesis (memory: Memory) frameForPinned (attempt: EffectAttempt) outcome =
+        task {
+            match outcome with
+            | Returned _ ->
+                let (ToolName tool) = attempt.contract.name
+                let (Args args) = attempt.args
+
+                match parseEditOf tool args with
+                | Some(Ok edit) ->
+                    let! pinned = memory.previewPinned edit
+                    return Some(frameForPinned pinned)
+                | _ -> return None
+            | Refused _
+            | Uncertain _ -> return None
+        }
+
     type private FoldState =
         { current: Map<string, MemoryItem>
           pendingEdits: Map<ToolCallId, MemoryEdit> // edits whose ToolCall has folded but whose committing ToolResolved has not, keyed by ToolCallId
@@ -432,9 +567,33 @@ module FileMemory =
             let (MemoryId id) = i.id in
             c, id)
 
-    let private foldEditState (events: (int64 * Event) list) : MemoryItem list * bool =
+    let pinnedParts (memoryItems: MemoryItem list) : ContentPart list =
+        memoryItems
+        |> List.filter _.pinned
+        |> List.sortBy (fun item ->
+            let (Instant created) = item.createdAt
+            let (MemoryId id) = item.id
+            created, id)
+        |> List.mapi (fun index item ->
+            let header =
+                if item.id = profileId then
+                    []
+                else
+                    let (MemoryId id) = item.id
+                    [ Text(sprintf "[%s] " id) ]
+
+            (if index = 0 then [] else [ Text "\n" ]) @ header @ item.content)
+        |> List.concat
+
+    let private foldEditState
+        (initialProfile: MemoryItem option)
+        (events: (int64 * Event) list)
+        : MemoryItem list * bool =
         let initial =
-            { current = Map.empty
+            { current =
+                initialProfile
+                |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
+                |> Option.defaultValue Map.empty
               pendingEdits = Map.empty
               profileEdited = false }
 
@@ -442,12 +601,14 @@ module FileMemory =
             (initial, events)
             ||> List.fold (fun state (ts, ev) ->
                 match ev with
-                | Reply(parts, _) ->
+                | Reply(_, parts) ->
                     let pending =
                         (state.pendingEdits, parts)
                         ||> List.fold (fun pending part ->
                             match part with
-                            | ToolCall(cid, ToolName t, Args a) ->
+                            | ReplyPart.ToolCall(cid, contract, Args a) ->
+                                let (ToolName t) = contract.name
+
                                 match parseEditOf t a with
                                 | Some(Ok edit) -> Map.add cid edit pending
                                 | Some(Error _) -> pending
@@ -465,7 +626,8 @@ module FileMemory =
                     match edit with
                     | Some edit -> applyCommit state ts edit
                     | None -> state
-                | ToolResolved(cid, Refused _) ->
+                | ToolResolved(cid, Refused _)
+                | ToolResolved(cid, Uncertain _) ->
                     { state with
                         pendingEdits = Map.remove cid state.pendingEdits }
                 | _ -> state)
@@ -475,7 +637,18 @@ module FileMemory =
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
     // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Set remains
     // idempotent-first; an id-carrying Set upserts in place; Retire removes. Failed/refused calls never become current memory.
-    let foldEdits (events: (int64 * Event) list) : MemoryItem list = foldEditState events |> fst
+    let foldEdits (events: (int64 * Event) list) : MemoryItem list = foldEditState None events |> fst
+
+    let current (genesis: GenesisAuthority) (events: (int64 * Event) list) : MemoryItem list =
+        let initialProfile =
+            genesis.profile
+            |> Option.map (fun profile ->
+                { id = profileId
+                  content = [ Text profile ]
+                  createdAt = genesis.createdAt
+                  pinned = true })
+
+        foldEditState initialProfile events |> fst
 
     let private quarantineMemoryFile (dir: string) (path: string) : string =
         let qdir = Path.Combine(memDir dir, "unreconciled")
@@ -496,29 +669,15 @@ module FileMemory =
         File.Move(path, target 0)
         name
 
-    // Reconcile memory/ against the ledger: the files are the current memory set, the ledger is the edit history, so a
-    // missing, corrupt, or drifted ledger-backed item is repaired by replaying its edit calls, and any extra file is moved
-    // out of the current set. Before the first successful profile edit, a parseable profile.md is already current.
+    // Reconcile the memory/ projection against genesis plus the ledger-derived current set. Missing, corrupt, drifted,
+    // or extra files are repaired/quarantined; they never decide the live view.
     // Returns
     // (repaired ids, unreconciled filenames): unreconciled = a memory/*.md file that is not current,
     // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
-    let reconcile (dir: string) (events: (int64 * Event) list) : string list * string list =
-        let expected, profileEditedInLedger = foldEditState events
-
-        let currentProfile =
-            if profileEditedInLedger then
-                None
-            else
-                match readItem (fileOf dir profileId) with
-                | Some item when item.id = profileId -> Some item
-                | _ -> None
-
-        let expectedHeads =
-            match currentProfile with
-            | Some profile -> expected @ [ profile ]
-            | None -> expected
+    let reconcile (dir: string) (genesis: GenesisAuthority) (events: (int64 * Event) list) : string list * string list =
+        let expectedHeads = current genesis events
 
         let expectedFiles =
             expectedHeads
@@ -560,11 +719,9 @@ module FileMemory =
 
         repaired, unreconciled
 
-    // Read every pinned entry as raw content parts, oldest-first — the furnisher's source ([] when none is pinned).
-    // The reserved "profile" entry renders without a header (the standing self-entry by invariant); other pinned
-    // entries carry their bracketed id. Loud, not silent-empty: a present-but-corrupt profile file must not read as
-    // "no profile yet" (fabricated emptiness) — it surfaces a notice.
-    let readPinned (dir: string) : Part list =
+    // Projection diagnostic used by persistence tests and operators. Runtime furnishing uses Memory.readAll over the
+    // ledger-derived live view. A corrupt projected profile surfaces a marker rather than fabricated emptiness.
+    let readPinned (dir: string) : ContentPart list =
         let d = memDir dir
 
         if not (Directory.Exists d) then
@@ -586,85 +743,77 @@ module FileMemory =
                               pinned = true }
                     else
                         None)
-            |> Array.sortBy (fun i ->
-                let (Instant c) = i.createdAt in
-                let (MemoryId id) = i.id in
-                c, id)
             |> Array.toList
-            |> List.mapi (fun i it ->
-                let header =
-                    if it.id = profileId then
-                        []
-                    else
-                        [ Text(sprintf "[%s] " (let (MemoryId id) = it.id in id)) ]
+            |> pinnedParts
 
-                (if i = 0 then [] else [ Text "\n" ]) @ header @ it.content)
-            |> List.concat
-
-    // Seed the INITIAL profile from owner-provided text — written ONCE, iff none exists yet, so a later genesis
-    // attempt never clobbers a profile the model authored through remember. Goes through the same toMarkdown format the
-    // reader expects, so seed and reader stay in lockstep. The model owns it thereafter (editing the seed cannot rewrite
-    // it). A blank seed writes nothing; an absent or empty starting profile is honestly empty until updated.
-    let seedProfile (dir: string) (clock: Clock) (text: string) : unit =
-        let path = fileOf dir profileId
-
-        if not (File.Exists path) && not (String.IsNullOrWhiteSpace text) then
-            Directory.CreateDirectory(memDir dir) |> ignore
-            let (Instant ms) = clock.now ()
-
-            let item =
-                { id = profileId
-                  content = [ Text text ]
-                  createdAt = Instant ms
-                  pinned = true }
-
-            writeDurable path (toMarkdown item)
-
-    let create (dir: string) (clock: Clock) : Memory =
+    let createCurrent (dir: string) (clock: Clock) (initial: MemoryItem list) : Memory =
         Directory.CreateDirectory(memDir dir) |> ignore
 
-        { remember =
+        let gate = obj ()
+
+        let mutable current =
+            initial
+            |> List.map (fun item -> let (MemoryId id) = item.id in id, item)
+            |> Map.ofList
+
+        { validate =
             fun edit ->
                 task {
-                    match edit with
-                    | Set(idOpt, content, pinOpt) ->
-                        // upsert, mirroring applyCommit exactly (live writer and ledger replay must agree).
-                        // Content-addressed (no id): identical content already kept → a redrive is a no-op; the
-                        // lossless ledger still records every occurrence. Id-carrying: SUPERSEDED IN PLACE, idempotent
-                        // on identical content+pin; a real change re-stamps createdAt to now.
-                        let id = idOpt |> Option.defaultValue (idOf content)
-                        let path = fileOf dir id
-                        let existing = readItem path
-
-                        let pin =
-                            if id = profileId then
-                                true
-                            else
-                                pinOpt
-                                |> Option.defaultValue (
-                                    existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false
-                                )
-
-                        let unchanged =
-                            match idOpt, existing with
-                            | None, Some _ -> true
-                            | _, Some e -> e.content = content && e.pinned = pin
-                            | _ -> false
-
-                        if unchanged then
-                            ()
-                        else
-                            let (Instant ms) = clock.now ()
-
-                            writeDurable
-                                path
-                                (toMarkdown
-                                    { id = id
-                                      content = content
-                                      createdAt = Instant ms
-                                      pinned = pin })
-                    | Retire id ->
-                        // Retire removes the active item (and its pin with it). The ledger keeps the history.
-                        File.Delete(fileOf dir id)
+                    return
+                        match edit with
+                        | Set(Some(MemoryId id), _, _)
+                        | Retire(MemoryId id) when not (validIdText id) -> Error validIdMessage
+                        | _ -> Ok()
                 }
-          readAll = fun () -> Task.FromResult(items dir) }
+          commit =
+            fun committedAt edit ->
+                task {
+                    return
+                        lock gate (fun () ->
+                            let id =
+                                match edit with
+                                | Set(Some id, _, _)
+                                | Retire id ->
+                                    requireId id |> ignore
+                                    Some id
+                                | Set(None, content, _) -> Some(idOf content)
+
+                            let state =
+                                { current = current
+                                  pendingEdits = Map.empty
+                                  profileEdited = false }
+
+                            let next = (applyCommit state committedAt edit).current
+
+                            if next <> current then
+                                // The semantic terminal event is already authoritative when this derived commit runs.
+                                // Advance the live view before repairing its human-readable projection so a projection
+                                // failure can surface without making live memory contradict committed history.
+                                current <- next
+
+                                match edit, id with
+                                | Set _, Some memoryId ->
+                                    let (MemoryId key) = memoryId
+                                    writeDurable (fileOf dir memoryId) (toMarkdown next.[key])
+                                | Retire memoryId, _ -> File.Delete(fileOf dir memoryId)
+                                | _ -> invalidOp "memory edit did not resolve an id"
+
+                            ())
+                }
+          readAll = fun () -> lock gate (fun () -> current |> sortedCurrent |> Task.FromResult)
+          previewPinned =
+            fun edit ->
+                lock gate (fun () ->
+                    let state =
+                        { current = current
+                          pendingEdits = Map.empty
+                          profileEdited = false }
+
+                    let (Instant timestamp) = clock.now ()
+
+                    (applyCommit state timestamp edit).current
+                    |> sortedCurrent
+                    |> pinnedParts
+                    |> Task.FromResult) }
+
+    let create (dir: string) (clock: Clock) : Memory = createCurrent dir clock []

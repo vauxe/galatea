@@ -1,19 +1,84 @@
 namespace Galatea.App
 
+open System
+open System.Security.Cryptography
+open System.Text
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
-// A Tools registry: tools are data (name → schema + handler), added without touching the core. An unknown
-// name is an honest Refused outcome, not an exception crossing into the loop.
 module ToolRegistry =
     type Handler = Args -> Task<ToolOutcome>
 
-    let create (handlers: Map<string, ToolDefinition * Handler>) : Tools =
-        { catalog = fun () -> { tools = handlers |> Map.toList |> List.map (fun (_, (s, _)) -> s) }
-          call =
-            fun call ->
-                let (ToolName name) = call.tool
+    let private implementationDigest authorityRevision name contract (handler: Handler) =
+        let moduleId =
+            Reflection.Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString "N"
 
-                match Map.tryFind name handlers with
-                | Some(_, h) -> h call.args
-                | None -> Task.FromResult(Refused("no such tool: " + name)) }
+        let handlerType = handler.GetType().FullName
+        let (Digest contractDigest) = contract.contractDigest
+        let (Revision authority) = authorityRevision
+
+        let material =
+            Canonical.fields [ moduleId; handlerType; name; contractDigest; authority ]
+
+        SHA256.HashData(Encoding.UTF8.GetBytes material)
+        |> Array.map (fun value -> value.ToString "x2")
+        |> String.concat ""
+        |> Digest
+
+    let createWithAuthority (authorityRevision: Revision) (handlers: Map<string, ToolDefinition * Handler>) : Tools =
+        let publicCatalog =
+            handlers
+            |> Map.toList
+            |> List.map (fun (_, (definition, _)) -> definition)
+            |> ToolCatalog.create
+
+        let implementationBindings =
+            handlers
+            |> Map.toList
+            |> List.map (fun (name, (definition, handler)) ->
+                definition.contract, implementationDigest authorityRevision name definition.contract handler)
+
+        let (Revision publicRevision) = publicCatalog.revision
+
+        let activationMaterial =
+            publicRevision
+            :: (implementationBindings
+                |> List.map (fun (contract, Digest implementation) ->
+                    let (Digest contractDigest) = contract.contractDigest
+                    Canonical.fields [ contractDigest; implementation ]))
+            |> Canonical.fields
+
+        let catalog =
+            { publicCatalog with
+                revision =
+                    Revision(
+                        SHA256.HashData(Encoding.UTF8.GetBytes activationMaterial)
+                        |> Array.map (fun value -> value.ToString "x2")
+                        |> String.concat ""
+                    ) }
+
+        let resolve contract =
+            let (ToolName name) = contract.name
+
+            match Map.tryFind name handlers with
+            | Some(definition, handler) when definition.contract = contract ->
+                Some
+                    { contract = contract
+                      implementationDigest = implementationDigest authorityRevision name contract handler
+                      invoke = handler }
+            | _ -> None
+
+        { catalog = fun () -> catalog
+          resolve = resolve
+          reconcile = fun _ -> Task.FromResult None }
+
+    let create handlers =
+        createWithAuthority (Revision "unbound") handlers
+
+    let bindings (tools: Tools) : (ToolContractRef * Digest) list =
+        (tools.catalog ()).tools
+        |> List.map (fun definition ->
+            match tools.resolve definition.contract with
+            | Some binding -> definition.contract, binding.implementationDigest
+            | None -> failwith "an activated catalog tool has no implementation binding")

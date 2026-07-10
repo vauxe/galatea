@@ -15,8 +15,13 @@ let ``Format.partsText renders text and marks images`` () =
     Expect.equal (Format.partsText [ Text "hello" ]) "hello" "should be equal"
 
     Expect.stringContains
-        (Format.partsText [ Text "see: "; Image { hash = "h"; mediaType = "image/png" } ])
-        "[image h image/png]"
+        (Format.partsText
+            [ Text "see: "
+              Image
+                  { hash = "h"
+                    mediaType = "image/png"
+                    byteLength = 42L } ])
+        "[image h image/png 42]"
         "the marker carries the hash so a recalled image remains addressable"
 
 let ``Exec.resolveShell uses a shell override, else a platform default, and is idempotent`` () =
@@ -147,24 +152,6 @@ let ``Format.jsonFieldOrBare reads a bare keyword or a named string field, hones
     Expect.equal (Format.jsonFieldOrBare "query" "{bad json") "" "malformed JSON → empty, never a throw"
     Expect.equal (Format.jsonFieldOrBare "query" null) "" "null → empty"
 
-let ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops`` () =
-    // ms <= 0 → off: the pacer never suspends (an already-completed task). Asserting on synchronous completion rather
-    // than wall-clock keeps the test deterministic (no timing flake).
-    let off = Pace.minInterval { now = fun () -> Instant 0L } 0L
-    Expect.isTrue (off ()).IsCompletedSuccessfully "ms<=0 must not throttle"
-    // ms > 0 but the clock has already advanced past the interval → no wait
-    let clk = ref 0L
-    let pacer = Pace.minInterval { now = fun () -> Instant clk.Value } 50L
-    clk.Value <- 1000L
-    (pacer ()).Wait() // arms last = 1000
-    clk.Value <- 5000L // 4000ms elapsed >> the 50ms interval
-    Expect.isTrue (pacer ()).IsCompletedSuccessfully "no throttle once the interval has elapsed"
-    // ms > 0 and called within the interval (clock not advanced) → it suspends to wait
-    let within = Pace.minInterval { now = fun () -> Instant 0L } 120L ()
-    Expect.isFalse within.IsCompletedSuccessfully "must throttle when called within the interval"
-    within.Wait()
-
-
 let tests =
     testList
         "Galatea.App.UtilityTests"
@@ -196,7 +183,4 @@ let tests =
                     ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
                 testCase
                     "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise"
-                    ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise``
-                testCase
-                    "Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops"
-                    ``Pace.minInterval throttles only with ms>0 within the interval; off and elapsed are no-ops`` ] ]
+                    ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise`` ] ]

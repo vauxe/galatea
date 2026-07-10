@@ -1,83 +1,236 @@
 namespace Galatea.Core
 
-// The core algebra. The design and its rationale live in ARCHITECTURE.md § Core Algebra;
-// this file is the types it specifies, nothing more.
+open System
+open System.Security.Cryptography
+open System.Text
 
-type Instant = Instant of int64 // epoch ms; the shell stamps it, the core only carries it
-type Sender = Sender of string // who reached the loop: a person, a peer instance, or the clock (Sender "clock") — opaque; the core never branches on which
+type Instant = Instant of int64
+type SemanticSeq = SemanticSeq of int64
+type InputId = InputId of string
+type Principal = Principal of string
+type Digest = Digest of string
+type Revision = Revision of string
+type ModelIdentity = ModelIdentity of string
 type ToolName = ToolName of string
-type Args = Args of string // opaque, schema-checked at the boundary
+type Args = Args of string
+type ToolCallId = ToolCallId of SemanticSeq * int
 
-// Derived coordinate for a tool call: the k-th call of the reply committed at ledger seq s is ToolCallId(s, k).
-type ToolCallId = ToolCallId of int * int
+type BlobRef =
+    { hash: string
+      mediaType: string
+      byteLength: int64 }
 
-type BlobRef = { hash: string; mediaType: string } // a content-addressed reference; bytes live behind the BlobStore port
+type ContentPart =
+    | Text of string
+    | Image of BlobRef
 
-type ToolRequest = { tool: ToolName; args: Args }
+type ToolContractRef =
+    { name: ToolName
+      contractDigest: Digest }
+
+module Canonical =
+    let fields (values: string list) =
+        values
+        |> List.map (fun value ->
+            value.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + ":"
+            + value)
+        |> String.concat ""
+
+    let optional value =
+        match value with
+        | None -> fields [ "none" ]
+        | Some present -> fields [ "some"; present ]
 
 type ToolDefinition =
     { tool: ToolName
       description: string
-      schema: string option } // raw JSON Schema for provider-native tool parameters; None means accept-any
+      schema: string option }
 
-type ToolCatalog = { tools: ToolDefinition list }
+    member this.contract =
+        let (ToolName nameText) = this.tool
 
-// The content atom: text, media, and tool round-trips as model-native message parts.
-type Part =
-    | Text of string
-    | Image of BlobRef // bytes behind the BlobStore port
-    | ToolCall of ToolCallId * ToolName * Args // a tool the model requested (ToolCallId = a derived coordinate)
-    | ToolResult of ToolCallId * ToolName * ToolOutcome // its result, correlated by the shared ToolCallId
+        let material =
+            Canonical.fields [ nameText; this.description; Canonical.optional this.schema ]
 
-and ToolOutcome =
-    | Returned of Part list // a tool ran (opaque, untrusted, possibly multimodal Text/Image)
-    | Refused of string // the tool outcome boundary refused, or the tool gave no usable answer — never fabricated
+        { name = this.tool
+          contractDigest =
+            SHA256.HashData(Encoding.UTF8.GetBytes material)
+            |> Array.map (fun value -> value.ToString "x2")
+            |> String.concat ""
+            |> Digest }
 
-// The model call result before the shell derives ToolCallIds and forms the Reply event.
-type ModelResponse =
-    { text: string
-      toolCalls: ToolRequest list
-      reasoning: string option } // opaque provider-returned reasoning; None where the provider returns none
+type ToolCatalogView =
+    { revision: Revision
+      tools: ToolDefinition list }
 
-// The core events decide folds. Each result-bearing return is its own case; only a tool call carries a ToolCallId
-// (parallel correlation). The serial model step's Reply and ModelError carry none.
+module private ContentAddress =
+    let digest (text: string) =
+        SHA256.HashData(Encoding.UTF8.GetBytes text)
+        |> Array.map (fun b -> b.ToString "x2")
+        |> String.concat ""
+        |> Digest
+
+module ToolDefinition =
+    let create (name: ToolName) (description: string) (schema: string option) =
+        { tool = name
+          description = description
+          schema = schema }
+
+module ToolCatalog =
+    let create (tools: ToolDefinition list) =
+        let ordered =
+            tools
+            |> List.sortBy (fun tool ->
+                let (ToolName name) = tool.tool
+                let (Digest digest) = tool.contract.contractDigest
+                name, digest)
+
+        let material =
+            ordered
+            |> List.map (fun tool ->
+                let (ToolName name) = tool.tool
+                let (Digest digest) = tool.contract.contractDigest
+                Canonical.fields [ name; digest ])
+            |> Canonical.fields
+
+        let (Digest revision) = ContentAddress.digest material
+
+        { revision = Revision revision
+          tools = ordered }
+
+type TurnRef =
+    { basedOn: SemanticSeq
+      frameDigest: Digest
+      model: ModelIdentity
+      catalogRevision: Revision }
+
+[<RequireQualifiedAccess>]
+type ReplyPart =
+    | ReplyContent of ContentPart
+    | ToolCall of ToolCallId * ToolContractRef * Args
+
+type Refusal = { code: string; detail: string }
+
+type EffectStage =
+    | AttemptOpened
+    | Dispatched
+    | ResponseReceived
+    | Cleanup
+
+type Uncertainty =
+    { stage: EffectStage
+      code: string
+      detail: string
+      evidence: BlobRef option }
+
+type ToolOutcome =
+    | Returned of ContentPart list
+    | Refused of Refusal
+    | Uncertain of Uncertainty
+
+module ToolOutcome =
+    let refused code detail =
+        Refused { code = code; detail = detail }
+
+    let refusalText (refusal: Refusal) =
+        if String.IsNullOrWhiteSpace refusal.code then
+            refusal.detail
+        elif String.IsNullOrWhiteSpace refusal.detail then
+            refusal.code
+        else
+            refusal.code + " — " + refusal.detail
+
+    let private stageText =
+        function
+        | AttemptOpened -> "attempt_opened"
+        | Dispatched -> "dispatched"
+        | ResponseReceived -> "response_received"
+        | Cleanup -> "cleanup"
+
+    let project =
+        function
+        | Returned parts -> parts
+        | Refused refusal -> [ Text("refused — " + refusalText refusal) ]
+        | Uncertain uncertainty ->
+            [ Text(
+                  sprintf
+                      "uncertain — stage=%s code=%s detail=%s"
+                      (stageText uncertainty.stage)
+                      uncertainty.code
+                      uncertainty.detail
+              ) ]
+            @ (uncertainty.evidence
+               |> Option.toList
+               |> List.map (fun evidence ->
+                   if evidence.mediaType.StartsWith("image/", StringComparison.Ordinal) then
+                       Image evidence
+                   else
+                       Text(
+                           sprintf
+                               "evidence — blob=%s mediaType=%s bytes=%d"
+                               evidence.hash
+                               evidence.mediaType
+                               evidence.byteLength
+                       )))
+
 type Event =
-    | Input of Sender * Part list // an external input reached the loop: a person, a peer, or the clock when a wake comes due (Text / Image)
-    | Reply of Part list * string option // the due model step returned: content parts (Text / Image / ToolCall) + the model's verbatim reasoning string
-    | ToolResolved of ToolCallId * ToolOutcome // a tool call (that ToolCallId) resolved — discharges the join
-    | ModelError of string // the model step gave NO honest answer (unreachable, a classifier refusal) — rest + a notice, never a fabricated reply
-    | Mark of string // a runtime-attributed lifecycle fact (process start + active model identity) — folds inertly, projects as a substrate message, never a trigger
+    | Input of InputId * Principal * ContentPart list
+    | Reply of TurnRef * ReplyPart list
+    | ToolResolved of ToolCallId * ToolOutcome
 
-type Command = CallTool of ToolCallId * ToolName * Args // run ONE tool through the tool outcome boundary, correlated by ToolCallId
-// The model step is loop cadence (`Decide.due`), not a command; speaking is surfaced from Reply text.
+type Command = CallTool of ToolCallId * ToolContractRef * Args
 
-// The model-facing view assemble projects from the Event ledger (Role/Message group parts into native messages);
-// never folded by decide.
 type Role =
-    | User of Sender
+    | User of Principal
     | Agent
-    | Tool // neutral projection roles — User carries the sender; adapters map Agent to each dialect's assistant/model role
+    | Tool
+
+type MessagePart =
+    | MessageContent of ContentPart
+    | PresentedCall of ToolCallId * ToolContractRef * Args
+    | PresentedResult of ToolCallId * ToolOutcome
 
 type Message =
-    { role: Role
-      content: Part list
-      reasoning: string option } // Agent messages only: the model's verbatim reasoning STRING — opaque to the core, replayed to the same model where required, dropped on any model/credential change
+    { source: SemanticSeq option
+      role: Role
+      content: MessagePart list
+      artifact: string option }
+
+type Genesis =
+    { constitution: ContentPart list
+      pinned: ContentPart list }
 
 type Budget = { chars: int }
-// Structured view for one model call; adapters render it to the provider's native messages and tool definitions.
+
 type Prompt =
-    { system: Part list // the complete, already-framed standing frame (constitution + pinned entries) — rendered verbatim into the system field
-      recent: Message list // the budget-trimmed recent tail, projected from the ledger; the adapter lays it out as native messages
-      catalog: ToolCatalog } // the tools offerable for this model call -> native tool definitions; empty when no tools are offerable
+    { system: ContentPart list
+      recent: Message list
+      catalog: ToolCatalogView
+      basedOn: SemanticSeq
+      frameDigest: Digest }
+
+type FrameOverflow =
+    { budgetChars: int; requiredChars: int }
+
+type Assembly =
+    | Fit of Prompt
+    | Overflow of FrameOverflow
+
+type PendingCall =
+    { id: ToolCallId
+      contract: ToolContractRef
+      args: Args }
 
 type State =
-    { pendingToolCalls: Set<ToolCallId> // tool calls in flight; the join is complete when this empties
-      callOwed: bool } // a model step is owed (input arrived, or a reply called tools) — `Decide.due` reads it off this
-    // wall-clock is the shell's; decide never reads it, so it is not stored. ToolCallIds are derived coordinates, so no
-    // counter exists to store. at-rest ⟺ nothing owed and nothing in flight — derived, never stored.
-    member this.active = this.callOwed || not (Set.isEmpty this.pendingToolCalls)
+    { head: SemanticSeq
+      pendingToolCalls: PendingCall list
+      callOwed: bool }
+
+    member this.active = this.callOwed || not (List.isEmpty this.pendingToolCalls)
 
 module State =
     let initial =
-        { pendingToolCalls = Set.empty
+        { head = SemanticSeq 0L
+          pendingToolCalls = []
           callOwed = false }

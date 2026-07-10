@@ -1,134 +1,289 @@
 namespace Galatea.Core
 
-// Pure: furnish a finite attention view from the standing givens (the seeded constitution + model-authored pinned
-// memory entries) + mandatory view metadata + the recent tail of projected messages + the catalog, trimmed to the
-// real window. Reads no State; the shell supplies the inputs (the shell projects the Event ledger into the recent
-// Message list; assemble only frames and trims).
+open System.Security.Cryptography
+open System.Text
+
 module Assemble =
 
-    let rec private partLen (part: Part) : int =
-        match part with
-        | Text t -> t.Length
-        | Image _ -> 0
-        | ToolCall(_, ToolName t, Args a) -> t.Length + a.Length
-        | ToolResult(_, ToolName t, outcome) ->
-            t.Length
-            + match outcome with
-              | Returned parts -> List.sumBy partLen parts
-              | Refused r -> r.Length
+    let private sequenceValue (SemanticSeq sequence) = sequence
 
-    // Exposed so the shell measures against the same lengths assemble trims to (budget accounting via inputChars, and the near-overflow sizing — § Derived Rules, bounded window).
-    let partsLength (parts: Part list) : int = List.sumBy partLen parts
+    let private addLength left right =
+        if left >= System.Int32.MaxValue - right then
+            System.Int32.MaxValue
+        else
+            left + right
 
-    let messageLength (m: Message) : int =
-        partsLength m.content
-        + match m.reasoning with
-          | Some r -> r.Length
-          | None -> 0
+    let private sumLength values = values |> Seq.fold addLength 0
 
-    let messagesLength (messages: Message list) : int = List.sumBy messageLength messages
+    let private contentLength =
+        function
+        | Text text -> text.Length
+        | Image blob ->
+            if blob.byteLength <= 0L then
+                System.Int32.MaxValue
+            else
+                let fixedCost = 4096L + int64 blob.mediaType.Length
+                let maxBytes = max 0L ((int64 System.Int32.MaxValue - fixedCost) / 4L)
+                let boundedBytes = min blob.byteLength maxBytes
 
-    // Trim the recent tail to a char budget at message granularity: keep the newest messages (the list is oldest-first) whose
-    // cumulative cost fits, always keeping at least the newest (the live working context). Older messages are dropped WHOLE
-    // by recency — lossless (they stay in the ledger, reached by recall / search; § Derived Rules, bounded window), and the model can write
-    // a checkpoint message before the drop. This trim is the mechanical bound. Public so the loop bounds its in-memory tail
-    // (and rehydrate restores it) to the SAME budget the prompt is trimmed to — one bound, not an arbitrary message count.
-    let trimMessages (budget: int) (recent: Message list) : Message list =
-        let rec take acc used =
-            function
-            | m :: older ->
-                let l = messageLength m
+                int (min (int64 System.Int32.MaxValue) (fixedCost + boundedBytes * 4L))
 
-                if List.isEmpty acc || used + l <= budget then
-                    take (m :: acc) (used + l) older
-                else
-                    acc
-            | [] -> acc
+    let partsLength parts =
+        parts |> Seq.map contentLength |> sumLength
 
-        take [] 0 (List.rev recent)
+    let private outcomeLength outcome =
+        ToolOutcome.project outcome |> partsLength
 
-    // Frame one standing given as a labeled block. An empty given contributes nothing.
-    let private frame (label: string) (parts: Part list) : Part list =
+    let private messagePartLength =
+        function
+        | MessageContent part -> contentLength part
+        | PresentedCall(_, contract, Args args) ->
+            let (ToolName name) = contract.name
+            let (Digest digest) = contract.contractDigest
+            sumLength [ name.Length; digest.Length; args.Length ]
+        | PresentedResult(_, outcome) -> outcomeLength outcome
+
+    let messageLength message =
+        addLength
+            (message.content |> Seq.map messagePartLength |> sumLength)
+            (message.artifact |> Option.map String.length |> Option.defaultValue 0)
+
+    let messagesLength messages =
+        messages |> Seq.map messageLength |> sumLength
+
+    let private catalogLength catalog =
+        catalog.tools
+        |> Seq.map (fun tool ->
+            let (ToolName name) = tool.tool
+            let (Digest digest) = tool.contract.contractDigest
+
+            sumLength
+                [ name.Length
+                  digest.Length
+                  tool.description.Length
+                  (tool.schema |> Option.map String.length |> Option.defaultValue 0) ])
+        |> sumLength
+
+    let inputChars prompt =
+        sumLength
+            [ partsLength prompt.system
+              messagesLength prompt.recent
+              catalogLength prompt.catalog ]
+
+    let private frame label parts =
         match parts with
         | [] -> []
-        | ps -> (Text(label + "\n") :: ps) @ [ Text "\n\n" ]
+        | content -> Text(label + "\n") :: content @ [ Text "\n\n" ]
 
-    // The standing frame is two distinct givens, both furnished unconditionally and NEVER trimmed: the constitution (the
-    // seeded required given) and the pinned memory entries (model-authored; the model decides which entries ride every
-    // frame), each framed with its label. Exposed so the shell's near-overflow sizing (§ Derived Rules, bounded window)
-    // measures against the SAME framed length assemble trims to (the labels + separators cost real chars, so sizing
-    // against the raw givens would mis-measure the bound).
-    let frameSystem (constitution: Part list) (pinned: Part list) : Part list =
-        frame "Constitution — seeded required context:" constitution
-        @ frame "Pinned — model-authored, furnished every model call:" pinned
+    let frameSystem (genesis: Genesis) =
+        frame "Constitution — seeded required context:" genesis.constitution
+        @ frame "Pinned — model-authored, furnished every model call:" genesis.pinned
 
-    // The total measurable char size of one assembled input (the WHOLE prompt: framed givens + recent tail + the tool
-    // catalog's names/descriptions/schemas). Paired with the provider's RETURNED input-token count it gives the actual
-    // chars↔tokens ratio for THIS content. Images count 0 (their bytes ride the wire but the runtime has no char measure for
-    // them — the residual blind spot the ratio absorbs directionally + the overflow recovery backstops).
-    let private catalogLength (c: ToolCatalog) : int =
-        c.tools
-        |> List.sumBy (fun s ->
-            let (ToolName n) = s.tool in
+    let private project events =
+        events
+        |> List.mapi (fun index event -> SemanticSeq(int64 index + 1L), event)
+        |> List.map (fun (source, event) ->
+            match event with
+            | Input(_, principal, parts) ->
+                { source = Some source
+                  role = User principal
+                  content = parts |> List.map MessageContent
+                  artifact = None }
+            | Reply(_, parts) ->
+                let content =
+                    parts
+                    |> List.map (function
+                        | ReplyPart.ReplyContent part -> MessageContent part
+                        | ReplyPart.ToolCall(id, contract, args) -> PresentedCall(id, contract, args))
 
-            n.Length
-            + s.description.Length
-            + match s.schema with
-              | Some j -> j.Length
-              | None -> 0)
+                { source = Some source
+                  role = Agent
+                  content = content
+                  artifact = None }
+            | ToolResolved(id, outcome) ->
+                { source = Some source
+                  role = Tool
+                  content = [ PresentedResult(id, outcome) ]
+                  artifact = None })
 
-    let inputChars (p: Prompt) : int =
-        partsLength p.system + messagesLength p.recent + catalogLength p.catalog
+    let private elisionMessage =
+        { source = None
+          role = User(Principal "substrate")
+          content = [ MessageContent(Text "[older semantic history elided; use recall]") ]
+          artifact = None }
 
-    // Estimate the char budget toward a TOKEN target using the provider's RETURNED usage — closing the loop on the real
-    // context limit WITHOUT a local tokenizer (the runtime never tokenizes; it reads the count the provider returns). DIRECT
-    // estimate: `inputChars / observed` is the actual chars-per-token of the whole last input, so `target * ratio` is the
-    // char budget that would fit `target` input tokens (the ratio over the WHOLE input — frame + tail + catalog — captures
-    // the fixed overhead, unlike a tail-only scaling). The per-model-call CHANGE is damped to ±50%: the ratio is noisy (images
-    // count 0 chars), so don't slam the budget to a single estimate — converge over a model call or two; the context-overflow
-    // recovery backstops any overshoot. `observed`/`inputChars` <= 0 (no usage yet, e.g. the first model call) leaves it
-    // unchanged — the static config bootstraps it. Result floored/capped to sane bounds.
-    let adaptChars (current: int) (target: int) (inputChars: int) (observed: int) : int =
-        if observed <= 0 || inputChars <= 0 || target <= 0 then
-            current
+    let private newestClosedSuffix budget messages =
+        let source = List.toArray messages
+        let mutable index = source.Length - 1
+        let mutable used = 0
+        let mutable calls = Set.empty<ToolCallId>
+        let mutable results = Set.empty<ToolCallId>
+        let mutable bestStart = None
+        let mutable minimumClosed = None
+
+        while index >= 0 do
+            let message = source.[index]
+            used <- addLength used (messageLength message)
+
+            for part in message.content do
+                match part with
+                | PresentedCall(id, _, _) -> calls <- Set.add id calls
+                | PresentedResult(id, _) -> results <- Set.add id results
+                | MessageContent _ -> ()
+
+            if calls = results then
+                if minimumClosed.IsNone then
+                    minimumClosed <- Some used
+
+                if used <= budget then
+                    bestStart <- Some index
+
+            index <- index - 1
+
+        let kept = bestStart |> Option.map (fun start -> source.[start..] |> Array.toList)
+
+        kept, (minimumClosed |> Option.defaultValue used)
+
+    let private canonicalContent =
+        function
+        | Text text -> Canonical.fields [ "text"; text ]
+        | Image blob ->
+            Canonical.fields
+                [ "image"
+                  blob.hash
+                  blob.mediaType
+                  blob.byteLength.ToString(System.Globalization.CultureInfo.InvariantCulture) ]
+
+    let private canonicalMessagePart =
+        function
+        | MessageContent part -> canonicalContent part
+        | PresentedCall(ToolCallId(SemanticSeq sequence, index), contract, Args args) ->
+            let (ToolName name) = contract.name
+            let (Digest digest) = contract.contractDigest
+
+            Canonical.fields
+                [ "call"
+                  sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                  index.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                  name
+                  digest
+                  args ]
+        | PresentedResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
+            let rendered =
+                ToolOutcome.project outcome |> List.map canonicalContent |> Canonical.fields
+
+            Canonical.fields
+                [ "result"
+                  sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                  index.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                  rendered ]
+
+    let private digestPrompt prompt =
+        let (Revision catalogRevision) = prompt.catalog.revision
+
+        let system = prompt.system |> List.map canonicalContent |> Canonical.fields
+
+        let recent =
+            prompt.recent
+            |> List.map (fun message ->
+                let source =
+                    message.source
+                    |> Option.map (fun (SemanticSeq sequence) -> sprintf "%d" sequence)
+                    |> Option.defaultValue "metadata"
+
+                let role =
+                    match message.role with
+                    | User(Principal principal) -> "user:" + principal
+                    | Agent -> "agent"
+                    | Tool -> "tool"
+
+                Canonical.fields
+                    [ source
+                      role
+                      (message.content |> List.map canonicalMessagePart |> Canonical.fields)
+                      Canonical.optional message.artifact ])
+            |> Canonical.fields
+
+        let material = Canonical.fields [ system; recent; catalogRevision ]
+
+        SHA256.HashData(Encoding.UTF8.GetBytes material)
+        |> Array.map (fun value -> value.ToString "x2")
+        |> String.concat ""
+        |> Digest
+
+    let withArtifacts (budget: Budget) (artifacts: Map<SemanticSeq, string>) (prompt: Prompt) =
+        let recent =
+            prompt.recent
+            |> List.map (fun message ->
+                match message.source with
+                | Some sequence ->
+                    { message with
+                        artifact = Map.tryFind sequence artifacts }
+                | None -> message)
+
+        let enriched =
+            { prompt with
+                recent = recent
+                frameDigest = Digest "" }
+
+        if inputChars enriched <= max 0 budget.chars then
+            { enriched with
+                frameDigest = digestPrompt enriched }
         else
-            let desired = int (float target * float inputChars / float observed)
-            let damped = max (current / 2) (min (current + current / 2) desired) // at most ±50% per model call
-            max 2000 (min 2_000_000 damped)
+            // Provider artifacts are operational continuation aids, not semantic
+            // authority. If they do not fit the admitted view, omit them.
+            prompt
 
-    // The char budget left for the recent tail once the framed standing frame and tool catalog are accounted for.
-    let recentBudget (budget: Budget) (constitution: Part list) (pinned: Part list) (catalog: ToolCatalog) : int =
-        max
-            0
-            (budget.chars
-             - partsLength (frameSystem constitution pinned)
-             - catalogLength catalog)
+    let assemble (budget: Budget) (genesis: Genesis) (catalog: ToolCatalogView) (events: Event list) : Assembly =
+        let budgetChars = max 0 budget.chars
+        let system = frameSystem genesis
+        let projected = project events
+        let mandatory = addLength (partsLength system) (catalogLength catalog)
 
-    // Recent (volatile) is trimmed to whatever char budget the framed givens leave. Mandatory view metadata is a
-    // prefix: it is not ledger history and must not be the first thing trimmed when ordinary recent history fills the
-    // tail. The catalog rides through to the adapter, which renders it as native tool definitions (not text in the frame).
-    let assembleWithRecentPrefix
-        (budget: Budget)
-        (constitution: Part list)
-        (pinned: Part list)
-        (prefix: Message list)
-        (recent: Message list)
-        (catalog: ToolCatalog)
-        : Prompt =
-        let system = frameSystem constitution pinned
+        if mandatory > budgetChars then
+            Overflow
+                { budgetChars = budgetChars
+                  requiredChars = mandatory }
+        else
+            let available = budgetChars - mandatory
 
-        let ordinaryBudget =
-            max 0 (recentBudget budget constitution pinned catalog - messagesLength prefix)
+            let recent =
+                if messagesLength projected <= available then
+                    Some projected
+                else
+                    let remaining = available - messageLength elisionMessage
 
-        { system = system
-          recent = prefix @ trimMessages ordinaryBudget recent
-          catalog = catalog }
+                    if remaining < 0 then
+                        None
+                    else
+                        match newestClosedSuffix remaining projected with
+                        | Some kept, _ when not (List.isEmpty kept) -> Some(elisionMessage :: kept)
+                        | _ -> None
 
-    let assemble
-        (budget: Budget)
-        (constitution: Part list)
-        (pinned: Part list)
-        (recent: Message list)
-        (catalog: ToolCatalog)
-        : Prompt =
-        assembleWithRecentPrefix budget constitution pinned [] recent catalog
+            match recent with
+            | None ->
+                let _, minimumClosed = newestClosedSuffix 0 projected
+
+                Overflow
+                    { budgetChars = budgetChars
+                      requiredChars = sumLength [ mandatory; messageLength elisionMessage; minimumClosed ] }
+            | Some recent ->
+                let basedOn =
+                    recent
+                    |> List.choose _.source
+                    |> List.map sequenceValue
+                    |> function
+                        | [] -> 0L
+                        | values -> List.max values
+                    |> SemanticSeq
+
+                let prompt =
+                    { system = system
+                      recent = recent
+                      catalog = catalog
+                      basedOn = basedOn
+                      frameDigest = Digest "" }
+
+                Fit
+                    { prompt with
+                        frameDigest = digestPrompt prompt }

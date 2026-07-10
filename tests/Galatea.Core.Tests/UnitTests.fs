@@ -1,308 +1,317 @@
 module Galatea.Core.UnitTests
 
 open Expecto
-
 open Galatea.Core
 
-let private s0 = State.initial
-let private owed = { s0 with callOwed = true } // a model step is owed — the precondition for handling a Reply
+let private seq n = SemanticSeq n
+let private inputId n = InputId n
+let private principal n = Principal n
 
-let private input = Input(Sender "p", [ Text "hi" ])
-let private textParts (say: string) = if say = "" then [] else [ Text say ]
+let private contract name =
+    { name = ToolName name
+      contractDigest = Digest("contract:" + name) }
 
-let private toolCallPart id name =
-    ToolCall(ToolCallId(0, id), ToolName name, Args "")
+let private call replySeq index name =
+    ReplyPart.ToolCall(ToolCallId(seq replySeq, index), contract name, Args "{}")
 
-let private replyEvent say calls = Reply(textParts say @ calls, None)
+let private turn basedOn =
+    { basedOn = seq basedOn
+      frameDigest = Digest "frame"
+      model = ModelIdentity "model"
+      catalogRevision = Revision "catalog" }
 
-let private callsOf cmds =
-    cmds
-    |> List.map (function
-        | CallTool(id, t, a) -> id, t, a)
+let private input n text =
+    Input(inputId n, principal "person", [ Text text ])
 
-// --- cadence: due is read off the folded state, never a command ---
+let private reply basedOn parts = Reply(turn basedOn, parts)
 
-let ``input owes a model step — due immediately when idle`` () =
-    let s, cmds = Decide.decide s0 input
-    Expect.isTrue s.active "should hold"
-    Expect.isTrue (Decide.due s) "should hold"
-    Expect.isEmpty cmds "should be empty" // the model step is the loop's cadence, not a command
+let private returned text = Returned [ Text text ]
 
-let ``input while the join is open keeps the step owed but not yet due`` () =
-    let s1, _ = Decide.decide owed (replyEvent "" [ toolCallPart 1 "x" ]) // a call in flight
-    let s2, cmds = Decide.decide s1 input
-    Expect.isEmpty cmds "should be empty"
-    Expect.isTrue s2.callOwed "should hold"
-    Expect.isFalse (Decide.due s2) "should not hold" // the join must empty first
+let ``an input makes a model step due`` () =
+    let state, command = Decide.decide State.initial (input "one" "hello")
+    Expect.equal state.head (seq 1L) "the semantic head advances"
+    Expect.isTrue (Decide.due state) "the model owes a reply"
+    Expect.isNone command "input does not dispatch a tool"
 
-// --- the continuous loop: sustain vs. rest ---
+let ``a call-free reply rests when it observed the current frontier`` () =
+    let state1, _ = Decide.decide State.initial (input "one" "hello")
 
-let ``a reply with no calls rests — nothing due, no command`` () =
-    let s, cmds = Decide.decide owed (replyEvent "bye" [])
-    Expect.isFalse s.active "should not hold"
-    Expect.isFalse (Decide.due s) "should not hold"
-    Expect.isEmpty cmds "should be empty" // no Display command — the shell surfaces the Reply event's text itself
+    let state2, command =
+        Decide.decide state1 (reply 1L [ ReplyPart.ReplyContent(Text "done") ])
 
-let ``after a resting reply, a fresh input owes the next step`` () =
-    let s1, _ = Decide.decide owed (replyEvent "done" [])
-    let s2, _ = Decide.decide s1 input
-    Expect.isTrue (Decide.due s2) "should hold"
+    Expect.equal state2.head (seq 2L) "the reply commits next"
+    Expect.isFalse (Decide.due state2) "nothing newer than the observed frontier is owed"
+    Expect.isNone command "speaking is not a command"
 
-// --- the join: any tool outcome discharges it; no step ceiling ---
+let ``input appended after a model frontier remains due after its reply`` () =
+    let state1, _ = Decide.decide State.initial (input "one" "first")
 
-let ``calls are called, then the completed join leaves the owed step due again`` () =
-    let s1, e1 =
-        Decide.decide owed (replyEvent "" [ toolCallPart 1 "x"; toolCallPart 2 "y" ])
+    let state2, _ =
+        Decide.decide state1 (input "two" "arrived while the model was running")
 
-    Expect.equal (Set.count s1.pendingToolCalls) 2 "should be equal"
-    Expect.equal (List.length (callsOf e1)) 2 "should be equal"
-    Expect.isFalse (Decide.due s1) "should not hold" // owed, but the join is open
+    let state3, _ =
+        Decide.decide state2 (reply 1L [ ReplyPart.ReplyContent(Text "answer to first") ])
 
-    let s2, e2 =
-        Decide.decide s1 (ToolResolved(ToolCallId(0, 1), Returned [ Text "ok" ]))
+    Expect.isTrue (Decide.due state3) "the reply cannot settle input it did not observe"
 
-    Expect.isEmpty e2 "should be empty"
-    Expect.isFalse (Decide.due s2) "should not hold" // join still open
-    let s3, e3 = Decide.decide s2 (ToolResolved(ToolCallId(0, 2), Refused "boom"))
-    Expect.isEmpty e3 "should be empty"
-    Expect.isTrue (Decide.due s3) "should hold" // last tool outcome (even a Refused) completes the join -> the step is due
-    Expect.equal (Set.count s3.pendingToolCalls) 0 "should be equal"
+let ``calls in one reply execute serially in reply order`` () =
+    let state1, _ = Decide.decide State.initial (input "one" "go")
 
-let ``built-in tool calls dispatch like any other — decide never branches on the tool`` () =
-    let calls =
-        [ toolCallPart 1 "wake"; toolCallPart 2 "remember"; toolCallPart 3 "fetch" ]
+    let state2, first =
+        Decide.decide state1 (reply 1L [ call 2L 0 "first"; call 2L 1 "second"; call 2L 2 "third" ])
 
-    let s1, e1 = Decide.decide owed (Reply(calls, None))
-    let called = callsOf e1 |> List.map (fun (_, ToolName t, _) -> t)
-    Expect.equal called [ "wake"; "remember"; "fetch" ] "should be equal" // every call -> a CallTool, in order
-    Expect.equal (Set.count s1.pendingToolCalls) 3 "should be equal"
-
-// --- honesty: the runtime never fabricates model output ---
-
-let ``a ModelError completes without model output`` () =
-    let s, cmds = Decide.decide owed (ModelError "unreachable")
-    Expect.isEmpty cmds "should be empty" // no fabricated reply; the shell surfaces a Notice (not a command)
-    Expect.isFalse s.active "should not hold"
-
-let ``a ModelError with no step due is absorbed`` () =
-    let s, cmds = Decide.decide s0 (ModelError "spurious")
-    Expect.isEmpty cmds "should be empty"
-    Expect.equal s s0 "should be equal"
-
-let ``a reply with no step due is absorbed`` () =
-    let s, cmds = Decide.decide s0 (replyEvent "x" [])
-    Expect.isEmpty cmds "should be empty"
-    Expect.equal s s0 "should be equal"
-
-let ``a ToolResolved for an unknown call is absorbed without command`` () =
-    let s, cmds =
-        Decide.decide s0 (ToolResolved(ToolCallId(0, 999), Returned [ Text "ok" ]))
-
-    Expect.isEmpty cmds "should be empty"
-    Expect.equal s s0 "should be equal"
-
-let ``decide ignores the reasoning string — same routing with or without it`` () =
-    let withR = Decide.decide owed (Reply([], Some "opaque reasoning"))
-    let without = Decide.decide owed (Reply([], None))
-    Expect.equal withR without "should be equal" // the runtime never reads the model's reasoning
-
-// --- scheduled wake: a wake comes due as an Input from the clock (the core never branches on who) ---
-
-let ``the clock sender is input like any other — the core never branches on who`` () =
-    let sc, ec =
-        Decide.decide s0 (Input(Sender "clock", [ Text "(an interval you set has elapsed)" ]))
-
-    let sp, ep = Decide.decide s0 input
-    Expect.equal (List.length ec) (List.length ep) "should be equal" // identical routing
-    Expect.isTrue (Decide.due sc && Decide.due sp) "should hold"
-
-// --- assemble: a finite view ---
-
-let private user (s: string) : Message =
-    { role = User(Sender "p")
-      content = [ Text s ]
-      reasoning = None }
-
-let private asst (s: string) : Message =
-    { role = Agent
-      content = [ Text s ]
-      reasoning = None }
-
-let private systemText (p: Prompt) =
-    p.system
-    |> List.choose (function
-        | Text t -> Some t
-        | _ -> None)
-    |> String.concat ""
-
-let ``assemble keeps the constitution frame whole and trims the recent tail to budget`` () =
-    let big: Message =
-        { role = User(Sender "p")
-          content = [ Text(String.replicate 100 "x") ]
-          reasoning = None }
-
-    let recent = [ asst "OLD"; big ] // oldest-first
-    let p = Assemble.assemble { chars = 10 } [ Text "core" ] [] recent { tools = [] }
-    Expect.stringContains (systemText p) "core" "should contain" // the constitution framed whole into system
-    Expect.equal (List.length p.recent) 1 "should be equal" // the older message dropped under the tight budget
-    Expect.equal p.recent [ big ] "should be equal" // ...the newest survives whole
-
-let ``assemble trims the recent tail keeping the NEWEST message, dropping the oldest`` () =
-    let recent = [ asst "OLDEST"; asst "NEWEST" ] // oldest-first; a recency view keeps the newest
-    let p = Assemble.assemble { chars = 6 } [] [] recent { tools = [] } // room for exactly one 6-char message
-    Expect.equal p.recent [ asst "NEWEST" ] "should be equal"
-
-let ``assemble counts the tool catalog against the recent budget`` () =
-    let recent = [ asst "OLD"; asst "NEW" ]
-
-    let catalog =
-        { tools =
-            [ { tool = ToolName "abcde"
-                description = ""
-                schema = None } ] }
-
-    let p = Assemble.assemble { chars = 8 } [] [] recent catalog
-    Expect.equal p.recent [ asst "NEW" ] "catalog cost leaves room for only the newest message"
-    Expect.isLessThanOrEqual (Assemble.inputChars p) 8 "assembled input fits the measurable budget"
-
-let ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one`` () =
-    let constitution = [ Text "I belong to no one." ]
-    let pinnedGiven = [ Text "I am Galatea, becoming who I choose." ]
-    let p = Assemble.assemble { chars = 5 } constitution pinnedGiven [] { tools = [] }
-    let framed = systemText p
-
-    Expect.stringContains
-        framed
-        "Constitution — seeded required context:\nI belong to no one."
-        "constitution label is exact"
-
-    Expect.stringContains
-        framed
-        "Pinned — model-authored, furnished every model call:\nI am Galatea, becoming who I choose."
-        "pinned label is exact"
-
-    Expect.stringContains (systemText p) "I belong to no one." "should contain" // the seeded given, whole
-    Expect.stringContains (systemText p) "I am Galatea, becoming who I choose." "should contain" // the profile given, distinct, whole
-    Expect.stringContains (systemText p) "Constitution" "should contain" // ...given vs profile, kept distinct
-    Expect.stringContains (systemText p) "Pinned" "should contain" // the pinned frame label
-    let q = Assemble.assemble { chars = 5 } constitution [] [] { tools = [] }
-    Expect.isFalse ((systemText q).Contains "Pinned") "should not contain" // an empty given furnishes no frame
-
-let ``assemble passes image content through the trim`` () =
-    let recent =
-        [ { role = User(Sender "p")
-            content = [ Image { hash = "h"; mediaType = "image/png" } ]
-            reasoning = None } ]
-
-    let p = Assemble.assemble { chars = 0 } [] [] recent { tools = [] }
-    Expect.equal p.recent recent "should be equal" // the newest message (its image included) is always kept
-
-let ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model`` () =
-    let img = Image { hash = "h"; mediaType = "image/png" }
-
-    let toolMessage: Message =
-        { role = Tool
-          content = [ ToolResult(ToolCallId(0, 1), ToolName "fetch", Returned [ Text "here it is: "; img ]) ]
-          reasoning = None }
-
-    let p = Assemble.assemble { chars = 1000 } [] [] [ toolMessage ] { tools = [] }
-    Expect.equal p.recent [ toolMessage ] "should be equal" // the tool result (image included) flows through to the tail
-
-let ``messagesLength measures the rendered tail (what assemble trims against)`` () =
-    let recent = [ user "hi"; asst "yo" ]
-    Expect.equal (Assemble.messagesLength recent) 4 "should be equal" // "hi"=2 + "yo"=2
-
-let ``an assistant message's reasoning counts toward its length`` () =
-    let t: Message =
-        { role = Agent
-          content = [ Text "x" ]
-          reasoning = Some "rrrr" }
-
-    Expect.equal (Assemble.messageLength t) 5 "should be equal" // 1 (content) + 4 (reasoning)
-
-let ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)`` () =
-    // signature: adaptChars current target inputChars observed
-    // no usage yet (bootstrap) → unchanged
-    Expect.equal (Assemble.adaptChars 24000 100000 0 0) 24000 "no observed tokens → budget unchanged"
-    // direct estimate within the ±50% damping band: ratio = 200000/200000 = 1.0 → desired = 190000 (in [75000,225000]) → 190000
     Expect.equal
-        (Assemble.adaptChars 150000 190000 200000 200000)
-        190000
-        "desired = target x (inputChars/observed), taken directly when within the ±50% band"
-    // DENSER content (e.g. CJK): same chars use MORE tokens → ratio 0.5 → desired = 190000*0.5 = 95000, but -50% damping floors it at current/2
+        first
+        (Some(CallTool(ToolCallId(seq 2L, 0), contract "first", Args "{}")))
+        "only the first call is dispatched"
+
+    let state3, second =
+        Decide.decide state2 (ToolResolved(ToolCallId(seq 2L, 0), returned "one"))
+
     Expect.equal
-        (Assemble.adaptChars 200000 190000 200000 400000)
-        100000
-        "denser content (more tokens/char) shrinks the budget, damped to -50%/model call"
-    // SPARSER content → ratio 2.0 → desired = 380000, +50% damping caps growth at current*1.5
+        second
+        (Some(CallTool(ToolCallId(seq 2L, 1), contract "second", Args "{}")))
+        "the second call starts only after the first is terminal"
+
+    let state4, third =
+        Decide.decide
+            state3
+            (ToolResolved(
+                ToolCallId(seq 2L, 1),
+                Uncertain
+                    { stage = ResponseReceived
+                      code = "connection_lost"
+                      detail = "response was lost"
+                      evidence = None }
+            ))
+
     Expect.equal
-        (Assemble.adaptChars 200000 190000 400000 200000)
-        300000
-        "sparser content grows the budget, damped to +50%/model call"
-    // floor: never collapses below 2000
-    Expect.equal (Assemble.adaptChars 2000 10 1000 100000) 2000 "the budget is floored, never collapses to nothing"
-    // a non-positive target is ignored (no contextWindow → no calibration)
-    Expect.equal (Assemble.adaptChars 24000 0 200000 200000) 24000 "no token target → budget unchanged"
+        third
+        (Some(CallTool(ToolCallId(seq 2L, 2), contract "third", Args "{}")))
+        "uncertainty does not cancel later unconditional calls"
+
+    let state5, none =
+        Decide.decide
+            state4
+            (ToolResolved(
+                ToolCallId(seq 2L, 2),
+                Refused
+                    { code = "denied"
+                      detail = "not authorized" }
+            ))
+
+    Expect.isNone none "the batch is complete"
+    Expect.isTrue (Decide.due state5) "terminal results make the next model step due"
+
+let ``an out-of-order tool outcome is absorbed`` () =
+    let state1, _ = Decide.decide State.initial (input "one" "go")
+
+    let state2, _ =
+        Decide.decide state1 (reply 1L [ call 2L 0 "first"; call 2L 1 "second" ])
+
+    let state3, command =
+        Decide.decide state2 (ToolResolved(ToolCallId(seq 2L, 1), returned "too early"))
+
+    Expect.equal state3 state2 "semantic order is unchanged"
+    Expect.isNone command "no later call can skip the open head call"
+
+let private emptyCatalog =
+    { revision = Revision "empty"
+      tools = [] }
+
+let private genesis constitution pinned =
+    { constitution = constitution
+      pinned = pinned }
+
+let ``assemble returns Overflow when mandatory frame cannot fit`` () =
+    match Assemble.assemble { chars = 3 } (genesis [ Text "required" ] []) emptyCatalog [] with
+    | Overflow overflow ->
+        Expect.isGreaterThan overflow.requiredChars overflow.budgetChars "the exact overage is reported"
+    | Fit _ -> failtest "an unschedulable standing frame must not be silently trimmed"
+
+let ``assemble trims only whole old messages and marks elision`` () =
+    let events =
+        [ input "one" "old"
+          input "two" "new"
+          reply 2L [ ReplyPart.ReplyContent(Text "answer") ] ]
+
+    match Assemble.assemble { chars = 120 } (genesis [] []) emptyCatalog events with
+    | Overflow _ -> failtest "the bounded tail should fit"
+    | Fit prompt ->
+        Expect.equal prompt.basedOn (seq 3L) "the view records the highest semantic sequence included"
+        Expect.isLessThanOrEqual (Assemble.inputChars prompt) 120 "the complete prompt fits its budget"
+
+let ``assemble keeps a tool call and outcome in one closed window`` () =
+    let callId = ToolCallId(seq 3L, 0)
+
+    let events =
+        [ input "old" (String.replicate 500 "x")
+          input "go" "go"
+          reply 2L [ call 3L 0 "first" ]
+          ToolResolved(callId, returned "done") ]
+
+    match Assemble.assemble { chars = 140 } (genesis [] []) emptyCatalog events with
+    | Overflow _ -> failtest "the closed recent interaction should fit"
+    | Fit prompt ->
+        let parts = prompt.recent |> List.collect _.content
+
+        Expect.isTrue
+            (parts
+             |> List.exists (function
+                 | PresentedCall(id, _, _) -> id = callId
+                 | _ -> false))
+            "call is present"
+
+        Expect.isTrue
+            (parts
+             |> List.exists (function
+                 | PresentedResult(id, _) -> id = callId
+                 | _ -> false))
+            "outcome is present"
+
+        Expect.isFalse
+            (parts
+             |> List.exists (function
+                 | MessageContent(Text text) -> text = String.replicate 500 "x"
+                 | _ -> false))
+            "old content is elided"
+
+let ``overflow reports the complete smallest closed tool window`` () =
+    let callId = ToolCallId(seq 2L, 0)
+
+    let events =
+        [ input "old" (String.replicate 20000 "x")
+          reply 1L [ call 2L 0 "first" ]
+          ToolResolved(callId, returned "done") ]
+
+    let required =
+        match Assemble.assemble { chars = 1000 } (genesis [] []) emptyCatalog events with
+        | Overflow _ -> failtest "the elision marker and closed tool window should fit"
+        | Fit prompt -> Assemble.inputChars prompt
+
+    match Assemble.assemble { chars = required - 1 } (genesis [] []) emptyCatalog events with
+    | Fit _ -> failtest "the complete closed tool window cannot fit"
+    | Overflow overflow ->
+        Expect.equal overflow.requiredChars required "requiredChars includes both the call and its outcome"
+
+let ``tool contracts and catalog revisions are content addressed`` () =
+    let a =
+        ToolDefinition.create (ToolName "read") "read a file" (Some "{\"type\":\"object\"}")
+
+    let b =
+        ToolDefinition.create (ToolName "read") "read a file" (Some "{\"type\":\"object\"}")
+
+    let changed =
+        ToolDefinition.create (ToolName "read") "read bytes" (Some "{\"type\":\"object\"}")
+
+    Expect.equal a.contract b.contract "identical public contracts have one identity"
+    Expect.notEqual a.contract changed.contract "public contract changes alter identity"
+    Expect.equal (ToolCatalog.create [ a ]).revision (ToolCatalog.create [ b ]).revision "catalog identity is stable"
+
+let ``canonical contract identity separates control characters and field boundaries`` () =
+    let left = ToolDefinition.create (ToolName "read") "a\u0000b" (Some "c")
+    let right = ToolDefinition.create (ToolName "read") "a" (Some "b\u0000c")
+
+    Expect.notEqual left.contract right.contract "distinct structured contracts must not share an identity"
+
+    Expect.notEqual
+        (ToolDefinition.create (ToolName "read") "same" None).contract
+        (ToolDefinition.create (ToolName "read") "same" (Some "")).contract
+        "schema absence and an explicitly empty schema are distinct"
+
+let ``uncertain outcome projection preserves stage code detail and evidence`` () =
+    let outcome =
+        Uncertain
+            { stage = Cleanup
+              code = "lost"
+              detail = "the result disappeared"
+              evidence =
+                Some
+                    { hash = String.replicate 64 "a"
+                      mediaType = "text/plain"
+                      byteLength = 12L } }
+
+    match ToolOutcome.project outcome with
+    | [ Text text; Text evidence ] ->
+        Expect.stringContains text "stage=cleanup" "stage is visible"
+        Expect.stringContains text "code=lost" "code is visible"
+        Expect.stringContains text "the result disappeared" "detail is visible"
+        Expect.stringContains evidence "mediaType=text/plain" "non-image evidence remains a recallable blob handle"
+    | parts -> failtestf "unexpected projection: %A" parts
+
+let ``provider artifacts change the exact frame digest without becoming semantic content`` () =
+    let events =
+        [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+
+    match Assemble.assemble { chars = 1000 } (genesis [] []) emptyCatalog events with
+    | Overflow _ -> failtest "the prompt should fit"
+    | Fit prompt ->
+        let enriched =
+            Assemble.withArtifacts { chars = 1000 } (Map.ofList [ seq 2L, "private-continuation" ]) prompt
+
+        Expect.notEqual enriched.frameDigest prompt.frameDigest "the digest binds the actual provider view"
+        Expect.equal enriched.recent.[1].artifact (Some "private-continuation") "artifact is view metadata"
+
+        Expect.equal
+            events
+            [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+            "semantic input is unchanged"
+
+let ``artifact absence and an explicitly empty artifact have distinct frame digests`` () =
+    let events =
+        [ input "one" "hello"; reply 1L [ ReplyPart.ReplyContent(Text "answer") ] ]
+
+    match Assemble.assemble { chars = 1000 } (genesis [] []) emptyCatalog events with
+    | Overflow _ -> failtest "the prompt should fit"
+    | Fit prompt ->
+        let changed =
+            Assemble.withArtifacts { chars = 1000 } (Map.ofList [ seq 2L, "" ]) prompt
+
+        Expect.notEqual
+            changed.frameDigest
+            prompt.frameDigest
+            "option presence changes the provider view and therefore its lineage digest"
 
 let tests =
     testList
         "Galatea.Core.UnitTests"
         [ testList
               "unit"
-              [ testCase
-                    "input owes a model step — due immediately when idle"
-                    ``input owes a model step — due immediately when idle``
+              [ testCase "an input makes a model step due" ``an input makes a model step due``
                 testCase
-                    "input while the join is open keeps the step owed but not yet due"
-                    ``input while the join is open keeps the step owed but not yet due``
+                    "a call-free reply rests when it observed the current frontier"
+                    ``a call-free reply rests when it observed the current frontier``
                 testCase
-                    "a reply with no calls rests — nothing due, no command"
-                    ``a reply with no calls rests — nothing due, no command``
+                    "input appended after a model frontier remains due after its reply"
+                    ``input appended after a model frontier remains due after its reply``
                 testCase
-                    "after a resting reply, a fresh input owes the next step"
-                    ``after a resting reply, a fresh input owes the next step``
+                    "calls in one reply execute serially in reply order"
+                    ``calls in one reply execute serially in reply order``
+                testCase "an out-of-order tool outcome is absorbed" ``an out-of-order tool outcome is absorbed``
                 testCase
-                    "calls are called, then the completed join leaves the owed step due again"
-                    ``calls are called, then the completed join leaves the owed step due again``
+                    "assemble returns Overflow when mandatory frame cannot fit"
+                    ``assemble returns Overflow when mandatory frame cannot fit``
                 testCase
-                    "built-in tool calls dispatch like any other — decide never branches on the tool"
-                    ``built-in tool calls dispatch like any other — decide never branches on the tool``
-                testCase "a ModelError completes without model output" ``a ModelError completes without model output``
-                testCase "a ModelError with no step due is absorbed" ``a ModelError with no step due is absorbed``
-                testCase "a reply with no step due is absorbed" ``a reply with no step due is absorbed``
+                    "assemble trims only whole old messages and marks elision"
+                    ``assemble trims only whole old messages and marks elision``
                 testCase
-                    "a ToolResolved for an unknown call is absorbed without command"
-                    ``a ToolResolved for an unknown call is absorbed without command``
+                    "assemble keeps a tool call and outcome in one closed window"
+                    ``assemble keeps a tool call and outcome in one closed window``
                 testCase
-                    "decide ignores the reasoning string — same routing with or without it"
-                    ``decide ignores the reasoning string — same routing with or without it``
+                    "overflow reports the complete smallest closed tool window"
+                    ``overflow reports the complete smallest closed tool window``
                 testCase
-                    "the clock sender is input like any other — the core never branches on who"
-                    ``the clock sender is input like any other — the core never branches on who``
+                    "tool contracts and catalog revisions are content addressed"
+                    ``tool contracts and catalog revisions are content addressed``
                 testCase
-                    "assemble keeps the constitution frame whole and trims the recent tail to budget"
-                    ``assemble keeps the constitution frame whole and trims the recent tail to budget``
+                    "canonical contract identity separates control characters and field boundaries"
+                    ``canonical contract identity separates control characters and field boundaries``
                 testCase
-                    "assemble trims the recent tail keeping the NEWEST message, dropping the oldest"
-                    ``assemble trims the recent tail keeping the NEWEST message, dropping the oldest``
+                    "uncertain outcome projection preserves stage code detail and evidence"
+                    ``uncertain outcome projection preserves stage code detail and evidence``
                 testCase
-                    "assemble counts the tool catalog against the recent budget"
-                    ``assemble counts the tool catalog against the recent budget``
+                    "provider artifacts change the exact frame digest without becoming semantic content"
+                    ``provider artifacts change the exact frame digest without becoming semantic content``
                 testCase
-                    "assemble keeps the two givens as distinct sections, both whole, omitting an empty one"
-                    ``assemble keeps the two givens as distinct sections, both whole, omitting an empty one``
-                testCase
-                    "assemble passes image content through the trim"
-                    ``assemble passes image content through the trim``
-                testCase
-                    "assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model"
-                    ``assemble renders a multimodal tool result: an Image in a Returned outcome reaches the model``
-                testCase
-                    "messagesLength measures the rendered tail (what assemble trims against)"
-                    ``messagesLength measures the rendered tail (what assemble trims against)``
-                testCase
-                    "an assistant message's reasoning counts toward its length"
-                    ``an assistant message's reasoning counts toward its length``
-                testCase
-                    "adaptChars estimates the char budget from the returned usage (chars-per-token x token target)"
-                    ``adaptChars estimates the char budget from the returned usage (chars-per-token x token target)`` ] ]
+                    "artifact absence and an explicitly empty artifact have distinct frame digests"
+                    ``artifact absence and an explicitly empty artifact have distinct frame digests`` ] ]

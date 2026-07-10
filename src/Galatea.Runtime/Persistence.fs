@@ -2,45 +2,32 @@ namespace Galatea.Runtime
 
 open Galatea.Core
 
-// Commit + recovery. The normal commit path records the event, stages its commands, and advances the snapshot in one
-// SQLite transaction. Because `decide` is pure, recovery can still repair an older or externally interrupted store by
-// re-folding the event tail past the watermark and re-applying the outbox idempotently.
 module Persistence =
 
-    // Commit one fold: event + emitted outbox entries + snapshot watermark move together.
-    let commit (dir: string) (watermark: int) (ts: int64) (ev: Event) (state': State) (commands: Command list) : int =
-        let seq = watermark + 1
-        Store.commitFold dir seq ts ev state' commands
-        seq
+    let recover dir genesis =
+        let mutable current = genesis ()
+        let mutable head = SemanticSeq 0L
+        let history = Store.readSemanticAfter dir (SemanticSeq 0L)
 
-    // Recover after a (re)start: load the latest snapshot (or genesis), re-fold the ledger tail strictly past its
-    // watermark (re-staging commands idempotently, so a not-yet-snapshotted commit is repaired), re-anchor the
-    // snapshot, return `(watermark, state)`. Never a from-zero replay (that would un-forget).
-    let recover (dir: string) (genesis: unit -> State) : int * State =
-        let watermark0, state0 =
-            match Store.readSnapshot dir with
-            | Some s -> s.watermark, s.state
-            | None -> 0, genesis ()
+        for record in history do
+            if Decide.absorbs current record.event then
+                failwithf "semantic event at %A is invalid for the recovered state" record.sequence
 
-        let tail = Store.readLedgerAfter dir watermark0
-        let mutable state = state0
-        let mutable wm = watermark0
+            let state', _ = Decide.decide current record.event
 
-        for r in tail do
-            let state', commands = Decide.decide state r.event
+            if state'.head <> record.sequence then
+                failwithf "semantic event sequence %A does not match folded head %A" record.sequence state'.head
 
-            commands
-            |> List.iteri (fun i command ->
-                Store.putOutboxIfAbsent
-                    dir
-                    { id = sprintf "%d:%d" r.seq i
-                      command = command
-                      status = Queued })
+            current <- state'
+            head <- record.sequence
 
-            state <- state'
-            wm <- r.seq
+        let snapshot =
+            try
+                Store.readSnapshot dir
+            with _ ->
+                None
 
-        if not (List.isEmpty tail) then
-            Store.writeSnapshot dir wm state // re-anchor so the next recovery starts here
+        if snapshot <> Some { watermark = head; state = current } then
+            Store.writeRecoverySnapshot dir head current
 
-        wm, state
+        head, current

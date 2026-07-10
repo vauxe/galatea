@@ -19,21 +19,16 @@
         "model": "replace-with-anthropic-model-id", // choose a model id supported by the Anthropic Messages API
         "baseUrl": null, // null = the provider's default endpoint
         "keyEnv": "REPLACE_WITH_ANTHROPIC_API_KEY_ENV", // replace with e.g. ANTHROPIC_API_KEY; the placeholder prevents accidental provider calls
-        // OPTIONAL per-provider output cap. The runtime imposes NO ceiling and never GUESSES a model's limit — it reads the
-        // provider's own number or asks you. OpenAI dialects OMIT the field when unset (the server applies the model's own
-        // max). Anthropic's API REQUIRES it: omit it and the provider adapter DISCOVERS it at startup (GET /v1/models/{id} -> max_tokens);
-        // only if discovery also fails does the anthropic provider fall to the stub. Set it to cap output yourself.
+        // REQUIRED by the Anthropic API. The runtime never guesses or probes model metadata at startup.
+        // OpenAI dialects omit their optional maxTokens field when unset.
         "maxTokens": 8192,
         // Anthropic, OPTIONAL: provider/model-dependent reasoning effort. Set -> the request enables provider-native
         // reasoning at that effort, and any replay material the provider returns is replayed across a tool-use
         // continuation. Omit -> reasoning is not requested. A resource knob, never a disposition.
         "reasoningEffort": "low",
-        // OPTIONAL: the input-token TARGET per model call — the attention budget calibrates toward it from the provider's
-        // RETURNED token usage (cc-style proactive compaction; the runtime never tokenizes locally). OMIT it and the provider
-        // adapter DISCOVERS the model's window (Anthropic GET /v1/models/{id} -> max_input_tokens, minus a small margin), so a
-        // compatible Anthropic model can use its reported window without hand-tuning. Your value always wins over
-        // discovery. A resource/focus knob, never a ceiling on total reach; the reactive context-overflow recovery
-        // backstops either way.
+        // REQUIRED owner-provisioned input-token limit. Startup performs no provider IO; this value defines the
+        // conservative framing envelope, while the provider remains authoritative for its own token accounting.
+        "contextWindow": 256000
       },
       "openai": {
         "kind": "openai",
@@ -41,9 +36,7 @@
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
-        // REQUIRED for OpenAI: its models endpoint does NOT report a context window, so the runtime cannot discover it —
-        // set it to your model's input window (window minus your output + a margin). Omit it and this provider falls to
-        // the stub with a clear message. (Anthropic can omit it — there it is discovered.)
+        // REQUIRED owner-provisioned input-token limit. Omit it and this provider falls to the stub.
         "contextWindow": 256000
       },
       "openai-responses": {
@@ -55,7 +48,7 @@
         // reasoning at that effort and asks for the encrypted reasoning, replayed across a tool-use continuation (the API
         // requires it). Omit → no reasoning requested. A resource knob, never a disposition.
         "reasoningEffort": "low",
-        // REQUIRED for OpenAI (the models endpoint reports no window — see the openai provider above).
+        // REQUIRED owner-provisioned input-token limit.
         "contextWindow": 256000
       },
       // "openai-chatgpt" = the OpenAI Responses wire over a CHATGPT SUBSCRIPTION (Plus/Pro/Team/Enterprise) instead of an
@@ -94,10 +87,10 @@
   // it if you delegate long tasks. Clamped to (0, 86400]; an out-of-range value falls back to 600.
   "mcpTimeoutSec": 600,
 
-  // OPTIONAL: external reach added by this config layer. With no earlier config layer, omitting `tools` or leaving it
-  // empty means no external tools. Config layers merge arrays, so tools from earlier user/project layers still apply.
+  // OPTIONAL: the complete external reach selected by this layer. Omitting `tools` inherits an earlier layer; `tools: []`
+  // clears it. A non-empty later array replaces the earlier array, so repeat every entry you still authorize.
   // Add only entries whose reach you accept; examples live in docs/layout-and-config.md. The target process sandbox design
-  // is in docs/sandbox.md. `fs` entries are ToolAccess-bounded and cannot expose the store. `run` and stdio MCP are
-  // unconfined when enabled; MCP Streamable HTTP uses `url` and is a trusted endpoint.
+  // is in docs/sandbox.md. `fs` entries are currently unavailable because path strings are not an enforceable boundary.
+  // `run` and stdio MCP are unconfined when enabled; MCP Streamable HTTP uses `url` and is a trusted endpoint.
   "tools": []
 }

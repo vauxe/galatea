@@ -13,12 +13,6 @@ open Galatea.Runtime
 // The child runs on a temporary store until completion, and its expressed result returns to the parent. It is a tool
 // behind CallTool; the core is unchanged (a child is just another runtime instance run to completion).
 //
-//   joined      {task [, context]}                     → block until the child completes; return its result.
-//   background  {task [, context], background:true}    → return a handle now; the result arrives later as an Input
-//                                                         (the same inbound PATH a run session uses — a shared
-//                                                         mechanism, not a session: a background child fires once,
-//                                                         with no write-back or close; `session` stays the run/peer concept).
-//
 // Recursive (a child has spawn too), depth-bounded as a RESOURCE guard (a fork-bomb bound on instant resource, never
 // a limit on the parent's reach). model override is deferred (the child rents the same model as the parent).
 module Spawn =
@@ -30,10 +24,6 @@ module Spawn =
 
     let private depth = AsyncLocal<int>() // per spawn-chain (flows through the child's loop), so it bounds nesting depth
 
-    // session-mode result injection: set once by the shell to the parent's inbox (like the run-session emitter).
-    let mutable private emitter: string -> string -> unit = fun _ _ -> ()
-    let setEmitter (f: string -> string -> unit) = emitter <- f
-
     // The shell-supplied deps the child needs. `sharedTools` is a REF to break the registry cycle: spawn lives in the
     // shared tool map, and needs that same map (incl. spawn) to build the child's registry — so a child can act and spawn.
     type Deps =
@@ -41,11 +31,11 @@ module Spawn =
           blobs: BlobStore
           clock: Clock
           toolAccess: ToolAccessConfig list
-          parentStore: string
           budget: unit -> Budget
-          eventWindow: int
-          timeout: TimeSpan
+          modelTimeout: TimeSpan
           toolTimeout: TimeSpan
+          authorityRevision: Revision
+          authorityPayload: string
           sharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref }
 
     let private str (name: string) (Args a) : string =
@@ -80,11 +70,19 @@ module Spawn =
         else
             false
 
+    let schema =
+        { tool = spawnRef
+          description =
+            "Delegate a bounded task to a fresh helper instance and join it. The child works on a separate scratch store, does not see parent memory, and returns its result before the call completes. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — isolated). A helper can itself spawn."
+          schema =
+            Some
+                """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"}},"required":["task"]}""" }
+
     // Run a child to completion on a fresh ephemeral store, seeded with the brief as its first Input; collect its
     // expressed output. The child has separate memory (isolated — its recall sees nothing of the parent's). ToolAccess
     // entries are re-provisioned against the child's store, while mounted/unbounded adapters are shared.
     // Its store is deleted when it completes.
-    let private runChild (d: Deps) (brief: string) : Task<string> =
+    let rec private runChild (d: Deps) (brief: string) : Task<string> =
         let childDir =
             Path.Combine(Path.GetTempPath(), "galatea-spawn-" + Guid.NewGuid().ToString "N") // a pure path; no IO yet
 
@@ -97,35 +95,63 @@ module Spawn =
 
             try
                 Store.init childDir
-                // ONE memory: the child's own (isolated). Its recall sees only this, and the store (incl. memory/)
-                // is never exposed through fs tools (ToolAccess.validate), so the child cannot access its scratch by inheriting
-                // a parent-validated fs handler whose allowed path happens to cover /tmp. No status (the child is ephemeral);
-                // shared external adapters (incl. spawn -> recursion and mounted MCP) come from `sharedTools`. Tool-output blobs
+                let createdAt = d.clock.now ()
+
+                let childGenesis: GenesisAuthority =
+                    { roleIdentity = "spawn"
+                      projectIdentity = childDir
+                      constitutionSource = "spawn"
+                      constitution = ""
+                      constitutionDigest = Digest(Format.hex [||])
+                      profileSource = None
+                      profile = None
+                      profileDigest = None
+                      createdAt = createdAt }
+
+                Store.createGenesis childDir childGenesis State.initial
+                Store.registerAuthority childDir d.authorityRevision d.authorityPayload
+                // ONE memory: the child's own (isolated). Its recall sees only this. Live status is explicitly unavailable
+                // because the child is ephemeral; external tools are provisioned anew rather than inheriting live handlers.
+                // Shared external adapters (incl. spawn -> recursion and mounted MCP) come from `sharedTools`. Tool-output blobs
                 // use the parent's blob store: the child uses the parent model adapter, and its final result is joined
                 // back into the parent's ledger after the ephemeral child store is deleted.
-                let childAccess =
-                    d.toolAccess |> List.filter (ExternalTools.validForStore d.parentStore)
+                let childProvisioned, _ = ExternalTools.provisionWithSessions false d.toolAccess
 
-                let childProvisioned, _ = ExternalTools.provision childDir d.blobs childAccess
+                let childSharedTools =
+                    d.sharedTools.Value |> Map.remove "spawn" |> Map.add "spawn" (schema, handler d)
 
                 let childExternalTools =
-                    (childProvisioned, d.sharedTools.Value)
+                    (childProvisioned, childSharedTools)
                     ||> Map.fold (fun acc k v -> if Map.containsKey k acc then acc else Map.add k v acc)
 
-                let childMem = FileMemory.create childDir d.clock
+                let childMem = FileMemory.createCurrent childDir d.clock []
+                let childCatalog = ref None
+
+                let childFrame pinned = { constitution = []; pinned = pinned }
+
+                let admittedMemory =
+                    FrameFit.guardMemory d.blobs d.budget childFrame (fun () -> childCatalog.Value) childMem
 
                 let childUi: Ui =
-                    { display =
-                        fun s ->
+                    { deliver =
+                        fun _ s ->
                             lock gate (fun () -> captured.Add s)
                             Task.FromResult()
                       stream = ignore // child output is collected whole on completion, not streamed live
                       notify = fun _ -> Task.FromResult() }
 
                 let childTools =
-                    BuiltinTools.handlers childMem d.clock (Store.armWake childDir) None None childExternalTools
-                    |> Map.map (fun _ (s, h) -> s, Oversized.wrap d.blobs h)
-                    |> ToolRegistry.create // child: isolated recall plus memory/profile tools over its empty scratch memory; no status / no history
+                    BuiltinTools.handlers admittedMemory d.clock (Store.armWake childDir) None None childExternalTools
+                    |> ToolRegistry.createWithAuthority d.authorityRevision // child: isolated recall plus memory/profile tools over its scratch memory; no history reader
+
+                let catalog = childTools.catalog ()
+                childCatalog.Value <- Some catalog
+                FrameFit.require (d.budget ()) (childFrame []) catalog
+                Store.registerCatalogBindings childDir catalog (ToolRegistry.bindings childTools)
+
+                let deferredEffectState =
+                    { previewGenesis = FileMemory.previewResolvedGenesis childMem childFrame
+                      commit = FileMemory.projectResolved childMem }
 
                 let childEnv: Env =
                     { dir = childDir
@@ -134,17 +160,23 @@ module Spawn =
                       ui = childUi
                       clock = d.clock
                       budget = d.budget
-                      eventWindow = d.eventWindow
-                      timeout = d.timeout
+                      genesis =
+                        fun () ->
+                            childMem.readAll().GetAwaiter().GetResult()
+                            |> FileMemory.pinnedParts
+                            |> childFrame
+                      authorityRevision = d.authorityRevision
+                      modelTimeout = d.modelTimeout
                       toolTimeout = d.toolTimeout
-                      pace = fun () -> Task.FromResult()
-                      externalTool = fun (ToolName n) -> Map.containsKey n childExternalTools
-                      constitution = fun () -> []
-                      pinned = fun () -> []
-                      report = ignore
-                      notePromptChars = ignore } // a child is ephemeral — no budget calibration
+                      admitContent = Oversized.admitParts d.blobs
+                      admitResponse = Oversized.admitResponse d.blobs
+                      admitOutcome = Oversized.admitOutcome d.blobs
+                      outcomeReservation = Oversized.reservedOutcome
+                      deferredEffectState = deferredEffectState
+                      report = ignore }
 
-                let! _ = Loop.drive childEnv State.initial 0 [ Input(Sender "spawn", [ Text brief ]) ]
+                let input = Input(InputId "spawn:brief", Principal "spawn", [ Text brief ])
+                let! _ = Loop.drive childEnv State.initial (SemanticSeq 0L) [ input ]
                 let out = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
 
                 return
@@ -159,25 +191,19 @@ module Spawn =
                     ()
         }
 
-    let handler (d: Deps) : ToolRegistry.Handler =
+    and handler (d: Deps) : ToolRegistry.Handler =
         fun args ->
             task {
                 let brief0 = str "task" args
 
                 if brief0 = "" then
-                    return
-                        Refused
-                            "bad args: expected {task} (a brief for the helper), optional {context}, {background:true}"
+                    return ToolOutcome.refused "invalid_args" "expected {task}, optionally {context}"
                 else
                     let lvl = depth.Value
 
                     if lvl >= maxDepth then
                         return
-                            Refused(
-                                sprintf
-                                    "spawn nested too deep (depth %d) — a resource guard, not a delegation permission limit"
-                                    maxDepth
-                            )
+                            ToolOutcome.refused "resource_limit" (sprintf "spawn nested too deep (depth %d)" maxDepth)
                     else
                         let context = str "context" args
 
@@ -189,30 +215,10 @@ module Spawn =
                                   "\n\nContext supplied:\n" + context
 
                         if isTrue "background" args then
-                            // async: a fresh flow at depth+1; its result is emitted to the parent as an Input when it finishes
-                            let id = Guid.NewGuid().ToString("N").Substring(0, 8)
-
-                            let work () : Task =
-                                task {
-                                    depth.Value <- lvl + 1
-                                    // Honest at the (async) boundary: if child genesis/drive throws, surface the failure
-                                    // down the SAME Input path as the success — never let an unobserved Task error drop the promised delivery.
-                                    try
-                                        let! result = runChild d brief
-                                        emitter ("spawn " + id) result
-                                    with ex ->
-                                        emitter ("spawn " + id) (sprintf "(spawned task %s failed: %s)" id ex.Message)
-                                }
-
-                            Task.Run work |> ignore
-
                             return
-                                Returned
-                                    [ Text(
-                                          sprintf
-                                              "spawned %s (running) — its result will be delivered when it finishes"
-                                              id
-                                      ) ]
+                                ToolOutcome.refused
+                                    "background_unavailable"
+                                    "background spawn has no honest lifetime; use joined spawn"
                         else
                             // joined: await the child to complete, then return its result. depth flows into the child's loop.
                             depth.Value <- lvl + 1
@@ -223,11 +229,3 @@ module Spawn =
                             finally
                                 depth.Value <- lvl
             }
-
-    let schema =
-        { tool = spawnRef
-          description =
-            "Delegate a bounded task to a fresh helper instance. It works on a separate scratch store, does not see parent memory, and returns its result. args: {\"task\": \"what to do\"}, plus optional {\"context\": \"what it should know\"} (none by default — isolated) and {\"background\": true} to run in the background; the result is delivered as a message when it finishes. Several helpers can run at once, and a helper can itself spawn."
-          schema =
-            Some
-                """{"type":"object","properties":{"task":{"type":"string","description":"what the helper should do"},"context":{"type":"string","description":"what it should know (none by default — isolated)"},"background":{"type":"boolean","description":"run in the background; the result is delivered as a message"}},"required":["task"]}""" }

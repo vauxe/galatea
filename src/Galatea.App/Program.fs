@@ -4,6 +4,7 @@ open System
 open System.Globalization
 open System.IO
 open System.Threading.Channels
+open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
@@ -73,10 +74,10 @@ let resolveRole (explicitRole: string option) : (string * string) option =
         else
             None
 
-let resolveStore (explicitStore: string option) (roleName: string) (project: string) : string =
+let resolveStore (explicitStore: string option) (roleIdentity: string) (project: string) : string =
     match explicitStore with
     | Some s when s <> "" -> Path.GetFullPath s
-    | _ -> Layout.derivedStore roleName project
+    | _ -> Layout.derivedStore roleIdentity project
 
 // Operational logging is the shell's, not the model's: stderr, so the expressed output (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
@@ -115,13 +116,21 @@ let main argv =
             Environment.Exit 1
             "", ""
 
+    let roleIdentity =
+        match flag "role" with
+        | Some role when role <> "" -> Layout.roleIdentity role
+        | _ -> "default"
+
+    let projectIdentity = Layout.projectIdentity project
+
     // The STORE (this instance's whole durable state): --store, else the convention-derived per-(role, project) path
     // under <stateHome>.
-    let dir = resolveStore (flag "store") roleName project
+    let explicitStore = flag "store" |> Option.filter (String.IsNullOrWhiteSpace >> not)
+    let dir = resolveStore explicitStore roleIdentity project
 
     // The config STACK (docs/layout-and-config.md § Merge Stack; later overrides earlier): the shared user config, the per-project
     // override, the gitignored .local variant of each, then an explicit --config. Merged into one JSON the parsers
-    // consume (deep-merge / scalar-override / array concat+dedup). Existing files only; a missing layer is skipped.
+    // consume (deep-merge objects; later arrays/scalars replace earlier values). Existing files only; a missing layer is skipped.
     let configLayers =
         [ Layout.configFile ()
           Path.Combine(project, "galatea.config.json")
@@ -137,14 +146,30 @@ let main argv =
     let clock = SystemClock.create ()
     let ui = ConsoleUi.create ()
     let lastUsage = ref "" // the server's own token usage of the last model call (in=/out=) — shown by the `status` tool; display-only, never a budget
-    let paceMs = Config.parsePaceMs mergedCfg
     let mcpTimeoutSec = Config.parseMcpTimeoutSec mergedCfg
-    // The attention window's char budget. When the active provider has a contextWindow (an input-token target), this is
-    // CALIBRATED toward it from the provider's RETURNED usage (see the reportUsage callback) — cc-style, no local tokenizer;
-    // otherwise it stays the static default. Read fresh each model call via the `budget` thunk (Loop.Env.budget).
+    // A conservative character envelope derived from the configured input-token limit. This is framing policy, not a
+    // tokenizer claim; the provider remains authoritative and can reject a frame its own accounting cannot accept.
     let effectiveChars = ref 24000
-    let lastPromptChars = ref 0 // char size of the last assembled input (set via Loop.Env.notePromptChars); paired with the returned token count to estimate the budget
     let budget: unit -> Budget = fun () -> { chars = effectiveChars.Value }
+
+    // Resolve only owner-provided configuration before committing genesis. Provider IO starts only inside a recorded
+    // model attempt; startup never performs an unrecorded metadata request.
+    let resolvedModel =
+        if anyConfig then
+            Some(ModelAdapter.resolve (Config.parse mergedCfg))
+        else
+            None
+
+    let effectiveCfg, contextTarget =
+        match resolvedModel with
+        | Some resolved -> resolved.effectiveCfg, resolved.contextTarget
+        | None -> { active = ""; providers = Map.empty }, None
+
+    effectiveChars.Value <-
+        match contextTarget with
+        | Some target -> int (min (int64 target * 3L) (int64 Int32.MaxValue))
+        | None -> 24000
+
     // The resolved layout (helps when running several instances): which role seeds this store and which project it
     // serves.
     log (sprintf "role — %s (%s); project %s" roleName roleDir project)
@@ -159,30 +184,60 @@ let main argv =
 
     Store.init dir
 
+    let genesisAuthority =
+        Genesis.openOrCreate
+            explicitStore.IsNone
+            roleIdentity
+            projectIdentity
+            roleDir
+            dir
+            (clock.now ())
+            (fun candidate ->
+                let initialPinned =
+                    candidate.profile
+                    |> Option.map (Text >> List.singleton)
+                    |> Option.defaultValue []
+
+                FrameFit.require (budget ()) (Genesis.frame candidate initialPinned) (ToolCatalog.create []))
+
+    Genesis.project dir genesisAuthority
+
+    let genesisRoleDir =
+        match Path.GetDirectoryName genesisAuthority.constitutionSource with
+        | null
+        | "" -> roleDir
+        | sourceDir -> sourceDir
+
     let blobs = FileBlobStore.create dir
-    let memory = FileMemory.create dir clock
 
-    // Read the model config ONCE and resolve provider config, discovery, and stub-vs-provider gating once. The live
-    // provider tests use the same resolver, so they cannot drift from the production startup path.
-    let resolvedModel =
-        if anyConfig then
-            Some(ModelAdapter.resolve (Config.parse mergedCfg))
-        else
-            None
+    let watermark, recoveredState = Persistence.recover dir (fun () -> State.initial)
 
-    let effectiveCfg, contextTarget =
-        match resolvedModel with
-        | Some r -> r.effectiveCfg, r.contextTarget
-        | None -> { active = ""; providers = Map.empty }, None
+    let memoryEvents =
+        Store.readSemanticAfter dir (SemanticSeq 0L)
+        |> List.map (fun record -> record.timestamp, record.event)
 
-    // Initialize the attention char budget from the token target (a conservative chars/token estimate; adaptChars then
-    // refines it from the provider's RETURNED usage each model call, and the reactive recovery catches any first-call overshoot).
-    // No target (the stub) -> a small default, since the stub does not consume a provider context window.
-    // int64 then clamp, so a huge (hostile-gateway) window cannot overflow int32 into a negative budget.
-    effectiveChars.Value <-
-        match contextTarget with
-        | Some t -> int (min (int64 t * 3L) (int64 Int32.MaxValue))
-        | None -> 24000
+    // Semantic history plus genesis is authoritative. Repair the memory projection before provider/tool activation so
+    // a missing or corrupt pinned file cannot make an unschedulable standing frame look empty.
+    let repaired, unreconciled = FileMemory.reconcile dir genesisAuthority memoryEvents
+
+    if not (List.isEmpty repaired) then
+        log (
+            sprintf
+                "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s"
+                (List.length repaired)
+                (String.concat ", " repaired)
+        )
+
+    if not (List.isEmpty unreconciled) then
+        eprintfn
+            "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds the edit ledger"
+            (List.length unreconciled)
+            (String.concat ", " unreconciled)
+
+    // The live view is derived from the authority ledger once, then advanced only by committed tool execution.
+    // memory/*.md remains a repaired human-readable projection and is never read as runtime authority.
+    let memory =
+        FileMemory.createCurrent dir clock (FileMemory.current genesisAuthority memoryEvents)
 
     // The stub-vs-provider decision and its reason are made ONCE in ModelAdapter.resolve (r.canUseProvider / r.stubReason).
     // The log line, the `status` model label, and the adapter selection all read that one result, so they can never
@@ -197,19 +252,7 @@ let main argv =
         | Some r -> r.canUseProvider
         | None -> false
 
-    // The active model identity for the boot provenance mark: provider label + model name, or the stub.
-    let modelIdentity =
-        if canUseProvider then
-            sprintf
-                "%s %s"
-                (providerLabel ())
-                (Config.activeProvider effectiveCfg
-                 |> Option.map (fun p -> p.model)
-                 |> Option.defaultValue "?")
-        else
-            "stub"
-
-    let model =
+    let rawModel =
         match resolvedModel with
         | Some r ->
             match r.stubReason with
@@ -224,19 +267,7 @@ let main argv =
                     ui.stream
                     (fun u ->
                         lastUsage.Value <- u
-                        // cc-style context management: parse the RETURNED input-token count ("in=N", our own usage format)
-                        // and calibrate the char budget toward the token target — the provider's count drives compaction,
-                        // never a local tokenizer.
-                        match contextTarget with
-                        | Some target ->
-                            let inTokens =
-                                match System.Text.RegularExpressions.Regex.Match(u, "in=(\\d+)") with
-                                | m when m.Success -> int m.Groups.[1].Value
-                                | _ -> 0
-
-                            effectiveChars.Value <-
-                                Assemble.adaptChars effectiveChars.Value target lastPromptChars.Value inTokens
-                        | None -> ())
+                        ())
                     effectiveCfg
         | None ->
             log
@@ -244,28 +275,46 @@ let main argv =
 
             ModelAdapter.stub
 
+    let initialBinding = rawModel.binding ()
+
+    let authorityPayload =
+        String.concat
+            "\n"
+            [ mergedCfg
+              sprintf "provider=%s" initialBinding.provider
+              sprintf "endpoint=%s" initialBinding.endpoint
+              sprintf "model=%A" initialBinding.identity
+              sprintf "credential=%s" initialBinding.credentialPrincipal ]
+
+    let authorityRevision =
+        Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes authorityPayload)
+        |> Format.hex
+        |> Revision
+
+    Store.registerAuthority dir authorityRevision authorityPayload
+    let model = ModelAdapter.authorize authorityRevision rawModel
+
     // Inward recall/status tools + any external tools the owner provisioned in galatea.config.json's `tools`
     // (default none — the model reaches no external system until configured).
     let toolAccess = Config.parseTools mergedCfg
     // Procedure-documents: the config `skills` key wins; absent, the role's own `skills/` dir if it has one; else none.
     let skillsDir =
         match Config.parseSkillsDir mergedCfg with
-        | "" -> let rs = Path.Combine(roleDir, "skills") in if Directory.Exists rs then rs else ""
+        | "" -> let rs = Path.Combine(genesisRoleDir, "skills") in if Directory.Exists rs then rs else ""
         | s -> s
 
     let provisioned, toolWarnings =
-        ExternalTools.provision dir blobs (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
+        ExternalTools.provision (toolAccess |> List.filter (fun g -> g.kind <> "mcp"))
 
     for w in toolWarnings do
         log w
 
-    // shell tunables, shared by the loop Env and the spawn-child Env (a child runs under the same bounds). modelCallHardCap is
+    // Shell tunables shared by the parent loop and spawned children. modelCallHardCap is
     // the OPTIONAL hard wall-clock cap on a single Model (LLM) call — none by default (ARCHITECTURE: no ceiling; the loop
     // may continue until the model rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
     // stream errors), which never cuts a long-but-active model call; a deployment that wants a hard cap for cost/latency sets a
     // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
     // a sub-agent (claude / codex) that legitimately runs for minutes.
-    let eventWindow = 64 // near-overflow signal spacing + ToolCallId-resume scan window (NOT the tail size — the tail is char-bounded to the budget)
     let modelCallHardCap = Threading.Timeout.InfiniteTimeSpan
     let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
     // The per-tool-call backstop (Loop.Env.toolTimeout): generous enough that a tool with its own bounds (run via its configured
@@ -429,7 +478,7 @@ let main argv =
                               "none"
                           else
                               String.concat ", " wakes
-                        sprintf "watermark: %d" rs.watermark
+                        (let (SemanticSeq watermark) = rs.watermark in sprintf "watermark: %d" watermark)
                         "tokens (last model call): "
                         + match lastUsage.Value with
                           | "" -> "n/a"
@@ -437,14 +486,15 @@ let main argv =
                         "substrate: disk " + disk ]
               ) ]
 
-    // recall scope:history — the event transcript (what was heard / the model said / tool results), by recency + the exact
-    // filter the model directs. A linear event scan into the pure renderer (a derived SQLite FTS index is the at-scale layer).
-    let recallHistory (f: BuiltinTools.RecallFilter) : ToolOutcome =
-        BuiltinTools.renderHistory (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event)) f
+    let recallStored (f: BuiltinTools.RecallFilter) : Threading.Tasks.Task<ToolOutcome> =
+        match f.scope with
+        | Some "history" -> Task.FromResult(BuiltinTools.renderHistory (Store.readSemanticAfter dir (SemanticSeq 0L)) f)
+        | Some "artifacts" -> Task.FromResult(BuiltinTools.renderArtifacts (Store.readProviderArtifacts dir) f)
+        | Some "blob" -> BuiltinTools.readBlob blobs f
+        | Some scope -> Task.FromResult(ToolOutcome.refused "invalid_recall_scope" ("unknown recall scope: " + scope))
+        | None -> Task.FromResult(ToolOutcome.refused "invalid_recall_scope" "stored recall requires an explicit scope")
 
-    // The full tool surface: spawn / skill on the merged external tool set, every output bounded by Oversized ONCE, the
-    // inward built-ins (recall / status / find_tool) on top — including `recall`, whose large scope:history dump folds in
-    // as a preview + ref like any tool. Wiring.buildTools is the one assembly the test harness shares, so it can't drift.
+    // The full tool surface. The loop admits every result against its actual candidate frame; tools do not guess a size.
     let tools =
         Wiring.buildTools
             { blobs = blobs
@@ -453,26 +503,29 @@ let main argv =
               clock = clock
               armWake = Store.armWake dir
               budget = budget
-              eventWindow = eventWindow
-              timeout = modelCallHardCap
+              frameForPinned = Genesis.frame genesisAuthority
+              modelTimeout = modelCallHardCap
               toolTimeout = toolTimeout
+              authorityRevision = authorityRevision
+              authorityPayload = authorityPayload
               externalTools = externalEntries
               toolAccess = toolAccess |> List.filter (fun g -> g.kind <> "mcp")
-              parentStore = dir
               skillsDir = skillsDir
               status = Some renderStatus
-              recall = Some recallHistory }
+              recall = Some recallStored }
+
+    let catalog = tools.catalog ()
+
+    Store.registerCatalogBindings dir catalog (ToolRegistry.bindings tools)
 
     let externalToolCount = Map.count externalEntries
 
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
-    // The external tool names (provisioned + MCP): recovery resolves a crash-suspect external call to an explicit
-    // unknown-outcome refusal instead of re-running it; inward tools and model calls redrive at-least-once.
-    let externalToolNames =
-        Set.union (provisioned |> Map.toSeq |> Seq.map fst |> Set.ofSeq) (mcpEntries |> List.map fst |> Set.ofList)
-        |> Set.add "spawn" // a re-run child would repeat its external work — crash-suspect spawn resolves unknown-outcome too
+    let deferredEffectState =
+        { previewGenesis = FileMemory.previewResolvedGenesis memory (Genesis.frame genesisAuthority)
+          commit = FileMemory.projectResolved memory }
 
     let env: Env =
         { dir = dir
@@ -481,92 +534,43 @@ let main argv =
           ui = ui
           clock = clock
           budget = budget
-          eventWindow = eventWindow // signal spacing + ToolCallId-scan window (the tail itself is char-bounded to the budget)
-          timeout = modelCallHardCap
+          genesis =
+            fun () ->
+                memory.readAll().GetAwaiter().GetResult()
+                |> FileMemory.pinnedParts
+                |> Genesis.frame genesisAuthority
+          authorityRevision = authorityRevision
+          modelTimeout = modelCallHardCap
           toolTimeout = toolTimeout
-          externalTool = fun (ToolName n) -> Set.contains n externalToolNames
-          pace = Pace.minInterval clock paceMs // compute pacing: slows scheduled wake model calls, never forbids them
-          constitution = fun () -> Genesis.loadConstitution dir // the standing frame: read fresh from the IMMUTABLE store copy each model call (the seed is read once, at genesis; editing it starts a new instance)
-          pinned = fun () -> FileMemory.readPinned dir // the model-authored pinned entries (the reserved profile among them), furnished unconditionally, read fresh each model call
-          report = fun rs -> statusSnapshot.Value <- rs // the loop's live snapshot for the status built-in
-          notePromptChars = fun n -> lastPromptChars.Value <- n } // pair with returned usage to calibrate the budget toward contextWindow
-
-    let genesis () = State.initial
+          admitContent = Oversized.admitParts blobs
+          admitResponse = Oversized.admitResponse blobs
+          admitOutcome = Oversized.admitOutcome blobs
+          outcomeReservation = Oversized.reservedOutcome
+          deferredEffectState = deferredEffectState
+          report = fun rs -> statusSnapshot.Value <- rs }
 
     (task {
-        // Genesis (first startup only = no snapshot yet): copy the constitution from the editable seed file into the
-        // store, exactly once (loadConstitution then reads it as the standing frame). The profile is OPTIONALLY
-        // seeded once from seed/profile.md (the owner's starting profile entry); the model updates it through remember
-        // thereafter, and editing the seed later cannot rewrite it. Absent → the profile starts empty, grown at
-        // runtime. Then anchor a genesis snapshot so later runs hydrate from snapshot + store and the seed is never re-read.
-        if Store.readSnapshot dir |> Option.isNone then
-            Genesis.copyConstitution roleDir dir // constitution required (from the resolved role dir) — fails loud if absent
-            let standingSeed = Path.Combine(roleDir, "profile.md")
-            let seeded = File.Exists standingSeed
-
-            if seeded then
-                FileMemory.seedProfile dir clock (File.ReadAllText standingSeed)
-
-            log (
-                sprintf
-                    "genesis — constitution copied from %s; profile %s"
-                    roleDir
-                    (if seeded then
-                         "seeded from the role's profile.md"
-                     else
-                         "starts empty")
-            )
-
-            Store.writeSnapshot dir 0 (genesis ()) // the genesis watermark — the seed files are now read once and never again
-
-        // Recover the durable state. (Wall-clock is the shell's — stamped on each Woke for wake-disarm — never in State.)
-        let wm, state = Persistence.recover dir genesis
-
-        // Journal the boot as a ledger fact carrying the active model identity: a reply's producer is the identity in
-        // the latest preceding boot mark, and a model swap is evident where consecutive marks differ (S2 provenance).
-        // The mark folds inertly — it never triggers a model call.
-        Store.appendEvent
-            dir
-            (wm + 1)
-            (let (Instant ms) = clock.now () in ms)
-            (Mark(sprintf "(process started — model: %s)" modelIdentity))
-
-        let wm = wm + 1
-        log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir wm)
-
-        // Memory integrity (files = current memory set, event history = source): replay memory edit calls, repair any curated file
-        // that is MISSING, unreadable, or drifted, and move extra files out of the current set. Anything the event history can't
-        // prove current is surfaced LOUDLY, never silently current. Runs every boot and only WRITES on a discrepancy; it replays from
-        // genesis — bounding that with a memory snapshot/watermark is the deferred optimization.
-        let repaired, unreconciled =
-            FileMemory.reconcile dir (Store.readLedgerAfter dir 0 |> List.map (fun r -> r.ts, r.event))
-
-        if not (List.isEmpty repaired) then
-            log (
-                sprintf
-                    "memory — repaired %d missing/unreadable/drifted file(s) from the ledger: %s"
-                    (List.length repaired)
-                    (String.concat ", " repaired)
-            )
-
-        if not (List.isEmpty unreconciled) then
-            eprintfn
-                "galatea: %d memory file(s) not current: %s — moved under memory/unreconciled; recall scope:history holds the edit ledger"
-                (List.length unreconciled)
-                (String.concat ", " unreconciled)
+        let (SemanticSeq watermarkValue) = watermark
+        log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." dir watermarkValue)
 
         // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
         // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
         // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-        let inbox = Channel.CreateUnbounded<Sender * Part list>()
+        let inbox = Channel.CreateUnbounded<Ingress>()
+
+        let ingress id principal content =
+            { inputId = InputId id
+              principal = Principal principal
+              content = content }
+
         // a run session's output reaches the loop as an Input through the SAME inbox a person uses — no new core path.
-        Sessions.setEmitter (fun id burst -> inbox.Writer.TryWrite(Sender("session " + id), [ Text burst ]) |> ignore)
-        // a backgrounded spawn's result likewise returns as an Input through the same inbox.
-        Spawn.setEmitter (fun id result -> inbox.Writer.TryWrite(Sender id, [ Text result ]) |> ignore)
+        Sessions.setEmitter (fun id burst ->
+            inbox.Writer.TryWrite(ingress ("session:" + Guid.NewGuid().ToString "N") ("session " + id) [ Text burst ])
+            |> ignore)
 
         let who =
             let u = Environment.UserName
-            Sender(if String.IsNullOrWhiteSpace u then "you" else u)
+            if String.IsNullOrWhiteSpace u then "you" else u
 
         let readLoop () =
             try
@@ -576,7 +580,9 @@ let main argv =
                     match classifyInput (Console.ReadLine()) with
                     | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
                     | Blank -> ()
-                    | Say l -> inbox.Writer.TryWrite(who, [ Text l ]) |> ignore
+                    | Say l ->
+                        inbox.Writer.TryWrite(ingress ("console:" + Guid.NewGuid().ToString "N") who [ Text l ])
+                        |> ignore
                     | ImageCmd(path, caption) ->
                         if not (File.Exists path) then
                             log ("no such image file: " + path)
@@ -589,7 +595,9 @@ let main argv =
                                 try
                                     let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
                                     let parts = Image blob :: if caption = "" then [] else [ Text caption ]
-                                    inbox.Writer.TryWrite(who, parts) |> ignore
+
+                                    inbox.Writer.TryWrite(ingress ("console:" + Guid.NewGuid().ToString "N") who parts)
+                                    |> ignore
                                 with ex ->
                                     log ("could not read image " + path + ": " + ex.Message)
             with ex ->
@@ -602,7 +610,7 @@ let main argv =
 
         // The loop is the lifecycle owner; it ends on a closed inbox (EOF). The model governs cadence (rest /
         // scheduled wake); the process lifecycle is the runner's.
-        let loop = Loop.run env inbox.Reader state wm
+        let loop = Loop.run env inbox.Reader recoveredState watermark
         do! loop
 
         for c in mcpClients do
