@@ -1,23 +1,49 @@
 version: 2
 updates:
-  # NuGet packages are centrally managed (Directory.Packages.props) and locked
-  # (packages.lock.json); CI already audits for vulnerabilities. Dependabot
-  # keeps the pinned versions moving instead of only reporting them.
+  # NuGet packages are centrally managed and locked. Batch routine updates into
+  # one monthly PR; major upgrades stay manual because they may require source
+  # migrations (for example, the FsCheck 3 API change).
   - package-ecosystem: nuget
     directory: "/"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
     groups:
-      dotnet:
+      routine:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
-  # Keep the GitHub Actions used by ci.yml current.
+  # Keep global.json on current SDK patches and feature bands. Major SDK
+  # upgrades remain manual because they can change compiler/runtime behavior.
+  - package-ecosystem: dotnet-sdk
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # Actions are pinned to immutable commit SHAs in ci.yml. Dependabot advances
+  # those SHAs within the reviewed major version; major upgrades stay manual.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
