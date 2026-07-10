@@ -54,8 +54,9 @@ append-only event ledger -> assemble prompt -> model
 tool results <- CallTool tools <- model reply
 ```
 
-Core invariants are derived in [ARCHITECTURE.md](ARCHITECTURE.md). Contributor
-guardrails live in [AGENTS.md](AGENTS.md).
+Core invariants and their rationale are specified in
+[ARCHITECTURE.md](ARCHITECTURE.md). Contributor guardrails live in
+[AGENTS.md](AGENTS.md).
 
 ## Current Status
 
@@ -72,6 +73,19 @@ Implemented:
 - Native provider adapters for OpenAI Chat Completions, Anthropic Messages,
   OpenAI Responses, and OpenAI ChatGPT-over-Responses (a ChatGPT subscription
   via `codex login`, no API key).
+
+Design-contract alignment to verify separately from this documentation change:
+
+- Collision-resistant derived store identity with full identity verification.
+- Authoritative genesis constitution/profile baselines and rebuildable seed
+  projections.
+- `FrameFit` admission for seed, model-window, catalog, and pinned-entry changes.
+- Content-only input/tool outcomes, explicit `ModelError` rest semantics, and
+  provenance-preserving provider view repair.
+- Replacing config arrays so a higher-precedence layer can revoke inherited
+  tool reach.
+- Stable recall cursors, exact blob retrieval, and owner-set resource-envelope
+  enforcement.
 
 Deferred:
 
@@ -91,7 +105,7 @@ OpenAI provider kinds require `contextWindow` because their models endpoint does
 not report one. Anthropic can discover the input window. `maxTokens` is an
 output cap and can be set manually when discovery is unavailable.
 
-Tool access entries are opt-in. Current config rules are in
+Tool access entries are opt-in. The configuration contract is in
 [docs/layout-and-config.md](docs/layout-and-config.md); the target process
 sandbox boundary is in [docs/sandbox.md](docs/sandbox.md).
 
@@ -103,9 +117,11 @@ used. A role must provide `constitution.md` and may provide `profile.md` and
 startup fails.
 
 The repository `seed/constitution.md` is seed material an owner may copy into a
-role. At genesis, the runtime copies the role constitution into the store once.
-An optional role `profile.md` seeds the pinned `profile` entry once; after that,
-the model curates pinned entries through memory tools.
+role. The design contract requires genesis to record the exact role constitution
+and optional initial profile authoritatively in SQLite with their source and
+digests, then write readable projections. Existing stores do not follow later
+role edits. After genesis, the model curates pinned entries through memory tools;
+implementation alignment is listed under Current Status above.
 
 ## License
 

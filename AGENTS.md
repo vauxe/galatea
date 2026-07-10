@@ -4,7 +4,7 @@ This file is for contributor and agent workflow. It is not the design spec.
 
 Read first:
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) - design derivation and invariants.
+- [ARCHITECTURE.md](ARCHITECTURE.md) - design rationale and invariants.
 - [README.md](README.md) - short project overview.
 - [docs/README.md](docs/README.md) - longer design notes.
 
@@ -16,10 +16,14 @@ Before changing design-sensitive code, preserve these guardrails:
 
 - `decide` and `assemble` stay pure and total.
 - The command algebra stays `CallTool`-only; the model step is the loop's cadence (`Decide.due`), never a command. Add external reach as tools behind `CallTool`, not as new commands.
+- Inbound input and returned tool content stay content-only; provider protocol parts enter only through validated replies and ledger projection.
 - The loop cadence stays model-owned: tool calls continue after join; no tool calls rest. No default step cap, heartbeat, or anti-repeat rule.
 - The loop is the single writer for a store. Parallel work goes through `spawn`.
-- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`.
+- Genesis identity and seed stay authoritative in SQLite; files outside it are content-addressed data or rebuildable projections.
+- The standing frame preserves `FrameFit`; genesis, provider/catalog changes, and edits to resulting pinned entries must refuse before making it unschedulable.
+- Inward tools stay built in and un-gateable: memory tools, `recall`, `status`, `find_tool`, `wake`, `skill`, and `spawn`. Mechanical owner-set quotas may refuse work at capacity without hiding tools.
 - `ToolAccess` gates explicit external reach only. Bounded `fs_*` tools never expose the store; unconfined `run` and MCP are owner-trusted process reach until OS sandboxing exists.
+- Higher-precedence config arrays replace lower-precedence arrays; `ToolAccess` entries remain atomic so later layers can revoke inherited reach.
 - Tool boundaries stay honest: missing, refused, timed-out, or throwing tools report refusal; the runtime never fabricates success.
 - The build wires no approver, critic, guardrail model, override path, or runtime-side profile setter.
 - Runtime code does not encode persona, care, goals, or disposition. Those belong to the model plus seed/profile.

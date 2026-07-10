@@ -5,20 +5,22 @@ the terms, invariants, and trade-offs that the F# types implement. For commands,
 see [README.md](README.md). For contributor workflow, see [AGENTS.md](AGENTS.md).
 
 Read it in layers, and stop at the depth you need: [Summary](#summary) and
-[Terminology](#terminology) give the working model; [Axioms](#axioms) and the
-[Derivation Matrix](#derivation-matrix) show why each mechanism exists;
-[Derived Rules](#derived-rules) onward is the operational contract to hold code
-to.
+[Terminology](#terminology) give the working model; [Design
+Premises](#design-premises) and the [Rationale Matrix](#rationale-matrix) show
+why each mechanism exists; [Operational Rules](#operational-rules) onward is
+the contract to hold code to.
 
 ## Summary
 
 Galatea wraps a stateless model in a runtime that provides continuity: a
 durable append-only event ledger, a pure decision and assembly core, an impure
 shell, honest tool outcomes, and a model-owned cadence. Every mechanism is
-derived in the [axioms](#axioms) and [derivation matrix](#derivation-matrix),
-and its concrete representation is chosen in
-[Engineering Judgments](#engineering-judgments); the runtime adds no hidden
-judge, approver, persona slot, runtime-side summarizer, or default step cap.
+motivated by the [design premises](#design-premises) and located in the
+[rationale matrix](#rationale-matrix); the matrix records this project's chosen
+minimal mapping, not the only possible design. Concrete representations are
+collected in [Engineering Judgments](#engineering-judgments). The runtime adds
+no hidden judge, approver, persona slot, runtime-side summarizer, or default
+step cap.
 
 ## Terminology
 
@@ -30,23 +32,23 @@ Use the most specific term available. The concrete parts are below.
 | model | The provider-backed LLM call. It returns reply text, tool calls, and optional opaque reasoning. | `Model` port |
 | loop | The single writer that folds events, dispatches commands, records results, and repeats when needed. | `Loop` |
 | ledger | The append-only event history. It is the authoritative history of what happened. | `Event`, `state.sqlite` `events` |
-| store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and copied seed. | `Store` |
-| memory set | Model-authored current memory items derived from journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
-| pinned entry | A model-authored memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry whenever it exists. | `pinned`, `readPinned` |
+| store | One instance's durable directory: SQLite authority/control state, human-readable projections, blobs, logs, lock, and seed projections. | `Store` |
+| memory set | Current memory items derived from the authoritative genesis baseline and journaled memory tools. They are not raw filesystem access. | `Memory`, memory tools |
+| pinned entry | A memory entry furnished to every model call; the reserved `profile` entry is the standing self-entry whenever it exists. | `pinned`, `readPinned` |
 | message | The model-facing projection assembled from ledger events. | `Message`, `Assemble` |
 | command | A dispatch request emitted by the pure core; the model step is cadence (`due`), never a command. | `CallTool` |
 | tool reach | External reach such as shell, filesystem, or MCP tools. | `Tools`, `ToolAccess` |
 | inward tool | Built-in context and delegation tools such as `recall`, `status`, `find_tool`, memory tools, `wake`, `skill` (reads configured skill documents), and `spawn`. | built-ins |
 | tool access | A mechanized bound on tool reach. It does not gate inward tools and cannot expose the store. | `ToolAccess` |
 
-## Axioms
+## Design Premises
 
-The design is generated, not assembled: four facts about the substrate and
-three stances chosen by this project produce every mechanism below. Each
-mechanism resolves one conflict between a fact and a stance; the
-[derivation matrix](#derivation-matrix) is the map. The axioms fix which
-mechanisms exist, not how they are represented; representation choices are
-collected in [Engineering Judgments](#engineering-judgments).
+The design starts from four facts about the substrate and three stances chosen
+by this project. Together they motivate the mechanisms below; they do not prove
+that these mechanisms are the only valid response. The [rationale
+matrix](#rationale-matrix) records the chosen mapping, while representation
+choices and rejected extra machinery are collected in [Engineering
+Judgments](#engineering-judgments).
 
 Facts, properties of the substrate, not negotiable:
 
@@ -71,17 +73,18 @@ legitimate system (a bounded tool with mandatory approval changes S3):
   included. Failure is never presented as success; derived content is never
   presented as original. The duty runs toward the model no less than toward
   the owner. Retention of committed history is S1's duty, not S2's.
-- **S3 Sovereignty:** within the owner-provisioned envelope, every decision
-  the facts do not force - what to say, what to do, what to remember, when to
-  rest - belongs to the model. The runtime adds no second decision-maker.
+- **S3 Sovereignty:** within the owner-provisioned and mechanically feasible
+  envelope, semantic decisions the facts do not force - what to say, what to do,
+  what to remember, when to rest - belong to the model. The owner sets authority
+  and resource bounds; the runtime enforces those bounds and substrate
+  invariants without judging the model's intent or content.
 
-## Derivation Matrix
+## Rationale Matrix
 
-Each non-empty cell is one conflict between a fact and a stance, resolved by
-the minimal mechanism named in it. Removing a mechanism reopens its cell;
-removing a row or column changes the axioms, which produces a different
-system. The derived rules below spell the cells out; later sections give the
-operational contracts.
+Each non-empty cell shows pressure between a fact and a stance and the minimal
+response Galatea chooses. A different project could satisfy the same premise
+with another mechanism; changing a row or column changes what Galatea is trying
+to preserve. The operational rules below make this project's choices precise.
 
 | fact \ stance | S1 continuity | S2 witness | S3 sovereignty |
 |---|---|---|---|
@@ -90,9 +93,9 @@ operational contracts.
 | F1: interface is the type | - | claim and fact split in the event vocabulary; reasoning replay bound to credentials | runtime is a faithful interpreter; one action channel |
 | F2: irreversible, fallible, concurrent | one writer per ledger; parallelism is `spawn` | `Refused` outcomes; at-least-once stated, not hidden | no approver in core; approval, if wanted, is deployment tooling outside it |
 | F3: crash, append | append-only events; pure core; replay recovery | recovery never commits contradictory state | crash-suspect external work refuses with the unknown outcome; re-issue is the model's call |
-| F4: ownership | provider-neutral ledger: models swap, history does not | seed presented as given, not as memory; unenforced bounds declared unenforced | inward tools ungated; external reach owner-granted |
+| F4: ownership | provider-neutral ledger: models swap, history does not | seed stored with source and digest, then presented as given rather than model-authored memory; unenforced bounds declared unenforced | inward tools available without `ToolAccess`; resource bounds owner-set; external reach owner-granted |
 
-## Derived Rules
+## Operational Rules
 
 - **Continuity lives outside the model.** The persistent state is the ledger the
   runtime keeps and re-feeds. The model is a swappable function over that ledger.
@@ -104,6 +107,10 @@ operational contracts.
 - **Work continues by re-calling the model.** A reply with tool calls continues
   after the join; a reply with no tool calls rests. Step caps are deployment
   knobs, not substrate defaults, so the substrate imposes no ceiling.
+- **The owner envelope is mechanical.** Provider spend, store growth, live
+  children, sessions, wakes, and tool output may be bounded by deployment
+  policy. Reaching a bound returns an honest refusal or stops losslessly; it
+  never authorizes a hidden semantic decision-maker.
 - **The window is bounded mechanically.** `assemble` provides the standing frame,
   current tool catalog, and a recent tail within one prompt budget — no
   summarizing, templating, or importance ranking. Near overflow the model is
@@ -117,7 +124,9 @@ operational contracts.
   model claimed. Missing, refused, timed-out, or throwing tools return
   `ToolResolved(... Refused ...)`; a tool's own failed result remains
   `ToolResolved(... Returned ...)`. Only a model call that gives no honest answer
-  returns `ModelError`.
+  returns `ModelError`. A `ModelError` settles the currently owed model step and
+  rests; it is visible to the UI and `status`, but does not project back as model
+  history. Only a later input or fired wake makes another model step due.
 - **Core is pure; shell is impure.** `decide` and `assemble` are pure and total.
   IO, time, persistence, providers, and tools live in the shell. Replay is
   possible because commands return as events.
@@ -153,19 +162,28 @@ and UI surfaces.
 type ToolCallId = ToolCallId of int * int
 type Sender = Sender of string
 
-type Part =
+type ContentPart =
     | Text of string
     | Image of BlobRef
+
+[<RequireQualifiedAccess>]
+type ReplyPart =
+    | ReplyContent of ContentPart
+    | ToolCall of ToolCallId * ToolName * Args
+
+[<RequireQualifiedAccess>]
+type MessagePart =
+    | MessageContent of ContentPart
     | ToolCall of ToolCallId * ToolName * Args
     | ToolResult of ToolCallId * ToolName * ToolOutcome
 
 and ToolOutcome =
-    | Returned of Part list
+    | Returned of ContentPart list
     | Refused of string
 
 type Event =
-    | Input of Sender * Part list
-    | Reply of Part list * string option // content parts + opaque model reasoning
+    | Input of Sender * ContentPart list
+    | Reply of ReplyPart list * string option // reply parts + opaque model reasoning
     | ToolResolved of ToolCallId * ToolOutcome
     | ModelError of string
     | Mark of string
@@ -174,18 +192,24 @@ type Command =
     | CallTool of ToolCallId * ToolName * Args
 
 type Role = User of Sender | Agent | Tool
-type Message = { role: Role; content: Part list; reasoning: string option }
+type Message = { role: Role; content: MessagePart list; reasoning: string option }
 
 val decide : State -> Event -> State * Command list
 val due : State -> bool
 val assemble :
     budget:Budget ->
-    constitution:Part list ->
-    pinned:Part list ->
+    constitution:ContentPart list ->
+    pinned:ContentPart list ->
     recent:Message list ->
     catalog:ToolCatalog ->
     Prompt
 ```
+
+The event vocabulary makes protocol-invalid combinations unrepresentable:
+inbound input and returned tool content carry only `ContentPart`; a model reply
+may add tool calls but not tool results; only ledger projection creates
+`MessagePart.ToolResult`. Adapters reject duplicate or malformed provider calls
+before a `Reply` commits.
 
 `ToolCallId` is a derived coordinate: the k-th call of the reply committing at
 ledger seq `s` is `ToolCallId(s, k)`. The single writer knows `s` at formation,
@@ -198,11 +222,13 @@ after an input or while a reply's tool-call join is open, and becomes due once
 the join is empty. Nothing durable tracks it — a crash before a reply commits
 leaves the step due again on recovery. The step is serial and needs no id;
 `CallTool` is parallel and correlated by `ToolCallId`. Cadence follows from the
-reply — tool calls continue after the join, no tool calls rests.
+reply — tool calls continue after the join, no tool calls rests. `ModelError`
+settles the owed step without inventing a reply, so recovery cannot enter an
+automatic retry loop.
 
-One naming convention: commands are imperative and verb-first (`CallTool`); parts
-are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the `CallTool`
-command are deliberately distinct.
+One naming convention: commands are imperative and verb-first (`CallTool`);
+message parts are nouns (`ToolCall`, `ToolResult`). The `ToolCall` part and the
+`CallTool` command are deliberately distinct.
 
 The model-facing `Message` list is a projection of the ledger (a `ModelError`
 event projects to none); tool calls and results re-pair by `ToolCallId` when
@@ -215,19 +241,21 @@ a substrate-attributed message.
 
 ## Memory
 
-The ledger is the lossless source. The current memory set is the file state
-under `memory/`: a journaled map of entries authored through the memory tools —
-`remember` (an upsert carrying an optional id and a model-controlled pin) and
-`retire`. Explicit memory ids are opaque map keys, not filesystem paths; the
-runtime accepts only bounded safe key syntax at the tool boundary and uses that
-same key for the transparent projection. Pinned entries are furnished into every
-model call's frame; the reserved `profile` entry is the pinned standing
-self-entry whenever it exists, so a `pin:false` argument can unpin only
-non-profile entries. Boot reconciliation rebuilds missing or corrupt items by
-replaying their journaled edits; the one entry that can predate the journal is
-the genesis-seeded `profile` (seed files are read once, at genesis), so until
-its first journaled edit it is not rebuildable, and damage there surfaces as a
-loud notice, never as silent emptiness.
+The ledger is the lossless history. At genesis, SQLite stores the exact
+constitution and optional initial `profile` together with their digests and
+resolved role source in the same authoritative transaction as store identity.
+Those values are standing inputs, not model-authored memories. The current
+memory set under `memory/` is rebuilt from the optional genesis profile baseline
+and journaled memory tools — `remember` (an upsert carrying an optional id and a
+model-controlled pin) and `retire`. Explicit memory ids are opaque map keys, not
+filesystem paths; the runtime accepts only bounded safe key syntax at the tool
+boundary and uses that same key for the transparent projection. Pinned entries
+are furnished into every model call's frame; the reserved `profile` entry is the
+pinned standing self-entry whenever it exists, so a `pin:false` argument can
+unpin only non-profile entries. Boot reconciliation verifies seed projections
+against SQLite and rebuilds missing or corrupt constitution and memory files
+from the authoritative baseline plus journaled edits; silent seed drift is not
+valid recovery.
 
 Bounded `fs_*` tools never expose the store, including `memory/`; curation must
 pass through the journaled tool path. Unconfined `run` and MCP are
@@ -242,15 +270,24 @@ Filters, the history projection, overflow, and rebuild design are in
 Every model call receives the constitution seed, the pinned memory entries, the
 current tool catalog, and the recent projected messages that fit the remaining
 prompt budget. The model decides what is pinned; the frame itself is never
-trimmed. Only the recent tail shrinks to fit, and a call that cannot fit even
-with the tail reduced to the newest message returns an honest `ModelError` —
-the runtime never ranks pinned entries to drop one, so an oversized frame is
-repaired by model curation (unpin, retire) or by the owner. Identity and
-use-shaping come from the seed and pinned entries; working context rides the
-recent messages and, near overflow, a
-model-written checkpoint. The elision mark and similar view metadata are mandatory
-prompt metadata, not ordinary recent history, so newest-tail trimming cannot drop
-them first.
+trimmed. The mechanical `FrameFit` invariant reserves room for mandatory view
+metadata and a minimal repair turn after constitution, pinned entries, and the
+catalog. Genesis, provider activation, catalog changes, and every memory edit
+whose resulting entry is pinned are admitted only while `FrameFit` holds; an
+operation that would break it returns `Refused` before changing authority or
+memory. This is size admission, not importance ranking.
+
+Only the recent tail shrinks to fit. A particular call whose newest message is
+itself too large returns an honest `ModelError` and rests, but cannot permanently
+brick an otherwise valid standing frame. If an owner later selects a smaller
+model window that invalidates existing standing state, no model call is
+attempted: `status` reports the exact overage, and the owner must restore a
+compatible window or remove owner-mounted catalog entries. The runtime never
+drops a pinned entry on the model's behalf. Identity and use-shaping come from
+the seed and pinned entries; working context rides the recent messages and, near
+overflow, a model-written checkpoint. The elision mark and similar view metadata
+are mandatory prompt metadata, not ordinary recent history, so newest-tail
+trimming cannot drop them first.
 
 ## Provider Dialects
 
@@ -266,20 +303,24 @@ wired today.
 | frame | system message | top-level `system` | instructions/input prefix |
 | image | image content block | base64 source block | input image |
 
-Adapters repair only at view time and only honestly: merge same-role messages where
-required, place tool results exactly where the provider requires them, synthesize
-an interrupted result for an orphaned call, and drop parts invalid for the
-current model, such as stale reasoning signatures. Target the strictest
-first-party contract, not a lenient proxy. Provider acceptance is not proof the
-model saw a part. If a request cannot be made valid without lying or losing
-data, the model call returns `ModelError`.
+Adapters repair only at view time, deterministically from the ledger and the
+selected adapter contract. They may merge same-role messages and place tool
+results where the provider requires them. An orphaned call receives an explicit
+provider-facing interrupted result attributed as projection repair, never as a
+witnessed `ToolResolved` outcome. Semantic content is never silently dropped:
+an unrenderable part becomes mandatory substrate-attributed view metadata naming
+its ledger coordinate, or the call returns `ModelError` when even that cannot be
+represented honestly. Only provider-private replay material such as an invalid
+opaque reasoning signature may be omitted. Target the strictest first-party
+contract, not a lenient proxy; provider acceptance is not proof the model saw a
+part.
 
 Reasoning is carried as an opaque string on assistant messages when a provider
 returns it: Anthropic thinking or redacted thinking, OpenAI Responses encrypted
 reasoning, Bedrock reasoning content, Gemini thought signatures, or nothing for
-providers that return none. Adapters replay it only where the same
-provider/model/key requires it, drop it on model or credential change, and expose
-it to `recall` only where readable. The core never interprets it.
+providers that return none. Adapters replay it only for the same wire dialect,
+endpoint, model, and credential principal, omit it when that binding changes,
+and expose it to `recall` only where readable. The core never interprets it.
 
 Provider state is not authoritative. OpenAI Responses is used with
 `store:false`; other wired APIs are message-based. The neutral ledger remains the
@@ -304,9 +345,10 @@ These are deliberate choices, not forced by model mechanics alone:
   provider-neutral across provider swaps, with nothing minted or scanned.
 - **Event ledger plus projected messages:** separates what happened from what the
   model sees.
-- **`ToolOutcome = Returned | Refused`:** one honest tool outcome boundary is enough.
-  A tool outcome boundary refusal/no-answer is `Refused`; a tool-owned failed result stays
-  `Returned`.
+- **`ToolOutcome = Returned | Refused`:** one honest tool outcome boundary is
+  enough. A tool outcome boundary refusal/no-answer is `Refused`; a tool-owned
+  failed result stays `Returned`. Returned content is `ContentPart`, not nested
+  protocol traffic.
 - **No core `StopReason`:** provider finish reasons are adapter details;
   cadence follows from call presence.
 - **Reasoning as one opaque string:** durable enough for provider replay and
@@ -330,7 +372,9 @@ confinement arrives with the OS sandbox backend, not before.
 
 `ToolAccess` does not gate the inward tools ([terminology](#terminology) lists
 them); among them `spawn` is delegation with a separate ledger, not raw tool
-reach.
+reach. Mechanical deployment quotas may still refuse an inward operation at a
+resource boundary; that limits owner-provisioned capacity without hiding the
+tool or judging its purpose.
 
 External tools are provided in this order. Current config mechanics are in
 [docs/layout-and-config.md](docs/layout-and-config.md); the target process
@@ -364,22 +408,25 @@ documents out of the standing frame until requested.
 
 The invariant is append-only event sourcing. The authoritative core store should
 be embedded SQLite, while the store remains a directory so transparent
-projections, blobs, logs, and copied seed files stay inspectable. SQLite is the
-authority/control plane; filesystem artifacts outside it are either large
+projections, blobs, and logs stay inspectable. SQLite is the authority/control
+plane; filesystem artifacts outside it are either content-addressed large
 content or rebuildable views.
 
 A store contains:
 
 - `state.sqlite`: the authoritative structured store. It contains append-only
   `events`, recovery `snapshots`, durable `outbox` commands, durable `wakes`,
-  schema/metadata, and the snapshot's recovery watermark.
+  schema/metadata, the complete store identity, exact genesis constitution and
+  optional profile baseline with source/digests, and the snapshot's recovery
+  watermark.
 - `memory/`: human-readable current memory items rebuilt from journaled memory edits.
   These files are transparent current projections, not a second source of truth.
 - `blobs/`: content-addressed media, large tool outputs, and oversized
   reasoning.
 - `logs/`: operational logs and optional prompt/provider request snapshots for
   debugging. These are not authority.
-- copied seed files such as the constitution.
+- `constitution.md`: a readable projection of the authoritative genesis seed;
+  existing stores do not follow later role edits.
 
 The role, project, config, seed, and store layout is specified in
 [docs/layout-and-config.md](docs/layout-and-config.md). A role must resolve
@@ -401,9 +448,10 @@ re-issue. `run` sessions do not survive restart, and writes to a dead session ar
 refused. A wake stays armed until its fired `Input` commits, so a crash makes a
 wake late, never lost.
 
-Point-in-time state is a fold over a ledger prefix. Going back means cloning a
-prefix to a new store, including the referenced blobs and copied seed, never
-erasing the old store. This does not undo already-committed external actions.
+Point-in-time state is a fold over a ledger prefix plus the authoritative genesis
+baseline. Going back means cloning that baseline and prefix to a new store,
+including the referenced blobs, never erasing the old store. This does not undo
+already-committed external actions.
 
 Implementation contract:
 
@@ -412,6 +460,8 @@ Implementation contract:
 - Each dispatched command resolves to exactly one return event.
 - Stored `ToolCallId`s are read, not regenerated.
 - One process owns one store lock.
+- Genesis identity, constitution, optional profile baseline, and their digests
+  commit atomically before the store is usable.
 - Authoritative writes to `state.sqlite` are transactional and durable. Event
   append, outbox staging, snapshot watermark movement, and wake state changes
   must not leave contradictory committed state.
