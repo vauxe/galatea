@@ -1,9 +1,7 @@
 # Layout And Config
 
 This note specifies the contract for resolving a project, role, config stack,
-and one durable store. Implementation-alignment work introduced by contract
-changes is listed in the root README. The owning code lives in `Config.fs` and
-`Program.fs`.
+and one durable store. The owning code lives in `Config.fs` and `Program.fs`.
 
 Positional arguments are invalid. Use `--project <dir>` to select a project and
 `--store <dir>` to select a store. Resolving a project does not grant file or
@@ -105,7 +103,9 @@ search, `extends`, or `root:true`.
 
 Path resolution and config loading do not authorize tools.
 
-- `fs` tools enforce configured read/write bounds.
+- `fs` entries are unavailable in the current build. A path string plus root
+  check cannot enforce filesystem authority across links, hardlinks, and races;
+  Galatea warns and registers no `fs_*` tools until an OS-backed boundary exists.
 - `run` is shell/process reach and is skipped unless `unconfined: true`.
 - `mcp` is owner-trusted stdio or Streamable HTTP reach. Use exactly one of
   `command` or `url`; `args` applies only to `command`.
@@ -113,22 +113,21 @@ Path resolution and config loading do not authorize tools.
   `CallTool` but are not external reach; see
   [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
 
+Inward tools keep stable catalog entries. An unconfigured `skill` reports an
+empty set, and a context without live status sources reports status unavailable;
+external tool policy cannot hide or replace either tool.
+
 The final catalog assigns every exposed tool schema a content-addressed
 `ToolContractRef`. A model call records the exact catalog revision it saw; an
-accepted call retains that ref. Opening an effect attempt additionally pins the
-concrete implementation binding digest. If the implementation presented by the
-recorded catalog is gone or changed before the attempt opens, execution is
-refused rather than silently rebound by name.
+accepted call retains that ref. Catalog activation atomically records exactly
+one concrete adapter/configuration binding digest per contract, including the
+owner-authority revision. If that binding is gone or changed before an accepted
+call opens its attempt, execution is refused rather than silently rebound by
+name.
 
 Example entries:
 
 ```jsonc
-{
-  "kind": "fs",
-  "reads": ["/srv/galatea-workspace"],
-  "writes": ["/srv/galatea-workspace"]
-}
-
 {
   "kind": "run",
   "unconfined": true,
@@ -162,6 +161,11 @@ external provider IO, the runtime records a model attempt bound to the semantic
 frontier, frame digest, catalog revision, provider/credential identity,
 authority revision, and budget reservation.
 
+Provider resolution reads only local configuration and credential presence.
+Every external provider profile must set `contextWindow`; Anthropic must also
+set `maxTokens`. Startup performs no provider metadata request outside a model
+attempt and never guesses these limits.
+
 Changing provider, endpoint, credential principal, or model is a new authority
 and disclosure decision. Provider-private artifacts from an older binding do
 not replay across it. Finer disclosure scopes and dynamic budget policy belong
@@ -169,9 +173,9 @@ to contract-alignment work; raw provider credentials remain environment-only.
 
 ## Resource Envelope
 
-`ToolAccess` grants authority; it is not a quota system. Deployment policy may
-separately bound provider spend, store growth, live children, sessions, wakes,
-and tool output. These bounds apply mechanically to product and external tools.
-Saturation returns an attributed `Refused`, pauses an owed model step, or stops
-losslessly where no individual call can be refused. It never creates a semantic
-failure/rest event. Galatea has no default semantic step cap or runtime approver.
+External configuration grants authority; it is not a quota system. The loop
+does mechanically admit variable content against the actual candidate frame,
+preserving projected content in blobs. Provider spend, store growth, live
+children, sessions, and wakes otherwise have no default quota. A deployment may
+add mechanical resource policy outside Semantic Core. Galatea has no default
+semantic step cap or runtime approver.

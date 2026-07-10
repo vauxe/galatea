@@ -5,7 +5,14 @@ open Expecto
 open System
 open System.IO
 open Galatea.App
-open Galatea.App.RuntimeEndToEndSupport
+
+let rec private findUp (dir: string) (name: string) =
+    if File.Exists(Path.Combine(dir, name)) then
+        Some dir
+    else
+        match Directory.GetParent dir with
+        | null -> None
+        | parent -> findUp parent.FullName name
 
 
 // Guard the SHIPPED example config: it is JSONC (// comments + trailing commas), so it must parse through the real
@@ -24,10 +31,13 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
         for name in [ "anthropic"; "openai"; "openai-responses" ] do
             let provider = Map.find name cfg.providers
             Expect.equal provider.kind name "the example uses explicit provider kind"
+            Expect.isSome provider.contextWindow "every external provider declares its required contextWindow"
 
             Expect.isTrue
                 (provider.keyEnv.StartsWith "REPLACE_WITH_")
                 "the example uses placeholder key env names until filled in"
+
+        Expect.isSome (Map.find "anthropic" cfg.providers).maxTokens "the Anthropic profile declares maxTokens"
         // the subscription kind is keyless (authenticates from the codex session), so it is guarded separately
         Expect.isTrue (cfg.providers.ContainsKey "openai-chatgpt") "the example's ChatGPT-subscription provider parses"
         let sub = Map.find "openai-chatgpt" cfg.providers

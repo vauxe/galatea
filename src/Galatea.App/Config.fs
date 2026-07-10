@@ -12,20 +12,14 @@ type ProviderConfig =
       model: string
       baseUrl: string option // None = the provider's default endpoint
       keyEnv: string
-      maxTokens: int option // owner-provisioned output cap. The runtime never GUESSES a limit: OpenAI omits the field when
-      // None (the server enforces the model's own max); Anthropic REQUIRES it, so when None it is
-      // DISCOVERED from the models endpoint (max_tokens), and only if discovery also fails does the
-      // provider fall to the stub model (like a missing key).
+      maxTokens: int option // owner-provisioned output cap. OpenAI omits the field when None; Anthropic requires it.
       reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
       // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
       // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
       // which the API requires). None → reasoning is not requested (the runtime never guesses a model's
       // support). A resource knob, never a disposition; needs a model that supports the chosen effort.
-      contextWindow: int option // owner-provisioned TARGET for input tokens per model call. When None it is DISCOVERED from the
-      // models endpoint (Anthropic max_input_tokens, minus a margin; OpenAI reports none, so there
-      // it must be set or the provider falls to the stub). The attention char budget is CALIBRATED
-      // toward the target using the provider's RETURNED token usage (cc-style; no local tokenizer) —
-      // the runtime fills toward it and compacts near it. The runtime never guesses, it reads or asks.
+      contextWindow: int option // owner-provisioned input-token limit per call. Required for an external provider: startup
+      // performs no unrecorded metadata request and the runtime never guesses a model limit.
       authFile: string option } // openai-chatgpt kind ONLY: override for the codex auth.json path (default ~/.codex/auth.json,
 // honoring $CODEX_HOME). That file is the owner's `codex login` (Sign in with ChatGPT) session;
 // it is READ, never written by config. Ignored by every keyEnv-based kind.
@@ -35,13 +29,9 @@ type ModelConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
 
-// One owner-provisioned external tool access entry, as plain config data. The ToolAccess value is built from this in ExternalTools
-// (which is compiled after ToolAccess.fs, where ToolAccess lives). The store is never exposed through this path
-// (validated where the ToolAccess is built). Default: no tools — the runtime instance reaches nothing until provisioned.
+// One owner-provisioned external adapter entry. Default: no external reach.
 type ToolAccessConfig =
-    { kind: string // "fs" | "run" | "mcp"
-      reads: string list // directories the tool may read
-      writes: string list // directories the tool may write
+    { kind: string // "run" | "mcp"
       timeoutSec: float
       command: string // mcp stdio only: the server command to spawn
       commandArgs: string list // mcp stdio only: its arguments
@@ -147,18 +137,12 @@ module Config =
     let load (path: string) : ModelConfig = parse (readOrEmpty path)
 
     // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parsers above
-    // consume. cc's mergeWith shape (verified in cc-src): objects DEEP-MERGE, arrays CONCAT then dedup-by-value,
-    // scalars (and any type mismatch) take the LATER layer. A blank or unparseable layer is SKIPPED — tolerant, like
+    // consume. Objects deep-merge; arrays, scalars, and type mismatches take the LATER layer. A blank or unparseable
+    // layer is SKIPPED — tolerant, like
     // every parser here, so a bad override costs that one layer, never the whole stack. The result is plain JSON
     // (comments / trailing commas gone), re-parsed strictly by the field parsers; the merge never inspects meaning.
     let private nodeDocOptions =
         JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
-
-    // dedup key for an array element: its JSON text (so duplicate scalars AND TEXTUALLY-identical objects collapse —
-    // two objects with the same keys in a DIFFERENT order are kept as distinct, which is fine for the field-ordered
-    // tool access entries here). A JSON null element is its own stable key.
-    let private elemKey (n: JsonNode) =
-        if isNull n then "null" else n.ToJsonString()
 
     // a detached copy (DeepClone leaves the source parented in its own layer); null (JSON null) stays null.
     let private clone (n: JsonNode) : JsonNode =
@@ -186,19 +170,6 @@ module Config =
             if target.TryGetPropertyValue(key, &existing) then
                 match existing, sv with
                 | (:? JsonObject as tObj), (:? JsonObject as sObj) -> mergeInto tObj sObj // recurse: deep-merge objects
-                | (:? JsonArray as tArr), (:? JsonArray as sArr) ->
-                    // concat both, then keep the first occurrence of each distinct value (cc's uniq over the concatenation)
-                    let merged = JsonArray()
-                    let seen = Collections.Generic.HashSet<string>()
-
-                    let addAll (arr: JsonArray) =
-                        for e in arr do
-                            if seen.Add(elemKey e) then
-                                merged.Add(clone e)
-
-                    addAll tArr
-                    addAll sArr
-                    target[key] <- merged
                 | _ -> target[key] <- clone sv // scalar / type-mismatch: the later layer wins
             else
                 target[key] <- clone sv // a key the earlier layers didn't have
@@ -235,18 +206,6 @@ module Config =
         | "" -> None
         | k -> Some k
 
-    // The compute-pacing interval (ms between model steps): slows scheduled wake model calls, never forbids them.
-    // Optional; default 0 = unthrottled interactive replies. Read from a top-level `paceMs` number if present.
-    let parsePaceMs (json: string) : int64 =
-        try
-            use doc = parseConfig json
-
-            match doc.RootElement.TryGetProperty "paceMs" with
-            | true, v when v.ValueKind = JsonValueKind.Number -> v.GetInt64()
-            | _ -> 0L
-        with _ ->
-            0L
-
     // The MCP per-call eviction deadline (seconds): how long the client waits for a mounted server's tool result before
     // evicting the call (transport hygiene — an unresponsive server must not orphan a pending entry forever). DISTINCT
     // from the model-call timeout: a mounted tool may be a sub-agent (claude / codex) that legitimately runs for
@@ -282,8 +241,8 @@ module Config =
             ""
 
     // The owner-provisioned external tool access entries (top-level `tools` array). Each entry's fields are the
-    // `ToolAccessConfig` record below (kind, reads?, writes?, timeout?, command?, args?, url?, prefix?, shell?,
-    // shellArgs?, and the load-bearing `unconfined` that gates `run`). Absent/malformed → []; a non-object or kind-less entry
+    // `ToolAccessConfig` record below (kind, timeout?, command?, args?, url?, prefix?, shell?, shellArgs?, and the
+    // load-bearing `unconfined` that gates `run`). Absent/malformed → []; a non-object or kind-less entry
     // is dropped — never crashes the loop's startup, so a bad config line costs one tool, not the whole run.
     let parseTools (json: string) : ToolAccessConfig list =
         try
@@ -319,8 +278,6 @@ module Config =
 
                           yield
                               { kind = str "kind" ""
-                                reads = strList "reads"
-                                writes = strList "writes"
                                 // a non-positive timeout would make CancellationTokenSource throw / cancel instantly; a
                                 // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
                                 // anything outside (0, 24h] as invalid and fall back to the default.
@@ -345,6 +302,12 @@ module Config =
 // caller decides what exists. Uses XDG_CONFIG_HOME / XDG_STATE_HOME, else the conventional ~/.config and
 // ~/.local/state. Path separators are platform-native (Path.Combine).
 module Layout =
+
+    [<Literal>]
+    let private slugLimit = 48
+
+    [<Literal>]
+    let private digestWidth = 24
 
     let private dirSep = Path.DirectorySeparatorChar.ToString()
 
@@ -415,8 +378,60 @@ module Layout =
         else
             roleArg, Path.Combine(rolesDir (), roleArg)
 
-    // The convention-derived store for a (roleName, projectDir): <stateHome>/<roleName>/<sanitized-project>. Re-running
-    // the same role in the same project lands on the same store (continuity); another project is another instance; the same
-    // store opened twice is refused by the single-writer lock.
-    let derivedStore (roleName: string) (projectDir: string) : string =
-        Path.Combine(stateHome (), roleName, sanitizeProject projectDir)
+    // Stable identity is the configured name for a named role and the normalized absolute spelling for a literal
+    // path. Path.GetFullPath normalizes syntax but intentionally does not resolve symlinks.
+    let roleIdentity (roleArg: string) : string =
+        if looksLikePath roleArg then
+            Path.GetFullPath(expandHome roleArg)
+        else
+            roleArg
+
+    let projectIdentity (projectDir: string) : string = Path.GetFullPath projectDir
+
+    let private digest (identity: string) =
+        Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes identity)
+        |> Array.map (fun b -> b.ToString "x2")
+        |> String.concat ""
+        |> fun value -> value.Substring(0, digestWidth)
+
+    let private slug (fallback: string) (value: string) =
+        let normalized =
+            value
+            |> Seq.map (fun c ->
+                if Char.IsLetterOrDigit c || c = '-' || c = '_' || c = '.' then
+                    c
+                else
+                    '-')
+            |> Array.ofSeq
+            |> String
+            |> fun text -> text.Trim('-', '.', '_')
+
+        let bounded =
+            if normalized = "" then
+                fallback
+            elif normalized.Length > slugLimit then
+                normalized.Substring(0, slugLimit).TrimEnd('-', '.', '_')
+            else
+                normalized
+
+        if bounded = "" then fallback else bounded
+
+    let private identityToken fallback display identity =
+        sprintf "%s-%s" (slug fallback display) (digest identity)
+
+    // The convention-derived store uses readable bounded slugs plus fixed-width digests of the complete identities.
+    // SQLite still verifies the full identity at open, so directory reuse or a digest collision cannot mix histories.
+    let derivedStore (roleIdentity: string) (projectDir: string) : string =
+        let projectIdentity = projectIdentity projectDir
+
+        let roleDisplay =
+            Path.GetFileName(roleIdentity.TrimEnd(Path.DirectorySeparatorChar, '/'))
+
+        let projectDisplay =
+            Path.GetFileName(projectIdentity.TrimEnd(Path.DirectorySeparatorChar, '/'))
+
+        Path.Combine(
+            stateHome (),
+            identityToken "role" roleDisplay roleIdentity,
+            identityToken "project" projectDisplay projectIdentity
+        )

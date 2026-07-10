@@ -14,8 +14,8 @@ module BuiltinTools =
 
     // Render the curated memory, oldest-first, each item tagged with its id so the model can Retire it. Keep content as
     // Parts, so a recalled multimodal memory re-enters the model as a native Image where the provider supports it; the
-    // text fallback still carries a copyable [image <hash> <mediaType>] handle.
-    let renderMemoryParts (items: MemoryItem list) : Part list =
+    // text fallback still carries a copyable [image <hash> <mediaType> <byteLength>] handle.
+    let renderMemoryParts (items: MemoryItem list) : ContentPart list =
         if List.isEmpty items then
             [ Text "(memory is empty)" ]
         else
@@ -29,7 +29,8 @@ module BuiltinTools =
 
     // recall's exact filter (no relevance ranking, ever). `scope` = "memories" (default curated memories) or
     // "history" (the ledger transcript). query = case-insensitive substring; id = a memory id; since/until = inclusive
-    // epoch-ms range; kind/source = history-only (heard|said|called|noted|marked|model_error, and who); limit = the most-recent N. Provided
+    // epoch-ms range; kind/source = history-only (heard|said|called|noted, and who). Stable cursors are afterId for
+    // memories and beforeSeq for history/artifacts. scope:blob uses hash/offset; the store supplies the media type. Provided
     // filters AND together; absent → no constraint. A malformed/non-object arg yields the no-op filter (reads all).
     type RecallFilter =
         { query: string option
@@ -39,7 +40,12 @@ module BuiltinTools =
           scope: string option
           kind: string option
           source: string option
-          limit: int option }
+          limit: int option
+          afterId: string option
+          beforeSeq: int64 option
+          replySeq: int64 option
+          hash: string option
+          offset: int option }
 
     let private parseRecallFilter (raw: string) : RecallFilter =
         let empty =
@@ -50,7 +56,12 @@ module BuiltinTools =
               scope = None
               kind = None
               source = None
-              limit = None }
+              limit = None
+              afterId = None
+              beforeSeq = None
+              replySeq = None
+              hash = None
+              offset = None }
 
         if String.IsNullOrWhiteSpace raw then
             empty
@@ -88,7 +99,14 @@ module BuiltinTools =
                       scope = str "scope"
                       kind = str "kind"
                       source = str "source"
-                      limit = limit }
+                      limit = limit
+                      afterId = str "afterId"
+                      beforeSeq = num "beforeSeq"
+                      replySeq = num "replySeq"
+                      hash = str "hash"
+                      offset =
+                        num "offset"
+                        |> Option.map (fun n -> int (min (max 0L n) (int64 Int32.MaxValue))) }
             with _ ->
                 empty
 
@@ -117,12 +135,6 @@ module BuiltinTools =
             | None -> true
 
         okQuery && okId && okSince && okUntil
-
-    // the most-recent `limit` items, preserving oldest-first order; no limit → all.
-    let takeRecent (limit: int option) (xs: 'a list) : 'a list =
-        match limit with
-        | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
-        | None -> xs
 
     let private numField (name: string) (raw: string) : float option =
         if String.IsNullOrWhiteSpace raw then
@@ -158,11 +170,9 @@ module BuiltinTools =
 
         let memoryReturned message edit =
             task {
-                try
-                    do! memory.remember edit
-                    return Returned [ Text message ]
-                with ex ->
-                    return Refused("memory edit failed: " + ex.Message)
+                match! memory.validate edit with
+                | Ok() -> return Returned [ Text message ]
+                | Error reason -> return ToolOutcome.refused "memory_edit_refused" reason
             }
 
         Map.ofList
@@ -172,9 +182,8 @@ module BuiltinTools =
                   (fun (Args raw) ->
                       task {
                           match FileMemory.parseEditOf "remember" raw with
-                          | None -> return Returned [ Text "(remember needs content)" ]
-                          | Some(Error reason) ->
-                              return Returned [ Text("(remember needs a valid id: " + reason + ")") ]
+                          | None -> return ToolOutcome.refused "invalid_args" "remember requires non-empty content"
+                          | Some(Error reason) -> return ToolOutcome.refused "invalid_args" reason
                           | Some(Ok e) -> return! memoryReturned "remembered." e
                       })
               mk
@@ -183,8 +192,8 @@ module BuiltinTools =
                   (fun (Args raw) ->
                       task {
                           match FileMemory.parseEditOf "retire" raw with
-                          | None -> return Returned [ Text "(retire needs an id)" ]
-                          | Some(Error reason) -> return Returned [ Text("(retire needs a valid id: " + reason + ")") ]
+                          | None -> return ToolOutcome.refused "invalid_args" "retire requires an id"
+                          | Some(Error reason) -> return ToolOutcome.refused "invalid_args" reason
                           | Some(Ok e) -> return! memoryReturned "retired." e
                       })
               mk
@@ -235,108 +244,217 @@ module BuiltinTools =
 
             { s with schema = sc }, h)
 
-    // recall scope:history — fold the ledger into a transcript, filtered (query/since/until/kind/source AND, limit =
-    // most-recent N, oldest-first). Channels: `heard` (who = sender), `said` (I), `called` (a tool call the model made — who =
-    // the tool, text = its args; so a memory edit's CONTENT is reachable here), `noted` (a tool result — who = the
-    // tool name the ToolCall carries), `model_error` (a model-call failure, who = "-"; a tool's no-answer is a ToolResolved Refused,
-    // not this). `id` selects a memory, so it has no match here -> honestly empty. Pure; Program supplies the ledger.
-    let renderHistory (events: (int64 * Event) list) (f: RecallFilter) : ToolOutcome =
-        let whoOf (Sender s) = s
-        // attribute a tool result by the ToolCall that issued its ToolCallId (the ToolCall always precedes its ToolResolved in the ledger).
+    let private pageSize requested =
+        requested |> Option.defaultValue 50 |> max 1 |> min 200
+
+    // recall scope:history — project semantic history into a transcript, filtered by exact fields. Each selected
+    // semantic event is one cursor unit, so an event with several parts is never split across beforeSeq pages.
+    // Channels are `heard`, `said`, `called`, and `noted`; operational attempts and failures never appear here.
+    let renderHistory (records: SemanticRecord list) (f: RecallFilter) : ToolOutcome =
+        let whoOf (Principal principal) = principal
+
         let toolByCid =
-            events
-            |> List.collect (fun (_, ev) ->
-                match ev with
-                | Reply(bs, _) ->
-                    bs
+            records
+            |> List.collect (fun record ->
+                match record.event with
+                | Reply(_, parts) ->
+                    parts
                     |> List.choose (function
-                        | ToolCall(c, ToolName t, _) -> Some(c, t)
+                        | ReplyPart.ToolCall(callId, contract, _) ->
+                            let (ToolName name) = contract.name
+                            Some(callId, name)
                         | _ -> None)
                 | _ -> [])
             |> Map.ofList
 
-        let entries =
-            events
-            |> List.collect (fun (ts, ev) ->
-                match ev with
-                | Input(s, parts) -> [ ts, "heard", whoOf s, Format.partsText parts ]
-                | Reply(parts, _) ->
-                    let text =
-                        parts
-                        |> List.choose (function
-                            | Text t -> Some t
-                            | _ -> None)
-                        |> String.concat ""
+        let events =
+            records
+            |> List.choose (fun record ->
+                let (SemanticSeq sequence) = record.sequence
 
-                    let said = if text = "" then [] else [ ts, "said", "I", text ]
-                    // every tool call the model made, with its args — so a memory edit's CONTENT (remember content,
-                    // retire id) is reachable here: the verbatim past behind the current memory set.
-                    let called =
-                        parts
-                        |> List.choose (function
-                            | ToolCall(_, ToolName t, Args a) -> Some(ts, "called", t, a)
-                            | _ -> None)
+                let entries =
+                    match record.event with
+                    | Input(_, principal, parts) ->
+                        if List.isEmpty parts then
+                            [ 0, "heard", whoOf principal, "(empty input)" ]
+                        else
+                            parts
+                            |> List.mapi (fun index part -> index, "heard", whoOf principal, Format.partsText [ part ])
+                    | Reply(_, parts) ->
+                        if List.isEmpty parts then
+                            [ 0, "said", "I", "(empty reply)" ]
+                        else
+                            parts
+                            |> List.mapi (fun index part ->
+                                match part with
+                                | ReplyPart.ReplyContent content ->
+                                    Some(index, "said", "I", Format.partsText [ content ])
+                                | ReplyPart.ToolCall(_, contract, Args args) ->
+                                    let (ToolName name) = contract.name
+                                    Some(index, "called", name, args))
+                            |> List.choose id
+                    | ToolResolved(cid, o) ->
+                        let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
 
-                    said @ called
-                | ToolResolved(cid, o) ->
-                    let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
+                        match o with
+                        | Returned parts ->
+                            if List.isEmpty parts then
+                                [ 0, "noted", tool, "(empty result)" ]
+                            else
+                                parts
+                                |> List.mapi (fun index part -> index, "noted", tool, Format.partsText [ part ])
+                        | Refused(refusal: Refusal) ->
+                            [ 0, "noted", tool, "refused — " + ToolOutcome.refusalText refusal ]
+                        | Uncertain uncertainty ->
+                            [ 0, "noted", tool, Format.partsText (ToolOutcome.project (Uncertain uncertainty)) ]
 
-                    [ ts,
-                      "noted",
-                      tool,
-                      (match o with
-                       | Returned ps -> Format.partsText ps
-                       | Refused why -> "refused — " + why) ]
-                | Mark note -> [ ts, "marked", "substrate", note ]
-                | ModelError d -> [ ts, "model_error", "-", "no answer — " + d ])
+                match entries with
+                | [] -> None
+                | values -> Some(sequence, record.timestamp, values))
 
         let lc (s: string) = s.ToLowerInvariant()
 
-        let kept =
-            entries
-            |> List.filter (fun (ts, kind, who, text) ->
-                (match f.id with
-                 | Some _ -> false
-                 | None -> true) // a memory id never matches a transcript event
-                && (match f.query with
-                    | Some q -> lc(text).Contains(lc q)
-                    | None -> true)
-                && (match f.since with
-                    | Some s -> ts >= s
-                    | None -> true)
-                && (match f.until with
-                    | Some u -> ts <= u
-                    | None -> true)
-                && (match f.kind with
-                    | Some k -> kind = lc k
-                    | None -> true)
-                && match f.source with
-                   | Some src -> lc(who).Contains(lc src)
-                   | None -> true)
-            |> takeRecent f.limit
+        let matching =
+            events
+            |> List.rev
+            |> List.choose (fun (sequence, timestamp, entries) ->
+                let before = f.beforeSeq |> Option.forall (fun cursor -> sequence < cursor)
+
+                let selected =
+                    entries
+                    |> List.filter (fun (_, kind, source, body) ->
+                        f.id.IsNone
+                        && (f.query |> Option.forall (fun query -> lc(body).Contains(lc query)))
+                        && (f.since |> Option.forall (fun since -> timestamp >= since))
+                        && (f.until |> Option.forall (fun until -> timestamp <= until))
+                        && (f.kind |> Option.forall (fun expected -> kind = lc expected))
+                        && (f.source |> Option.forall (fun expected -> lc(source).Contains(lc expected))))
+
+                if before && not (List.isEmpty selected) then
+                    Some(sequence, timestamp, selected)
+                else
+                    None)
+
+        let size = pageSize f.limit
+        let kept = matching |> List.truncate size
+        let hasMore = List.length matching > List.length kept
 
         let body =
             if List.isEmpty kept then
-                if List.isEmpty entries then
+                if List.isEmpty events then
                     "(no history yet)"
                 else
                     "(no matching history)"
             else
                 kept
-                |> List.map (fun (ts, kind, who, text) -> sprintf "[%d %s] %s: %s" ts kind who text)
+                |> List.collect (fun (sequence, timestamp, entries) ->
+                    entries
+                    |> List.map (fun (part, kind, source, text) ->
+                        sprintf "[seq=%d part=%d ts=%d %s] %s: %s" sequence part timestamp kind source text))
                 |> String.concat "\n"
 
-        Returned [ Text body ]
+        let cursor =
+            if hasMore then
+                let sequence, _, _ = List.last kept
+                sprintf "\n[nextBeforeSeq: %d]" sequence
+            else
+                ""
 
-    // recall = the inward read of curated memory or the durable ledger transcript. scope:memories (default) reads curated memories
-    // through the Memory port; scope:history reads the ledger transcript via the shell-supplied `recallHistory` reader
-    // (it holds the store). Layered un-gateable on top of external tools as always-available inward built-ins.
+        Returned [ Text(body + cursor) ]
+
+    let renderArtifacts (artifacts: ProviderArtifact list) (f: RecallFilter) : ToolOutcome =
+        let sequenceValue (SemanticSeq sequence) = sequence
+
+        let matching =
+            artifacts
+            |> List.sortByDescending (fun (artifact: ProviderArtifact) -> sequenceValue artifact.replySeq)
+            |> List.filter (fun (artifact: ProviderArtifact) ->
+                let sequence = sequenceValue artifact.replySeq
+
+                (f.replySeq |> Option.forall ((=) sequence))
+                && (f.beforeSeq |> Option.forall (fun cursor -> sequence < cursor))
+                && (f.query
+                    |> Option.forall (fun query ->
+                        artifact.artifact.ToLowerInvariant().Contains(query.ToLowerInvariant()))))
+
+        let kept = matching |> List.truncate (pageSize f.limit)
+        let hasMore = List.length matching > List.length kept
+
+        let render (artifact: ProviderArtifact) =
+            let (SemanticSeq replySequence) = artifact.replySeq
+            let (SemanticSeq basedOn) = artifact.basedOn
+            let (Digest frameDigest) = artifact.frameDigest
+            let (ModelIdentity model) = artifact.model
+            let (Revision authorityRevision) = artifact.authorityRevision
+            let (Revision catalogRevision) = artifact.catalogRevision
+            let (Digest artifactDigest) = artifact.artifactDigest
+
+            sprintf
+                "[replySeq=%d basedOn=%d model=%s provider=%s endpoint=%s credentialPrincipal=%s authorityRevision=%s catalogRevision=%s frameDigest=%s artifactHash=%s]\n%s"
+                replySequence
+                basedOn
+                model
+                artifact.provider
+                artifact.endpoint
+                artifact.credentialPrincipal
+                authorityRevision
+                catalogRevision
+                frameDigest
+                artifactDigest
+                artifact.artifact
+
+        let body =
+            match kept with
+            | [] when List.isEmpty artifacts -> "(no provider artifacts yet)"
+            | [] -> "(no matching provider artifacts)"
+            | values -> values |> List.map render |> String.concat "\n"
+
+        let cursor =
+            if hasMore then
+                let (SemanticSeq sequence) = (List.last kept).replySeq
+                sprintf "\n[nextBeforeSeq: %d]" sequence
+            else
+                ""
+
+        Returned [ Text(body + cursor) ]
+
+    let readBlob (blobs: BlobStore) (f: RecallFilter) : Task<ToolOutcome> =
+        task {
+            match f.hash with
+            | None -> return ToolOutcome.refused "blob_hash_required" "scope:blob requires a SHA-256 hash"
+            | Some hash when not (Format.isBlobHash hash) ->
+                return ToolOutcome.refused "invalid_blob_hash" "hash must be 64 lowercase hexadecimal characters"
+            | Some hash ->
+                try
+                    match! blobs.find hash with
+                    | None -> return Returned [ Text("(blob not found: " + hash + ")") ]
+                    | Some(blob, _) when Format.isImageMediaType blob.mediaType -> return Returned [ Image blob ]
+                    | Some(_, bytes) ->
+                        let text = Text.Encoding.UTF8.GetString bytes
+                        let offset = f.offset |> Option.defaultValue 0 |> min text.Length
+                        let requested = f.limit |> Option.defaultValue 8000 |> max 1 |> min 12000
+                        let count = min requested (text.Length - offset)
+                        let content = text.Substring(offset, count)
+                        let next = offset + count
+
+                        let header =
+                            if next < text.Length then
+                                sprintf "[blob %s offset=%d nextOffset=%d length=%d]\n" hash offset next text.Length
+                            else
+                                sprintf "[blob %s offset=%d length=%d complete]\n" hash offset text.Length
+
+                        return Returned [ Text(header + content) ]
+                with error ->
+                    return ToolOutcome.refused "blob_read_failed" error.Message
+        }
+
+    // recall = the inward read of curated memory or an explicitly selected durable scope supplied by the shell.
     let handlers
         (memory: Memory)
         (clock: Clock)
         (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
-        (recallHistory: (RecallFilter -> ToolOutcome) option)
+        (recallStored: (RecallFilter -> Task<ToolOutcome>) option)
         (extra: Map<string, ToolDefinition * ToolRegistry.Handler>)
         : Map<string, ToolDefinition * ToolRegistry.Handler> =
         let (ToolName name) = recallRef
@@ -344,33 +462,49 @@ module BuiltinTools =
         let schema =
             { tool = recallRef
               description =
-                "Read this instance's memory or ledger transcript. No args -> curated memories. Optional exact filters as a JSON object (all combined with AND): {\"query\": keyword (case-insensitive substring), \"since\"/\"until\": epoch-ms range, \"limit\": the most-recent N, \"id\": a memory id (selects one memory)}. {\"scope\": \"history\"} reads the full transcript instead: heard messages / replies / tool calls (with their content) / tool results / model errors. With history scope, {\"kind\": \"heard\"|\"said\"|\"called\"|\"noted\"|\"marked\"|\"model_error\", \"source\": source} also filter (an `id` matches no transcript event). Never a relevance guess; exactly what the filter selects: the most-recent N selected, listed oldest-first."
+                "Exact bounded recall. No args reads curated memories ordered by id; continue with afterId. scope:history reads semantic events newest-first; continue with beforeSeq. scope:artifacts reads provider-private continuation records. scope:blob reads an exact content hash in bounded pieces using offset, or returns a native image when the stored media type is an image. query/since/until/kind/source filters are exact and combine with AND; limit is clamped to a bounded page."
               schema =
                 Some
-                    """{"type":"object","properties":{"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"epoch-ms lower bound"},"until":{"type":"number","description":"epoch-ms upper bound"},"limit":{"type":"integer","description":"most-recent N"},"id":{"type":"string","description":"a memory id, selects one"},"scope":{"type":"string","description":"set to history to read the transcript instead of memories"},"kind":{"type":"string","description":"with scope=history: heard, said, called, noted, marked, or model_error"},"source":{"type":"string","description":"with scope=history: source name"}}}""" }
+                    """{"type":"object","properties":{"scope":{"type":"string","enum":["memories","history","artifacts","blob"]},"query":{"type":"string","description":"case-insensitive substring"},"since":{"type":"number","description":"inclusive epoch-ms lower bound"},"until":{"type":"number","description":"inclusive epoch-ms upper bound"},"limit":{"type":"integer","minimum":1,"description":"bounded page size"},"id":{"type":"string","description":"exact memory id"},"afterId":{"type":"string","description":"exclusive memory cursor"},"beforeSeq":{"type":"integer","description":"exclusive history/artifact cursor"},"replySeq":{"type":"integer","description":"exact provider-artifact reply sequence"},"kind":{"type":"string","enum":["heard","said","called","noted"]},"source":{"type":"string"},"hash":{"type":"string","description":"scope:blob SHA-256 hash"},"offset":{"type":"integer","minimum":0,"description":"scope:blob character offset"}}}""" }
 
         let handler: ToolRegistry.Handler =
             fun (Args raw) ->
                 task {
                     let f = parseRecallFilter raw
-                    // only the exact token "history" selects the transcript; any other scope (or none) reads memories —
-                    // honest either way, never a ModelError.
-                    match f.scope, recallHistory with
-                    | Some "history", Some hist -> return hist f // the ledger transcript (the shell holds the store)
-                    | Some "history", None -> return Returned [ Text "(history is unavailable in this context)" ]
-                    | _ ->
+
+                    match f.scope, recallStored with
+                    | (None | Some "memories"), _ ->
                         let! all = memory.readAll ()
-                        let kept = all |> List.filter (matchesMemory f) |> takeRecent f.limit
-                        // honest emptiness: distinguish "no matching memory" (a filter found nothing) from the
-                        // Empty-memory case ("(memory is empty)") renderMemoryParts already states.
+
+                        let matching =
+                            all
+                            |> List.filter (matchesMemory f)
+                            |> List.sortBy (fun item -> let (MemoryId id) = item.id in id)
+                            |> List.filter (fun item ->
+                                let (MemoryId id) = item.id
+                                f.afterId |> Option.forall (fun cursor -> String.CompareOrdinal(id, cursor) > 0))
+
+                        let kept = matching |> List.truncate (pageSize f.limit)
+                        let hasMore = List.length matching > List.length kept
+
                         if List.isEmpty kept && not (List.isEmpty all) then
                             return Returned [ Text "(no matching memory)" ]
                         else
-                            return Returned(renderMemoryParts kept)
+                            let content = renderMemoryParts kept
+
+                            let cursor =
+                                if hasMore then
+                                    let (MemoryId id) = (List.last kept).id
+                                    [ Text(sprintf "\n[nextAfterId: %s]" id) ]
+                                else
+                                    []
+
+                            return Returned(content @ cursor)
+                    | Some _, Some read -> return! read f
+                    | Some scope, None -> return Returned [ Text(sprintf "(%s is unavailable in this context)" scope) ]
                 }
-        // recall layered on top of external tools so none can shadow it; then find_tool; then status — all
-        // un-gateable inward built-ins (status only when the shell wired a reader: it needs the live loop state /
-        // sessions / clock / substrate the App holds).
+        // recall layered on top of external tools so none can shadow it; then find_tool and status — all
+        // un-gateable inward built-ins. A context without live status sources says so through the same stable tool.
         let withRecall = Map.add name (schema, handler) extra
         // find_tool: an exact-match search over external tools. It is a search aid, not a permission gate.
         let findSchema =
@@ -406,19 +540,21 @@ module BuiltinTools =
         let (ToolName fname) = findToolRef
         let withFind = Map.add fname (findSchema, findHandler) withRecall
 
-        let inward =
-            match statusReader with
-            | None -> withFind
-            | Some reader ->
-                let statusSchema =
-                    { tool = statusRef
-                      description =
-                        "Read the current runtime situation: identity, time, cadence, in-flight commands, open sessions, armed wakes, the watermark, and substrate health. Runtime condition only — detailed system queries go through run. No args."
-                      schema = Some """{"type":"object","properties":{}}""" }
+        let statusSchema =
+            { tool = statusRef
+              description =
+                "Read the current runtime situation: identity, time, cadence, in-flight commands, open sessions, armed wakes, the watermark, and substrate health. Runtime condition only — detailed system queries go through run. No args."
+              schema = Some """{"type":"object","properties":{}}""" }
 
-                let statusHandler: ToolRegistry.Handler = fun _ -> Task.FromResult(reader ())
-                let (ToolName sname) = statusRef
-                Map.add sname (statusSchema, statusHandler) withFind
+        let statusHandler: ToolRegistry.Handler =
+            fun _ ->
+                statusReader
+                |> Option.map (fun reader -> reader ())
+                |> Option.defaultValue (Returned [ Text "(live status is unavailable in this context)" ])
+                |> Task.FromResult
+
+        let (ToolName statusName) = statusRef
+        let inward = Map.add statusName (statusSchema, statusHandler) withFind
         // Memory/profile and scheduled wake tools, layered on top (un-gateable — an external tool of the same name can't shadow them)
         (inward, memoryAndWakeTools memory clock armWake)
         ||> Map.fold (fun acc k v -> Map.add k v acc)
@@ -429,7 +565,7 @@ module BuiltinTools =
         (clock: Clock)
         (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
-        (recallHistory: (RecallFilter -> ToolOutcome) option)
+        (recallStored: (RecallFilter -> Task<ToolOutcome>) option)
         (extra: Map<string, ToolDefinition * ToolRegistry.Handler>)
         : Tools =
-        ToolRegistry.create (handlers memory clock armWake statusReader recallHistory extra)
+        ToolRegistry.create (handlers memory clock armWake statusReader recallStored extra)

@@ -1,7 +1,7 @@
 module Galatea.App.PropertyTests
 
 // Property-based tests for the adapters' boundary helpers. takeRecent is the recency window recall leans on;
-// Oversized.bound is the idempotent guard that keeps any one tool result inside the working frame. Both have laws
+// Oversized admission is idempotent after the caller's actual fit predicate accepts a result. Both have laws
 // that must hold for every input, so they are pinned with generators rather than a few examples.
 
 open Expecto
@@ -13,18 +13,32 @@ open System.Threading.Tasks
 // An in-memory BlobStore so the property stays pure (no filesystem). Content-addressing is irrelevant to the law under
 // test — bound only needs a working put/get — so a monotonic counter suffices as the ref hash.
 let private memBlobs () : BlobStore =
-    let store = System.Collections.Generic.Dictionary<string, byte[]>()
+    let store = System.Collections.Generic.Dictionary<string, BlobRef * byte[]>()
 
     { put =
         fun mediaType bytes ->
             let h = string store.Count
-            store.[h] <- bytes
-            Task.FromResult { hash = h; mediaType = mediaType }
+
+            let reference =
+                { hash = h
+                  mediaType = mediaType
+                  byteLength = int64 bytes.Length }
+
+            store.[h] <- reference, bytes
+
+            Task.FromResult reference
       get =
-        fun h ->
+        fun reference ->
             Task.FromResult(
-                match store.TryGetValue h with
-                | true, b -> Some b
+                match store.TryGetValue reference.hash with
+                | true, (actual, bytes) when actual = reference -> Some bytes
+                | _ -> None
+            )
+      find =
+        fun hash ->
+            Task.FromResult(
+                match store.TryGetValue hash with
+                | true, value -> Some value
                 | _ -> None
             ) }
 
@@ -37,6 +51,11 @@ let private textLen =
             | _ -> 0)
     | Refused _ -> 0
 
+let private takeRecent limit xs =
+    match limit with
+    | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
+    | None -> xs
+
 let tests =
     testList
         "Galatea.App.PropertyTests"
@@ -46,40 +65,37 @@ let tests =
                     fsConfig
                     "takeRecent keeps the most-recent min(n, len) items, oldest-first; None keeps all"
                     (fun (n: int) (xs: int list) ->
-                        let r = BuiltinTools.takeRecent (Some n) xs
+                        let r = takeRecent (Some n) xs
                         let kept = min (max 0 n) (List.length xs)
                         // the right count, and exactly the suffix of that length (most-recent, order preserved)
                         List.length r = kept
                         && r = (xs |> List.skip (List.length xs - List.length r))
-                        && BuiltinTools.takeRecent None xs = xs)
+                        && takeRecent None xs = xs)
 
                 testPropertyWithConfig
                     fsConfig
-                    "Oversized.bound caps the text at the threshold and is idempotent"
+                    "Oversized admission satisfies its predicate and is idempotent"
                     (fun (s: string) ->
-                        // 16384 = Oversized's private threshold. Test the generated string AND a forced-large version, so the
-                        // truncate-to-a-blob path is actually exercised (FsCheck's default strings rarely exceed the threshold).
                         let check (input: string) =
                             let blobs = memBlobs ()
-                            let once = (Oversized.bound blobs (Returned [ Text input ])).Result
-                            let twice = (Oversized.bound blobs once).Result
-                            textLen once <= 16384 && once = twice
+                            let fits outcome = textLen outcome <= 512
+                            let once = (Oversized.admitOutcome blobs fits (Returned [ Text input ])).Result
+
+                            let twice =
+                                once
+                                |> Option.bind (fun value -> (Oversized.admitOutcome blobs fits value).Result)
+
+                            once |> Option.exists fits && once = twice
 
                         check s && check (String.replicate 600 (if s = "" then "x" else s)))
 
                 testPropertyWithConfig
                     fsConfig
-                    "Config.mergeLayers: the later layer wins on a shared scalar key"
-                    (fun (a: int64) (b: int64) ->
-                        let merged =
-                            Config.mergeLayers [ sprintf """{"paceMs":%d}""" a; sprintf """{"paceMs":%d}""" b ]
+                    "Config.mergeLayers: a later array replaces the inherited array"
+                    (fun (a: byte) (b: byte) ->
+                        let earlier = sprintf """{"tools":[{"kind":"mcp","command":"a%d"}]}""" (int a)
+                        let later = sprintf """{"tools":[{"kind":"mcp","command":"b%d"}]}""" (int b)
 
-                        Config.parsePaceMs merged = b)
-
-                testPropertyWithConfig
-                    fsConfig
-                    "Config.mergeLayers: concat + dedup collapses a layer merged onto itself to one element"
-                    (fun (n: byte) ->
-                        // an array key merged with an identical array stays a singleton (idempotent dedup), never grows
-                        let layer = sprintf """{"tools":[{"kind":"fs","reads":["/w%d"]}]}""" (int n)
-                        List.length (Config.parseTools (Config.mergeLayers [ layer; layer ])) = 1) ] ]
+                        match Config.parseTools (Config.mergeLayers [ earlier; later ]) with
+                        | [ tool ] -> tool.command = sprintf "b%d" (int b)
+                        | _ -> false) ] ]

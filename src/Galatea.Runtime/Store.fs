@@ -2,755 +2,1092 @@ namespace Galatea.Runtime
 
 open System
 open System.IO
+open System.Security.Cryptography
+open System.Text
 open Galatea.Core
 open Microsoft.Data.Sqlite
 
-// An in-flight tool command awaiting dispatch. `Queued` never ran; `Started` began executing (crash-suspect on
-// redrive); `Done` is settled. A command's outcome is journaled as its `ToolResolved` event, not here. The model
-// step is never an outbox entry — `Decide.due` re-derives it from the folded state.
-type OutboxStatus =
-    | Queued
-    | Started
-    | Done
-
-type OutboxEntry =
-    { id: string // "seq:index" — emission order, and a stable idempotency key passed to a re-driven sink
-      command: Command
-      status: OutboxStatus }
-
-type LedgerRecord = { seq: int; ts: int64; event: Event } // ts = epoch-ms the event was committed
-type Snapshot = { watermark: int; state: State }
-
-// The instance store. `state.sqlite` is the authoritative structured store for events, the current snapshot,
-// the command outbox, and armed wakes. Human-readable memory projections and logs live beside it, not inside the
-// model of the fold. Writes are idempotent so tail-replay re-applies a fold's outbox without disturbing commands that
-// already progressed.
 module Store =
 
     let statePath (dir: string) = Path.Combine(dir, "state.sqlite")
 
-    let private orderOf (id: string) =
-        match id.Split ':' with
-        | [| s; i |] ->
-            match Int32.TryParse s, Int32.TryParse i with
-            | (true, seq), (true, idx) when seq >= 1 && idx >= 0 && id = sprintf "%d:%d" seq idx -> seq, idx
-            | _ -> failwithf "malformed outbox id %s" id
-        | _ -> failwithf "malformed outbox id %s" id
-
-    let private statusText =
-        function
-        | Queued -> "Queued"
-        | Started -> "Started"
-        | Done -> "Done"
-
-    let private parseStatus =
-        function
-        | "Queued" -> Queued
-        | "Started" -> Started
-        | "Done" -> Done
-        | other -> failwithf "unreadable outbox status %s (corruption or unknown schema)" other
-
-    let private connectionString dir =
-        let b = SqliteConnectionStringBuilder()
-        b.DataSource <- statePath dir
-        b.ToString()
-
-    let private openConnection dir =
-        let conn = new SqliteConnection(connectionString dir)
-        conn.Open()
-
-        // The store schema declares no foreign keys, so PRAGMA foreign_keys is intentionally not set.
-        for pragma in [ "PRAGMA busy_timeout=5000;"; "PRAGMA synchronous=FULL;" ] do
-            use cmd = conn.CreateCommand()
-            cmd.CommandText <- pragma
-            cmd.ExecuteNonQuery() |> ignore
-
-        conn
-
-    let private exec (conn: SqliteConnection) (sql: string) =
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- sql
-        cmd.ExecuteNonQuery() |> ignore
-
-    let private execScalar (conn: SqliteConnection) (sql: string) =
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- sql
-        cmd.ExecuteScalar() |> ignore
-
-    let private parameter (cmd: SqliteCommand) name (value: obj) =
-        cmd.Parameters.AddWithValue(name, value) |> ignore
-
-    type private EventStats =
-        { count: int64
-          minSeq: int64
-          maxSeq: int64 }
-
-    let private eventStats (conn: SqliteConnection) (tx: SqliteTransaction option) =
-        use cmd = conn.CreateCommand()
-
-        match tx with
-        | Some t -> cmd.Transaction <- t
-        | None -> ()
-
-        cmd.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM events;"
-        use reader = cmd.ExecuteReader()
-        reader.Read() |> ignore
-
-        { count = reader.GetInt64 0
-          minSeq = reader.GetInt64 1
-          maxSeq = reader.GetInt64 2 }
-
-    let private validateEventSequenceTx (conn: SqliteConnection) (tx: SqliteTransaction option) =
-        let s = eventStats conn tx
-
-        if s.count = 0L then
-            0L
-        elif s.minSeq <> 1L || s.count <> s.maxSeq then
-            failwithf
-                "ledger events in %s are not contiguous (count %d, min seq %d, max seq %d) — refusing to skip a missing message"
-                conn.DataSource
-                s.count
-                s.minSeq
-                s.maxSeq
-        else
-            s.maxSeq
-
-    let private validateEventSequence conn = validateEventSequenceTx conn None
-
-    let private validateSnapshotWatermarkAgainst (source: string) (maxSeq: int64) watermark =
-        if watermark < 0 then
-            failwithf "snapshot watermark %d is invalid (corruption)" watermark
-
-        if int64 watermark > maxSeq then
-            failwithf "snapshot watermark %d exceeds max event seq %d in %s (corruption)" watermark maxSeq source
-
-    let private validateSnapshotWatermark (conn: SqliteConnection) tx watermark =
-        validateSnapshotWatermarkAgainst conn.DataSource (validateEventSequenceTx conn tx) watermark
-
-    let private validateState source (state: State) =
-        if not state.callOwed && not (Set.isEmpty state.pendingToolCalls) then
-            failwithf "snapshot state in %s has pending tool calls but no owed model step (corruption)" source
-
-    let private requireNextEventSeq conn tx seq =
-        if seq < 1 then
-            failwithf "event seq %d is invalid; ledger events start at 1" seq
-
-        let s = eventStats conn (Some tx)
-        let expected = s.maxSeq + 1L
-
-        if int64 seq <> expected then
-            failwithf "event seq %d is not the next append position %d (corruption or caller bug)" seq expected
-
-    let private tableExists (conn: SqliteConnection) table =
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(@name);"
-        parameter cmd "@name" table
-        not (isNull (cmd.ExecuteScalar()))
-
-    type private ColumnInfo =
-        { name: string
-          notNull: bool
-          primaryKeyOrdinal: int }
-
-    let private tableInfo (conn: SqliteConnection) table =
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- sprintf "PRAGMA table_info(%s);" table
-        use reader = cmd.ExecuteReader()
-        let columns = ResizeArray<ColumnInfo>()
-
-        while reader.Read() do
-            columns.Add
-                { name = reader.GetString(1).ToLowerInvariant()
-                  notNull = reader.GetInt32 3 <> 0
-                  primaryKeyOrdinal = reader.GetInt32 5 }
-
-        List.ofSeq columns
-
-    let private tableColumns conn table =
-        tableInfo conn table |> List.map (fun c -> c.name) |> Set.ofList
-
-    let private tablePrimaryKey conn table =
-        tableInfo conn table
-        |> List.choose (fun c ->
-            if c.primaryKeyOrdinal > 0 then
-                Some(c.primaryKeyOrdinal, c.name)
-            else
-                None)
-        |> List.sortBy fst
-        |> List.map snd
-
-    let private tableNotNullColumns conn table =
-        tableInfo conn table
-        |> List.filter (fun c -> c.notNull)
-        |> List.map (fun c -> c.name)
-        |> Set.ofList
-
-    let private tableSql (conn: SqliteConnection) table =
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT sql FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(@name);"
-        parameter cmd "@name" table
-
-        match cmd.ExecuteScalar() with
-        | :? string as sql -> sql
-        | _ -> failwithf "state.sqlite table '%s' has no schema SQL (corruption or unsupported schema)" table
-
-    let private normalizedTableSql conn table =
-        tableSql conn table
-        |> Seq.filter (fun c -> not (Char.IsWhiteSpace c))
-        |> Seq.map Char.ToLowerInvariant
-        |> Array.ofSeq
-        |> String
-
-    let private requireNormalizedSchema conn table (fragment: string) =
-        if not ((normalizedTableSql conn table).Contains(fragment, StringComparison.Ordinal)) then
-            failwithf
-                "state.sqlite table '%s' is missing required schema fragment %s (unsupported schema)"
-                table
-                fragment
-
-    let private validateSnapshotRows (conn: SqliteConnection) =
-        let maxSeq = validateEventSequence conn
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT id, watermark, state_json FROM snapshots ORDER BY id;"
-        use reader = cmd.ExecuteReader()
-
-        while reader.Read() do
-            let id = int (reader.GetInt64 0)
-
-            if id <> 1 then
-                failwithf "snapshot row id %d is invalid; only id = 1 is supported" id
-
-            let watermark = int (reader.GetInt64 1)
-            validateSnapshotWatermarkAgainst conn.DataSource maxSeq watermark
-            let stateJson = reader.GetString 2
-
-            try
-                let state = Json.deserialize<State> stateJson
-                validateState conn.DataSource state
-            with ex ->
-                failwithf
-                    "unreadable snapshot payload at id=%d in %s (corruption or unknown schema): %s"
-                    id
-                    conn.DataSource
-                    ex.Message
-
-    let private validateOutboxRows (conn: SqliteConnection) =
-        let maxSeq = validateEventSequence conn
-        let seen = Collections.Generic.HashSet<int64 * int64>()
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT id, seq, idx, command_json, status FROM outbox ORDER BY seq, idx;"
-        use reader = cmd.ExecuteReader()
-
-        while reader.Read() do
-            let id = reader.GetString 0
-            let storedSeq = reader.GetInt64 1
-            let storedIdx = reader.GetInt64 2
-            let idSeq, idIdx = orderOf id
-
-            if storedSeq < 1L || storedIdx < 0L then
-                failwithf "outbox row %s stores invalid seq/index %d:%d (corruption)" id storedSeq storedIdx
-
-            if storedSeq > maxSeq then
-                failwithf
-                    "outbox row %s references event seq %d beyond max event seq %d (corruption)"
-                    id
-                    storedSeq
-                    maxSeq
-
-            if (int64 idSeq, int64 idIdx) <> (storedSeq, storedIdx) then
-                failwithf "outbox row %s stores seq/index %d:%d (corruption)" id storedSeq storedIdx
-
-            if not (seen.Add(storedSeq, storedIdx)) then
-                failwithf "duplicate outbox order %d:%d in %s (corruption)" storedSeq storedIdx conn.DataSource
-
-            let commandJson = reader.GetString 3
-            let status = reader.GetString 4
-            parseStatus status |> ignore
-
-            try
-                Json.deserialize<Command> commandJson |> ignore
-            with ex ->
-                failwithf
-                    "unreadable outbox payload at id=%s in %s (corruption or unknown schema): %s"
-                    id
-                    conn.DataSource
-                    ex.Message
-
-    let private validateOutboxTarget (conn: SqliteConnection) (tx: SqliteTransaction) id =
-        let seq, idx = orderOf id
-        let maxSeq = validateEventSequenceTx conn (Some tx)
-
-        if int64 seq > maxSeq then
-            failwithf
-                "outbox id %s references event seq %d beyond max event seq %d (corruption or caller bug)"
-                id
-                seq
-                maxSeq
-
-        seq, idx
-
-    let private validateSchema (conn: SqliteConnection) =
-        let required =
-            [ "events", [ "seq"; "ts"; "event_json" ]
-              "snapshots", [ "id"; "watermark"; "state_json" ]
-              "outbox", [ "id"; "seq"; "idx"; "command_json"; "status" ]
-              "wakes", [ "ms" ]
-              "metadata", [ "key"; "value" ] ]
-
-        for table, columns in required do
-            if not (tableExists conn table) then
-                failwithf "state.sqlite is missing required table '%s' (corruption or unsupported store)" table
-
-            let actual = tableColumns conn table
-
-            for column in columns do
-                if not (Set.contains column actual) then
-                    failwithf
-                        "state.sqlite table '%s' is missing required column '%s' (corruption or unsupported schema)"
-                        table
-                        column
-
-        for table, pk in
-            [ "events", [ "seq" ]
-              "snapshots", [ "id" ]
-              "outbox", [ "id" ]
-              "wakes", [ "ms" ]
-              "metadata", [ "key" ] ] do
-            let actual = tablePrimaryKey conn table
-
-            if actual <> pk then
-                failwithf "state.sqlite table '%s' has primary key %A, expected %A (unsupported schema)" table actual pk
-
-        for table, columns in
-            [ "events", [ "ts"; "event_json" ]
-              "snapshots", [ "watermark"; "state_json" ]
-              "outbox", [ "id"; "seq"; "idx"; "command_json"; "status" ]
-              "metadata", [ "key"; "value" ] ] do
-            let actual = tableNotNullColumns conn table
-
-            for column in columns do
-                if not (Set.contains column actual) then
-                    failwithf "state.sqlite table '%s' column '%s' must be NOT NULL (unsupported schema)" table column
-
-        requireNormalizedSchema conn "snapshots" "check(id=1)"
-        requireNormalizedSchema conn "outbox" "check(statusin('queued','started','done'))"
-
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "SELECT value FROM metadata WHERE key = 'schema_version';"
-
-        match cmd.ExecuteScalar() with
-        | :? string as version when version = "1" -> ()
-        | null -> failwith "state.sqlite has no schema_version metadata (corruption or unsupported schema)"
-        | other -> failwithf "state.sqlite schema_version %O is unsupported" other
-
-        validateEventSequence conn |> ignore
-
-        do
-            use eventCmd = conn.CreateCommand()
-            eventCmd.CommandText <- "SELECT seq, event_json FROM events ORDER BY seq;"
-            use events = eventCmd.ExecuteReader()
-
-            while events.Read() do
-                let seq = events.GetInt64 0
-
-                try
-                    Json.deserialize<Event> (events.GetString 1) |> ignore
-                with ex ->
-                    failwithf
-                        "unreadable event payload at seq=%d in %s (corruption or unknown schema): %s"
-                        seq
-                        conn.DataSource
-                        ex.Message
-
-        validateSnapshotRows conn
-        validateOutboxRows conn
-
-    let private useRollbackJournal (conn: SqliteConnection) =
-        execScalar conn "PRAGMA journal_mode=DELETE;"
-
-    let private ensureSchema (conn: SqliteConnection) =
-        exec
-            conn
+    let private sequenceValue (SemanticSeq sequence) = sequence
+    let private revisionValue (Revision revision) = revision
+
+    let private callIdText (ToolCallId(SemanticSeq sequence, index)) = sprintf "%d:%d" sequence index
+
+    let private openConnection (dir: string) =
+        let builder = SqliteConnectionStringBuilder()
+        builder.DataSource <- statePath dir
+        builder.Mode <- SqliteOpenMode.ReadWriteCreate
+        builder.Pooling <- false
+        let connection = new SqliteConnection(builder.ToString())
+        connection.Open()
+
+        use command = connection.CreateCommand()
+        command.CommandText <- "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
+        command.ExecuteNonQuery() |> ignore
+        connection
+
+    let private parameter (command: SqliteCommand) (name: string) (value: obj) =
+        command.Parameters.AddWithValue(name, value) |> ignore
+
+    let private execute (connection: SqliteConnection) (sql: string) =
+        use command = connection.CreateCommand()
+        command.CommandText <- sql
+        command.ExecuteNonQuery() |> ignore
+
+    let private scalar (connection: SqliteConnection) (sql: string) : obj =
+        use command = connection.CreateCommand()
+        command.CommandText <- sql
+        command.ExecuteScalar()
+
+    let private requiredTables =
+        set
+            [ "metadata"
+              "semantic_events"
+              "inputs"
+              "snapshots"
+              "model_attempts"
+              "effect_attempts"
+              "deliveries"
+              "provider_artifacts"
+              "genesis"
+              "authority_revisions"
+              "catalog_revisions"
+              "catalog_bindings"
+              "wakes" ]
+
+    let private ensureSchema (connection: SqliteConnection) =
+        execute connection "PRAGMA journal_mode=DELETE;"
+
+        execute
+            connection
             """
-            CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY,
-                ts INTEGER NOT NULL,
-                event_json TEXT NOT NULL
-            );
-            """
-
-        exec
-            conn
-            """
-            CREATE TABLE IF NOT EXISTS snapshots (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                watermark INTEGER NOT NULL,
-                state_json TEXT NOT NULL
-            );
-            """
-
-        exec
-            conn
-            """
-            CREATE TABLE IF NOT EXISTS outbox (
-                id TEXT NOT NULL PRIMARY KEY,
-                seq INTEGER NOT NULL,
-                idx INTEGER NOT NULL,
-                command_json TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('Queued', 'Started', 'Done'))
-            );
-            """
-
-        exec conn "CREATE INDEX IF NOT EXISTS idx_outbox_order ON outbox(seq, idx);"
-
-        exec
-            conn
-            """
-            CREATE TABLE IF NOT EXISTS wakes (
-                ms INTEGER PRIMARY KEY
-            );
-            """
-
-        exec
-            conn
-            """
-            CREATE TABLE IF NOT EXISTS metadata (
+            CREATE TABLE metadata (
                 key TEXT NOT NULL PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE semantic_events (
+                seq INTEGER NOT NULL PRIMARY KEY CHECK (seq > 0),
+                ts INTEGER NOT NULL,
+                event_json TEXT NOT NULL
+            );
+            CREATE TABLE inputs (
+                principal TEXT NOT NULL,
+                input_id TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                seq INTEGER NOT NULL UNIQUE REFERENCES semantic_events(seq),
+                PRIMARY KEY (principal, input_id)
+            );
+            CREATE TABLE snapshots (
+                id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+                watermark INTEGER NOT NULL CHECK (watermark >= 0),
+                state_json TEXT NOT NULL
+            );
+            CREATE TABLE authority_revisions (
+                revision TEXT NOT NULL PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE catalog_revisions (
+                revision TEXT NOT NULL PRIMARY KEY,
+                catalog_json TEXT NOT NULL
+            );
+            CREATE TABLE catalog_bindings (
+                revision TEXT NOT NULL,
+                contract_digest TEXT NOT NULL,
+                implementation_digest TEXT NOT NULL,
+                PRIMARY KEY (revision, contract_digest),
+                FOREIGN KEY (revision) REFERENCES catalog_revisions(revision)
+            );
+            CREATE TABLE model_attempts (
+                id TEXT NOT NULL PRIMARY KEY,
+                status TEXT NOT NULL CHECK (status IN ('Open','Accepted','Failed','Interrupted')),
+                attempt_json TEXT NOT NULL
+            );
+            CREATE TABLE effect_attempts (
+                call_id TEXT NOT NULL PRIMARY KEY,
+                status TEXT NOT NULL CHECK (status IN ('Open','Terminal')),
+                attempt_json TEXT NOT NULL
+            );
+            CREATE TABLE deliveries (
+                seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
+                text TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('Pending','Delivered'))
+            );
+            CREATE TABLE provider_artifacts (
+                reply_seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
+                artifact_json TEXT NOT NULL
+            );
+            CREATE TABLE genesis (
+                id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+                genesis_json TEXT NOT NULL
+            );
+            CREATE TABLE wakes (
+                ms INTEGER NOT NULL PRIMARY KEY
+            );
+            INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
             """
 
-        use cmd = conn.CreateCommand()
-        cmd.CommandText <- "INSERT OR IGNORE INTO metadata(key, value) VALUES ('schema_version', '1');"
-        cmd.ExecuteNonQuery() |> ignore
+    let private tableNames (connection: SqliteConnection) =
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT name FROM sqlite_master WHERE type='table';"
+        use reader = command.ExecuteReader()
+        let names = ResizeArray<string>()
 
-    let private fileBackedAuthorityArtifacts (dir: string) =
-        [ Path.Combine(dir, "ledger.jsonl")
-          Path.Combine(dir, "snapshot.json")
-          Path.Combine(dir, "outbox")
-          Path.Combine(dir, "wakes") ]
-        |> List.filter (fun path -> File.Exists path || Directory.Exists path)
+        while reader.Read() do
+            names.Add(reader.GetString 0)
 
-    let private sqliteWalSidecars (dir: string) =
-        [ statePath dir + "-wal"; statePath dir + "-shm" ] |> List.filter File.Exists
+        Set.ofSeq names
+
+    let private validateSchema (connection: SqliteConnection) =
+        let present = tableNames connection
+
+        if not (Set.isSubset requiredTables present) then
+            let missing = Set.difference requiredTables present |> String.concat ", "
+            failwithf "state.sqlite uses an unsupported development schema (missing: %s); choose a new store" missing
+
+        let version =
+            scalar connection "SELECT value FROM metadata WHERE key='schema_version';"
+
+        if not (obj.Equals(version, "1")) then
+            failwithf "state.sqlite schema_version %O is unsupported" version
 
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
-
-        let dbPath = statePath dir
-        let creating = not (File.Exists dbPath)
-
-        match fileBackedAuthorityArtifacts dir with
-        | [] -> ()
-        | found ->
-            failwithf
-                "file-backed store authority found beside SQLite store path: %s — migrate it explicitly or choose a new store"
-                (String.concat ", " found)
-
-        match sqliteWalSidecars dir with
-        | [] -> ()
-        | found ->
-            failwithf
-                "SQLite WAL sidecar authority found beside state.sqlite: %s — checkpoint or migrate it explicitly before running"
-                (String.concat ", " found)
+        let creating = not (File.Exists(statePath dir))
+        use connection = openConnection dir
 
         if creating then
-            ()
-        elif FileInfo(dbPath).Length = 0L then
-            failwithf "state.sqlite at %s is empty (corruption) — refusing to initialize it as a fresh store" dbPath
-
-        use conn = openConnection dir
-        useRollbackJournal conn
-        if creating then ensureSchema conn else validateSchema conn
+            ensureSchema connection
+        else
+            validateSchema connection
 
         for child in [ "memory"; "blobs"; "logs" ] do
             Directory.CreateDirectory(Path.Combine(dir, child)) |> ignore
 
-    // ---- store lock: one process per store (single-writer safety) ----
-    //
-    // Hold an exclusive OS handle on <dir>/lock for the process's life; a second process on the same store gets None
-    // and must refuse to run. The OS releases the handle on exit OR crash, so there is no stale-lock problem. Caller
-    // keeps the returned handle alive (a dropped/GC'd handle would release the lock).
+    let schemaVersion (dir: string) =
+        use connection = openConnection dir
+        validateSchema connection
+
+        scalar connection "SELECT value FROM metadata WHERE key='schema_version';" :?> string
+        |> int
+
     let acquireLock (dir: string) : IDisposable option =
         Directory.CreateDirectory dir |> ignore
 
         try
-            Some(
-                new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
-                :> IDisposable
-            )
+            Some(new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         with _ ->
             None
 
-    // ---- event log (append-only commits) ----
+    let private digest (text: string) =
+        SHA256.HashData(Encoding.UTF8.GetBytes text)
+        |> Array.map (fun (value: byte) -> value.ToString "x2")
+        |> String.concat ""
 
-    let private insertEvent (conn: SqliteConnection) (tx: SqliteTransaction) seq ts event =
-        requireNextEventSeq conn tx seq
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-        cmd.CommandText <- "INSERT INTO events(seq, ts, event_json) VALUES (@seq, @ts, @event_json);"
-        parameter cmd "@seq" (int64 seq)
-        parameter cmd "@ts" ts
-        parameter cmd "@event_json" (Json.serialize event)
-        cmd.ExecuteNonQuery() |> ignore
+    let private currentHead (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT COALESCE(MAX(seq), 0) FROM semantic_events;"
+        command.ExecuteScalar() |> Convert.ToInt64
 
-    let appendEvent (dir: string) (seq: int) (ts: int64) (event: Event) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        insertEvent conn tx seq ts event
-        tx.Commit()
+    let private requireStateHead (expected: int64) (state: State) =
+        if sequenceValue state.head <> expected then
+            failwithf "state head %d does not match semantic sequence %d" (sequenceValue state.head) expected
 
-    let readLedgerAfter (dir: string) (watermark: int) : LedgerRecord list =
-        if not (File.Exists(statePath dir)) then
-            []
+    let private currentState (connection: SqliteConnection) (transaction: SqliteTransaction) (head: int64) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id=1;"
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            let watermark = reader.GetInt64 0
+            let state = Json.deserialize<State> (reader.GetString 1)
+
+            if watermark <> head || sequenceValue state.head <> head then
+                failwith "the authoritative snapshot does not match semantic history"
+
+            state
+        elif head = 0L then
+            State.initial
         else
-            use conn = openConnection dir
-            validateEventSequence conn |> ignore
-            use cmd = conn.CreateCommand()
-            cmd.CommandText <- "SELECT seq, ts, event_json FROM events WHERE seq > @watermark ORDER BY seq;"
-            parameter cmd "@watermark" (int64 watermark)
-            use reader = cmd.ExecuteReader()
-            let records = ResizeArray<LedgerRecord>()
-            let mutable expected = watermark + 1
+            failwith "semantic history has no authoritative snapshot"
 
-            while reader.Read() do
-                let seq = int (reader.GetInt64 0)
-                let ts = reader.GetInt64 1
-                let eventJson = reader.GetString 2
+    let private insertSemantic
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (timestamp: int64)
+        (event: Event)
+        (state: State)
+        =
+        let sequence = currentHead connection transaction + 1L
+        let before = currentState connection transaction (sequence - 1L)
 
-                if seq <> expected then
-                    failwithf
-                        "ledger event gap after watermark %d: expected seq %d, found seq %d (corruption)"
-                        watermark
-                        expected
-                        seq
+        if Decide.absorbs before event then
+            failwithf "semantic event at sequence %d is not admissible" sequence
 
-                try
-                    records.Add
-                        { seq = seq
-                          ts = ts
-                          event = Json.deserialize<Event> eventJson }
-                with ex ->
-                    failwithf "unreadable ledger event at seq %d (corruption or unknown schema): %s" seq ex.Message
+        let expected, _ = Decide.decide before event
 
-                expected <- seq + 1
+        if expected <> state then
+            failwithf "supplied state does not equal the fold at semantic sequence %d" sequence
 
-            List.ofSeq records
+        requireStateHead sequence state
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "INSERT INTO semantic_events(seq, ts, event_json) VALUES (@seq, @ts, @event);"
+        parameter command "@seq" sequence
+        parameter command "@ts" timestamp
+        parameter command "@event" (Json.serialize event)
+        command.ExecuteNonQuery() |> ignore
+        SemanticSeq sequence
 
-    // ---- snapshot (current recovery anchor; watermark = the seq it reflects) ----
+    let private writeSnapshot
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (watermark: SemanticSeq)
+        (state: State)
+        =
+        requireStateHead (sequenceValue watermark) state
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
 
-    let private writeSnapshotTx (conn: SqliteConnection) (tx: SqliteTransaction) watermark state =
-        validateSnapshotWatermark conn (Some tx) watermark
-        validateState conn.DataSource state
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-
-        cmd.CommandText <-
+        command.CommandText <-
             """
-            INSERT INTO snapshots(id, watermark, state_json)
-            VALUES (1, @watermark, @state_json)
-            ON CONFLICT(id) DO UPDATE SET
-                watermark = excluded.watermark,
-                state_json = excluded.state_json;
+            INSERT INTO snapshots(id, watermark, state_json) VALUES (1, @watermark, @state)
+            ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark, state_json=excluded.state_json;
             """
 
-        parameter cmd "@watermark" (int64 watermark)
-        parameter cmd "@state_json" (Json.serialize state)
-        cmd.ExecuteNonQuery() |> ignore
-
-    let writeSnapshot (dir: string) (watermark: int) (state: State) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        writeSnapshotTx conn tx watermark state
-        tx.Commit()
+        parameter command "@watermark" (sequenceValue watermark)
+        parameter command "@state" (Json.serialize state)
+        command.ExecuteNonQuery() |> ignore
 
     let readSnapshot (dir: string) : Snapshot option =
-        if not (File.Exists(statePath dir)) then
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id=1;"
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            let watermark = SemanticSeq(reader.GetInt64 0)
+            let state = Json.deserialize<State> (reader.GetString 1)
+            requireStateHead (sequenceValue watermark) state
+
+            Some { watermark = watermark; state = state }
+        else
             None
+
+    let readSemanticAfter (dir: string) (watermark: SemanticSeq) : SemanticRecord list =
+        use connection = openConnection dir
+
+        let (SemanticSeq requested) = watermark
+
+        if requested < 0L then
+            invalidArg "watermark" "a semantic watermark cannot be negative"
+
+        use validate = connection.CreateCommand()
+        validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
+
+        use summary = validate.ExecuteReader()
+        summary.Read() |> ignore
+        let count = summary.GetInt64 0
+        let minimum = summary.GetInt64 1
+        let maximum = summary.GetInt64 2
+        summary.Close()
+
+        if (count > 0L && (minimum <> 1L || maximum <> count)) || requested > maximum then
+            failwith "semantic history is not a gapless sequence from genesis"
+
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT seq, ts, event_json FROM semantic_events WHERE seq > @watermark ORDER BY seq;"
+        parameter command "@watermark" (sequenceValue watermark)
+        use reader = command.ExecuteReader()
+        let records = ResizeArray<SemanticRecord>()
+
+        while reader.Read() do
+            records.Add
+                { sequence = SemanticSeq(reader.GetInt64 0)
+                  timestamp = reader.GetInt64 1
+                  event = Json.deserialize<Event> (reader.GetString 2) }
+
+        List.ofSeq records
+
+    let writeRecoverySnapshot (dir: string) (watermark: SemanticSeq) (state: State) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        writeSnapshot connection transaction watermark state
+        transaction.Commit()
+
+    let private inputIdentityAndDigest event =
+        let inputId, principal =
+            match event with
+            | Input(InputId inputId, Principal principal, _) -> inputId, principal
+            | _ -> invalidArg "event" "input persistence accepts Input only"
+
+        let payloadDigest = digest (Json.serialize event)
+        inputId, principal, payloadDigest
+
+    let checkInput (dir: string) (rawEvent: Event) : ExistingInput option =
+        let inputId, principal, payloadDigest = inputIdentityAndDigest rawEvent
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "SELECT payload_digest, seq FROM inputs WHERE principal=@principal AND input_id=@input_id;"
+
+        parameter command "@principal" principal
+        parameter command "@input_id" inputId
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            let storedDigest = reader.GetString 0
+            let storedSequence = SemanticSeq(reader.GetInt64 1)
+
+            if storedDigest = payloadDigest then
+                Some(ExistingDuplicate storedSequence)
+            else
+                Some ExistingConflict
         else
-            use conn = openConnection dir
-            validateEventSequence conn |> ignore
+            None
 
-            let row =
-                use cmd = conn.CreateCommand()
-                cmd.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id = 1;"
-                use reader = cmd.ExecuteReader()
+    let commitInput
+        (dir: string)
+        (timestamp: int64)
+        (rawEvent: Event)
+        (admittedEvent: Event)
+        (state: State)
+        : InputCommit =
+        let inputId, principal, payloadDigest = inputIdentityAndDigest rawEvent
+        let admittedInputId, admittedPrincipal, _ = inputIdentityAndDigest admittedEvent
 
-                if reader.Read() then
-                    Some(int (reader.GetInt64 0), reader.GetString 1)
+        if admittedInputId <> inputId || admittedPrincipal <> principal then
+            invalidArg "admittedEvent" "input admission cannot change principal or input id"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use existing = connection.CreateCommand()
+        existing.Transaction <- transaction
+
+        existing.CommandText <-
+            "SELECT payload_digest, seq FROM inputs WHERE principal=@principal AND input_id=@input_id;"
+
+        parameter existing "@principal" principal
+        parameter existing "@input_id" inputId
+        use reader = existing.ExecuteReader()
+
+        if reader.Read() then
+            let storedDigest = reader.GetString 0
+            let storedSequence = SemanticSeq(reader.GetInt64 1)
+            reader.Close()
+            transaction.Commit()
+
+            if storedDigest = payloadDigest then
+                InputDuplicate storedSequence
+            else
+                InputConflict
+        else
+            reader.Close()
+            let sequence = insertSemantic connection transaction timestamp admittedEvent state
+            use insert = connection.CreateCommand()
+            insert.Transaction <- transaction
+
+            insert.CommandText <-
+                "INSERT INTO inputs(principal, input_id, payload_digest, seq) VALUES (@principal, @input_id, @digest, @seq);"
+
+            parameter insert "@principal" principal
+            parameter insert "@input_id" inputId
+            parameter insert "@digest" payloadDigest
+            parameter insert "@seq" (sequenceValue sequence)
+            insert.ExecuteNonQuery() |> ignore
+            writeSnapshot connection transaction sequence state
+            transaction.Commit()
+            InputCommitted sequence
+
+    let commitPreOpenRefusal (dir: string) (timestamp: int64) (event: Event) (state: State) : SemanticSeq =
+        match event with
+        | ToolResolved(_, Refused _) ->
+            use connection = openConnection dir
+            use transaction = connection.BeginTransaction()
+            let sequence = insertSemantic connection transaction timestamp event state
+            writeSnapshot connection transaction sequence state
+            transaction.Commit()
+            sequence
+        | _ -> invalidArg "event" "only a pre-open Refused tool outcome can commit without an attempt"
+
+    let private insertRevision (table: string) (revision: Revision) (payload: string) (dir: string) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use read = connection.CreateCommand()
+        read.Transaction <- transaction
+
+        read.CommandText <-
+            sprintf
+                "SELECT %s FROM %s WHERE revision=@revision;"
+                (if table = "authority_revisions" then
+                     "payload_json"
+                 else
+                     "catalog_json")
+                table
+
+        parameter read "@revision" (revisionValue revision)
+        let existing = read.ExecuteScalar()
+
+        if isNull existing then
+            use insert = connection.CreateCommand()
+            insert.Transaction <- transaction
+
+            let column =
+                if table = "authority_revisions" then
+                    "payload_json"
                 else
-                    None
+                    "catalog_json"
 
-            match row with
-            | Some(watermark, stateJson) ->
-                validateSnapshotWatermark conn None watermark
+            insert.CommandText <- sprintf "INSERT INTO %s(revision, %s) VALUES (@revision, @payload);" table column
+            parameter insert "@revision" (revisionValue revision)
+            parameter insert "@payload" payload
+            insert.ExecuteNonQuery() |> ignore
+        elif unbox<string> existing <> payload then
+            failwithf "revision %s was reused with conflicting content" (revisionValue revision)
 
-                try
-                    let state = Json.deserialize<State> stateJson
-                    validateState (statePath dir) state
+        transaction.Commit()
 
-                    Some { watermark = watermark; state = state }
-                with ex ->
-                    failwithf
-                        "unreadable snapshot in %s (corruption) — refusing to run rather than replay from zero and redrive pruned commands: %s"
-                        (statePath dir)
-                        ex.Message
-            | None -> None
+    let registerAuthority (dir: string) (revision: Revision) (payload: string) =
+        insertRevision "authority_revisions" revision payload dir
 
-    // ---- outbox (idempotent durable command staging) ----
+    let registerCatalogBindings (dir: string) (catalog: ToolCatalogView) (bindings: (ToolContractRef * Digest) list) =
+        let expected = catalog.tools |> List.map _.contract |> Set.ofList
+        let provided = bindings |> List.map fst |> Set.ofList
 
-    let private putOutboxIfAbsentTx (conn: SqliteConnection) (tx: SqliteTransaction) (e: OutboxEntry) =
-        let seq, idx = validateOutboxTarget conn tx e.id
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
+        if expected <> provided || List.length bindings <> Set.count provided then
+            invalidArg "bindings" "catalog activation requires exactly one implementation binding per tool contract"
 
-        cmd.CommandText <-
-            """
-            INSERT OR IGNORE INTO outbox(id, seq, idx, command_json, status)
-            VALUES (@id, @seq, @idx, @command_json, @status);
-            """
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use readCatalog = connection.CreateCommand()
+        readCatalog.Transaction <- transaction
+        readCatalog.CommandText <- "SELECT catalog_json FROM catalog_revisions WHERE revision=@revision;"
+        parameter readCatalog "@revision" (revisionValue catalog.revision)
+        let catalogJson = Json.serialize catalog
 
-        parameter cmd "@id" e.id
-        parameter cmd "@seq" (int64 seq)
-        parameter cmd "@idx" (int64 idx)
-        parameter cmd "@command_json" (Json.serialize e.command)
-        parameter cmd "@status" (statusText e.status)
-        cmd.ExecuteNonQuery() |> ignore
+        match readCatalog.ExecuteScalar() with
+        | null ->
+            use insertCatalog = connection.CreateCommand()
+            insertCatalog.Transaction <- transaction
 
-    let putOutboxIfAbsent (dir: string) (e: OutboxEntry) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        putOutboxIfAbsentTx conn tx e
-        tx.Commit()
+            insertCatalog.CommandText <-
+                "INSERT INTO catalog_revisions(revision, catalog_json) VALUES (@revision, @catalog);"
 
-    let updateOutbox (dir: string) (e: OutboxEntry) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        let seq, idx = validateOutboxTarget conn tx e.id
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
+            parameter insertCatalog "@revision" (revisionValue catalog.revision)
+            parameter insertCatalog "@catalog" catalogJson
+            insertCatalog.ExecuteNonQuery() |> ignore
+        | existing when unbox<string> existing = catalogJson -> ()
+        | _ -> failwithf "revision %s was reused with conflicting content" (revisionValue catalog.revision)
 
-        cmd.CommandText <-
-            """
-            INSERT INTO outbox(id, seq, idx, command_json, status)
-            VALUES (@id, @seq, @idx, @command_json, @status)
-            ON CONFLICT(id) DO UPDATE SET
-                seq = excluded.seq,
-                idx = excluded.idx,
-                command_json = excluded.command_json,
-                status = excluded.status;
-            """
+        for contract, implementation in bindings do
+            let (Digest contractDigest) = contract.contractDigest
+            let (Digest implementationDigest) = implementation
+            use read = connection.CreateCommand()
+            read.Transaction <- transaction
 
-        parameter cmd "@id" e.id
-        parameter cmd "@seq" (int64 seq)
-        parameter cmd "@idx" (int64 idx)
-        parameter cmd "@command_json" (Json.serialize e.command)
-        parameter cmd "@status" (statusText e.status)
-        cmd.ExecuteNonQuery() |> ignore
-        tx.Commit()
+            read.CommandText <-
+                "SELECT implementation_digest FROM catalog_bindings WHERE revision=@revision AND contract_digest=@contract;"
 
-    // Mark an entry Done once its result-bearing event (Reply / ToolResolved / ModelError) is journaled — so a crash before
-    // this leaves the entry redrivable, never lost. No-op if absent.
-    let markDone (dir: string) (id: string) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-        cmd.CommandText <- "UPDATE outbox SET status = 'Done' WHERE id = @id;"
-        parameter cmd "@id" id
-        cmd.ExecuteNonQuery() |> ignore
-        tx.Commit()
+            parameter read "@revision" (revisionValue catalog.revision)
+            parameter read "@contract" contractDigest
 
-    let readOutbox (dir: string) : OutboxEntry list =
-        if not (File.Exists(statePath dir)) then
-            []
+            match read.ExecuteScalar() with
+            | null ->
+                use insert = connection.CreateCommand()
+                insert.Transaction <- transaction
+
+                insert.CommandText <-
+                    "INSERT INTO catalog_bindings(revision, contract_digest, implementation_digest) VALUES (@revision, @contract, @implementation);"
+
+                parameter insert "@revision" (revisionValue catalog.revision)
+                parameter insert "@contract" contractDigest
+                parameter insert "@implementation" implementationDigest
+                insert.ExecuteNonQuery() |> ignore
+            | existing when unbox<string> existing = implementationDigest -> ()
+            | _ -> failwith "catalog binding revision was reused with a different implementation"
+
+        transaction.Commit()
+
+    let private requireRevision
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (table: string)
+        (revision: Revision)
+        =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- sprintf "SELECT COUNT(*) FROM %s WHERE revision=@revision;" table
+        parameter command "@revision" (revisionValue revision)
+
+        if Convert.ToInt64(command.ExecuteScalar()) <> 1L then
+            failwithf "unknown %s revision %s" table (revisionValue revision)
+
+    let createGenesis (dir: string) (genesis: GenesisAuthority) (state: State) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use read = connection.CreateCommand()
+        read.Transaction <- transaction
+        read.CommandText <- "SELECT genesis_json FROM genesis WHERE id=1;"
+        let existing = read.ExecuteScalar()
+        let json = Json.serialize genesis
+
+        if isNull existing then
+            if currentHead connection transaction <> 0L then
+                failwith "genesis must precede semantic history"
+
+            use insert = connection.CreateCommand()
+            insert.Transaction <- transaction
+            insert.CommandText <- "INSERT INTO genesis(id, genesis_json) VALUES (1, @genesis);"
+            parameter insert "@genesis" json
+            insert.ExecuteNonQuery() |> ignore
+            writeSnapshot connection transaction (SemanticSeq 0L) state
+        elif unbox<string> existing <> json then
+            failwith "conflicting genesis for existing store"
+
+        transaction.Commit()
+
+    let readGenesis (dir: string) : GenesisAuthority option =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT genesis_json FROM genesis WHERE id=1;"
+
+        match command.ExecuteScalar() with
+        | null -> None
+        | json -> Some(Json.deserialize<GenesisAuthority> (unbox<string> json))
+
+    let private modelStatus (status: ModelAttemptStatus) =
+        match status with
+        | ModelOpen -> "Open"
+        | ModelAccepted -> "Accepted"
+        | ModelFailed -> "Failed"
+        | ModelInterrupted -> "Interrupted"
+
+    let private parseModelAttempt storedStatus json =
+        let attempt = Json.deserialize<ModelAttempt> json
+
+        if modelStatus attempt.status <> storedStatus then
+            failwithf "model attempt %s status column contradicts its record" attempt.id
+
+        attempt
+
+    let openModelAttempt (dir: string) (attempt: ModelAttempt) =
+        if attempt.status <> ModelOpen then
+            invalidArg "attempt" "a new model attempt must be Open"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let head = currentHead connection transaction
+        let state = currentState connection transaction head
+
+        if not (Decide.due state) then
+            failwith "a model attempt can open only when the semantic state is due"
+
+        if attempt.basedOn <> SemanticSeq head then
+            failwith "model attempt frontier does not match the current semantic head"
+
+        use openCount = connection.CreateCommand()
+        openCount.Transaction <- transaction
+        openCount.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
+
+        if Convert.ToInt64(openCount.ExecuteScalar()) <> 0L then
+            failwith "the current semantic step already has an open model attempt"
+
+        requireRevision connection transaction "authority_revisions" attempt.authorityRevision
+        requireRevision connection transaction "catalog_revisions" attempt.catalogRevision
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "INSERT INTO model_attempts(id, status, attempt_json) VALUES (@id, 'Open', @attempt);"
+        parameter command "@id" attempt.id
+        parameter command "@attempt" (Json.serialize attempt)
+        command.ExecuteNonQuery() |> ignore
+        transaction.Commit()
+
+    let private readModelAttempt
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (id: string)
+        : ModelAttempt option =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT status, attempt_json FROM model_attempts WHERE id=@id;"
+        parameter command "@id" id
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            Some(parseModelAttempt (reader.GetString 0) (reader.GetString 1))
         else
-            use conn = openConnection dir
-            use cmd = conn.CreateCommand()
-            cmd.CommandText <- "SELECT id, command_json, status FROM outbox ORDER BY seq, idx;"
-            use reader = cmd.ExecuteReader()
-            let entries = ResizeArray<OutboxEntry>()
+            None
 
-            while reader.Read() do
-                let id = reader.GetString 0
-                let commandJson = reader.GetString 1
-                let status = reader.GetString 2 |> parseStatus
+    let private updateModelAttempt
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (attempt: ModelAttempt)
+        =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "UPDATE model_attempts SET status=@status, attempt_json=@attempt WHERE id=@id;"
+        parameter command "@status" (modelStatus attempt.status)
+        parameter command "@attempt" (Json.serialize attempt)
+        parameter command "@id" attempt.id
+        command.ExecuteNonQuery() |> ignore
 
-                try
-                    entries.Add
-                        { id = id
-                          command = Json.deserialize<Command> commandJson
-                          status = status }
-                with ex ->
-                    failwithf "unreadable outbox entry %s (corruption or unknown schema): %s" id ex.Message
+    let failModelAttempt (dir: string) (id: string) (error: string) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
 
-            List.ofSeq entries
+        match readModelAttempt connection transaction id with
+        | Some attempt when attempt.status = ModelOpen ->
+            updateModelAttempt
+                connection
+                transaction
+                { attempt with
+                    status = ModelFailed
+                    error = Some error }
+        | Some _ -> failwithf "model attempt %s is not open" id
+        | None -> failwithf "unknown model attempt %s" id
 
-    // Drop only `Done` entries whose fold is at-or-below the snapshot watermark: such a fold is never re-folded
-    // (recovery is strictly `seq > watermark`), so deletion can't be undone by a replay re-creating the entry.
-    // An unconditional delete would let recovery resurrect a done command for redrive (double-dispatch).
-    let pruneCompleted (dir: string) (watermark: int) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-        cmd.CommandText <- "DELETE FROM outbox WHERE status = 'Done' AND seq <= @watermark;"
-        parameter cmd "@watermark" (int64 watermark)
-        cmd.ExecuteNonQuery() |> ignore
-        tx.Commit()
+        transaction.Commit()
 
-    // ---- atomic commit path ----
+    let interruptOpenModelAttempts (dir: string) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT attempt_json FROM model_attempts WHERE status='Open';"
+        use reader = command.ExecuteReader()
+        let attempts = ResizeArray<ModelAttempt>()
 
-    let commitFold (dir: string) (seq: int) (ts: int64) (event: Event) (state: State) (commands: Command list) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        insertEvent conn tx seq ts event
+        while reader.Read() do
+            let attempt = Json.deserialize<ModelAttempt> (reader.GetString 0)
 
-        commands
-        |> List.iteri (fun idx command ->
-            putOutboxIfAbsentTx
-                conn
-                tx
-                { id = sprintf "%d:%d" seq idx
-                  command = command
-                  status = Queued })
+            if attempt.status <> ModelOpen then
+                failwithf "model attempt %s status column contradicts its record" attempt.id
 
-        writeSnapshotTx conn tx seq state
-        tx.Commit()
+            attempts.Add attempt
 
-    // ---- armed wakes (scheduled wake occasions; the sole spontaneous trigger — there is no imposed heartbeat) ----
+        reader.Close()
 
-    let armWake (dir: string) (Instant ms) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-        cmd.CommandText <- "INSERT OR IGNORE INTO wakes(ms) VALUES (@ms);"
-        parameter cmd "@ms" ms
-        cmd.ExecuteNonQuery() |> ignore
-        tx.Commit()
+        for attempt in attempts do
+            updateModelAttempt
+                connection
+                transaction
+                { attempt with
+                    status = ModelInterrupted
+                    error = Some "process interrupted" }
+
+        transaction.Commit()
+        attempts.Count
+
+    let acceptModelReply
+        (dir: string)
+        (attemptId: string)
+        (timestamp: int64)
+        (event: Event)
+        (state: State)
+        (artifact: string option)
+        : SemanticSeq =
+        let turn =
+            match event with
+            | Reply(turn, _) -> turn
+            | _ -> invalidArg "event" "acceptModelReply accepts Reply only"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+
+        let attempt =
+            match readModelAttempt connection transaction attemptId with
+            | Some attempt when attempt.status = ModelOpen -> attempt
+            | Some _ -> failwithf "model attempt %s is not open" attemptId
+            | None -> failwithf "unknown model attempt %s" attemptId
+
+        use catalogCommand = connection.CreateCommand()
+        catalogCommand.Transaction <- transaction
+        catalogCommand.CommandText <- "SELECT catalog_json FROM catalog_revisions WHERE revision=@revision;"
+        parameter catalogCommand "@revision" (revisionValue attempt.catalogRevision)
+
+        let catalog =
+            match catalogCommand.ExecuteScalar() with
+            | null -> failwith "the model attempt references an unknown catalog"
+            | json -> Json.deserialize<ToolCatalogView> (unbox<string> json)
+
+        let offeredContracts = catalog.tools |> List.map _.contract |> Set.ofList
+        let replySequence = SemanticSeq(currentHead connection transaction + 1L)
+
+        let calls =
+            match event with
+            | Reply(_, parts) ->
+                parts
+                |> List.choose (function
+                    | ReplyPart.ToolCall(id, contract, _) -> Some(id, contract)
+                    | ReplyPart.ReplyContent _ -> None)
+            | _ -> []
+
+        calls
+        |> List.iteri (fun index (id, contract) ->
+            if id <> ToolCallId(replySequence, index) then
+                failwith "tool call ids must be ordered children of their reply sequence"
+
+            if not (Set.contains contract offeredContracts) then
+                failwith "reply called a contract absent from its recorded catalog")
+
+        if
+            turn.basedOn <> attempt.basedOn
+            || turn.frameDigest <> attempt.frameDigest
+            || turn.model <> attempt.model
+            || turn.catalogRevision <> attempt.catalogRevision
+        then
+            failwith "reply lineage does not match its model attempt"
+
+        let sequence = insertSemantic connection transaction timestamp event state
+
+        updateModelAttempt
+            connection
+            transaction
+            { attempt with
+                status = ModelAccepted
+                replySeq = Some sequence }
+
+        match artifact with
+        | Some value ->
+            let record =
+                { replySeq = sequence
+                  basedOn = attempt.basedOn
+                  frameDigest = attempt.frameDigest
+                  model = attempt.model
+                  provider = attempt.provider
+                  endpoint = attempt.endpoint
+                  credentialPrincipal = attempt.credentialPrincipal
+                  authorityRevision = attempt.authorityRevision
+                  catalogRevision = attempt.catalogRevision
+                  artifactDigest = Digest(digest value)
+                  artifact = value }
+
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            command.CommandText <- "INSERT INTO provider_artifacts(reply_seq, artifact_json) VALUES (@seq, @artifact);"
+            parameter command "@seq" (sequenceValue sequence)
+            parameter command "@artifact" (Json.serialize record)
+            command.ExecuteNonQuery() |> ignore
+        | None -> ()
+
+        let text =
+            match event with
+            | Reply(_, parts) ->
+                parts
+                |> List.choose (function
+                    | ReplyPart.ReplyContent(Text value) -> Some value
+                    | _ -> None)
+                |> String.concat ""
+            | _ -> ""
+
+        if text <> "" then
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            command.CommandText <- "INSERT INTO deliveries(seq, text, status) VALUES (@seq, @text, 'Pending');"
+            parameter command "@seq" (sequenceValue sequence)
+            parameter command "@text" text
+            command.ExecuteNonQuery() |> ignore
+
+        writeSnapshot connection transaction sequence state
+        transaction.Commit()
+        sequence
+
+    let readModelAttempts (dir: string) : ModelAttempt list =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT status, attempt_json FROM model_attempts ORDER BY rowid;"
+        use reader = command.ExecuteReader()
+        let attempts = ResizeArray<ModelAttempt>()
+
+        while reader.Read() do
+            attempts.Add(parseModelAttempt (reader.GetString 0) (reader.GetString 1))
+
+        List.ofSeq attempts
+
+    let private effectStatus (status: EffectAttemptStatus) =
+        match status with
+        | EffectOpen -> "Open"
+        | EffectTerminal -> "Terminal"
+
+    let private parseEffectAttempt storedStatus json =
+        let attempt = Json.deserialize<EffectAttempt> json
+
+        if effectStatus attempt.status <> storedStatus then
+            failwithf "effect attempt %s status column contradicts its record" (callIdText attempt.callId)
+
+        attempt
+
+    let tryReadEffectAttempt (dir: string) (callId: ToolCallId) : EffectAttempt option =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT status, attempt_json FROM effect_attempts WHERE call_id=@call_id;"
+        parameter command "@call_id" (callIdText callId)
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            Some(parseEffectAttempt (reader.GetString 0) (reader.GetString 1))
+        else
+            None
+
+    let private requireEffectLineage
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (attempt: EffectAttempt)
+        =
+        let head = currentHead connection transaction
+        let state = currentState connection transaction head
+
+        match state.pendingToolCalls with
+        | pending :: _ when
+            pending.id = attempt.callId
+            && pending.contract = attempt.contract
+            && pending.args = attempt.args
+            ->
+            ()
+        | _ -> failwith "effect attempt does not match the authoritative pending call"
+
+        let (ToolCallId(SemanticSeq replySequence, _)) = attempt.callId
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT event_json FROM semantic_events WHERE seq=@seq;"
+        parameter command "@seq" replySequence
+
+        match command.ExecuteScalar() with
+        | null -> failwith "effect attempt references a missing semantic reply"
+        | json ->
+            match Json.deserialize<Event> (unbox<string> json) with
+            | Reply(turn, parts) ->
+                if turn.catalogRevision <> attempt.catalogRevision then
+                    failwith "effect attempt catalog does not match its semantic reply"
+
+                let exactCall =
+                    parts
+                    |> List.exists (function
+                        | ReplyPart.ToolCall(id, contract, args) ->
+                            id = attempt.callId && contract = attempt.contract && args = attempt.args
+                        | ReplyPart.ReplyContent _ -> false)
+
+                if not exactCall then
+                    failwith "effect attempt does not match a call in its semantic reply"
+            | _ -> failwith "effect attempt call id does not identify a semantic reply"
+
+    let readCallCatalogRevision (dir: string) (ToolCallId(SemanticSeq replySequence, _) as callId) =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT event_json FROM semantic_events WHERE seq=@seq;"
+        parameter command "@seq" replySequence
+
+        match command.ExecuteScalar() with
+        | null -> failwith "tool call references a missing semantic reply"
+        | json ->
+            match Json.deserialize<Event> (unbox<string> json) with
+            | Reply(turn, parts) when
+                parts
+                |> List.exists (function
+                    | ReplyPart.ToolCall(id, _, _) -> id = callId
+                    | ReplyPart.ReplyContent _ -> false)
+                ->
+                turn.catalogRevision
+            | _ -> failwith "tool call does not belong to its semantic reply"
+
+    let openEffectAttempt (dir: string) (attempt: EffectAttempt) : EffectAttemptOpenResult =
+        if attempt.status <> EffectOpen || attempt.outcome.IsSome then
+            invalidArg "attempt" "a new effect attempt must be open without an outcome"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        requireEffectLineage connection transaction attempt
+        use read = connection.CreateCommand()
+        read.Transaction <- transaction
+        read.CommandText <- "SELECT status, attempt_json FROM effect_attempts WHERE call_id=@call_id;"
+        parameter read "@call_id" (callIdText attempt.callId)
+        use reader = read.ExecuteReader()
+
+        if not (reader.Read()) then
+            reader.Close()
+            requireRevision connection transaction "authority_revisions" attempt.authorityRevision
+            requireRevision connection transaction "catalog_revisions" attempt.catalogRevision
+            let (Digest contractDigest) = attempt.contract.contractDigest
+            use binding = connection.CreateCommand()
+            binding.Transaction <- transaction
+
+            binding.CommandText <-
+                "SELECT implementation_digest FROM catalog_bindings WHERE revision=@revision AND contract_digest=@contract;"
+
+            parameter binding "@revision" (revisionValue attempt.catalogRevision)
+            parameter binding "@contract" contractDigest
+            let (Digest actualDigest) = attempt.implementationDigest
+
+            match binding.ExecuteScalar() with
+            | null -> failwith "catalog revision has no implementation binding for an accepted tool contract"
+            | expected when unbox<string> expected <> actualDigest ->
+                transaction.Commit()
+                EffectBindingChanged(Digest(unbox<string> expected), attempt.implementationDigest)
+            | _ ->
+                use insert = connection.CreateCommand()
+                insert.Transaction <- transaction
+
+                insert.CommandText <-
+                    "INSERT INTO effect_attempts(call_id, status, attempt_json) VALUES (@call_id, 'Open', @attempt);"
+
+                parameter insert "@call_id" (callIdText attempt.callId)
+                parameter insert "@attempt" (Json.serialize attempt)
+                insert.ExecuteNonQuery() |> ignore
+                transaction.Commit()
+                EffectAttemptOpened
+        else
+            let existing = parseEffectAttempt (reader.GetString 0) (reader.GetString 1)
+            reader.Close()
+
+            if existing <> attempt then
+                failwith "effect call id was reused with a different attempt record"
+
+            transaction.Commit()
+            EffectAttemptExists existing
+
+    let readOpenEffectAttempts (dir: string) : EffectAttempt list =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT status, attempt_json FROM effect_attempts WHERE status='Open' ORDER BY rowid;"
+        use reader = command.ExecuteReader()
+        let attempts = ResizeArray<EffectAttempt>()
+
+        while reader.Read() do
+            attempts.Add(parseEffectAttempt (reader.GetString 0) (reader.GetString 1))
+
+        List.ofSeq attempts
+
+    let completeEffect
+        (dir: string)
+        (timestamp: int64)
+        (callId: ToolCallId)
+        (outcome: ToolOutcome)
+        (state: State)
+        : SemanticSeq =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use read = connection.CreateCommand()
+        read.Transaction <- transaction
+        read.CommandText <- "SELECT status, attempt_json FROM effect_attempts WHERE call_id=@call_id;"
+        parameter read "@call_id" (callIdText callId)
+        use reader = read.ExecuteReader()
+
+        let attempt =
+            if reader.Read() then
+                parseEffectAttempt (reader.GetString 0) (reader.GetString 1)
+            else
+                failwithf "unknown effect attempt %s" (callIdText callId)
+
+        reader.Close()
+
+        if attempt.status <> EffectOpen then
+            failwithf "effect attempt %s is terminal" (callIdText callId)
+
+        let sequence =
+            insertSemantic connection transaction timestamp (ToolResolved(callId, outcome)) state
+
+        let terminal =
+            { attempt with
+                status = EffectTerminal
+                outcome = Some outcome }
+
+        use update = connection.CreateCommand()
+        update.Transaction <- transaction
+
+        update.CommandText <-
+            "UPDATE effect_attempts SET status='Terminal', attempt_json=@attempt WHERE call_id=@call_id;"
+
+        parameter update "@attempt" (Json.serialize terminal)
+        parameter update "@call_id" (callIdText callId)
+        update.ExecuteNonQuery() |> ignore
+        writeSnapshot connection transaction sequence state
+        transaction.Commit()
+        sequence
+
+    let tryReadProviderArtifact (dir: string) (replySeq: SemanticSeq) : ProviderArtifact option =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT artifact_json FROM provider_artifacts WHERE reply_seq=@seq;"
+        parameter command "@seq" (sequenceValue replySeq)
+
+        match command.ExecuteScalar() with
+        | null -> None
+        | json ->
+            let artifact = Json.deserialize<ProviderArtifact> (unbox<string> json)
+
+            if artifact.artifactDigest <> Digest(digest artifact.artifact) then
+                failwith "provider artifact digest mismatch"
+
+            Some artifact
+
+    let readProviderArtifacts (dir: string) : ProviderArtifact list =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT artifact_json FROM provider_artifacts ORDER BY reply_seq;"
+        use reader = command.ExecuteReader()
+        let artifacts = ResizeArray<ProviderArtifact>()
+
+        while reader.Read() do
+            let artifact = Json.deserialize<ProviderArtifact> (reader.GetString 0)
+
+            if artifact.artifactDigest <> Digest(digest artifact.artifact) then
+                failwith "provider artifact digest mismatch"
+
+            artifacts.Add artifact
+
+        List.ofSeq artifacts
+
+    let pendingDeliveries (dir: string) : Delivery list =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT seq, text FROM deliveries WHERE status='Pending' ORDER BY seq;"
+        use reader = command.ExecuteReader()
+        let deliveries = ResizeArray<Delivery>()
+
+        while reader.Read() do
+            deliveries.Add
+                { sequence = SemanticSeq(reader.GetInt64 0)
+                  text = reader.GetString 1 }
+
+        List.ofSeq deliveries
+
+    let markDelivered (dir: string) (sequence: SemanticSeq) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "UPDATE deliveries SET status='Delivered' WHERE seq=@seq;"
+        parameter command "@seq" (sequenceValue sequence)
+        command.ExecuteNonQuery() |> ignore
+        transaction.Commit()
+
+    let armWake (dir: string) (Instant milliseconds) =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "INSERT OR IGNORE INTO wakes(ms) VALUES (@ms);"
+        parameter command "@ms" milliseconds
+        command.ExecuteNonQuery() |> ignore
 
     let readWakes (dir: string) : Instant list =
-        if not (File.Exists(statePath dir)) then
-            []
-        else
-            use conn = openConnection dir
-            use cmd = conn.CreateCommand()
-            cmd.CommandText <- "SELECT ms FROM wakes ORDER BY ms;"
-            use reader = cmd.ExecuteReader()
-            let wakes = ResizeArray<Instant>()
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT ms FROM wakes ORDER BY ms;"
+        use reader = command.ExecuteReader()
+        let wakes = ResizeArray<Instant>()
 
-            while reader.Read() do
-                wakes.Add(Instant(reader.GetInt64 0))
+        while reader.Read() do
+            wakes.Add(Instant(reader.GetInt64 0))
 
-            List.ofSeq wakes
+        List.ofSeq wakes
 
-    let disarmWake (dir: string) (Instant ms) =
-        use conn = openConnection dir
-        use tx = conn.BeginTransaction()
-        use cmd = conn.CreateCommand()
-        cmd.Transaction <- tx
-        cmd.CommandText <- "DELETE FROM wakes WHERE ms = @ms;"
-        parameter cmd "@ms" ms
-        cmd.ExecuteNonQuery() |> ignore
-        tx.Commit()
+    let disarmWake (dir: string) (Instant milliseconds) =
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+        command.CommandText <- "DELETE FROM wakes WHERE ms=@ms;"
+        parameter command "@ms" milliseconds
+        command.ExecuteNonQuery() |> ignore

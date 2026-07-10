@@ -24,13 +24,11 @@ module Format =
         | "image/webp" -> true
         | _ -> false
 
-    let partsText (parts: Part list) : string =
+    let partsText (parts: ContentPart list) : string =
         parts
         |> List.map (function
             | Text t -> t
-            | Image b -> "[image " + b.hash + " " + b.mediaType + "]"
-            | ToolCall(_, ToolName t, _) -> "[call " + t + "]"
-            | ToolResult(_, ToolName t, _) -> "[result " + t + "]")
+            | Image b -> sprintf "[image %s %s %d]" b.hash b.mediaType b.byteLength)
         |> String.concat ""
 
     // Extract a tool's single string argument: either a bare keyword, or the named string field of a {field: "..."}
@@ -52,7 +50,7 @@ module Format =
             r
 
     // The image file types the runtime recognizes (an image is ingested as a native Image part, anything else as text).
-    // The one definition, shared by fs_read (ExternalTools) and the console `@image` ingest (Program), so they can't drift.
+    // The one definition used by console `@image` ingest.
     let imageMediaTypeOf (path: string) : string option =
         match (System.IO.Path.GetExtension path).ToLowerInvariant() with
         | ".png" -> Some "image/png"
@@ -63,10 +61,10 @@ module Format =
         | _ -> None
 
     // Parse a remember call's optional "images" field: a JSON array of the self-describing handles the adapter showed
-    // the model ("[image <hash> <mediaType>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes
+    // the model ("[image <hash> <mediaType> <byteLength>]" — brackets/prefix tolerated). Each rebuilds a BlobRef directly (the bytes
     // are already in the store). The ONE definition is consumed by FileMemory.parseEditOf, shared by the live remember
     // handler and the ledger-replay rebuild, so multimodal memory authoring reconstructs identically on replay.
-    let imagesField (raw: string) : Part list =
+    let imagesField (raw: string) : ContentPart list =
         if String.IsNullOrWhiteSpace raw then
             []
         else
@@ -88,8 +86,15 @@ module Format =
                                       .Trim()
 
                               match s.Split ' ' with
-                              | [| h; mt |] when isBlobHash h && isImageMediaType mt ->
-                                  yield Image { hash = h; mediaType = mt }
+                              | [| h; mt; length |] when isBlobHash h && isImageMediaType mt ->
+                                  match Int64.TryParse length with
+                                  | true, byteLength when byteLength > 0L ->
+                                      yield
+                                          Image
+                                              { hash = h
+                                                mediaType = mt
+                                                byteLength = byteLength }
+                                  | _ -> ()
                               | _ -> () ]
                 | _ -> []
             with _ ->

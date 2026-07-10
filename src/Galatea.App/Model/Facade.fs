@@ -11,7 +11,7 @@ module ModelAdapter =
     let renderSystem = ModelCommon.renderSystem
 
     let credFingerprint = ModelCommon.credFingerprint
-    let reasoningBinding = ModelCommon.reasoningBinding
+    let artifactBinding = ModelCommon.artifactBinding
 
     let openAiMessages = OpenAiChat.openAiMessages
     let openAiTools = OpenAiChat.openAiTools
@@ -39,8 +39,8 @@ module ModelAdapter =
     let providerLabel = ModelRegistry.providerLabel
     let isRecognized = ModelRegistry.isRecognized
     let defaultBaseUrl = ModelRegistry.defaultBaseUrl
-    let discoverModel = ModelRegistry.discoverModel
     let resolve = ModelRegistry.resolve
     let internal fromResolvedConfig = ModelRegistry.fromResolvedConfig
     let fromConfig = ModelRegistry.fromConfig
+    let authorize = ModelRegistry.authorize
     let stub = ModelRegistry.stub

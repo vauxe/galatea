@@ -3,11 +3,9 @@ namespace Galatea.Runtime
 open System.Text.Json
 open System.Text.Json.Serialization
 
-// JSON payloads for the durable ledger events / snapshot / outbox — F# DUs and records via FSharp.SystemTextJson.
-// Memory items are the Memory adapter's concern (legible markdown), never serialized here. The core types
-// (Part / Event / Command / State, with the Part↔ToolOutcome recursion) round-trip through the generic converter; no
-// per-type custom reader is needed for the current schema. This module supports the current event vocabulary only:
-// a durable payload written under a different vocabulary is unsupported and fails loud.
+// JSON payloads for semantic events, snapshots, attempts, delivery, genesis, and authority records use the generic
+// F# converter. Memory files remain an App projection. This development schema supports only the current vocabulary;
+// payloads written under another vocabulary are unsupported and fail loud.
 module Json =
 
     let private options =

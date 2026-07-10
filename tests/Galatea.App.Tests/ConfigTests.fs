@@ -178,12 +178,6 @@ let ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url`
     Expect.isEmpty http.commandArgs "HTTP MCP has no stdio args"
     Expect.equal http.url "http://127.0.0.1:8765/mcp" "HTTP MCP uses url"
 
-let ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed`` () =
-    Expect.equal (Config.parsePaceMs """{"model":{"active":"x","providers":{}},"paceMs":250}""") 250L "should be equal"
-
-    Expect.equal (Config.parsePaceMs """{"model":{"active":"x","providers":{}}}""") 0L "should be equal"
-    Expect.equal (Config.parsePaceMs "not json") 0L "should be equal"
-
 let ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
     ()
     =
@@ -215,7 +209,7 @@ let ``Config parses JSONC: line / block comments and trailing commas are tolerat
         + "    \"anthropic\": { \"kind\": \"anthropic\", \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, } /* block */\n"
         + "  }},\n"
         + "  \"mcpTimeoutSec\": 300, // trailing commas below\n"
-        + "  \"tools\": [ { \"kind\": \"fs\", \"reads\": [\"/w\"], \"writes\": [\"/w\"], }, ],\n"
+        + "  \"tools\": [ { \"kind\": \"run\", \"unconfined\": true, }, ],\n"
         + "}\n"
 
     let cfg = Config.parse jsonc
@@ -226,13 +220,11 @@ let ``Config parses JSONC: line / block comments and trailing commas are tolerat
 
 // ================= Config.mergeLayers (the fixed config stack) =================
 
-let ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value``
-    ()
-    =
+let ``Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values`` () =
     let merged =
         Config.mergeLayers
-            [ """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"a","keyEnv":"K"}}},"paceMs":100,"tools":[{"kind":"fs","reads":["/w"]}]}"""
-              """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"b","keyEnv":"K2"}}},"paceMs":250,"tools":[{"kind":"fs","reads":["/w"]},{"kind":"run","unconfined":true}]}""" ]
+            [ """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"a","keyEnv":"K"}}},"tools":[{"kind":"mcp","command":"first"}]}"""
+              """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"b","keyEnv":"K2"}}},"tools":[{"kind":"mcp","command":"second"},{"kind":"run","unconfined":true}]}""" ]
 
     let cfg = Config.parse merged
     Expect.equal cfg.active "anthropic" "a scalar (model.active) takes the later layer"
@@ -241,13 +233,9 @@ let ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, 
         (cfg.providers.ContainsKey "openai" && cfg.providers.ContainsKey "anthropic")
         "objects deep-merge: providers from both layers survive"
 
-    Expect.equal (Config.parsePaceMs merged) 250L "a top-level scalar (paceMs) takes the later layer"
     let tools = Config.parseTools merged
 
-    Expect.equal
-        (List.length tools)
-        2
-        "arrays concat then dedup: the identical fs entry collapses, the run entry is added"
+    Expect.equal (List.length tools) 2 "the later two-element array replaces the inherited array"
 
     Expect.isTrue
         (tools |> List.exists (fun t -> t.kind = "run"))
@@ -255,30 +243,30 @@ let ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, 
 
 let ``Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object`` () =
     Expect.equal (Config.mergeLayers []) "{}" "an empty stack merges to the empty object (-> the parsers' defaults)"
-    let merged = Config.mergeLayers [ ""; "   "; "not json {"; """{"paceMs":7}""" ]
+
+    let merged =
+        Config.mergeLayers [ ""; "   "; "not json {"; """{"mcpTimeoutSec":7}""" ]
+
+    Expect.equal (Config.parseMcpTimeoutSec merged) 7.0 "the one valid layer survives"
 
     Expect.equal
-        (Config.parsePaceMs merged)
-        7L
-        "blank / whitespace / unparseable layers are skipped; the one valid layer survives"
-
-    Expect.equal
-        (Config.mergeLayers [ "[1,2,3]"; """{"paceMs":9}""" ] |> Config.parsePaceMs)
-        9L
-        "a non-object root (array) contributes no keys and is ignored"
+        (Config.mergeLayers [ "[1,2,3]"; """{"mcpTimeoutSec":9}""" ]
+         |> Config.parseMcpTimeoutSec)
+        9.0
+        "a non-object root contributes no keys"
 
 let ``Config.mergeLayers drops a duplicate-key layer ATOMICALLY — no half-applied key leaks into the merge`` () =
     // System.Text.Json parses lazily, so a duplicate key errors only when its object materializes. The merge must
     // surface that BEFORE touching the accumulator, so a malformed layer is skipped WHOLE (never partially applied).
     let merged =
         Config.mergeLayers
-            [ """{"paceMs":5,"model":{"active":"openai","providers":{}}}"""
-              """{"paceMs":99,"model":{"active":"a","active":"b"}}""" ]
+            [ """{"mcpTimeoutSec":5,"model":{"active":"openai","providers":{}}}"""
+              """{"mcpTimeoutSec":99,"model":{"active":"a","active":"b"}}""" ]
 
     Expect.equal
-        (Config.parsePaceMs merged)
-        5L
-        "the duplicate-key layer is dropped whole — its paceMs:99 never half-applies"
+        (Config.parseMcpTimeoutSec merged)
+        5.0
+        "the duplicate-key layer is dropped whole — its timeout never half-applies"
 
     Expect.equal (Config.parse merged).active "openai" "the earlier valid layer is left intact by the dropped layer"
 
@@ -345,10 +333,16 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
         let projA = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "projA"))
         let projB = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "projB"))
 
-        Expect.equal
-            (Layout.derivedStore "scholar" projA)
-            (Path.Combine(stRoot, "galatea", "scholar", Layout.sanitizeProject projA))
-            "store = <stateHome>/<role>/<sanitized project>"
+        let derived = Layout.derivedStore "scholar" projA
+
+        Expect.stringStarts
+            (Path.GetRelativePath(Path.Combine(stRoot, "galatea"), derived))
+            "scholar-"
+            "the role token starts with a readable slug"
+
+        Expect.isTrue
+            ((Path.GetFileName derived).StartsWith("projA-", StringComparison.Ordinal))
+            "the project token starts with a readable slug"
 
         Expect.notEqual
             (Layout.derivedStore "scholar" projA)
@@ -363,33 +357,67 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
 let ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution`` () =
     let roleDir = tmpDir () // empty: no constitution.md
     let store = tmpDir ()
-    Expect.throws (fun () -> Genesis.copyConstitution roleDir store) "copying an absent constitution must fail loudly"
+    Store.init store
 
-let ``Genesis copies seed/constitution.md into the store once and is not re-read`` () =
+    Expect.throws
+        (fun () -> Genesis.openOrCreate false "role" "project" roleDir store now0 ignore |> ignore)
+        "creating genesis without a constitution must fail loudly"
+
+let ``Genesis admission runs before the authoritative record is created`` () =
+    let roleDir = tmpDir ()
+    let store = tmpDir ()
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "too large")
+    Store.init store
+
+    Expect.throws
+        (fun () ->
+            Genesis.openOrCreate false "role" "project" roleDir store now0 (fun _ ->
+                invalidOp "FrameFit refused genesis")
+            |> ignore)
+        "admission refusal aborts genesis"
+
+    Expect.equal (Store.readGenesis store) None "an inadmissible seed never becomes authoritative"
+
+let ``Genesis records the constitution once in SQLite and projects it without reseeding`` () =
     let roleDir = tmpDir ()
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I tell the truth.")
-    Genesis.copyConstitution roleDir store
+    Store.init store
+    let first = Genesis.openOrCreate false "role" "project" roleDir store now0 ignore
+    Genesis.project store first
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
     Expect.isEmpty (Directory.GetFiles(store, ".constitution.*.tmp")) "successful genesis copy leaves no temp file"
     // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
-    Genesis.copyConstitution roleDir store // idempotent — the store file already exists, so it is never overwritten
-    Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
 
-let ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent`` () =
+    let reopened =
+        Genesis.openOrCreate false "other-role" "other-project" roleDir store (Instant 2000L) ignore
+
+    Genesis.project store reopened
+    Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
+    Expect.equal reopened first "the SQLite genesis remains authoritative"
+
+let ``Genesis.frame combines authoritative constitution with current pinned projection`` () =
+    let roleDir = tmpDir ()
     let store = tmpDir ()
-    Expect.equal (Genesis.loadConstitution store) [] "should be equal" // absent → honestly empty frame
-    File.WriteAllText(Path.Combine(store, "constitution.md"), "---\nI am free.\n---")
-    Expect.equal (Genesis.loadConstitution store) [ Text "---\nI am free.\n---" ] "should be equal" // verbatim, single part
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "---\nI am free.\n---")
+    Store.init store
+    let authority = Genesis.openOrCreate true "role" "project" roleDir store now0 ignore
+
+    Expect.equal
+        (Genesis.frame authority [ Text "profile" ])
+        { constitution = [ Text "---\nI am free.\n---" ]
+          pinned = [ Text "profile" ] }
+        "the frame is derived from authoritative genesis and current pinned state"
 
 let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     let roleDir = tmpDir ()
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I belong to no one.")
-    Genesis.copyConstitution roleDir store
+    Store.init store
+    Genesis.openOrCreate false "role" "project" roleDir store now0 ignore |> ignore
     let mem = FileMemory.create store clock
     Expect.isEmpty (mem.readAll ()).Result "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 
@@ -443,17 +471,14 @@ let tests =
                     "Config.parseTools keeps MCP stdio command separate from HTTP endpoint url"
                     ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url``
                 testCase
-                    "Config.parsePaceMs reads the optional pace; 0 when absent or malformed"
-                    ``Config.parsePaceMs reads the optional pace; 0 when absent or malformed``
-                testCase
                     "Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive"
                     ``Config.parseMcpTimeoutSec reads the optional MCP timeout; 600 default when absent / malformed / non-positive``
                 testCase
                     "Config parses JSONC: line / block comments and trailing commas are tolerated"
                     ``Config parses JSONC: line / block comments and trailing commas are tolerated``
                 testCase
-                    "Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value"
-                    ``Config.mergeLayers deep-merges objects, the later layer wins on a scalar, and arrays concat + dedup by value``
+                    "Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values"
+                    ``Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values``
                 testCase
                     "Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object"
                     ``Config.mergeLayers skips a blank / unparseable / non-object layer; the empty stack is an empty object``
@@ -478,11 +503,14 @@ let tests =
                     "Genesis requires the seed constitution — a missing seed fails before starting without a constitution"
                     ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution``
                 testCase
-                    "Genesis copies seed/constitution.md into the store once and is not re-read"
-                    ``Genesis copies seed/constitution.md into the store once and is not re-read``
+                    "Genesis admission runs before the authoritative record is created"
+                    ``Genesis admission runs before the authoritative record is created``
                 testCase
-                    "Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent"
-                    ``Genesis.loadConstitution reads the store constitution as one verbatim Text part; empty when absent``
+                    "Genesis records the constitution once in SQLite and projects it without reseeding"
+                    ``Genesis records the constitution once in SQLite and projects it without reseeding``
+                testCase
+                    "Genesis.frame combines authoritative constitution with current pinned projection"
+                    ``Genesis.frame combines authoritative constitution with current pinned projection``
                 testCase
                     "memory/ starts empty at genesis — no memory item is seeded"
                     ``memory/ starts empty at genesis — no memory item is seeded`` ] ]
