@@ -3,28 +3,9 @@
 This note defines how Galatea resolves a project, role, config stack, and one
 durable store. The code lives in `Config.fs` and `Program.fs`.
 
-## Quick Path
-
-Common run:
-
-```sh
-cd /home/ada/app
-galatea --role default
-```
-
-resolves to:
-
-```text
-project = /home/ada/app
-role    = ~/.config/galatea/roles/default/
-store   = ~/.local/state/galatea/default/-home-ada-app/
-```
-
 Positional arguments are invalid. Use `--project <dir>` to select a project and
-`--store <dir>` to select a store.
-
-Resolving a project does not grant file or process access. External reach is
-configured only through `tools`.
+`--store <dir>` to select a store. Resolving a project does not grant file or
+process access. External reach is configured only through `tools`.
 
 ## Boundaries
 
@@ -84,7 +65,8 @@ override layer; `~/.local/state` is the XDG state directory.
 - `--store <dir>`, else the derived path:
   `~/.local/state/galatea/<role>/<sanitized-project>/`.
 - `<sanitized-project>` is the normalized absolute project path with path
-  separators and Windows drive colons replaced by `-`.
+  separators and Windows drive colons replaced by `-` (`/home/ada/app` →
+  `-home-ada-app`).
 - Symlink spellings can produce distinct stores. Galatea does not hide this with
   canonicalization.
 
