@@ -40,7 +40,7 @@ Runtime input:
 
 - Type text on stdin.
 - Use `@image <path> [caption]` for image input.
-- Send Ctrl-D to let the instance rest.
+- Send Ctrl-D to end input; the loop ends and the process exits.
 
 ## Architecture At A Glance
 
