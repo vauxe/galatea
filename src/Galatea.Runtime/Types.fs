@@ -5,7 +5,7 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
-type Notice =
+type RuntimeNotice =
     | ModelUnavailable of string
     | FrameOverflowed of FrameOverflow
     | InputRefused of string
@@ -15,9 +15,9 @@ type ModelBinding =
       provider: string
       endpoint: string
       credentialPrincipal: string
-      authorityRevision: Revision }
+      authorityRevision: AuthorityRevision }
 
-type ModelToolRequest = { tool: ToolName; args: Args }
+type ModelToolRequest = { tool: ToolName; args: ToolArgs }
 
 type ModelResponsePart =
     | ModelText of string
@@ -33,16 +33,16 @@ module ModelResponse =
     let textOnly text artifact =
         ofParts (if text = "" then [] else [ ModelText text ]) artifact
 
-type Model =
+type ModelClient =
     { binding: unit -> ModelBinding
       respond: Prompt -> CancellationToken -> Task<ModelResponse> }
 
 type ToolBinding =
     { contract: ToolContractRef
       implementationDigest: Digest
-      invoke: Args -> Task<ToolOutcome> }
+      invoke: ToolArgs -> Task<ToolOutcome> }
 
-type Tools =
+type ToolRuntime =
     { catalog: unit -> ToolCatalogView
       resolve: ToolContractRef -> ToolBinding option
       reconcile: EffectAttempt -> Task<ToolOutcome option> }
@@ -61,8 +61,8 @@ and ModelAttempt =
       provider: string
       endpoint: string
       credentialPrincipal: string
-      authorityRevision: Revision
-      catalogRevision: Revision
+      authorityRevision: AuthorityRevision
+      catalogRevision: CatalogRevision
       budgetChars: int
       status: ModelAttemptStatus
       error: string option
@@ -75,23 +75,23 @@ and EffectAttemptStatus =
 and EffectAttempt =
     { callId: ToolCallId
       contract: ToolContractRef
-      args: Args
+      args: ToolArgs
       implementationDigest: Digest
-      authorityRevision: Revision
-      catalogRevision: Revision
+      authorityRevision: AuthorityRevision
+      catalogRevision: CatalogRevision
       status: EffectAttemptStatus
       outcome: ToolOutcome option }
 
-// State that a tool validates but does not mutate until its successful ToolResolved is committed. Because the target
-// mutation is deferred, prospective-frame rejection proves Refused; ordinary effects must use `none`.
-type DeferredEffectState =
+// Projection work derived from a tool outcome. It may preview the next standing frame before ToolResolved commits, then
+// update rebuildable projections after that semantic commit. Ordinary effects use `none`.
+type ToolOutcomeProjection =
     { previewGenesis: EffectAttempt -> ToolOutcome -> Task<Genesis option>
-      commit: int64 -> EffectAttempt -> ToolOutcome -> Task<unit> }
+      apply: int64 -> EffectAttempt -> ToolOutcome -> Task<unit> }
 
-module DeferredEffectState =
-    let none: DeferredEffectState =
+module ToolOutcomeProjection =
+    let none: ToolOutcomeProjection =
         { previewGenesis = fun _ _ -> Task.FromResult None
-          commit = fun _ _ _ -> Task.FromResult() }
+          apply = fun _ _ _ -> Task.FromResult() }
 
 type ProviderArtifact =
     { replySeq: SemanticSeq
@@ -101,22 +101,22 @@ type ProviderArtifact =
       provider: string
       endpoint: string
       credentialPrincipal: string
-      authorityRevision: Revision
-      catalogRevision: Revision
+      authorityRevision: AuthorityRevision
+      catalogRevision: CatalogRevision
       artifactDigest: Digest
       artifact: string }
 
-type Delivery = { sequence: SemanticSeq; text: string }
+type PendingDelivery = { sequence: SemanticSeq; text: string }
 
 type SemanticRecord =
     { sequence: SemanticSeq
       timestamp: int64
       event: Event }
 
-type Snapshot =
+type SemanticSnapshot =
     { watermark: SemanticSeq; state: State }
 
-type GenesisAuthority =
+type GenesisRecord =
     { roleIdentity: string
       projectIdentity: string
       constitutionSource: string
@@ -127,7 +127,7 @@ type GenesisAuthority =
       profileDigest: Digest option
       createdAt: Instant }
 
-type Ingress =
+type AuthenticatedInput =
     { inputId: InputId
       principal: Principal
       content: ContentPart list }
@@ -148,13 +148,13 @@ type EffectAttemptOpenResult =
 
 type Clock = { now: unit -> Instant }
 
-type Ui =
+type OutputSink =
     { deliver: SemanticSeq -> string -> Task<unit>
       stream: string -> unit
-      notify: Notice -> Task<unit> }
+      notify: RuntimeNotice -> Task<unit> }
 
 type RuntimeStatus =
-    { inFlight: int
+    { inFlightCommands: int
       openToolCalls: int
       watermark: SemanticSeq
       idle: bool
@@ -162,7 +162,7 @@ type RuntimeStatus =
 
 module RuntimeStatus =
     let empty =
-        { inFlight = 0
+        { inFlightCommands = 0
           openToolCalls = 0
           watermark = SemanticSeq 0L
           idle = true

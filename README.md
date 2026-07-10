@@ -74,7 +74,7 @@ Implemented:
 - Collision-resistant derived store paths with full role/project identity
   verification, authoritative genesis constitution/profile baselines, and
   rebuildable file projections.
-- Idempotent `InputId`, trusted `Principal`, causal `TurnRef`, and input
+- Idempotent `InputId`, trusted `Principal`, causal `ReplyBasis`, and input
   acceptance while a model attempt is in flight. Retry identity binds the raw
   authenticated payload, not its context-dependent admitted projection.
 - Content-addressed tool contracts, authority-bound catalog activations, serial
@@ -117,13 +117,13 @@ Outside the minimal substrate:
 - Durable workflow, supervisor, agenda, and multi-agent mailbox control planes.
   A deployment may add them without changing the semantic Core.
 - Curated memory/pinning, status, discovery, wake, skill, spawn, and any explicit
-  concurrency protocol are Galatea product capabilities, not substrate invariants.
+  concurrency protocol are application capabilities, not substrate invariants.
 
 ## Configuration
 
 Provider keys are read only from environment variables named by `keyEnv`. A
 provider selection authorizes both spend and disclosure of the assembled frame;
-it is separate from external `ToolAccess`. Never commit raw secrets.
+it is separate from external tool access. Never commit raw secrets.
 Project-local overrides live at
 `<project>/galatea.config.local.json` and are ignored by this repo; XDG config
 files must be excluded from any dotfiles or backup repository separately.

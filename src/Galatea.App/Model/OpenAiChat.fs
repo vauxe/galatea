@@ -21,13 +21,13 @@ module OpenAiChat =
 
                     for part in t.content do
                         match part with
-                        | PresentedCall _ -> sawCall <- true
-                        | MessageContent(Text _) when sawCall ->
+                        | MessagePart.ToolCall _ -> sawCall <- true
+                        | MessagePart.Content(Text _) when sawCall ->
                             invalidOp "OpenAI Chat cannot represent assistant text after a tool call"
-                        | MessageContent(Image _) ->
+                        | MessagePart.Content(Image _) ->
                             invalidOp "OpenAI Chat cannot represent an assistant-authored image"
-                        | PresentedResult _ -> invalidOp "an agent message cannot contain a tool result"
-                        | MessageContent(Text _) -> ()
+                        | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
+                        | MessagePart.Content(Text _) -> ()
 
                     let toolCalls = callsOf t.content
 
@@ -225,7 +225,7 @@ module OpenAiChat =
                           if n.Length > 0 then
                               yield
                                   { tool = ToolName(n.ToString())
-                                    args = Args(a.ToString()) } ]
+                                    args = ToolArgs(a.ToString()) } ]
 
                 return
                     ModelResponse.ofParts
@@ -247,7 +247,7 @@ module OpenAiChat =
         (maxTokens: int option)
         (stream: string -> unit)
         (reportUsage: string -> unit)
-        : Model =
+        : ModelClient =
         { binding = fun () -> modelBinding "openai-chat" model baseUrl (key ())
           respond =
             fun prompt ct ->

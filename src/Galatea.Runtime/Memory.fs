@@ -16,12 +16,12 @@ type MemoryItem =
 // separate seeded given, never a memory item.
 
 type MemoryEdit =
-    | Set of MemoryId option * ContentPart list * bool option // upsert: None id → a fresh content-addressed id; the bool pins
+    | Upsert of MemoryId option * ContentPart list * bool option // None id → a fresh content-addressed id; the bool pins
     // (None keeps the entry's current pin; false for a new entry).
     // The reserved id "profile" is the pinned self-entry whenever it exists.
     | Retire of MemoryId
 
-type Memory =
+type CuratedMemory =
     { validate: MemoryEdit -> Task<Result<unit, string>>
       commit: int64 -> MemoryEdit -> Task<unit> // the authoritative successful ToolResolved timestamp
       readAll: unit -> Task<MemoryItem list>

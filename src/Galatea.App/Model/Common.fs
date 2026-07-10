@@ -57,7 +57,7 @@ module ModelCommon =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
-    let private sameClass (a: Role) (b: Role) =
+    let private sameClass (a: MessageRole) (b: MessageRole) =
         match a, b with
         | User _, User _ -> true
         | Agent, Agent -> true
@@ -82,14 +82,14 @@ module ModelCommon =
         let callIds =
             allParts
             |> List.choose (function
-                | PresentedCall(c, _, _) -> Some c
+                | MessagePart.ToolCall(c, _, _) -> Some c
                 | _ -> None)
             |> Set.ofList
 
         let resultIds =
             allParts
             |> List.choose (function
-                | PresentedResult(c, _) -> Some c
+                | MessagePart.ToolResult(c, _) -> Some c
                 | _ -> None)
             |> Set.ofList
 
@@ -114,12 +114,12 @@ module ModelCommon =
             match t.role with
             | User(Principal who) when who <> "" ->
                 match t.content with
-                | MessageContent(Text first) :: rest ->
+                | MessagePart.Content(Text first) :: rest ->
                     { t with
-                        content = MessageContent(Text(who + ": " + first)) :: rest }
+                        content = MessagePart.Content(Text(who + ": " + first)) :: rest }
                 | content ->
                     { t with
-                        content = MessageContent(Text(who + ": ")) :: content }
+                        content = MessagePart.Content(Text(who + ": ")) :: content }
             | _ -> t)
 
     let private ensureNonEmpty (recent: Message list) : Message list =
@@ -127,7 +127,7 @@ module ModelCommon =
         | [] ->
             [ { source = None
                 role = User(Principal "")
-                content = [ MessageContent(Text "(continuing)") ]
+                content = [ MessagePart.Content(Text "(continuing)") ]
                 artifact = None } ]
         | _ -> recent
 
@@ -189,20 +189,20 @@ module ModelCommon =
     let contentOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | MessageContent part -> Some part
+            | MessagePart.Content part -> Some part
             | _ -> None)
 
     let textOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | MessageContent(Text text) -> Some text
+            | MessagePart.Content(Text text) -> Some text
             | _ -> None)
         |> String.concat ""
 
     let callsOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | PresentedCall(id, contract, Args args) ->
+            | MessagePart.ToolCall(id, contract, ToolArgs args) ->
                 let (ToolName name) = contract.name
                 Some(id, name, args)
             | _ -> None)
@@ -210,7 +210,7 @@ module ModelCommon =
     let resultsOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | PresentedResult(id, outcome) -> Some(id, outcome)
+            | MessagePart.ToolResult(id, outcome) -> Some(id, outcome)
             | _ -> None)
 
     let outcomeWireText (o: ToolOutcome) : string =
@@ -469,7 +469,7 @@ module ModelCommon =
           provider = dialect
           endpoint = baseUrl.TrimEnd '/'
           credentialPrincipal = credFingerprint baseUrl key
-          authorityRevision = Revision "unbound" }
+          authorityRevision = AuthorityRevision "unbound" }
 
     // The identity opaque reasoning is bound to: the provider WIRE DIALECT + model + the credential fingerprint. Reasoning
     // is replayed only where this matches exactly, so it is dropped on a dialect, model, OR credential change (ARCHITECTURE
@@ -484,7 +484,7 @@ module ModelCommon =
         let hasTools =
             t.content
             |> List.exists (function
-                | PresentedCall _ -> true
+                | MessagePart.ToolCall _ -> true
                 | _ -> false)
 
         if not hasTools then

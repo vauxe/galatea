@@ -2,8 +2,8 @@
 
 This note specifies the memory contract and records implementation status: one
 lossless semantic history, an authoritative genesis baseline, a model-curated
-product memory set, and exact derived reads. Only exact history reachability is
-a substrate invariant; curation and pinning are Galatea product policy.
+memory set, and exact derived reads. Only exact history reachability is a
+substrate invariant; curation and pinning are application policy.
 
 ## Principle
 

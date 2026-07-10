@@ -367,7 +367,7 @@ module Mcp =
 
     // ---- mapping an MCP tools/call result to an honest, multimodal ToolOutcome ----
 
-    // The model's opaque Args string → the MCP `arguments` object. A JSON object passes through; anything else
+    // The model's opaque ToolArgs string → the MCP `arguments` object. A JSON object passes through; anything else
     // (a bare string, empty) becomes {} (the server validates against its own inputSchema and errors honestly).
     let private parseArguments (argsJson: string) : JsonElement =
         let fallback () =
@@ -466,7 +466,7 @@ module Mcp =
 
     // A tool-call handler bound to a connected client + the server-side tool name.
     let private callHandler (blobs: BlobStore) (c: Client) (toolName: string) : ToolRegistry.Handler =
-        fun (Args a) ->
+        fun (ToolArgs a) ->
             task {
                 let! res =
                     c.call
@@ -479,7 +479,7 @@ module Mcp =
 
     // ---- resources + prompts (each a dual-mode tool: no arg → list; with arg → read/get) ----
 
-    let private strArg (name: string) (Args a) : string =
+    let private strArg (name: string) (ToolArgs a) : string =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then
@@ -497,7 +497,7 @@ module Mcp =
             ""
 
     // the named sub-object (e.g. a prompt's arguments) as a server params value; {} if absent/malformed.
-    let private subObj (name: string) (Args a) : obj =
+    let private subObj (name: string) (ToolArgs a) : obj =
         let a = if isNull a then "" else a.Trim()
 
         if a.StartsWith("{", StringComparison.Ordinal) then

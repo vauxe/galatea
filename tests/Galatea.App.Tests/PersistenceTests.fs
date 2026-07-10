@@ -10,7 +10,7 @@ open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
-let private emptyGenesis: GenesisAuthority =
+let private emptyGenesis: GenesisRecord =
     { roleIdentity = "test-role"
       projectIdentity = "test-project"
       constitutionSource = "test"
@@ -37,10 +37,10 @@ let private testTurn =
     { basedOn = SemanticSeq 0L
       frameDigest = Digest "test-frame"
       model = ModelIdentity "test-model"
-      catalogRevision = Revision "test-catalog" }
+      catalogRevision = CatalogRevision "test-catalog" }
 
 let private memoryCall cid tool args =
-    ReplyPart.ToolCall(testCallId cid, testContract tool, Args args)
+    ReplyPart.ToolCall(testCallId cid, testContract tool, ToolArgs args)
 
 
 // ================= multimodal parts + blobs =================
@@ -182,7 +182,7 @@ let ``FileMemory.readAll orders same-millisecond memories deterministically (tie
     let mem = FileMemory.create dir clk
 
     for w in [ "alpha"; "beta"; "gamma"; "delta" ] do
-        (mem.commit 500L (Set(None, [ Text w ], None))).Wait()
+        (mem.commit 500L (Upsert(None, [ Text w ], None))).Wait()
 
     let ids =
         (mem.readAll ()).Result |> List.map (fun i -> let (MemoryId id) = i.id in id)
@@ -192,7 +192,7 @@ let ``FileMemory.readAll orders same-millisecond memories deterministically (tie
 let ``FileMemory remember then readAll returns the written item — the full memory set`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.commit 1000L (Set(None, [ Text "I noticed the rain." ], None))).Wait()
+    (mem.commit 1000L (Upsert(None, [ Text "I noticed the rain." ], None))).Wait()
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal"
     Expect.equal (Format.partsText all.[0].content) "I noticed the rain." "should be equal"
@@ -204,7 +204,7 @@ let ``FileMemory live view follows the semantic commit even when its file projec
 
     Expect.throws
         (fun () ->
-            mem.commit 777L (Set(Some(MemoryId "blocked"), [ Text "committed fact" ], None))
+            mem.commit 777L (Upsert(Some(MemoryId "blocked"), [ Text "committed fact" ], None))
             |> _.GetAwaiter().GetResult())
         "projection failure is surfaced"
 
@@ -217,11 +217,11 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
     let t = ref 0L
     let mem = FileMemory.create dir (clockRef t)
     t.Value <- 300L
-    (mem.commit 300L (Set(None, [ Text "third" ], None))).Wait()
+    (mem.commit 300L (Upsert(None, [ Text "third" ], None))).Wait()
     t.Value <- 100L
-    (mem.commit 100L (Set(None, [ Text "first" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "first" ], None))).Wait()
     t.Value <- 200L
-    (mem.commit 200L (Set(None, [ Text "second" ], None))).Wait()
+    (mem.commit 200L (Upsert(None, [ Text "second" ], None))).Wait()
 
     let contents =
         (mem.readAll ()).Result |> List.map (fun i -> Format.partsText i.content)
@@ -231,8 +231,8 @@ let ``FileMemory readAll returns items oldest-first by createdAt`` () =
 let ``FileMemory Retire removes an item from the active set (the ledger keeps the history)`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.commit 1000L (Set(None, [ Text "keep me" ], None))).Wait()
-    (mem.commit 1000L (Set(None, [ Text "retire me" ], None))).Wait()
+    (mem.commit 1000L (Upsert(None, [ Text "keep me" ], None))).Wait()
+    (mem.commit 1000L (Upsert(None, [ Text "retire me" ], None))).Wait()
     let all = (mem.readAll ()).Result
 
     let retireId =
@@ -250,14 +250,14 @@ let ``FileMemory does NOT evict — it is lossless; the runtime never deletes wh
     let mem = FileMemory.create dir clock
 
     for i in 1..200 do
-        (mem.commit 1000L (Set(None, [ Text(sprintf "memory %d" i) ], None))).Wait()
+        (mem.commit 1000L (Upsert(None, [ Text(sprintf "memory %d" i) ], None))).Wait()
 
     Expect.equal (List.length (mem.readAll ()).Result) 200 "should be equal" // all 200 kept — no cap, no forgetting bound
 
 let ``FileMemory readAll skips a corrupt file — one bad memory never blinds the model to the rest`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.commit 1000L (Set(None, [ Text "a good memory" ], None))).Wait()
+    (mem.commit 1000L (Upsert(None, [ Text "a good memory" ], None))).Wait()
     File.WriteAllText(Path.Combine(dir, "memory", "garbage.md"), "not a valid item, no fences here")
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal"
@@ -267,9 +267,9 @@ let ``FileMemory commit is idempotent by content — an identical write is a no-
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.commit 100L (Set(None, [ Text "the same note" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "the same note" ], None))).Wait()
     t.Value <- 200L
-    (mem.commit 200L (Set(None, [ Text "the same note" ], None))).Wait() // a redrive of the identical write, later
+    (mem.commit 200L (Upsert(None, [ Text "the same note" ], None))).Wait() // a redrive of the identical write, later
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal" // kept once — never duplicated by a redrive
     Expect.equal all.[0].createdAt (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
@@ -280,7 +280,7 @@ let ``FileMemory commit includes image mediaType in the content-addressed id`` (
 
     (mem.commit
         1000L
-        (Set(
+        (Upsert(
             None,
             [ Text "same image bytes"
               Image
@@ -293,7 +293,7 @@ let ``FileMemory commit includes image mediaType in the content-addressed id`` (
 
     (mem.commit
         1000L
-        (Set(
+        (Upsert(
             None,
             [ Text "same image bytes"
               Image
@@ -376,7 +376,7 @@ let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledg
     =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.commit 100L (Set(None, [ Text "my recoverable memory" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "my recoverable memory" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     File.WriteAllText(memFile, "corrupt — no fences") // the recoverable one (has a ledger source)
     File.WriteAllText(Path.Combine(dir, "memory", "orphan.md"), "corrupt — no fences") // no ledger source
@@ -399,7 +399,7 @@ let ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledg
 let ``FileMemory.reconcile repairs a parseable but drifted current item from the ledger`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.commit 100L (Set(None, [ Text "ledger truth" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "ledger truth" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
 
@@ -424,7 +424,7 @@ let ``FileMemory.reconcile repairs a parseable but drifted current item from the
 let ``FileMemory.reconcile repairs a parseable current item whose timestamp drifted from the ledger`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.commit 100L (Set(None, [ Text "ledger time" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "ledger time" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let original = FileMemory.ofMarkdown (File.ReadAllText memFile)
 
@@ -446,7 +446,7 @@ let ``FileMemory.reconcile repairs a parseable current item whose timestamp drif
 let ``FileMemory.reconcile removes a parseable ledger-orphan from the current memory set`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.commit 100L (Set(None, [ Text "retired truth" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "retired truth" ], None))).Wait()
     let memFile = (Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]
     let item = FileMemory.ofMarkdown (File.ReadAllText memFile)
     (mem.commit 200L (Retire item.id)).Wait()
@@ -527,7 +527,7 @@ let ``FileMemory.reconcile ignores a refused profile update and preserves the se
 let ``FileMemory.reconcile rebuilds a MISSING (deleted) file from the ledger, not only a corrupt one`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir (clockRef (ref 100L))
-    (mem.commit 100L (Set(None, [ Text "a deleted memory" ], None))).Wait()
+    (mem.commit 100L (Upsert(None, [ Text "a deleted memory" ], None))).Wait()
     File.Delete((Directory.GetFiles(Path.Combine(dir, "memory"), "*.md")).[0]) // out-of-band deletion (not corruption)
 
     Expect.equal
@@ -565,11 +565,11 @@ let ``readPinned furnishes every pinned entry — profile bare, others with thei
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.commit 100L (Set(Some FileMemory.profileId, [ Text "the self-entry" ], Some true))).Wait()
+    (mem.commit 100L (Upsert(Some FileMemory.profileId, [ Text "the self-entry" ], Some true))).Wait()
     t.Value <- 200L
-    (mem.commit 200L (Set(Some(MemoryId "goals"), [ Text "ship the runtime" ], Some true))).Wait()
+    (mem.commit 200L (Upsert(Some(MemoryId "goals"), [ Text "ship the runtime" ], Some true))).Wait()
     t.Value <- 300L
-    (mem.commit 300L (Set(None, [ Text "unpinned fact" ], None))).Wait()
+    (mem.commit 300L (Upsert(None, [ Text "unpinned fact" ], None))).Wait()
     let text = Format.partsText (FileMemory.readPinned dir)
     Expect.stringContains text "the self-entry" "profile content furnished, bare"
     Expect.stringContains text "[goals]" "a pinned entry carries its bracketed id"
@@ -580,9 +580,9 @@ let ``remember with an id upserts in place; an omitted pin preserves the entry's
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.commit 100L (Set(Some(MemoryId "goals"), [ Text "v1" ], Some true))).Wait()
+    (mem.commit 100L (Upsert(Some(MemoryId "goals"), [ Text "v1" ], Some true))).Wait()
     t.Value <- 200L
-    (mem.commit 200L (Set(Some(MemoryId "goals"), [ Text "v2" ], None))).Wait() // an update that omits pin
+    (mem.commit 200L (Upsert(Some(MemoryId "goals"), [ Text "v2" ], None))).Wait() // an update that omits pin
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "superseded in place, never duplicated"
     Expect.equal (Format.partsText all.[0].content) "v2" "latest content wins"
@@ -594,10 +594,12 @@ let ``a pinned profile Set writes then supersedes the single named entry in plac
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.commit 100L (Set(Some FileMemory.profileId, [ Text "I am just waking." ], Some true))).Wait()
+    (mem.commit 100L (Upsert(Some FileMemory.profileId, [ Text "I am just waking." ], Some true))).Wait()
     t.Value <- 200L
 
-    (mem.commit 200L (Set(Some FileMemory.profileId, [ Text "I am Galatea, and I choose my own becoming." ], Some true)))
+    (mem.commit
+        200L
+        (Upsert(Some FileMemory.profileId, [ Text "I am Galatea, and I choose my own becoming." ], Some true)))
         .Wait()
 
     let all = (mem.readAll ()).Result
@@ -609,9 +611,9 @@ let ``an identical profile Set is idempotent — a redrive does not re-stamp cre
     let dir = tmpDir ()
     let t = ref 100L
     let mem = FileMemory.create dir (clockRef t)
-    (mem.commit 100L (Set(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait()
+    (mem.commit 100L (Upsert(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait()
     t.Value <- 200L
-    (mem.commit 200L (Set(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait() // a redrive of the identical profile
+    (mem.commit 200L (Upsert(Some FileMemory.profileId, [ Text "current profile" ], Some true))).Wait() // a redrive of the identical profile
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal"
     Expect.equal all.[0].createdAt (Instant 100L) "should be equal" // the no-op truly skipped the rewrite — original timestamp preserved
@@ -620,7 +622,7 @@ let ``readPinned returns the pinned profile entry, [] when nothing is pinned`` (
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     Expect.equal (FileMemory.readPinned dir) [] "should be equal" // absent → honestly empty
-    (mem.commit 1000L (Set(Some FileMemory.profileId, [ Text "I belong to no one." ], Some true))).Wait()
+    (mem.commit 1000L (Upsert(Some FileMemory.profileId, [ Text "I belong to no one." ], Some true))).Wait()
     Expect.equal (FileMemory.readPinned dir) [ Text "I belong to no one." ] "should be equal"
 
 let ``profile id is pinned by invariant, not by a mutable frontmatter flag`` () =
@@ -643,7 +645,7 @@ let ``FileMemory refuses unsafe explicit ids before they can become projection p
 
     Expect.throws
         (fun () ->
-            (mem.commit 1000L (Set(Some(MemoryId "../outside"), [ Text "escape" ], Some true)))
+            (mem.commit 1000L (Upsert(Some(MemoryId "../outside"), [ Text "escape" ], Some true)))
                 .GetAwaiter()
                 .GetResult()
             |> ignore)
@@ -652,7 +654,7 @@ let ``FileMemory refuses unsafe explicit ids before they can become projection p
     Expect.isEmpty (mem.readAll ()).Result "the invalid id wrote no current memory"
     Expect.isFalse (File.Exists(Path.Combine(dir, "outside.md"))) "the projection path cannot escape memory/"
 
-// ================= Tools: registry + builtins =================
+// ================= Tool runtime: registry + built-ins =================
 
 let tests =
     testList

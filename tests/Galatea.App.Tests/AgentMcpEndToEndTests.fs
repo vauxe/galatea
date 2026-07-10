@@ -31,7 +31,7 @@ let private callMounted prefix toolName transport args =
                 entries
                 |> List.pick (fun (name, entry) -> if name = prefix + "." + toolName then Some entry else None)
 
-            match handler (Args args) |> _.GetAwaiter().GetResult() with
+            match handler (ToolArgs args) |> _.GetAwaiter().GetResult() with
             | Returned parts ->
                 let text = Format.partsText parts
                 Expect.isFalse (String.IsNullOrWhiteSpace text) "the agent returned content"

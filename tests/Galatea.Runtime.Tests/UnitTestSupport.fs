@@ -7,7 +7,6 @@ open Galatea.Core
 open Galatea.Runtime
 
 let seq n = SemanticSeq n
-let revision value = Revision value
 
 let contract name =
     ToolDefinition.create (ToolName name) (name + " tool") (Some "{\"type\":\"object\"}")
@@ -20,7 +19,7 @@ let catalogBindings digestFor =
         let (ToolName name) = definition.tool
         definition.contract, Digest(digestFor name))
 
-let authorityRevision = revision "authority"
+let authorityRevision = AuthorityRevision "authority"
 
 let modelBinding =
     { identity = ModelIdentity "test-model"
@@ -49,7 +48,7 @@ let tmpDir () =
 
 let clock = { now = fun () -> Instant 1000L }
 
-let noUi =
+let noOutput =
     { deliver = fun _ _ -> Task.FromResult()
       stream = ignore
       notify = fun _ -> Task.FromResult() }

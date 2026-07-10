@@ -36,12 +36,12 @@ module Assemble =
 
     let private messagePartLength =
         function
-        | MessageContent part -> contentLength part
-        | PresentedCall(_, contract, Args args) ->
+        | MessagePart.Content part -> contentLength part
+        | MessagePart.ToolCall(_, contract, ToolArgs args) ->
             let (ToolName name) = contract.name
             let (Digest digest) = contract.contractDigest
             sumLength [ name.Length; digest.Length; args.Length ]
-        | PresentedResult(_, outcome) -> outcomeLength outcome
+        | MessagePart.ToolResult(_, outcome) -> outcomeLength outcome
 
     let messageLength message =
         addLength
@@ -87,14 +87,14 @@ module Assemble =
             | Input(_, principal, parts) ->
                 { source = Some source
                   role = User principal
-                  content = parts |> List.map MessageContent
+                  content = parts |> List.map MessagePart.Content
                   artifact = None }
             | Reply(_, parts) ->
                 let content =
                     parts
                     |> List.map (function
-                        | ReplyPart.ReplyContent part -> MessageContent part
-                        | ReplyPart.ToolCall(id, contract, args) -> PresentedCall(id, contract, args))
+                        | ReplyPart.Content part -> MessagePart.Content part
+                        | ReplyPart.ToolCall(id, contract, args) -> MessagePart.ToolCall(id, contract, args))
 
                 { source = Some source
                   role = Agent
@@ -103,13 +103,13 @@ module Assemble =
             | ToolResolved(id, outcome) ->
                 { source = Some source
                   role = Tool
-                  content = [ PresentedResult(id, outcome) ]
+                  content = [ MessagePart.ToolResult(id, outcome) ]
                   artifact = None })
 
     let private elisionMessage =
         { source = None
           role = User(Principal "substrate")
-          content = [ MessageContent(Text "[older semantic history elided; use recall]") ]
+          content = [ MessagePart.Content(Text "[older semantic history elided; use recall]") ]
           artifact = None }
 
     let private newestClosedSuffix budget messages =
@@ -127,9 +127,9 @@ module Assemble =
 
             for part in message.content do
                 match part with
-                | PresentedCall(id, _, _) -> calls <- Set.add id calls
-                | PresentedResult(id, _) -> results <- Set.add id results
-                | MessageContent _ -> ()
+                | MessagePart.ToolCall(id, _, _) -> calls <- Set.add id calls
+                | MessagePart.ToolResult(id, _) -> results <- Set.add id results
+                | MessagePart.Content _ -> ()
 
             if calls = results then
                 if minimumClosed.IsNone then
@@ -156,8 +156,8 @@ module Assemble =
 
     let private canonicalMessagePart =
         function
-        | MessageContent part -> canonicalContent part
-        | PresentedCall(ToolCallId(SemanticSeq sequence, index), contract, Args args) ->
+        | MessagePart.Content part -> canonicalContent part
+        | MessagePart.ToolCall(ToolCallId(SemanticSeq sequence, index), contract, ToolArgs args) ->
             let (ToolName name) = contract.name
             let (Digest digest) = contract.contractDigest
 
@@ -168,7 +168,7 @@ module Assemble =
                   name
                   digest
                   args ]
-        | PresentedResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
+        | MessagePart.ToolResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
             let rendered =
                 ToolOutcome.project outcome |> List.map canonicalContent |> Canonical.fields
 
@@ -179,7 +179,7 @@ module Assemble =
                   rendered ]
 
     let private digestPrompt prompt =
-        let (Revision catalogRevision) = prompt.catalog.revision
+        let (CatalogRevision catalogRevision) = prompt.catalog.revision
 
         let system = prompt.system |> List.map canonicalContent |> Canonical.fields
 
@@ -211,7 +211,7 @@ module Assemble =
         |> String.concat ""
         |> Digest
 
-    let withArtifacts (budget: Budget) (artifacts: Map<SemanticSeq, string>) (prompt: Prompt) =
+    let withArtifacts (budget: FrameBudget) (artifacts: Map<SemanticSeq, string>) (prompt: Prompt) =
         let recent =
             prompt.recent
             |> List.map (fun message ->
@@ -234,7 +234,7 @@ module Assemble =
             // authority. If they do not fit the admitted view, omit them.
             prompt
 
-    let assemble (budget: Budget) (genesis: Genesis) (catalog: ToolCatalogView) (events: Event list) : Assembly =
+    let assemble (budget: FrameBudget) (genesis: Genesis) (catalog: ToolCatalogView) (events: Event list) : Assembly =
         let budgetChars = max 0 budget.chars
         let system = frameSystem genesis
         let projected = project events

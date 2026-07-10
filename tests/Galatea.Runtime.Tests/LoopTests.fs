@@ -38,7 +38,7 @@ let private toolsWith (called: ResizeArray<string>) reconcile =
                         Task.FromResult(Returned [ Text(name + " result") ]) })
       reconcile = reconcile }
 
-let private env dir model tools ui =
+let private env dir model tools output =
     let bindings =
         catalog.tools
         |> List.map (fun definition ->
@@ -48,10 +48,10 @@ let private env dir model tools ui =
 
     Store.registerCatalogBindings dir catalog bindings
 
-    { dir = dir
+    { storeDir = dir
       model = model
       tools = tools
-      ui = ui
+      output = output
       clock = clock
       budget = fun () -> { chars = 10000 }
       genesis = fun () -> genesis
@@ -62,7 +62,7 @@ let private env dir model tools ui =
       admitResponse = fun fits response -> Task.FromResult(if fits response then Some response else None)
       admitOutcome = fun fits outcome -> Task.FromResult(if fits outcome then Some outcome else None)
       outcomeReservation = ToolOutcome.refused "reserved" "result"
-      deferredEffectState = DeferredEffectState.none
+      outcomeProjection = ToolOutcomeProjection.none
       report = ignore }
 
 let ``one reply executes its calls serially and then returns to the model`` () =
@@ -81,9 +81,9 @@ let ``one reply executes its calls serially and then returns to the model`` () =
                         response
                             ""
                             [ { tool = ToolName "first"
-                                args = Args "{}" }
+                                args = ToolArgs "{}" }
                               { tool = ToolName "second"
-                                args = Args "{}" } ]
+                                args = ToolArgs "{}" } ]
                             None
                     )
                 else
@@ -91,8 +91,8 @@ let ``one reply executes its calls serially and then returns to the model`` () =
 
     let delivered = ResizeArray<string>()
 
-    let ui =
-        { noUi with
+    let output =
+        { noOutput with
             deliver =
                 fun _ text ->
                     delivered.Add text
@@ -100,7 +100,7 @@ let ``one reply executes its calls serially and then returns to the model`` () =
 
     let live =
         Loop.drive
-            (env dir model (toolsWith calls (fun _ -> Task.FromResult None)) ui)
+            (env dir model (toolsWith calls (fun _ -> Task.FromResult None)) output)
             State.initial
             (seq 0L)
             [ input "one" "go" ]
@@ -109,7 +109,7 @@ let ``one reply executes its calls serially and then returns to the model`` () =
     Expect.equal (List.ofSeq calls) [ "first"; "second" ] "effect order equals reply order"
     Expect.equal modelCalls.Value 2 "the model runs again after both outcomes"
     Expect.equal (List.ofSeq delivered) [ "done" ] "only committed reply text is delivered"
-    Expect.isFalse (Decide.due live.state) "the call-free reply rests"
+    Expect.isFalse (Decide.due live.semanticState) "the call-free reply rests"
 
 let ``model failure is operational and leaves the semantic step due`` () =
     let dir = tmpDir ()
@@ -120,14 +120,14 @@ let ``model failure is operational and leaves the semantic step due`` () =
 
     let live =
         Loop.drive
-            (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) noUi)
+            (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) noOutput)
             State.initial
             (seq 0L)
             [ input "one" "hello" ]
         |> _.Result
 
     Expect.equal live.watermark (seq 1L) "only the input is semantic"
-    Expect.isTrue (Decide.due live.state) "the reply is still owed"
+    Expect.isTrue (Decide.due live.semanticState) "the reply is still owed"
     Expect.isTrue live.modelPaused "an operational pause prevents a hot retry loop"
     Expect.equal (Store.readModelAttempts dir |> List.exactlyOne).status ModelFailed "failure is operational evidence"
 
@@ -139,7 +139,7 @@ let ``provider artifact is stored outside Reply and replayed only as view metada
           respond = fun _ _ -> Task.FromResult(response "hello" [] (Some "provider-private")) }
 
     Loop.drive
-        (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) noUi)
+        (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) noOutput)
         State.initial
         (seq 0L)
         [ input "one" "hello" ]
@@ -182,7 +182,7 @@ let ``an open effect reconciles without invoking the target again`` () =
     let callId = ToolCallId(seq 2L, 0)
 
     let reply =
-        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, Args "{}") ])
+        Reply(turn 1L, [ ReplyPart.ToolCall(callId, definition.contract, ToolArgs "{}") ])
 
     let state2, _ = Decide.decide state1 reply
     Store.acceptModelReply dir modelAttempt.id 1001L reply state2 None |> ignore
@@ -190,7 +190,7 @@ let ``an open effect reconciles without invoking the target again`` () =
     let attempt =
         { callId = callId
           contract = definition.contract
-          args = Args "{}"
+          args = ToolArgs "{}"
           implementationDigest = Digest "implementation:first"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
@@ -209,7 +209,7 @@ let ``an open effect reconciles without invoking the target again`` () =
         { binding = fun () -> modelBinding
           respond = fun _ _ -> Task.FromResult(response "after uncertainty" [] None) }
 
-    Loop.drive (env dir model tools noUi) state2 (seq 2L) [] |> _.Wait()
+    Loop.drive (env dir model tools noOutput) state2 (seq 2L) [] |> _.Wait()
     Expect.isEmpty called "the target is never blindly replayed"
     Expect.equal (List.ofSeq reconciled) [ callId ] "the recorded attempt is reconciled once"
 
@@ -244,14 +244,14 @@ let ``a tool timeout after attempt opening commits Uncertain and never Refused``
                         response
                             ""
                             [ { tool = ToolName "first"
-                                args = Args "{}" } ]
+                                args = ToolArgs "{}" } ]
                             None
                     )
                 else
                     Task.FromResult(response "done" [] None) }
 
     let bounded =
-        { env dir model tools noUi with
+        { env dir model tools noOutput with
             toolTimeout = TimeSpan.FromMilliseconds 50.0 }
 
     Loop.drive bounded State.initial (seq 0L) [ input "one" "go" ] |> _.Wait()
@@ -282,7 +282,7 @@ let ``a derived effect result is refused when its prospective standing frame can
                         response
                             ""
                             [ { tool = ToolName "first"
-                                args = Args "{}" } ]
+                                args = ToolArgs "{}" } ]
                             None
                     )
                 else
@@ -300,8 +300,8 @@ let ``a derived effect result is refused when its prospective standing frame can
                             invoke = fun _ -> Task.FromResult(Returned [ Text "validated" ]) }) }
 
     let boundary =
-        { env dir model validationOnlyTools noUi with
-            deferredEffectState =
+        { env dir model validationOnlyTools noOutput with
+            outcomeProjection =
                 { previewGenesis =
                     fun _ outcome ->
                         match outcome with
@@ -312,7 +312,7 @@ let ``a derived effect result is refused when its prospective standing frame can
                                       pinned = [] }
                             )
                         | _ -> Task.FromResult None
-                  commit = fun _ _ _ -> Task.FromResult() } }
+                  apply = fun _ _ _ -> Task.FromResult() } }
 
     Loop.drive boundary State.initial (seq 0L) [ input "one" "go" ] |> _.Wait()
     Expect.equal modelCalls.Value 2 "the proven refusal closes the call and returns cadence to the model"
@@ -339,17 +339,17 @@ let ``a refused input admission leaves no identity or semantic fact and the loop
                 modelCalls.Value <- modelCalls.Value + 1
                 Task.FromResult(response "done" [] None) }
 
-    let notices = ResizeArray<Notice>()
+    let notices = ResizeArray<RuntimeNotice>()
 
-    let ui =
-        { noUi with
+    let output =
+        { noOutput with
             notify =
                 fun notice ->
                     notices.Add notice
                     Task.FromResult() }
 
     let boundary =
-        { env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) ui with
+        { env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) output with
             admitContent =
                 fun fits content ->
                     if content = [ Text "reject" ] then
@@ -363,8 +363,7 @@ let ``a refused input admission leaves no identity or semantic fact and the loop
     Expect.equal modelCalls.Value 1 "only the accepted input creates model cadence"
 
     match Store.readSemanticAfter dir (seq 0L) |> List.map _.event with
-    | [ Input(InputId "same", Principal "ada", [ Text "accepted" ])
-        Reply(turn, [ ReplyPart.ReplyContent(Text "done") ]) ] ->
+    | [ Input(InputId "same", Principal "ada", [ Text "accepted" ]); Reply(turn, [ ReplyPart.Content(Text "done") ]) ] ->
         Expect.equal turn.basedOn (seq 1L) "the reply observes only the accepted input"
     | other -> failtestf "refusal created an identity or semantic fact: %A" other
 
@@ -379,14 +378,14 @@ let ``delivery failure leaves the accepted reply pending without rewriting its m
         { binding = fun () -> modelBinding
           respond = fun _ _ -> Task.FromResult(response "committed" [] None) }
 
-    let ui =
-        { noUi with
+    let output =
+        { noOutput with
             deliver = fun _ _ -> Task.FromException<unit>(InvalidOperationException "downstream offline") }
 
     Expect.throws
         (fun () ->
             Loop.drive
-                (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) ui)
+                (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult None)) output)
                 State.initial
                 (seq 0L)
                 [ input "one" "hello" ]

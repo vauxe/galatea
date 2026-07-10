@@ -6,7 +6,7 @@ open Galatea.Core
 
 // `skill` — the procedure-documents under a configured directory: no args → list (with a when-to-use hint), {"name"}
 // → read one in. Reference material the model may choose to follow, never injected, never an override. Owner-provisioned (or fs_*-
-// authored outside the runtime; the reader needs no ToolAccess entry). A skill is a SINGLE FILE: a name with a path separator,
+// authored outside the runtime; the reader needs no external-tool access entry). A skill is a SINGLE FILE: a name with a path separator,
 // "." / "..", or a symlink is refused.
 module Skills =
 
