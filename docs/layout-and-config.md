@@ -1,7 +1,9 @@
 # Layout And Config
 
-This note specifies the contract for resolving a project, role, config stack,
-and one durable store. The owning code lives in `Config.fs` and `Program.fs`.
+This note specifies current project, role, and config resolution plus the target
+store and activation contract. Current implementation status is listed in
+[README.md](../README.md#current-status). The owning config code lives in
+`Config.fs` and `Program.fs`.
 
 Positional arguments are invalid. Use `--project <dir>` to select a project and
 `--store <dir>` to select a store. Resolving a project does not grant file or
@@ -13,9 +15,12 @@ disclosure/spend is separate owner authority.
 - `role`: reusable, model-agnostic seed. It contains `constitution.md` and may
   contain `profile.md` and `skills/`. It must not contain provider keys,
   provider choices, or machine paths.
-- `store`: one agent instance. It has one writer and is self-contained:
+- `store`: one agent instance. It has one cooperating writer and is
+  self-contained:
   `state.sqlite` contains genesis, semantic history, and operational records;
   memory/seed projections, blobs, logs, and lock state remain in the directory.
+  Genesis assigns a stable `InstanceId`; an exclusive writable restore keeps
+  that identity, while copies are read-only.
 - `config`: owner wiring. It names providers, key environment variables, tool
   access, disclosure destinations, paths, resource bounds, and CLI overrides.
   It stores secret names, never secret values.
@@ -101,7 +106,8 @@ search, `extends`, or `root:true`.
 
 ## Tool Access
 
-Path resolution and config loading do not authorize tools.
+Path resolution and config loading produce activation candidates; they do not
+publish tools.
 
 - `fs` entries are unavailable in the current build. A path string plus root
   check cannot enforce filesystem authority across links, hardlinks, and races;
@@ -113,17 +119,29 @@ Path resolution and config loading do not authorize tools.
   `CallTool` but are not external reach; see
   [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
 
-Inward tools keep stable catalog entries. An unconfigured `skill` reports an
-empty set, and a context without live status sources reports status unavailable;
-external tool policy cannot hide or replace either tool.
+In-process built-in tools publish stable catalog entries after pure local
+validation. An unconfigured `skill` reports an empty set, and a context without
+live status sources reports status unavailable; external tool policy cannot
+hide or replace either tool.
 
-The final catalog assigns every exposed tool schema a content-addressed
-`ToolContractRef`. A model call records the exact catalog revision it saw; an
-accepted call retains that ref. Catalog activation atomically records exactly
-one concrete adapter/configuration binding digest per contract, including the
-owner-authority revision. If that binding is gone or changed before an accepted
-call opens its attempt, execution is refused rather than silently rebound by
-name.
+Target external candidates activate under the operational lifecycle in the
+[adapter activation contract](../ARCHITECTURE.md#adapter-activation-and-catalog-publication).
+Effectful MCP startup and discovery begin only after a durable activation
+attempt generation opens. Successful discovery produces a ready resource
+generation and lease. Its immutable binding contains the content-addressed
+`ToolContractRef`, implementation/configuration digest, owner-authority
+revision, and resource generation. A model-visible catalog revision publishes
+only at an effect-closed boundary and remains pinned for the complete reply/tool
+group. Activation failure stays outside the catalog as operational
+`Unavailable` or `UncertainBlocked` diagnostics.
+
+A model call records the exact catalog revision it saw and an accepted call
+retains that contract, binding, and resource generation. Revocation or loss
+de-publishes the generation before drain and cleanup. If the generation is
+provably unavailable before its effect attempt opens, execution resolves
+`Refused` rather than rebinding by name. An uncertain generation cannot be
+reused until quiescence. Dynamic discovery publishes a new revision at a future
+effect-closed boundary.
 
 Example entries:
 
@@ -154,22 +172,38 @@ sandbox design.
 
 ## Provider Authority
 
-External tool access never authorizes sending history to a model provider. Selecting an
-active provider profile is an owner decision to disclose the assembled frame to
-that profile's endpoint and credential principal and to incur its cost. Before
-external provider IO, the runtime records a model attempt bound to the semantic
-frontier, frame digest, catalog revision, provider/credential identity,
-authority revision, and budget reservation.
+External tool access never authorizes sending history to a model provider.
+Selecting an active provider profile is an owner decision to disclose the
+assembled frame to that profile's endpoint and credential principal and to
+incur its cost. Before each physical provider dispatch, the target runtime
+records a new attempt generation bound to the logical model step, immutable
+observation frontier, current append head, frame digest,
+catalog revision, provider dialect/endpoint/model, credential principal,
+authority revision, and spend reservation.
 
 Provider resolution reads only local configuration and credential presence.
-Every external provider profile must set `contextWindow`; Anthropic must also
-set `maxTokens`. Startup performs no provider metadata request outside a model
-attempt and never guesses these limits.
+Every external provider profile must set `contextWindow`; the current Anthropic
+adapter also requires `maxTokens`, while OpenAI adapters still allow it to be
+omitted. Strict `ProviderFit` requires an explicit output reservation for every
+provider, so that OpenAI default is part of the deferred alignment work listed
+in README. The target gate measures the complete native request, including
+wrappers, schemas, images, artifacts, and output reserve. Core `FrameFit`
+remains an exact character-budget invariant rather than a token claim. Startup
+performs no provider metadata request outside a model attempt.
 
-Changing provider, endpoint, credential principal, or model is a new authority
-and disclosure decision. Provider-private artifacts from an older binding do
-not replay across it. Finer disclosure scopes and dynamic budget policy belong
-to contract-alignment work; raw provider credentials remain environment-only.
+Provider rejection of an estimated frame is an operational model failure: the
+semantic step remains due and no content is silently removed. Each redispatch,
+including an adapter retry, opens a new physical generation, receives new spend
+admission, and fences older responses from semantic acceptance. After a request
+may have reached the provider, policy must explicitly
+permit duplicate disclosure/spend or rely on provider idempotency before another
+dispatch.
+
+`credentialPrincipal` is the authorized account/tenant and auth modality, not a
+raw or rotating token. Changing provider dialect, endpoint identity, credential
+principal, model, authority revision, catalog revision, or frame lineage
+invalidates provider-private artifacts. Raw provider credentials remain
+environment-only.
 
 ## Resource Envelope
 

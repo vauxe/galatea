@@ -18,17 +18,22 @@ Before changing design-sensitive code, preserve these guardrails:
   command and model invocation stays cadence.
 - Semantic `Input` / `Reply` / `ToolResolved` history stays distinct from
   operational attempts, authority, delivery, lifecycle, and provider artifacts
-  inside one transactional authority store.
+  inside one transactional instance store.
 - Preserve causal and effect honesty: idempotent input, reply observation
-  frontiers, ordered serial calls, `Returned | Refused | Uncertain`, and
-  attempt-before-external-IO recovery without blind replay.
+  frontiers, closed causal projection, ordered serial calls,
+  `Returned | Refused | Uncertain`, independent quiescence barriers, and
+  generation-fenced attempt-before-external-IO recovery without blind replay.
 - One process owns one store. Genesis and semantic history are authoritative;
-  files outside SQLite are content-addressed data or rebuildable projections.
+  blobs publish durably before SQLite references them, and other files are
+  rebuildable projections.
 - Preserve `FrameFit`, explicit elision, and unhideable exact `recall`. Memory,
   status, discovery, wake, skill, and spawn remain built-in tools behind
   `CallTool`, not Core concepts.
 - External tool config grants reach only; provider disclosure/spend is separate
-  owner authority. `run` and MCP are owner-trusted until OS confinement exists;
+  owner authority. Effectful adapter activation uses resource generations and
+  leases; catalog revisions publish only at effect-closed boundaries and
+  de-publish before drain. `run` and stdio MCP are owner-trusted process reach
+  until OS confinement exists; Streamable HTTP MCP is an owner-trusted endpoint;
   path-string `fs_*` tools stay absent. Higher-precedence arrays replace earlier
   arrays so reach can be revoked.
 - Keep persona, semantic approval, critics, hidden summaries, workflow,
@@ -38,7 +43,7 @@ Before changing design-sensitive code, preserve these guardrails:
 ## Code Boundaries
 
 - `src/Galatea.Core`: semantic algebra, pure projection, `assemble`, `decide`, and `due`.
-- `src/Galatea.Runtime`: single-writer loop, authority store, operational attempts, persistence, and serialization.
+- `src/Galatea.Runtime`: single-writer loop, instance store, operational attempts, persistence, and serialization.
 - `src/Galatea.App`: owner config, ingress/provider/effect adapters, built-in tools, MCP mounting, spawn, and process wiring.
 - `mcp/`: project-owned MCP servers. They are external adapters, not runtime core.
 - `seed/`: runtime seed material, not developer documentation.
@@ -49,7 +54,7 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Documentation
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
-- Say model, loop, semantic history, operational record, authority store, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
+- Say model, loop, semantic history, operational record, instance store, owner authority, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
 - `seed/constitution.md` is repository seed material: it may use first-person
   agent text, but it is not an implicit runtime default.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
