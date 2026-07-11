@@ -1,6 +1,6 @@
 # Windows Sandbox Backend
 
-Status: proof plan; `Managed v1` is unsupported and must return `Refused`.
+Status: proof plan; `Managed v1` support is `Unsupported`.
 
 This document refines the portable
 [sandbox contract](../../../../docs/sandbox.md) for Windows. It defines the
@@ -41,9 +41,10 @@ and must not serve as escape brokers.
 
 ## Managed v1 Proof Matrix
 
-Every production cell is currently `Refused`; candidates below guide the spike.
+Every production cell is currently `Unsupported`; candidates below guide the
+spike.
 
-| Portable row | Candidate enforcement | Refuse when |
+| Portable row | Candidate enforcement | Unsupported when |
 | --- | --- | --- |
 | Filesystem | Unique LPAC SID, exact DACL grants, LPAC storage, alias-safe root pinning | An ungranted/global object is readable, setup is partial, aliases are ambiguous, or a protected store is reachable |
 | Execution/inputs | Pinned executable and inner shell, explicit cwd/support graph, fresh environment, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | Search or startup uses ambient user state, or an unlisted handle/value reaches the child |
@@ -60,10 +61,10 @@ temp rows keep complete managed v1 refused.
 
 ## Session Identity and Filesystem
 
-`StartSession` creates a random installation-scoped AppContainer moniker and
-binds its Package SID to the complete profile. The moniker is tombstoned after
-cleanup because recreating it derives the same SID and could reactivate a stale
-ACE.
+`OpenBoundary` derives a unique installation-scoped AppContainer moniker from
+the durable `AttemptKey` and binds its Package SID to the complete profile. The
+moniker is tombstoned after cleanup because recreating it derives the same SID
+and could reactivate a stale ACE.
 
 The compiler rejects roots intersecting protected stores and records volume,
 file id, reparse state, access mode, and original security descriptor. It refuses
@@ -76,9 +77,9 @@ Lexical paths are never the boundary, and broad deny ACL rewrites are forbidden.
 
 ## Atomic Setup and Launch
 
-The Authority Runtime opens the generic effect attempt before broker/session
-setup for that call. Recovery may inspect matching journaled objects but never
-resume or recreate the target for an already-open attempt.
+The Instance Runtime opens the matching resource or tool-effect attempt
+generation before broker/boundary setup. Recovery may inspect matching journaled
+objects but never resume or recreate the target for an already-open generation.
 
 Session setup is a recoverable transaction:
 

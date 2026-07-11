@@ -1,10 +1,10 @@
 # macOS Sandbox Backend
 
-Status: proof plan; `Managed v1` is unsupported and must return `Refused`.
+Status: proof plan; `Managed v1` support is `Unsupported`.
 
 This document refines the portable
 [sandbox contract](../../../../docs/sandbox.md) for macOS. It records the
-platform-specific candidates and the evidence required to remove refusal.
+platform-specific candidates and the evidence required to report enforcement.
 
 ## Decision
 
@@ -33,7 +33,8 @@ per-sandbox process count. These are hard blockers, not missing polish.
 
 ## Managed v1 Proof Matrix
 
-Every production cell is currently `Refused`; candidates below guide the spike.
+Every production cell is currently `Unsupported`; candidates below guide the
+spike.
 
 | Portable row | Candidate | Evidence required |
 | --- | --- | --- |
@@ -44,7 +45,7 @@ Every production cell is currently `Refused`; candidates below guide the spike.
 | Identity | Sandbox policy with no task-port/debug or privilege-transition authority | Target cannot inspect, signal, attach to, or delegate work for Galatea/siblings |
 | Resources | App wall/output, rlimits, private-temp accounting, plus an unidentified tree-wide process bound | Every v1 limit applies before execution to the complete hostile process set |
 | Lifetime | An unidentified kernel-backed descendant boundary | `fork`, double-fork, `setsid`, launchd/XPC delegation, and ignored signals cannot escape cleanup |
-| Profile identity | Hash of policy, entitlements, signatures, roots, helper, and protected stores | Any signing, policy, path, or backend drift refuses launch |
+| Profile identity | Hash of policy, entitlements, signatures, roots, helper, and protected stores | Any signing, policy, path, or backend drift makes launch unsupported |
 
 Filesystem/IPC remain unproven for dynamic arbitrary-shell profiles. Resources
 and lifetime are the current hard blockers.
