@@ -22,12 +22,12 @@ The baseline requires:
   directly.
 
 `Probe` tests behavior rather than accepting a kernel version or installed
-binary as proof. A missing primitive refuses `Managed`; there is no weaker Linux
-mode.
+binary as proof. A missing primitive makes the requested support row
+`Unsupported`; there is no weaker Linux mode.
 
 ## Managed v1 Matrix
 
-| Portable row | Linux enforcement | Refuse when |
+| Portable row | Linux enforcement | Unsupported when |
 | --- | --- | --- |
 | Filesystem | New user/mount namespaces, private propagation, new root, pinned read-only/read-write mounts, private `/proc` and temp | A source cannot be pinned, an alias is ambiguous, setup is incomplete, or a protected store is reachable |
 | Execution base | Pinned launcher, explicit support mounts and cwd inside the new root | Launcher, loader, cwd, or support files require ambient host reach |
@@ -61,12 +61,13 @@ stores.
 
 ## Atomic Launch
 
-The Authority Runtime opens the generic effect attempt before invoking helper
-setup. Recovery of an open attempt may inspect journaled cgroup/helper identity,
-but must never cross the launch barrier a second time.
+The Instance Runtime opens the matching resource or tool-effect attempt
+generation before invoking helper setup. Recovery of an open generation may
+inspect journaled cgroup/helper identity, but must never cross the launch barrier
+a second time.
 
-`StartSession` allocates the private temp root and session cgroup and journals
-their identity. `StartProcess` then:
+`OpenBoundary` derives the private temp root and session cgroup identity from the
+durable `AttemptKey` and journals any additional evidence. `StartProcess` then:
 
 1. creates a helper child stopped behind a one-way launch barrier and places it
    in the session cgroup before it can fork;
@@ -82,8 +83,8 @@ their identity. `StartProcess` then:
    validates it.
 
 The helper avoids an unsafe multithreaded post-fork path. Any failure before
-`execve` kills the cgroup, removes partial state, and returns `Refused`; target
-code never runs in a partial boundary.
+`execve` kills the cgroup, removes partial state, and returns `NotStarted` with
+proof. For an accepted tool call, the runtime maps that proof to `Refused`.
 
 Seccomp blocks boundary-changing operations not needed after launch, including
 namespace/mount changes, cross-process inspection, keyring operations, BPF,

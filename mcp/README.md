@@ -1,8 +1,22 @@
 # Project MCP Servers
 
-This directory contains MCP servers shipped with Galatea. They are external adapters: mounted through an `mcp` tool access entry and outside the core runtime.
+This directory contains MCP servers shipped with Galatea. They are external
+adapters mounted through an `mcp` tool access entry and outside Semantic Core.
 
-An `mcp` access entry mounts either a stdio command or an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies only to stdio `command`. A stdio server is a local unconfined process with full process privileges and store reach. A Streamable HTTP endpoint is owner-trusted and outside Galatea's process-confinement boundary. In both cases, tool results are untrusted input. Mount only servers, commands, and endpoints you trust.
+An `mcp` access entry is an activation candidate for either a stdio command or
+an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies
+only to stdio `command`. A stdio server is currently a local unconfined process
+with full process privileges and instance-store reach. A Streamable HTTP
+endpoint is owner-trusted and outside Galatea's process-confinement boundary. In
+both cases, discovery and tool results are untrusted input. Mount only servers,
+commands, and endpoints you trust.
+
+The design contract opens a durable resource generation before startup or
+discovery. Successful discovery yields a ready lease; bindings publish at an
+effect-closed catalog boundary and de-publish before drain. An open or uncertain
+generation reconciles without blind restart. The current build's startup mount
+does not yet implement that durable lifecycle; the gap is listed under
+[README Current Status](../README.md#current-status).
 
 ## Protocol
 

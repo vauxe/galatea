@@ -1,15 +1,16 @@
 # Galatea
 
 Galatea is a self-hosted minimal continuous-agent substrate for stateless large
-language models. One transactional authority store keeps semantic history and
-operational evidence distinct; a pure core assembles model views and dispatches
-authorized tools with honest effect outcomes.
+language models. One transactional instance store keeps semantic history and
+operational evidence distinct; a pure core assembles model views and emits
+`CallTool` commands, while the runtime and adapters authorize execution and
+record honest effect outcomes.
 
 In the default runtime, the model remains the only component that chooses what to
 say or which tools to call. The runtime supplies continuity, persistence, tool
 execution, and honest failure reporting. Prefer precise terms such as
-**runtime**, **loop**, **semantic history**, **operational record**, **authority
-store**, **tool reach**, **tool access**, or **provider adapter**.
+**runtime**, **loop**, **semantic history**, **operational record**, **instance
+store**, **owner authority**, **tool access**, or **provider adapter**.
 
 ## Read First
 
@@ -50,24 +51,25 @@ and notices use stderr.
 ## Architecture At A Glance
 
 ```text
-authenticated input -> semantic history -> pure assemble -> model
-                            ^                         |
-                            |                         v
-                     honest outcome <- effect gate <- CallTool
+authenticated input -> semantic history -> pure Core -> model
+                            ^                       |
+                            |                       v
+                     honest outcome <- Runtime <- CallTool command
 
-operational records: model/effect attempts, authority, delivery, artifacts
+operational records: model/effect attempts, activation, authority, delivery, artifacts
 ```
 
 Core invariants and their rationale are specified in
 [ARCHITECTURE.md](ARCHITECTURE.md). Contributor guardrails live in
-[AGENTS.md](AGENTS.md).
+[AGENTS.md](AGENTS.md). Architecture and subsystem documents describe the target
+contract; the list below is the source of truth for implementation status.
 
 ## Current Status
 
 Implemented:
 
 - Core/runtime/app test suites.
-- One SQLite authority domain with append-only semantic history, snapshots,
+- One SQLite instance-store transaction domain with append-only semantic history, snapshots,
   model/effect attempts, genesis, authority/catalog revisions, delivery,
   provider artifacts, and wakes. The current development schema is version 1;
   older development stores are intentionally unsupported.
@@ -77,20 +79,22 @@ Implemented:
 - Idempotent `InputId`, trusted `Principal`, causal `ReplyBasis`, and input
   acceptance while a model attempt is in flight. Retry identity binds the raw
   authenticated payload, not its context-dependent admitted projection.
-- Content-addressed tool contracts, authority-bound catalog activations, serial
-  ordered calls, pre-I/O attempts, typed `Returned` / `Refused` / `Uncertain`
-  outcomes, and reconcile-only recovery for open effects.
+- Content-addressed tool contracts and registered implementation bindings,
+  serial ordered calls, pre-I/O effect attempts, typed `Returned` / `Refused` /
+  `Uncertain` outcomes, and reconcile-only recovery for open effects.
 - Provider-private continuation artifacts outside semantic replies, bound to
   exact provider/frame/catalog/authority lineage and verified by content digest.
 - Commit-before-delivery replies with a durable at-least-once cursor and stable
   sequence deduplication key, plus replacing config arrays so
   higher-precedence layers can revoke inherited reach.
-- Candidate-frame admission for every input, model reply, and tool result;
-  `FrameFit` also protects genesis, catalog activation, and pinned-memory edits.
-  Content that needs projection is preserved in a typed, verified blob first;
-  structured content lists reduce to one bounded composite handle, while mixed
-  model responses retain text/call order through one ordered-response blob.
-- Stable, bounded `recall` traversal for memories and semantic history, exact
+- Character-budget candidate-frame admission for every input, model reply, and
+  tool result; `FrameFit` also protects genesis, catalog registration, and
+  pinned-memory edits.
+  Content that needs projection is durably published in a typed blob first, and
+  reads verify its content address; structured content lists reduce to one
+  bounded composite handle, while mixed model responses retain text/call order
+  through one ordered-response blob.
+- Bounded `recall` traversal for memories and semantic history, exact
   provider-artifact inspection, and content-addressed blob reads with explicit
   continuations.
 - `recall`, `status`, `wake`, `remember` (an upsert with an optional id and a
@@ -104,6 +108,20 @@ Implemented:
 
 Deferred:
 
+- Durable adapter-activation attempts around MCP startup/discovery, atomic
+  resource generations and leases, effect-closed catalog publication,
+  de-publication before drain, and reconcile-before-reactivation recovery.
+- Provider-valid causal projection for inputs that arrive during model/tool
+  groups, plus fixed-snapshot `recall` cursors.
+- Provider-native request-fit estimation and explicit physical-attempt/spend
+  accounting with generation fencing for provider retries and late responses.
+- Operational quiescence barriers so an uncertain, possibly live target cannot
+  be overtaken by later ordered calls.
+- Durable input-admission witnesses and stable `InstanceId` restore identity.
+- A derived Core progress reserve, post-publication blob verification,
+  consistent backup, and orphan-blob collection.
+- Stable spawn child identity and reconcile-only recovery derived from the
+  parent `ToolCallId`.
 - Owner-set resource-envelope enforcement beyond the existing effect deadlines,
   actual-frame content admission, and spawn-depth guard.
 - OS sandbox for `run` and any future bounded filesystem tool. Path-string
