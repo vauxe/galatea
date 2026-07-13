@@ -6,24 +6,53 @@ open System.Text
 
 type Instant = Instant of int64
 type SemanticSeq = SemanticSeq of int64
-type InputId = InputId of string
 type Principal = Principal of string
 type Digest = Digest of string
-type AuthorityRevision = AuthorityRevision of string
 type CatalogRevision = CatalogRevision of string
 type ModelIdentity = ModelIdentity of string
 type ToolName = ToolName of string
 type ToolArgs = ToolArgs of string
 type ToolCallId = ToolCallId of SemanticSeq * int
 
+type SemanticRange =
+    { first: SemanticSeq
+      last: SemanticSeq }
+
+type ElisionCut = { omitted: SemanticRange }
+
 type BlobRef =
     { hash: string
       mediaType: string
       byteLength: int64 }
 
+type ContentRef = { blob: BlobRef; preview: string }
+
+module ContentRef =
+    let render reference =
+        let prefix =
+            if String.IsNullOrEmpty reference.preview then
+                ""
+            else
+                reference.preview + "\n"
+
+        sprintf
+            "%s…[exact content: blob %s, %s, %d bytes]"
+            prefix
+            reference.blob.hash
+            reference.blob.mediaType
+            reference.blob.byteLength
+
 type ContentPart =
     | Text of string
     | Image of BlobRef
+    | Referenced of ContentRef
+
+module ContentPart =
+    let render =
+        function
+        | Text text -> text
+        | Image blob -> sprintf "[image %s %s %d]" blob.hash blob.mediaType blob.byteLength
+        | Referenced reference -> ContentRef.render reference
 
 type ToolContractRef =
     { name: ToolName
@@ -100,16 +129,18 @@ module ToolCatalog =
         { revision = CatalogRevision revision
           tools = ordered }
 
-type ReplyBasis =
-    { basedOn: SemanticSeq
-      frameDigest: Digest
-      model: ModelIdentity
-      catalogRevision: CatalogRevision }
-
 [<RequireQualifiedAccess>]
 type ReplyPart =
     | Content of ContentPart
-    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
+    | ToolCall of ToolContractRef * ToolArgs
+
+module ReplyPart =
+    let calls replySequence parts =
+        parts
+        |> List.choose (function
+            | ReplyPart.Content _ -> None
+            | ReplyPart.ToolCall(contract, args) -> Some(contract, args))
+        |> List.mapi (fun index (contract, args) -> ToolCallId(replySequence, index), contract, args)
 
 type ToolRefusal = { code: string; detail: string }
 
@@ -125,12 +156,26 @@ type EffectUncertainty =
       detail: string
       evidence: BlobRef option }
 
+type ToolReceipt = ToolReceipt of string
+
+type ToolReturn =
+    { content: ContentPart list
+      receipt: ToolReceipt option }
+
 type ToolOutcome =
-    | Returned of ContentPart list
+    | Returned of ToolReturn
     | Refused of ToolRefusal
     | Uncertain of EffectUncertainty
 
 module ToolOutcome =
+    let returned content =
+        Returned { content = content; receipt = None }
+
+    let returnedWithReceipt receipt content =
+        Returned
+            { content = content
+              receipt = Some receipt }
+
     let refused code detail =
         Refused { code = code; detail = detail }
 
@@ -151,7 +196,7 @@ module ToolOutcome =
 
     let project =
         function
-        | Returned parts -> parts
+        | Returned returned -> returned.content
         | Refused refusal -> [ Text("refused — " + refusalText refusal) ]
         | Uncertain uncertainty ->
             [ Text(
@@ -167,17 +212,13 @@ module ToolOutcome =
                    if evidence.mediaType.StartsWith("image/", StringComparison.Ordinal) then
                        Image evidence
                    else
-                       Text(
-                           sprintf
-                               "evidence — blob=%s mediaType=%s bytes=%d"
-                               evidence.hash
-                               evidence.mediaType
-                               evidence.byteLength
-                       )))
+                       Referenced
+                           { blob = evidence
+                             preview = "uncertainty evidence" }))
 
 type Event =
-    | Input of InputId * Principal * ContentPart list
-    | Reply of ReplyBasis * ReplyPart list
+    | Input of Principal * ContentPart list
+    | Reply of ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
 
 type Command = CallTool of ToolCallId * ToolContractRef * ToolArgs
@@ -199,14 +240,15 @@ type Message =
       content: MessagePart list
       artifact: string option }
 
-type Genesis =
-    { constitution: ContentPart list
-      pinned: ContentPart list }
+type Genesis = { constitution: ContentPart list }
+
+type StandingMaterial = StandingMaterial of ContentPart list
 
 type FrameBudget = { chars: int }
 
 type Prompt =
     { system: ContentPart list
+      elision: ElisionCut option
       recent: Message list
       catalog: ToolCatalogView
       basedOn: SemanticSeq
@@ -224,15 +266,12 @@ type PendingToolCall =
       contract: ToolContractRef
       args: ToolArgs }
 
-type State =
-    { head: SemanticSeq
-      pendingToolCalls: PendingToolCall list
-      modelCallOwed: bool }
+type Phase =
+    | Rest
+    | ModelDue
+    | ToolsDue of current: PendingToolCall * remaining: PendingToolCall list
 
-    member this.active = this.modelCallOwed || not (List.isEmpty this.pendingToolCalls)
+type State = { head: SemanticSeq; phase: Phase }
 
 module State =
-    let initial =
-        { head = SemanticSeq 0L
-          pendingToolCalls = []
-          modelCallOwed = false }
+    let initial = { head = SemanticSeq 0L; phase = Rest }

@@ -26,8 +26,9 @@ let tests =
                             { revision = CatalogRevision "empty"
                               tools = [] }
 
-                        let genesis = { constitution = []; pinned = [] }
+                        let genesis = { constitution = [] }
+                        let standing = StandingMaterial []
 
-                        match Assemble.assemble { chars = chars } genesis catalog events with
+                        match Assemble.assemble { chars = chars } genesis standing catalog events with
                         | Fit prompt -> Assemble.inputChars prompt <= chars
                         | Overflow _ -> true) ] ]

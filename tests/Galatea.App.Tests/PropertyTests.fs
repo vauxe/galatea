@@ -45,7 +45,7 @@ let private memBlobs () : BlobStore =
 let private textLen =
     function
     | Returned parts ->
-        parts
+        parts.content
         |> List.sumBy (function
             | Text t -> t.Length
             | _ -> 0)
@@ -79,7 +79,9 @@ let tests =
                         let check (input: string) =
                             let blobs = memBlobs ()
                             let fits outcome = textLen outcome <= 512
-                            let once = (Oversized.admitOutcome blobs fits (Returned [ Text input ])).Result
+
+                            let once =
+                                (Oversized.admitOutcome blobs fits (ToolOutcome.returned [ Text input ])).Result
 
                             let twice =
                                 once
@@ -97,5 +99,5 @@ let tests =
                         let later = sprintf """{"tools":[{"kind":"mcp","command":"b%d"}]}""" (int b)
 
                         match Config.parseTools (Config.mergeLayers [ earlier; later ]) with
-                        | [ tool ] -> tool.command = sprintf "b%d" (int b)
+                        | [ Mcp { transport = McpStdio(command, []) } ] -> command = sprintf "b%d" (int b)
                         | _ -> false) ] ]

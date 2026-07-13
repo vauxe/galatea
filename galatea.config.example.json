@@ -84,7 +84,7 @@
   // OPTIONAL: seconds the MCP client waits for a mounted server's tool result before evicting the call (transport
   // hygiene, so an unresponsive server can't orphan a call forever). DISTINCT from a single Model call — a mounted
   // sub-agent (the claude shim, codex mcp-server) legitimately runs for minutes, so the default is generous (600). Raise
-  // it if you delegate long tasks. Clamped to (0, 86400]; an out-of-range value falls back to 600.
+  // it if you delegate long tasks. It must be finite and within (0, 86400]; invalid values reject startup.
   "mcpTimeoutSec": 600,
 
   // OPTIONAL: the complete external reach selected by this layer. Omitting `tools` inherits an earlier layer; `tools: []`

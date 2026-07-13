@@ -67,7 +67,7 @@ let private fakeMcpServer () : Mcp.Transport =
                     | "tools/list" ->
                         if cursor = "tools-2" then
                             respond
-                                """{"tools":[{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"}]}"""
+                                """{"tools":[{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"},{"name":"missing","description":"omits content"},{"name":"badcontent","description":"returns non-array content"},{"name":"structuredonly","description":"returns only structuredContent"}]}"""
                         else
                             respond
                                 """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}],"nextCursor":"tools-2"}"""
@@ -103,6 +103,12 @@ let private fakeMcpServer () : Mcp.Transport =
                         elif name = "thread" then
                             respond
                                 """{"content":[{"type":"text","text":"OK"}],"structuredContent":{"threadId":"T-123","content":"OK"}}""" // a codex-style result: machine-readable id only in structuredContent
+                        elif name = "missing" then
+                            respond "{}"
+                        elif name = "badcontent" then
+                            respond """{"content":{"type":"text","text":"not an array"}}"""
+                        elif name = "structuredonly" then
+                            respond """{"structuredContent":{"threadId":"T-ONLY"}}"""
                         else
                             respond """{"content":[{"type":"text","text":"the tool failed"}],"isError":true}"""
                     | "resources/list" ->
@@ -300,17 +306,17 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     =
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
-    let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
+    let names = reg.catalog.tools |> List.map (fun s -> s.tool)
     Expect.contains names (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
     Expect.contains names (ToolName "test.pic") "should contain"
     Expect.contains names (ToolName "test.thread") "tools/list pagination should mount later pages"
 
     match callTool reg (ToolName "test.echo") (ToolArgs "{\"msg\":\"hi\"}") with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) "echoed" "should contain" // the result is quarantined as a Returned
+    | Returned parts -> Expect.stringContains (Format.partsText parts.content) "echoed" "should contain" // the result is quarantined as a Returned
     | Refused e -> failwith ("echo should return: " + refusalText e)
 
     match callTool reg (ToolName "test.pic") (ToolArgs "{}") with
-    | Returned [ Image _ ] -> () // an image block becomes a native Image part
+    | Returned { content = [ Image _ ] } -> () // an image block becomes a native Image part
     | _ -> failwith "an image result must map to an Image part"
 
     client.dispose ()
@@ -327,7 +333,7 @@ let ``MCP client matches concurrent calls to their own responses by id`` () =
 
     let txt =
         function
-        | Returned ps -> Format.partsText ps
+        | Returned returned -> Format.partsText returned.content
         | Refused r -> refusalText r
 
     Expect.stringContains (txt a.Result) "\"n\":1" "should contain" // each call got ITS OWN args back — responses matched by id, not crossed
@@ -339,7 +345,7 @@ let ``MCP maps a tool's isError result to an opaque Returned (the tool's own fai
     let reg = ToolRegistry.create (Map.ofList entries)
 
     match callTool reg (ToolName "t.boom") (ToolArgs "{}") with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) "the tool failed" "should contain" // the error is surfaced, attributed/untrusted
+    | Returned parts -> Expect.stringContains (Format.partsText parts.content) "the tool failed" "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
 
     client.dispose ()
@@ -352,11 +358,29 @@ let ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just 
 
     match callTool reg (ToolName "t.thread") (ToolArgs "{}") with
     | Returned parts ->
-        let txt = Format.partsText parts
+        let txt = Format.partsText parts.content
         Expect.stringContains txt "OK" "the content answer is surfaced"
         Expect.stringContains txt "threadId" "the structuredContent (carrying the thread id) is surfaced too"
         Expect.stringContains txt "T-123" "the actual thread id value reaches the model"
     | Refused e -> failwith ("thread should return: " + refusalText e)
+
+    client.dispose ()
+
+let ``MCP distinguishes malformed missing content from a deliberate structured-only result`` () =
+    let entries, client = mountFake "t"
+    let reg = ToolRegistry.create (Map.ofList entries)
+
+    for name in [ "t.missing"; "t.badcontent" ] do
+        match callTool reg (ToolName name) (ToolArgs "{}") with
+        | Uncertain uncertainty ->
+            Expect.equal uncertainty.stage ResponseReceived "the response reached the adapter"
+            Expect.equal uncertainty.code "mcp_result_not_ingested" "malformed result bytes are not fabricated"
+        | other -> failtestf "%s must be uncertain, got %A" name other
+
+    match callTool reg (ToolName "t.structuredonly") (ToolArgs "{}") with
+    | Returned parts ->
+        Expect.stringContains (Format.partsText parts.content) "T-ONLY" "structured-only content is explicit"
+    | other -> failtestf "a valid structured-only result should be returned, got %A" other
 
     client.dispose ()
 
@@ -379,14 +403,10 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
         |> Option.defaultWith (fun () -> failwith "even the minimal lossless projection must fit")
 
     match call "t.huge" with
-    | Returned parts ->
-        let projected = Format.partsText parts
-        let marker = "full content: blob "
-        let start = projected.IndexOf marker + marker.Length
-        let hash = projected.Substring(start, 64)
-        Expect.stringContains projected "content preview" "the semantic view is bounded explicitly"
+    | Returned { content = [ Referenced reference ] } ->
+        Expect.isLessThan reference.preview.Length 300000 "the semantic view is bounded explicitly"
 
-        match (blobs.find hash).Result with
+        match (blobs.find reference.blob.hash).Result with
         | Some(_, bytes) -> Expect.equal bytes.Length 300000 "the complete text, not a prefix, is durable"
         | None -> failwith "the complete MCP text must be preserved"
     | other -> failwithf "expected a bounded complete text result, got %A" other
@@ -399,22 +419,28 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
 
     client.dispose ()
 
-let ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}`` () =
+let ``Mcp tools preserve object arguments and refuse invalid arguments without mutation`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
     let echoed (a: string) =
         match callTool reg (ToolName "t.echo") (ToolArgs a) with
-        | Returned p -> Format.partsText p
+        | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
     Expect.stringContains (echoed "{\"a\":1}") "\"a\":1" "a JSON object passes through to the server verbatim"
 
-    for bad in [ ""; "not json"; "\"bare string\""; "[1,2]"; "{not valid" ] do
-        Expect.stringContains
-            (echoed bad)
-            "echoed: {}"
-            (sprintf "non-object args (%s) must coerce to {} — the server validates, never a crash" bad)
+    for bad in
+        [ ""
+          "not json"
+          "\"bare string\""
+          "[1,2]"
+          "{not valid"
+          "{\"a\":1,\"a\":2}" ] do
+        match callTool reg (ToolName "t.echo") (ToolArgs bad) with
+        | Refused refusal ->
+            Expect.equal refusal.code "invalid_arguments" "invalid arguments are rejected at the adapter boundary"
+        | other -> failtestf "invalid arguments (%s) must not become another request, got %A" bad other
 
     client.dispose ()
 
@@ -484,23 +510,36 @@ let ``MCP call fails fast (does not hang) once the transport is closed`` () =
 let ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
-    let names = (reg.catalog ()).tools |> List.map (fun s -> s.tool)
+    let names = reg.catalog.tools |> List.map (fun s -> s.tool)
     Expect.contains names (ToolName "test.resource") "should contain"
     Expect.contains names (ToolName "test.prompt") "should contain"
 
+    for name in [ ToolName "test.resource"; ToolName "test.prompt" ] do
+        let definition = reg.catalog.tools |> List.find (fun tool -> tool.tool = name)
+        Expect.isSome definition.schema "the dual-mode contract should be machine-readable"
+
     let txt name args =
         match callTool reg (ToolName name) (ToolArgs args) with
-        | Returned p -> Format.partsText p
+        | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
-    let resourceList = txt "test.resource" ""
-    Expect.stringContains resourceList "file:///a" "should contain" // no arg → list
+    let resourceList = txt "test.resource" "{}"
+    Expect.stringContains resourceList "file:///a" "should contain" // {} → list
     Expect.stringContains resourceList "file:///b" "resources/list pagination should include later pages"
     Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") "resource body" "should contain" // uri → read
-    let promptList = txt "test.prompt" ""
-    Expect.stringContains promptList "greet" "should contain" // no arg → list
+    let promptList = txt "test.prompt" "{}"
+    Expect.stringContains promptList "greet" "should contain" // {} → list
     Expect.stringContains promptList "bye" "prompts/list pagination should include later pages"
     Expect.stringContains (txt "test.prompt" "{\"name\":\"greet\"}") "hello from prompt" "should contain" // name → get
+
+    for name, args in
+        [ "test.resource", ""
+          "test.resource", "{\"uri\":1}"
+          "test.prompt", "{\"name\":\"greet\",\"arguments\":[]}" ] do
+        match callTool reg (ToolName name) (ToolArgs args) with
+        | Refused _ -> ()
+        | outcome -> failtestf "%s must refuse malformed arguments, got %A" name outcome
+
     client.dispose ()
 
 // A tiny localhost HTTP MCP server: handshake (initialize / tools/list) over application/json, and tools/call
@@ -609,13 +648,10 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
             | Some(entries, client) ->
                 let reg = ToolRegistry.create (Map.ofList entries)
 
-                Expect.contains
-                    ((reg.catalog ()).tools |> List.map (fun s -> s.tool))
-                    (ToolName "h.ping")
-                    "should contain" // listed over HTTP
+                Expect.contains (reg.catalog.tools |> List.map (fun s -> s.tool)) (ToolName "h.ping") "should contain" // listed over HTTP
 
                 match callTool reg (ToolName "h.ping") (ToolArgs "{}") with
-                | Returned p -> Expect.stringContains (Format.partsText p) "pong-via-http" "should contain" // the SSE-carried result reached the model
+                | Returned p -> Expect.stringContains (Format.partsText p.content) "pong-via-http" "should contain" // the SSE-carried result reached the model
                 | Refused e -> failwith (refusalText e)
 
                 client.dispose ()
@@ -647,7 +683,7 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
                     "the call must return on the SSE result, not block until the stream closes"
 
                 match call.Result with
-                | Returned p -> Expect.stringContains (Format.partsText p) "held-open-ok" "should contain"
+                | Returned p -> Expect.stringContains (Format.partsText p.content) "held-open-ok" "should contain"
                 | Refused e -> failwith (refusalText e)
 
                 client.dispose () // cancels the still-open read — no leaked connection
@@ -708,27 +744,31 @@ let ``Mcp.stdioTransport serializes concurrent transport callers without torn fr
 
 let ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty`` () =
     let mem = FileMemory.create (tmpDir ()) clock
-    let h: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned [ Text "x" ])
+
+    let h: ToolRegistry.Handler =
+        fun _ -> Task.FromResult(ToolOutcome.returned [ Text "x" ])
 
     let externalTools =
         Map.ofList
             [ "files.read",
-              ({ tool = ToolName "files.read"
-                 description = "read a file from the server"
-                 schema = None },
-               h)
+              immediateEntry
+                  { tool = ToolName "files.read"
+                    description = "read a file from the server"
+                    schema = None }
+                  h
               "weather.now",
-              ({ tool = ToolName "weather.now"
-                 description = "the current weather"
-                 schema = None },
-               h) ]
+              immediateEntry
+                  { tool = ToolName "weather.now"
+                    description = "the current weather"
+                    schema = None }
+                  h ]
 
-    let tools = BuiltinTools.registry mem clock ignore None None externalTools
-    Expect.contains ((tools.catalog ()).tools |> List.map (fun s -> s.tool)) BuiltinTools.findToolRef "should contain" // always present
+    let tools = BuiltinTools.registry mem clock None None externalTools
+    Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.findToolRef "should contain" // always present
 
     let find q =
         match callTool tools BuiltinTools.findToolRef (ToolArgs q) with
-        | Returned p -> Format.partsText p
+        | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
     Expect.stringContains (find "{\"query\":\"weather\"}") "weather.now" "should contain" // by name
@@ -739,31 +779,33 @@ let ``find_tool searches the external tool catalog by keyword — exact substrin
 
 let ``mounted tools stay in the frame catalog and remain callable`` () =
     let h (tag: string) : ToolRegistry.Handler =
-        fun _ -> Task.FromResult(Returned [ Text tag ])
+        fun _ -> Task.FromResult(ToolOutcome.returned [ Text tag ])
 
     let handlers =
         Map.ofList
             [ "run",
-              ({ tool = ToolName "run"
-                 description = "the shell"
-                 schema = None },
-               h "RAN")
+              immediateEntry
+                  { tool = ToolName "run"
+                    description = "the shell"
+                    schema = None }
+                  (h "RAN")
               "files.read",
-              ({ tool = ToolName "files.read"
-                 description = "read a file from the MCP server"
-                 schema = None },
-               h "MCP-READ") ]
+              immediateEntry
+                  { tool = ToolName "files.read"
+                    description = "read a file from the MCP server"
+                    schema = None }
+                  (h "MCP-READ") ]
 
     let tools = ToolRegistry.create handlers
 
     let inFrame =
-        (tools.catalog ()).tools |> List.map (fun s -> let (ToolName t) = s.tool in t)
+        tools.catalog.tools |> List.map (fun s -> let (ToolName t) = s.tool in t)
 
     Expect.contains inFrame "run" "should contain" // resident — in every frame
     Expect.contains inFrame "files.read" "should contain" // mounted tools are visible for native tool calling
 
     match callTool tools (ToolName "files.read") (ToolArgs "") with
-    | Returned p -> Expect.stringContains (Format.partsText p) "MCP-READ" "should contain"
+    | Returned p -> Expect.stringContains (Format.partsText p.content) "MCP-READ" "should contain"
     | Refused e -> failwith (refusalText e)
 
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
@@ -784,21 +826,24 @@ let ``Oversized admission preserves a too-large output in a blob and fits the ca
     let blobs = blobsIn ()
     let big = String.replicate 40000 "x"
 
-    match (Oversized.admitOutcome blobs (outcomeWithin 4096) (Returned [ Text big ])).Result with
-    | Some(Returned [ Text t ]) ->
-        Expect.stringContains t "content preview" "should contain"
-        Expect.isTrue (t.Length < big.Length) "the folded view must be a preview, not the whole"
-        Expect.isTrue (outcomeWithin 4096 (Returned [ Text t ])) "the actual predicate admits the view"
+    match (Oversized.admitOutcome blobs (outcomeWithin 4096) (ToolOutcome.returned [ Text big ])).Result with
+    | Some(Returned { content = [ Referenced reference ] }) ->
+        Expect.isTrue (reference.preview.Length < big.Length) "the folded view must be a preview, not the whole"
+
+        Expect.isTrue
+            (outcomeWithin 4096 (ToolOutcome.returned [ Referenced reference ]))
+            "the actual predicate admits the view"
+
         // the full output is recoverable from the blob the signal names (lossless, never silently truncated)
-        let hash = blobHashFrom t
+        let hash = reference.blob.hash
 
         match (blobs.find hash).Result with
         | Some(_, bytes) -> Expect.equal (System.Text.Encoding.UTF8.GetString bytes) big "should be equal"
         | None -> failwith "the full output must be preserved in the blob"
     | other -> failwithf "expected an admitted Returned, got %A" other
     // a small output passes through unchanged
-    match (Oversized.admitOutcome blobs (outcomeWithin 4096) (Returned [ Text "small" ])).Result with
-    | Some(Returned [ Text "small" ]) -> ()
+    match (Oversized.admitOutcome blobs (outcomeWithin 4096) (ToolOutcome.returned [ Text "small" ])).Result with
+    | Some(Returned { content = [ Text "small" ] }) -> ()
     | _ -> failwith "a small output must pass through unchanged"
 
 let ``Oversized admission preserves structured content behind one fixed-size composite handle`` () =
@@ -814,14 +859,15 @@ let ``Oversized admission preserves structured content behind one fixed-size com
 
     Expect.equal projected.Length 1 "minimum projection size is independent of original part count"
 
-    let hash =
+    let reference =
         match projected with
-        | [ Text text ] -> blobHashFrom text
-        | _ -> failwith "structured content must project to one text handle"
+        | [ Referenced reference ] -> reference
+        | _ -> failwith "structured content must project to one typed reference"
 
-    match (blobs.find hash).Result with
-    | Some(reference, bytes) ->
-        Expect.equal reference.mediaType "application/vnd.galatea.content+json" "the composite type is explicit"
+    match (blobs.find reference.blob.hash).Result with
+    | Some(actual, bytes) ->
+        Expect.equal actual reference.blob "the semantic reference names the verified durable blob"
+        Expect.equal actual.mediaType "application/vnd.galatea.content+json" "the composite type is explicit"
 
         Expect.equal
             (Json.deserialize<ContentPart list> (Text.Encoding.UTF8.GetString bytes))
@@ -831,14 +877,16 @@ let ``Oversized admission preserves structured content behind one fixed-size com
 
 let ``Oversized response admission preserves text and call order in its bounded view`` () =
     let blobs = blobsIn ()
+    let image = (blobs.put "image/png" [| 1uy; 2uy; 3uy |]).Result
 
     let original =
         ModelResponse.ofParts
-            [ ModelText "before"
+            [ ModelContent(Text "before")
+              ModelContent(Image image)
               ModelToolCall
                   { tool = ToolName "run"
                     args = ToolArgs "{}" }
-              ModelText(String.replicate 20000 "a") ]
+              ModelContent(Text(String.replicate 20000 "a")) ]
             None
 
     let projected =
@@ -847,12 +895,13 @@ let ``Oversized response admission preserves text and call order in its bounded 
         |> Option.defaultWith (fun () -> failwith "the ordered handle view must fit")
 
     match projected.parts with
-    | [ ModelText before; ModelToolCall call; ModelText after ] ->
-        Expect.stringStarts before "before" "the pre-call text remains before the call"
+    | [ ModelContent(Referenced before); ModelToolCall call; ModelContent(Referenced after) ] ->
+        Expect.stringStarts before.preview "before" "the pre-call text remains before the call"
+        Expect.stringContains before.preview image.hash "one bounded content run retains the image handle preview"
         Expect.equal call.tool (ToolName "run") "the authored call remains between text runs"
-        Expect.stringContains after "full ordered response" "the post-call text stays represented after the call"
+        Expect.equal after.blob before.blob "each bounded text run points to the same exact ordered response"
 
-        let hash = blobHashFrom before
+        let hash = before.blob.hash
 
         match (blobs.find hash).Result with
         | Some(reference, bytes) ->
@@ -868,12 +917,32 @@ let ``Oversized response admission preserves text and call order in its bounded 
         | None -> failwith "the response handle must resolve"
     | other -> failwithf "the projected response reordered its authored parts: %A" other
 
+let ``Oversized response admission rejects forged content references before semantic commit`` () =
+    let blobs = blobsIn ()
+
+    let forged =
+        ModelResponse.ofParts
+            [ ModelContent(
+                  Image
+                      { hash = String.replicate 64 "f"
+                        mediaType = "image/png"
+                        byteLength = 3L }
+              ) ]
+            None
+
+    Expect.throws
+        (fun () ->
+            Oversized.admitResponse blobs (fun _ -> true) forged
+            |> _.GetAwaiter().GetResult()
+            |> ignore)
+        "a fitting response still has to prove every durable content handle"
+
 let ``Oversized admission is idempotent once the actual predicate is satisfied`` () =
     let blobs = blobsIn ()
     let big = String.replicate 40000 "x"
 
     let once =
-        (Oversized.admitOutcome blobs (outcomeWithin 4096) (Returned [ Text big ])).Result
+        (Oversized.admitOutcome blobs (outcomeWithin 4096) (ToolOutcome.returned [ Text big ])).Result
 
     let twice =
         once
@@ -914,7 +983,7 @@ let ``the reserved tool outcome covers the one-handle minimum for any returned p
         Oversized.reservedOutcome |> ToolOutcome.project |> Assemble.partsLength
 
     let original =
-        Returned [ for index in 1..1000 -> Text(sprintf "%d:%s" index (String.replicate 100 "x")) ]
+        ToolOutcome.returned [ for index in 1..1000 -> Text(sprintf "%d:%s" index (String.replicate 100 "x")) ]
 
     let admitted =
         Oversized.admitOutcome
@@ -968,11 +1037,14 @@ let tests =
                     "MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just content"
                     ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just content``
                 testCase
+                    "MCP distinguishes malformed missing content from a deliberate structured-only result"
+                    ``MCP distinguishes malformed missing content from a deliberate structured-only result``
+                testCase
                     "MCP preserves oversized text through the central blob bound and stops on oversized binary"
                     ``MCP preserves oversized text through the central blob bound and stops on oversized binary``
                 testCase
-                    "Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}"
-                    ``Mcp.parseArguments: a JSON object passes through; empty / bare / array / malformed coerce to {}``
+                    "Mcp tools preserve object arguments and refuse invalid arguments without mutation"
+                    ``Mcp tools preserve object arguments and refuse invalid arguments without mutation``
                 testCase
                     "MCP call fails fast (does not hang) once the transport is closed"
                     ``MCP call fails fast (does not hang) once the transport is closed``
@@ -1020,6 +1092,9 @@ let tests =
                 testCase
                     "Oversized response admission preserves text and call order in its bounded view"
                     ``Oversized response admission preserves text and call order in its bounded view``
+                testCase
+                    "Oversized response admission rejects forged content references before semantic commit"
+                    ``Oversized response admission rejects forged content references before semantic commit``
                 testCase
                     "Oversized admission is idempotent once the actual predicate is satisfied"
                     ``Oversized admission is idempotent once the actual predicate is satisfied``

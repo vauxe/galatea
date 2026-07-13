@@ -27,13 +27,11 @@ let private callMounted prefix toolName transport args =
     | None -> failtestf "%s MCP server did not complete its handshake" prefix
     | Some(entries, client) ->
         try
-            let _, handler =
-                entries
-                |> List.pick (fun (name, entry) -> if name = prefix + "." + toolName then Some entry else None)
+            let tools = entries |> Map.ofList |> ToolRegistry.create
 
-            match handler (ToolArgs args) |> _.GetAwaiter().GetResult() with
+            match callTool tools (ToolName(prefix + "." + toolName)) (ToolArgs args) with
             | Returned parts ->
-                let text = Format.partsText parts
+                let text = Format.partsText parts.content
                 Expect.isFalse (String.IsNullOrWhiteSpace text) "the agent returned content"
             | Refused refusal -> failtestf "agent refused: %s" (ToolOutcome.refusalText refusal)
             | Uncertain uncertainty -> failtestf "agent outcome was uncertain: %s" uncertainty.detail

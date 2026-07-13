@@ -29,19 +29,63 @@ type ModelConfig =
     { active: string
       providers: Map<string, ProviderConfig> }
 
-// One owner-provisioned external adapter entry. Default: no external reach.
+// Owner configuration describes adapter INTENT. Impossible states are excluded at the parse boundary: run-only fields
+// cannot leak into MCP, an MCP entry has exactly one transport, and the one known unavailable kind remains explicit
+// instead of being confused with an unknown spelling.
+type RunToolAccess =
+    { timeoutSec: float
+      shell: string option // None = resolve the platform default before authority/provisioning
+      shellArgs: string list // [] = resolve the platform default before authority/provisioning
+      unconfined: bool } // explicit opt-in; false is a valid intent but produces no effective capability
+
+type McpTransport =
+    | McpStdio of command: string * args: string list
+    | McpStreamableHttp of url: string
+
+type McpToolAccess =
+    { prefix: string option // None = the canonical "mcp" prefix
+      transport: McpTransport }
+
 type ToolAccessConfig =
-    { kind: string // "run" | "mcp"
-      timeoutSec: float
-      command: string // mcp stdio only: the server command to spawn
-      commandArgs: string list // mcp stdio only: its arguments
-      url: string // MCP Streamable HTTP only: trusted endpoint to mount
-      prefix: string // mcp: the namespace for its tools ("<prefix>.<tool>")
-      shell: string // run only: the shell to execute the command with ("" = platform default — $SHELL/bash on Unix, COMSPEC/cmd on Windows)
-      shellArgs: string list // run only: the shell's flags before the command ([] = platform default — ["-lc"] on Unix, ["/c"] on Windows)
-      unconfined: bool } // run only: explicit opt-in to UNCONFINED execution (no OS sandbox yet). Default false → run is NOT registered
+    | Run of RunToolAccess
+    | Mcp of McpToolAccess
+    | UnavailableFs
+
+// Only these normalized capabilities may feed authority identity or adapter provisioning. Environment-sensitive run
+// defaults and the selected project's baseline directory are already resolved; disabled/unavailable intents are absent.
+type ResolvedRunTool =
+    { timeoutSec: float
+      shellProgram: string
+      shellArgs: string list
+      workingDirectory: string }
+
+type ResolvedMcpTool =
+    { prefix: string
+      transport: McpTransport }
+
+type EffectiveToolCapability =
+    | UnconfinedRun of ResolvedRunTool
+    | McpCapability of ResolvedMcpTool
+
+type ToolAccessResolution =
+    { capabilities: EffectiveToolCapability list
+      diagnostics: string list }
+
+// The complete owner configuration after the layer stack has merged and crossed the validation boundary. Runtime
+// wiring consumes this value instead of re-parsing the same JSON independently for providers, tools, and tunables.
+type OwnerConfig =
+    { model: ModelConfig
+      tools: ToolAccessConfig list
+      skillsDir: string
+      mcpTimeoutSec: float }
 
 module Config =
+
+    let defaults: OwnerConfig =
+        { model = { active = ""; providers = Map.empty }
+          tools = []
+          skillsDir = ""
+          mcpTimeoutSec = 600.0 }
 
     // The owner-edited config is JSONC: tolerate // and /* */ comments and trailing commas (the .NET / VS Code norm —
     // appsettings.json, tsconfig.json, devcontainer.json). This leniency is ONLY for the human-authored config; machine
@@ -51,96 +95,213 @@ module Config =
 
     let private parseConfig (json: string) : JsonDocument = JsonDocument.Parse(json, jsoncOptions)
 
-    // Parse a model config (hand-parsed so null baseUrl → None). TOLERANT, like its sibling parsers: malformed JSON, a
-    // missing model/active, or an incomplete provider degrades to the empty (stub) config, never throws — a bad config
-    // costs the model CONFIG, never the loop's startup.
-    let parse (json: string) : ModelConfig =
-        let empty = { active = ""; providers = Map.empty }
+    let private invalid (path: string) (expected: string) =
+        raise (FormatException(sprintf "Invalid configuration field '%s': expected %s." path expected))
 
-        try
-            use doc = parseConfig json
+    let private requireKnownFields (path: string) (allowed: Set<string>) (value: JsonElement) =
+        for property in value.EnumerateObject() do
+            if not (Set.contains property.Name allowed) then
+                invalid (path + "." + property.Name) "a recognized field"
 
-            match doc.RootElement.TryGetProperty "model" with
-            | true, model ->
-                let active =
-                    match model.TryGetProperty "active" with
-                    | true, a when a.ValueKind = JsonValueKind.String -> a.GetString()
-                    | _ -> ""
+    let private optionalString (path: string) (name: string) (value: JsonElement) =
+        match value.TryGetProperty name with
+        | false, _ -> None
+        | true, field when field.ValueKind = JsonValueKind.String -> Some(field.GetString())
+        | _ -> invalid (path + "." + name) "a string"
 
-                let mutable providers = Map.empty
+    let private requiredString (path: string) (name: string) (value: JsonElement) =
+        match optionalString path name value with
+        | Some text when not (String.IsNullOrWhiteSpace text) -> text
+        | _ -> invalid (path + "." + name) "a non-empty string"
 
+    // Absence selects the documented default. A present value must be valid: normalizing an invalid override to None
+    // could turn a finite OpenAI output cap into no cap at all.
+    let private optionalPositiveInt (path: string) (name: string) (value: JsonElement) =
+        match value.TryGetProperty name with
+        | false, _ -> None
+        | true, field when field.ValueKind = JsonValueKind.Number ->
+            match field.TryGetDouble() with
+            | true, number when
+                Double.IsFinite number
+                && number >= 1.0
+                && number <= float Int32.MaxValue
+                && Math.Truncate number = number
+                ->
+                Some(int number)
+            | _ -> invalid (path + "." + name) "a positive integer"
+        | _ -> invalid (path + "." + name) "a positive integer"
+
+    let private boundedPositiveSeconds (path: string) (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.Number ->
+            match value.TryGetDouble() with
+            | true, seconds when Double.IsFinite seconds && seconds > 0.0 && seconds <= 86400.0 -> seconds
+            | _ -> invalid path "a finite number in (0, 86400]"
+        | _ -> invalid path "a finite number in (0, 86400]"
+
+    let private parseModel (root: JsonElement) : ModelConfig =
+        match root.TryGetProperty "model" with
+        | false, _ -> defaults.model
+        | true, model when model.ValueKind = JsonValueKind.Object ->
+            requireKnownFields "model" (set [ "active"; "providers" ]) model
+            let active = optionalString "model" "active" model |> Option.defaultValue ""
+
+            let providers =
                 match model.TryGetProperty "providers" with
-                | true, ps when ps.ValueKind = JsonValueKind.Object ->
-                    for p in ps.EnumerateObject() do
-                        if p.Value.ValueKind = JsonValueKind.Object then // a non-object entry is skipped, not fatal (else TryGetProperty throws and loses the WHOLE config) — mirrors parseTools
-                            let v = p.Value
+                | false, _ -> Map.empty
+                | true, values when values.ValueKind = JsonValueKind.Object ->
+                    values.EnumerateObject()
+                    |> Seq.map (fun provider ->
+                        let path = "model.providers." + provider.Name
 
-                            let str (name: string) =
-                                match v.TryGetProperty name with
-                                | true, x when x.ValueKind = JsonValueKind.String -> Some(x.GetString())
-                                | _ -> None
+                        if provider.Value.ValueKind <> JsonValueKind.Object then
+                            invalid path "an object"
 
-                            let baseUrl =
-                                match v.TryGetProperty "baseUrl" with
-                                | true, b when b.ValueKind = JsonValueKind.String -> Some(b.GetString())
-                                | _ -> None
-                            // tolerant of a float-written number (e.g. 8000.0) and out-of-int-range: an integer parses
-                            // directly, else a finite positive double in int range is truncated (so a config typo like
-                            // "maxTokens": 8000.0 is NOT silently dropped, which for Anthropic would demote it to the stub).
-                            let num (name: string) =
-                                match v.TryGetProperty name with
-                                | true, n when n.ValueKind = JsonValueKind.Number ->
-                                    match n.TryGetInt32() with
-                                    | true, x when x > 0 -> Some x
-                                    | _ ->
-                                        match n.TryGetDouble() with
-                                        | true, d when Double.IsFinite d && d > 0.0 && d <= float Int32.MaxValue ->
-                                            Some(int d)
-                                        | _ -> None
-                                | _ -> None
+                        let value = provider.Value
 
-                            match str "kind", str "model" with
-                            // keyEnv is OPTIONAL: the openai-chatgpt kind authenticates from ~/.codex/auth.json (Sign in with
-                            // ChatGPT) and carries no keyEnv; a key-requiring kind left without a resolvable key simply falls to
-                            // the stub downstream (same end state as before, now with a clearer "key unset" message). kind+model
-                            // remain required — a provider missing either is skipped, never fatal.
-                            | Some kind, Some model ->
-                                providers <-
-                                    Map.add
-                                        p.Name
-                                        { kind = kind
-                                          model = model
-                                          baseUrl = baseUrl
-                                          keyEnv = str "keyEnv" |> Option.defaultValue ""
-                                          maxTokens = num "maxTokens"
-                                          reasoningEffort = str "reasoningEffort"
-                                          contextWindow = num "contextWindow"
-                                          authFile = str "authFile" }
-                                        providers
-                            | _ -> ()
-                | _ -> ()
+                        requireKnownFields
+                            path
+                            (set
+                                [ "kind"
+                                  "model"
+                                  "baseUrl"
+                                  "keyEnv"
+                                  "maxTokens"
+                                  "reasoningEffort"
+                                  "contextWindow"
+                                  "authFile" ])
+                            value
 
-                { active = active
-                  providers = providers }
-            | _ -> empty
-        with _ ->
-            empty
+                        let baseUrl =
+                            match value.TryGetProperty "baseUrl" with
+                            | false, _ -> None
+                            | true, field when field.ValueKind = JsonValueKind.Null -> None
+                            | true, field when field.ValueKind = JsonValueKind.String -> Some(field.GetString())
+                            | _ -> invalid (path + ".baseUrl") "a string or null"
 
-    // Read a config file tolerantly: an unreadable / vanished / locked file degrades to "" (→ the parsers' defaults),
-    // so a read error (past Program's File.Exists guard) costs the model CONFIG, never the loop's startup.
-    let private readOrEmpty (path: string) =
-        try
-            File.ReadAllText path
-        with _ ->
-            ""
+                        provider.Name,
+                        { kind = requiredString path "kind" value
+                          model = requiredString path "model" value
+                          baseUrl = baseUrl
+                          keyEnv = optionalString path "keyEnv" value |> Option.defaultValue ""
+                          maxTokens = optionalPositiveInt path "maxTokens" value
+                          reasoningEffort = optionalString path "reasoningEffort" value
+                          contextWindow = optionalPositiveInt path "contextWindow" value
+                          authFile = optionalString path "authFile" value })
+                    |> Map.ofSeq
+                | _ -> invalid "model.providers" "an object"
 
-    let load (path: string) : ModelConfig = parse (readOrEmpty path)
+            { active = active
+              providers = providers }
+        | _ -> invalid "model" "an object"
 
-    // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parsers above
-    // consume. Objects deep-merge; arrays, scalars, and type mismatches take the LATER layer. A blank or unparseable
-    // layer is SKIPPED — tolerant, like
-    // every parser here, so a bad override costs that one layer, never the whole stack. The result is plain JSON
-    // (comments / trailing commas gone), re-parsed strictly by the field parsers; the merge never inspects meaning.
+    let private parseToolsFrom (root: JsonElement) : ToolAccessConfig list =
+        match root.TryGetProperty "tools" with
+        | false, _ -> []
+        | true, tools when tools.ValueKind = JsonValueKind.Array ->
+            [ for index, tool in tools.EnumerateArray() |> Seq.indexed do
+                  let path = sprintf "tools[%d]" index
+
+                  if tool.ValueKind <> JsonValueKind.Object then
+                      invalid path "an object"
+
+                  let stringList (name: string) =
+                      match tool.TryGetProperty name with
+                      | false, _ -> []
+                      | true, values when values.ValueKind = JsonValueKind.Array ->
+                          [ for itemIndex, item in values.EnumerateArray() |> Seq.indexed do
+                                if item.ValueKind <> JsonValueKind.String then
+                                    invalid (sprintf "%s.%s[%d]" path name itemIndex) "a string"
+
+                                yield item.GetString() ]
+                      | _ -> invalid (path + "." + name) "an array of strings"
+
+                  let present (name: string) = tool.TryGetProperty name |> fst
+                  let kind = requiredString path "kind" tool
+
+                  yield
+                      match kind with
+                      | "run" ->
+                          requireKnownFields path (set [ "kind"; "timeout"; "shell"; "shellArgs"; "unconfined" ]) tool
+
+                          let timeout =
+                              match tool.TryGetProperty "timeout" with
+                              | false, _ -> 30.0
+                              | true, value -> boundedPositiveSeconds (path + ".timeout") value
+
+                          let shell =
+                              match optionalString path "shell" tool with
+                              | None -> None
+                              | Some value when not (String.IsNullOrWhiteSpace value) -> Some value
+                              | Some _ -> invalid (path + ".shell") "a non-empty string when present"
+
+                          let unconfined =
+                              match tool.TryGetProperty "unconfined" with
+                              | false, _ -> false
+                              | true, value when value.ValueKind = JsonValueKind.True -> true
+                              | true, value when value.ValueKind = JsonValueKind.False -> false
+                              | _ -> invalid (path + ".unconfined") "a boolean"
+
+                          Run
+                              { timeoutSec = timeout
+                                shell = shell
+                                shellArgs = stringList "shellArgs"
+                                unconfined = unconfined }
+                      | "mcp" ->
+                          requireKnownFields path (set [ "kind"; "command"; "args"; "url"; "prefix" ]) tool
+
+                          let prefix =
+                              match optionalString path "prefix" tool with
+                              | None -> None
+                              | Some value when not (String.IsNullOrWhiteSpace value) -> Some value
+                              | Some _ -> invalid (path + ".prefix") "a non-empty string when present"
+
+                          let transport =
+                              match present "command", present "url" with
+                              | true, false -> McpStdio(requiredString path "command" tool, stringList "args")
+                              | false, true ->
+                                  if present "args" then
+                                      invalid (path + ".args") "a field used only by an MCP command transport"
+
+                                  McpStreamableHttp(requiredString path "url" tool)
+                              | true, true -> invalid path "exactly one MCP transport: command or url"
+                              | false, false -> invalid path "exactly one MCP transport: command or url"
+
+                          Mcp
+                              { prefix = prefix
+                                transport = transport }
+                      | "fs" ->
+                          requireKnownFields path (set [ "kind" ]) tool
+                          UnavailableFs
+                      | _ -> invalid (path + ".kind") "one of: run, mcp, fs" ]
+        | _ -> invalid "tools" "an array"
+
+    let private parseOwner (json: string) : OwnerConfig =
+        use document = parseConfig json
+        let root = document.RootElement
+
+        if root.ValueKind <> JsonValueKind.Object then
+            invalid "$" "an object"
+
+        requireKnownFields "$" (set [ "model"; "tools"; "skills"; "mcpTimeoutSec" ]) root
+
+        let skillsDir = optionalString "$" "skills" root |> Option.defaultValue ""
+
+        let mcpTimeoutSec =
+            match root.TryGetProperty "mcpTimeoutSec" with
+            | false, _ -> 600.0
+            | true, value -> boundedPositiveSeconds "mcpTimeoutSec" value
+
+        { model = parseModel root
+          tools = parseToolsFrom root
+          skillsDir = skillsDir
+          mcpTimeoutSec = mcpTimeoutSec }
+
+    // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parser above
+    // consumes. Objects deep-merge; arrays, scalars, and type mismatches take the LATER layer. Missing files contribute
+    // nothing. Any present invalid layer rejects the stack: silently dropping an override could preserve authority that
+    // the owner meant to revoke. The result is plain JSON (comments / trailing commas gone); the merge inspects no
+    // field meaning.
     let private nodeDocOptions =
         JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
 
@@ -149,8 +310,8 @@ module Config =
         if isNull n then null else n.DeepClone()
 
     // Force the whole parsed tree to materialize (System.Text.Json parses lazily, so a duplicate key surfaces only
-    // when its object's dictionary is first built). Walking every object/array here makes a malformed layer throw
-    // BEFORE it is merged into the accumulator, so a dup-key layer is skipped CLEANLY (root never half-applied).
+    // when its object's dictionary is first built). Walking every object/array here makes an invalid layer fail before
+    // it can be merged into the accumulator.
     let rec private realize (n: JsonNode) =
         match n with
         | :? JsonObject as o ->
@@ -174,27 +335,60 @@ module Config =
             else
                 target[key] <- clone sv // a key the earlier layers didn't have
 
-    // Merge the stack of JSONC layer TEXTS (earliest first; later overrides earlier) into one JSON string. A
-    // non-object root layer contributes no keys (skipped). Empty stack → "{}" (the parsers' defaults).
+    // Merge a stack of present JSONC layer texts (earliest first; later overrides earlier). An empty stack is the empty
+    // config. A present layer, including a blank one, must be a valid JSON object.
     let mergeLayers (layers: string list) : string =
         let root = JsonObject()
 
-        for layer in layers do
-            if not (String.IsNullOrWhiteSpace layer) then
+        for index, layer in List.indexed layers do
+            let parsed =
                 try
+                    if String.IsNullOrWhiteSpace layer then
+                        raise (JsonException "The configuration layer is blank.")
+
                     match JsonNode.Parse(layer, documentOptions = nodeDocOptions) with
                     | :? JsonObject as obj ->
-                        realize obj // surface any duplicate-key error HERE — before root is touched, so the merge stays atomic per layer
-                        mergeInto root obj
-                    | _ -> () // a top-level array / scalar can't contribute named keys to the config object
-                with _ ->
-                    () // an unparseable / duplicate-key layer is skipped whole, never fatal — symmetric with every parser here
+                        realize obj
+                        obj
+                    | _ -> raise (JsonException "The configuration layer root must be an object.")
+                with ex ->
+                    raise (FormatException(sprintf "Invalid configuration layer %d." (index + 1), ex))
+
+            mergeInto root parsed
 
         root.ToJsonString()
 
-    // Read each path tolerantly (a missing / unreadable file → "" → skipped) and merge them as a stack.
-    let mergeFiles (paths: string list) : string =
-        mergeLayers (paths |> List.map readOrEmpty)
+    // Missing files contribute no layer. A file that exists must be readable and valid; otherwise startup fails before
+    // owner authority is derived from the merged configuration.
+    let private readFiles (paths: string list) =
+        let readLayer path =
+            try
+                Some(File.ReadAllText path)
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> None
+            | ex -> raise (FormatException(sprintf "Could not read configuration file '%s'." path, ex))
+
+        paths |> List.choose readLayer
+
+    let mergeFiles (paths: string list) : string = paths |> readFiles |> mergeLayers
+
+    // The runtime entry point: missing files are represented by None. Otherwise merge first, then cross one validation
+    // boundary into the complete typed owner config. This avoids a separate File.Exists observation in the caller.
+    let loadFiles (paths: string list) : OwnerConfig option =
+        match readFiles paths with
+        | [] -> None
+        | layers -> layers |> mergeLayers |> parseOwner |> Some
+
+    // Narrow projections remain for adapter tests and callers that need one part of an already self-contained JSON
+    // value. Each uses the same strict parser, so no field has a second defaulting interpretation.
+    let parse (json: string) : ModelConfig = (parseOwner json).model
+    let parseTools (json: string) : ToolAccessConfig list = (parseOwner json).tools
+    let parseSkillsDir (json: string) : string = (parseOwner json).skillsDir
+    let parseMcpTimeoutSec (json: string) : float = (parseOwner json).mcpTimeoutSec
+
+    let load (path: string) : ModelConfig =
+        loadFiles [ path ] |> Option.defaultValue defaults |> _.model
 
     // The active provider entry (None if `active` names no configured provider).
     let activeProvider (cfg: ModelConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
@@ -205,97 +399,6 @@ module Config =
         | null -> None
         | "" -> None
         | k -> Some k
-
-    // The MCP per-call eviction deadline (seconds): how long the client waits for a mounted server's tool result before
-    // evicting the call (transport hygiene — an unresponsive server must not orphan a pending entry forever). DISTINCT
-    // from the model-call timeout: a mounted tool may be a sub-agent (claude / codex) that legitimately runs for
-    // minutes. Optional top-level `mcpTimeoutSec`; default 600. A non-positive value falls back to the default.
-    let parseMcpTimeoutSec (json: string) : float =
-        try
-            use doc = parseConfig json
-
-            match doc.RootElement.TryGetProperty "mcpTimeoutSec" with
-            | true, v when v.ValueKind = JsonValueKind.Number ->
-                // Must be finite and clamped: TimeSpan.FromSeconds throws on Infinity/NaN and CancelAfter rejects
-                // > ~24.8 days, so an out-of-range value would crash startup or silently break every mount. 24h is far
-                // above any real agent task. (JSON parses an over-range literal like 1e400 to Infinity, not an error.)
-                let d = v.GetDouble()
-
-                if Double.IsFinite d && d > 0.0 then
-                    min d 86400.0
-                else
-                    600.0
-            | _ -> 600.0
-        with _ ->
-            600.0
-
-    // An optional top-level `skills` directory holding the procedure-documents (one file each). "" = none.
-    let parseSkillsDir (json: string) : string =
-        try
-            use doc = parseConfig json
-
-            match doc.RootElement.TryGetProperty "skills" with
-            | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
-            | _ -> ""
-        with _ ->
-            ""
-
-    // The owner-provisioned external tool access entries (top-level `tools` array). Each entry's fields are the
-    // `ToolAccessConfig` record below (kind, timeout?, command?, args?, url?, prefix?, shell?, shellArgs?, and the
-    // load-bearing `unconfined` that gates `run`). Absent/malformed → []; a non-object or kind-less entry
-    // is dropped — never crashes the loop's startup, so a bad config line costs one tool, not the whole run.
-    let parseTools (json: string) : ToolAccessConfig list =
-        try
-            use doc = parseConfig json
-
-            match doc.RootElement.TryGetProperty "tools" with
-            | true, arr when arr.ValueKind = JsonValueKind.Array ->
-                [ for t in arr.EnumerateArray() do
-                      if t.ValueKind = JsonValueKind.Object then
-                          let strList (name: string) =
-                              match t.TryGetProperty name with
-                              | true, v when v.ValueKind = JsonValueKind.Array ->
-                                  [ for e in v.EnumerateArray() do
-                                        if e.ValueKind = JsonValueKind.String then
-                                            yield e.GetString() ]
-                              | _ -> []
-
-                          let str (name: string) dflt =
-                              match t.TryGetProperty name with
-                              | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
-                              | _ -> dflt
-
-                          let num (name: string) dflt =
-                              match t.TryGetProperty name with
-                              | true, v when v.ValueKind = JsonValueKind.Number -> v.GetDouble()
-                              | _ -> dflt
-
-                          let boolField (name: string) dflt =
-                              match t.TryGetProperty name with
-                              | true, v when v.ValueKind = JsonValueKind.True -> true
-                              | true, v when v.ValueKind = JsonValueKind.False -> false
-                              | _ -> dflt
-
-                          yield
-                              { kind = str "kind" ""
-                                // a non-positive timeout would make CancellationTokenSource throw / cancel instantly; a
-                                // non-finite or > ~24.8-day value would overflow TimeSpan.FromSeconds / CancelAfter. Treat
-                                // anything outside (0, 24h] as invalid and fall back to the default.
-                                timeoutSec =
-                                  let t = num "timeout" 30.0 in
-
-                                  if Double.IsFinite t && t > 0.0 then min t 86400.0 else 30.0
-                                command = str "command" ""
-                                commandArgs = strList "args"
-                                url = str "url" ""
-                                prefix = str "prefix" ""
-                                shell = str "shell" ""
-                                shellArgs = strList "shellArgs"
-                                unconfined = boolField "unconfined" false } ]
-                |> List.filter (fun g -> g.kind <> "")
-            | _ -> []
-        with _ ->
-            []
 
 // The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the

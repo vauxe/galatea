@@ -12,14 +12,16 @@ open Galatea.App.UnitTestSupport
 let private responseText (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText text -> Some text
+        | ModelContent(Text text) -> Some text
+        | ModelContent(Referenced reference) -> Some(ContentRef.render reference)
+        | ModelContent(Image _) -> None
         | ModelToolCall _ -> None)
     |> String.concat ""
 
 let private responseCalls (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText _ -> None
+        | ModelContent _ -> None
         | ModelToolCall call -> Some call)
 
 let ``LIVE opt-in provider returns an accepted response shape`` () =
@@ -43,6 +45,7 @@ let ``LIVE opt-in provider returns an accepted response shape`` () =
 
     let prompt =
         { system = [ Text "Reply briefly and truthfully." ]
+          elision = None
           recent =
             [ { source = Some(SemanticSeq 1L)
                 role = User(Principal "live-test")

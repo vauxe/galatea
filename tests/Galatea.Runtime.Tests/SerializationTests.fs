@@ -9,12 +9,10 @@ let ``semantic events and state round-trip without operational artifacts`` () =
     let call = contract "first"
 
     let events =
-        [ input "one" "hello"
-          Reply(
-              turn 1L,
+        [ semanticInput (input "one" "hello")
+          Reply
               [ ReplyPart.Content(Text "working")
-                ReplyPart.ToolCall(ToolCallId(seq 2L, 0), call.contract, ToolArgs "{}") ]
-          )
+                ReplyPart.ToolCall(call.contract, ToolArgs "{}") ]
           ToolResolved(
               ToolCallId(seq 2L, 0),
               Uncertain
@@ -43,6 +41,8 @@ let ``operational attempt records round-trip`` () =
           credentialPrincipal = modelBinding.credentialPrincipal
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
+          toolAuthorityRevision = authorityRevision
+          bindingSetDigest = toolActivation.bindingSetDigest
           budgetChars = 1000
           status = ModelOpen
           error = None
@@ -55,8 +55,9 @@ let ``operational attempt records round-trip`` () =
           implementationDigest = Digest "impl"
           authorityRevision = authorityRevision
           catalogRevision = catalog.revision
-          status = EffectOpen
-          outcome = None }
+          bindingSetDigest = toolActivation.bindingSetDigest
+          outcome = None
+          quiescence = MayStillRun }
 
     Expect.equal (Json.deserialize<ModelAttempt> (Json.serialize modelAttempt)) modelAttempt "model attempt round-trips"
 
