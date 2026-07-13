@@ -4,62 +4,40 @@ module Decide =
 
     let private value (SemanticSeq sequence) = sequence
 
-    let private advance (state: State) =
-        { state with
-            head = SemanticSeq(value state.head + 1L) }
+    let private advance (state: State) phase =
+        { head = SemanticSeq(value state.head + 1L)
+          phase = phase }
 
-    let due (state: State) =
-        state.modelCallOwed && List.isEmpty state.pendingToolCalls
+    let due (state: State) = state.phase = ModelDue
 
     let nextCommand (state: State) =
-        state.pendingToolCalls
-        |> List.tryHead
-        |> Option.map (fun call -> CallTool(call.id, call.contract, call.args))
+        match state.phase with
+        | ToolsDue(current, _) -> Some(CallTool(current.id, current.contract, current.args))
+        | Rest
+        | ModelDue -> None
 
-    let private callsOf parts =
-        parts
-        |> List.choose (function
-            | ReplyPart.ToolCall(id, contract, args) ->
-                Some
-                    { id = id
-                      contract = contract
-                      args = args }
-            | ReplyPart.Content _ -> None)
-
-    let absorbs (state: State) (event: Event) =
-        match event with
-        | Input _ -> false
-        | Reply(turn, _) -> not (due state) || value turn.basedOn > value state.head
-        | ToolResolved(id, _) ->
-            match state.pendingToolCalls with
-            | current :: _ -> current.id <> id
-            | [] -> true
+    let private callsOf replySequence parts =
+        ReplyPart.calls replySequence parts
+        |> List.map (fun (id, contract, args) ->
+            { id = id
+              contract = contract
+              args = args })
 
     let decide (state: State) (event: Event) : State * Command option =
-        if absorbs state event then
-            state, None
-        else
-            match event with
-            | Input _ ->
-                { advance state with
-                    modelCallOwed = true },
-                None
+        let next =
+            match event, state.phase with
+            | Input _, (Rest | ModelDue) -> Some(advance state ModelDue)
+            | Reply parts, ModelDue ->
+                let replySequence = SemanticSeq(value state.head + 1L)
 
-            | Reply(turn, parts) ->
-                let calls = callsOf parts
+                match callsOf replySequence parts with
+                | [] -> Some(advance state Rest)
+                | current :: remaining -> Some(advance state (ToolsDue(current, remaining)))
+            | ToolResolved(id, _), ToolsDue(current, next :: remaining) when id = current.id ->
+                Some(advance state (ToolsDue(next, remaining)))
+            | ToolResolved(id, _), ToolsDue(current, []) when id = current.id -> Some(advance state ModelDue)
+            | _ -> None
 
-                let state' =
-                    { advance state with
-                        pendingToolCalls = calls
-                        modelCallOwed = not (List.isEmpty calls) || value turn.basedOn < value state.head }
-
-                state', nextCommand state'
-
-            | ToolResolved _ ->
-                let remaining = state.pendingToolCalls |> List.tail
-
-                let state' =
-                    { advance state with
-                        pendingToolCalls = remaining }
-
-                state', nextCommand state'
+        match next with
+        | Some accepted -> accepted, nextCommand accepted
+        | None -> state, None

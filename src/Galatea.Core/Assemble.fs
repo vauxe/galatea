@@ -15,38 +15,110 @@ module Assemble =
 
     let private sumLength values = values |> Seq.fold addLength 0
 
+    let private decimalLength (value: int64) =
+        value.ToString(System.Globalization.CultureInfo.InvariantCulture).Length
+
+    // Charge the same length-prefixed structure used by Canonical.fields without allocating a string of that size.
+    // This makes empty roles, sources, containers, and protocol cases visible to the budget instead of treating them
+    // as free. It remains a deterministic character measure, not a provider token estimate.
+    let private fieldLength valueLength =
+        sumLength [ decimalLength (int64 valueLength); 1; valueLength ]
+
+    let private fieldsLength valueLengths =
+        valueLengths |> Seq.map fieldLength |> sumLength
+
+    let private optionalLength =
+        function
+        | None -> fieldsLength [ "none".Length ]
+        | Some valueLength -> fieldsLength [ "some".Length; valueLength ]
+
+    let private stageText =
+        function
+        | AttemptOpened -> "attempt_opened"
+        | Dispatched -> "dispatched"
+        | ResponseReceived -> "response_received"
+        | Cleanup -> "cleanup"
+
     let private contentLength =
         function
-        | Text text -> text.Length
+        | Text text -> fieldsLength [ "text".Length; text.Length ]
         | Image blob ->
             if blob.byteLength <= 0L then
                 System.Int32.MaxValue
             else
-                let fixedCost = 4096L + int64 blob.mediaType.Length
-                let maxBytes = max 0L ((int64 System.Int32.MaxValue - fixedCost) / 4L)
-                let boundedBytes = min blob.byteLength maxBytes
+                let metadata =
+                    fieldsLength
+                        [ "image".Length
+                          blob.hash.Length
+                          blob.mediaType.Length
+                          decimalLength blob.byteLength ]
 
-                int (min (int64 System.Int32.MaxValue) (fixedCost + boundedBytes * 4L))
+                // A conservative native-image charge: fixed request structure plus base64-scale payload.
+                let maxBytes = max 0L ((int64 System.Int32.MaxValue - int64 metadata - 4096L) / 4L)
+                let boundedBytes = min blob.byteLength maxBytes
+                addLength metadata (int (4096L + boundedBytes * 4L))
+        | Referenced reference ->
+            fieldsLength
+                [ "referenced".Length
+                  (ContentRef.render reference).Length
+                  reference.blob.hash.Length
+                  reference.blob.mediaType.Length
+                  decimalLength reference.blob.byteLength ]
 
     let partsLength parts =
         parts |> Seq.map contentLength |> sumLength
 
-    let private outcomeLength outcome =
-        ToolOutcome.project outcome |> partsLength
+    let private outcomeLength =
+        function
+        | Returned returned -> fieldsLength [ "returned".Length; partsLength returned.content ]
+        | Refused refusal -> fieldsLength [ "refused".Length; refusal.code.Length; refusal.detail.Length ]
+        | Uncertain uncertainty ->
+            let evidenceLength =
+                uncertainty.evidence |> Option.map (Image >> contentLength) |> optionalLength
+
+            fieldsLength
+                [ "uncertain".Length
+                  (stageText uncertainty.stage).Length
+                  uncertainty.code.Length
+                  uncertainty.detail.Length
+                  evidenceLength ]
 
     let private messagePartLength =
         function
-        | MessagePart.Content part -> contentLength part
-        | MessagePart.ToolCall(_, contract, ToolArgs args) ->
+        | MessagePart.Content part -> fieldsLength [ "content".Length; contentLength part ]
+        | MessagePart.ToolCall(ToolCallId(SemanticSeq sequence, index), contract, ToolArgs args) ->
             let (ToolName name) = contract.name
             let (Digest digest) = contract.contractDigest
-            sumLength [ name.Length; digest.Length; args.Length ]
-        | MessagePart.ToolResult(_, outcome) -> outcomeLength outcome
+
+            fieldsLength
+                [ "call".Length
+                  decimalLength sequence
+                  decimalLength (int64 index)
+                  name.Length
+                  digest.Length
+                  args.Length ]
+        | MessagePart.ToolResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
+            fieldsLength
+                [ "result".Length
+                  decimalLength sequence
+                  decimalLength (int64 index)
+                  outcomeLength outcome ]
 
     let messageLength message =
-        addLength
-            (message.content |> Seq.map messagePartLength |> sumLength)
-            (message.artifact |> Option.map String.length |> Option.defaultValue 0)
+        let sourceLength =
+            message.source
+            |> Option.map (fun (SemanticSeq sequence) -> decimalLength sequence)
+            |> optionalLength
+
+        let roleLength =
+            match message.role with
+            | User(Principal principal) -> fieldsLength [ "user".Length; principal.Length ]
+            | Agent -> fieldsLength [ "agent".Length ]
+            | Tool -> fieldsLength [ "tool".Length ]
+
+        let contentLength = message.content |> Seq.map messagePartLength |> sumLength
+        let artifactLength = message.artifact |> Option.map String.length |> optionalLength
+        fieldsLength [ sourceLength; roleLength; contentLength; artifactLength ]
 
     let messagesLength messages =
         messages |> Seq.map messageLength |> sumLength
@@ -57,92 +129,105 @@ module Assemble =
             let (ToolName name) = tool.tool
             let (Digest digest) = tool.contract.contractDigest
 
-            sumLength
+            fieldsLength
                 [ name.Length
                   digest.Length
                   tool.description.Length
-                  (tool.schema |> Option.map String.length |> Option.defaultValue 0) ])
+                  (tool.schema |> Option.map String.length |> optionalLength) ])
         |> sumLength
-
-    let inputChars prompt =
-        sumLength
-            [ partsLength prompt.system
-              messagesLength prompt.recent
-              catalogLength prompt.catalog ]
 
     let private frame label parts =
         match parts with
         | [] -> []
         | content -> Text(label + "\n") :: content @ [ Text "\n\n" ]
 
-    let frameSystem (genesis: Genesis) =
+    let frameSystem (genesis: Genesis) (StandingMaterial standing) =
         frame "Constitution — seeded required context:" genesis.constitution
-        @ frame "Pinned — model-authored, furnished every model call:" genesis.pinned
+        @ frame "Pinned — model-authored, furnished every model call:" standing
 
-    let private project events =
-        events
-        |> List.mapi (fun index event -> SemanticSeq(int64 index + 1L), event)
-        |> List.map (fun (source, event) ->
-            match event with
-            | Input(_, principal, parts) ->
-                { source = Some source
-                  role = User principal
-                  content = parts |> List.map MessagePart.Content
-                  artifact = None }
-            | Reply(_, parts) ->
-                let content =
-                    parts
-                    |> List.map (function
-                        | ReplyPart.Content part -> MessagePart.Content part
-                        | ReplyPart.ToolCall(id, contract, args) -> MessagePart.ToolCall(id, contract, args))
+    let private elisionText cut =
+        let (SemanticSeq first) = cut.omitted.first
+        let (SemanticSeq last) = cut.omitted.last
 
-                { source = Some source
-                  role = Agent
-                  content = content
-                  artifact = None }
-            | ToolResolved(id, outcome) ->
-                { source = Some source
-                  role = Tool
-                  content = [ MessagePart.ToolResult(id, outcome) ]
-                  artifact = None })
+        sprintf "semantic history seq %d..%d omitted" first last
 
-    let private elisionMessage =
-        { source = None
-          role = User(Principal "substrate")
-          content = [ MessagePart.Content(Text "[older semantic history elided; use recall]") ]
-          artifact = None }
+    let private elisionParts cut =
+        frame "Elision — substrate projection metadata:" [ Text(elisionText cut) ]
 
-    let private newestClosedSuffix budget messages =
-        let source = List.toArray messages
-        let mutable index = source.Length - 1
-        let mutable used = 0
-        let mutable calls = Set.empty<ToolCallId>
-        let mutable results = Set.empty<ToolCallId>
-        let mutable bestStart = None
-        let mutable minimumClosed = None
+    let systemParts prompt =
+        prompt.system
+        @ (prompt.elision |> Option.map elisionParts |> Option.defaultValue [])
 
-        while index >= 0 do
-            let message = source.[index]
-            used <- addLength used (messageLength message)
+    let private inputLength systemLength recentLength catalogLength =
+        fieldsLength [ systemLength; recentLength; catalogLength ]
 
-            for part in message.content do
-                match part with
-                | MessagePart.ToolCall(id, _, _) -> calls <- Set.add id calls
-                | MessagePart.ToolResult(id, _) -> results <- Set.add id results
-                | MessagePart.Content _ -> ()
+    let inputChars prompt =
+        inputLength (partsLength (systemParts prompt)) (messagesLength prompt.recent) (catalogLength prompt.catalog)
 
-            if calls = results then
-                if minimumClosed.IsNone then
-                    minimumClosed <- Some used
+    type private SemanticGroup =
+        { first: SemanticSeq
+          messages: Message list }
 
-                if used <= budget then
-                    bestStart <- Some index
+    let private projectEvent source =
+        function
+        | Input(principal, parts) ->
+            { source = Some source
+              role = User principal
+              content = parts |> List.map MessagePart.Content
+              artifact = None }
+        | Reply parts ->
+            let content =
+                parts
+                |> List.mapFold
+                    (fun callIndex part ->
+                        match part with
+                        | ReplyPart.Content content -> MessagePart.Content content, callIndex
+                        | ReplyPart.ToolCall(contract, args) ->
+                            MessagePart.ToolCall(ToolCallId(source, callIndex), contract, args), callIndex + 1)
+                    0
+                |> fst
 
-            index <- index - 1
+            { source = Some source
+              role = Agent
+              content = content
+              artifact = None }
+        | ToolResolved(id, outcome) ->
+            { source = Some source
+              role = Tool
+              content = [ MessagePart.ToolResult(id, outcome) ]
+              artifact = None }
 
-        let kept = bestStart |> Option.map (fun start -> source.[start..] |> Array.toList)
+    // Inputs are independently meaningful append-order facts. A reply and the ordered tool outcomes immediately
+    // following it form one indivisible group. This boundary is about causal projection, not whether cadence rests.
+    let private projectGroups events =
+        let indexed =
+            events |> List.mapi (fun index event -> SemanticSeq(int64 index + 1L), event)
 
-        kept, (minimumClosed |> Option.defaultValue used)
+        let rec takeToolOutcomes collected =
+            function
+            | (source, (ToolResolved _ as event)) :: tail ->
+                takeToolOutcomes (projectEvent source event :: collected) tail
+            | remaining -> List.rev collected, remaining
+
+        let rec collect groups =
+            function
+            | [] -> List.rev groups
+            | (source, (Reply _ as event)) :: tail ->
+                let outcomes, remaining = takeToolOutcomes [] tail
+
+                collect
+                    ({ first = source
+                       messages = projectEvent source event :: outcomes }
+                     :: groups)
+                    remaining
+            | (source, event) :: tail ->
+                collect
+                    ({ first = source
+                       messages = [ projectEvent source event ] }
+                     :: groups)
+                    tail
+
+        collect [] indexed
 
     let private canonicalContent =
         function
@@ -153,10 +238,37 @@ module Assemble =
                   blob.hash
                   blob.mediaType
                   blob.byteLength.ToString(System.Globalization.CultureInfo.InvariantCulture) ]
+        | Referenced reference ->
+            Canonical.fields
+                [ "referenced"
+                  reference.preview
+                  reference.blob.hash
+                  reference.blob.mediaType
+                  reference.blob.byteLength.ToString(System.Globalization.CultureInfo.InvariantCulture) ]
+
+    let private canonicalOutcome =
+        function
+        | Returned returned ->
+            Canonical.fields
+                [ "returned"
+                  returned.content |> List.map canonicalContent |> Canonical.fields ]
+        | Refused refusal -> Canonical.fields [ "refused"; refusal.code; refusal.detail ]
+        | Uncertain uncertainty ->
+            let evidence =
+                uncertainty.evidence
+                |> Option.map (Image >> canonicalContent)
+                |> Canonical.optional
+
+            Canonical.fields
+                [ "uncertain"
+                  stageText uncertainty.stage
+                  uncertainty.code
+                  uncertainty.detail
+                  evidence ]
 
     let private canonicalMessagePart =
         function
-        | MessagePart.Content part -> canonicalContent part
+        | MessagePart.Content part -> Canonical.fields [ "content"; canonicalContent part ]
         | MessagePart.ToolCall(ToolCallId(SemanticSeq sequence, index), contract, ToolArgs args) ->
             let (ToolName name) = contract.name
             let (Digest digest) = contract.contractDigest
@@ -169,19 +281,27 @@ module Assemble =
                   digest
                   args ]
         | MessagePart.ToolResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
-            let rendered =
-                ToolOutcome.project outcome |> List.map canonicalContent |> Canonical.fields
-
             Canonical.fields
                 [ "result"
                   sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)
                   index.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                  rendered ]
+                  canonicalOutcome outcome ]
 
-    let private digestPrompt prompt =
+    let private digestPrompt (prompt: Prompt) =
         let (CatalogRevision catalogRevision) = prompt.catalog.revision
 
         let system = prompt.system |> List.map canonicalContent |> Canonical.fields
+
+        let elision =
+            prompt.elision
+            |> Option.map (fun cut ->
+                let (SemanticSeq first) = cut.omitted.first
+                let (SemanticSeq last) = cut.omitted.last
+
+                Canonical.fields
+                    [ first.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                      last.ToString(System.Globalization.CultureInfo.InvariantCulture) ])
+            |> Canonical.optional
 
         let recent =
             prompt.recent
@@ -189,13 +309,13 @@ module Assemble =
                 let source =
                     message.source
                     |> Option.map (fun (SemanticSeq sequence) -> sprintf "%d" sequence)
-                    |> Option.defaultValue "metadata"
+                    |> Canonical.optional
 
                 let role =
                     match message.role with
-                    | User(Principal principal) -> "user:" + principal
-                    | Agent -> "agent"
-                    | Tool -> "tool"
+                    | User(Principal principal) -> Canonical.fields [ "user"; principal ]
+                    | Agent -> Canonical.fields [ "agent" ]
+                    | Tool -> Canonical.fields [ "tool" ]
 
                 Canonical.fields
                     [ source
@@ -204,12 +324,16 @@ module Assemble =
                       Canonical.optional message.artifact ])
             |> Canonical.fields
 
-        let material = Canonical.fields [ system; recent; catalogRevision ]
+        let material = Canonical.fields [ system; elision; recent; catalogRevision ]
 
         SHA256.HashData(Encoding.UTF8.GetBytes material)
         |> Array.map (fun value -> value.ToString "x2")
         |> String.concat ""
         |> Digest
+
+    let private finish (prompt: Prompt) =
+        { prompt with
+            frameDigest = digestPrompt prompt }
 
     let withArtifacts (budget: FrameBudget) (artifacts: Map<SemanticSeq, string>) (prompt: Prompt) =
         let recent =
@@ -227,63 +351,91 @@ module Assemble =
                 frameDigest = Digest "" }
 
         if inputChars enriched <= max 0 budget.chars then
-            { enriched with
-                frameDigest = digestPrompt enriched }
+            finish enriched
         else
-            // Provider artifacts are operational continuation aids, not semantic
-            // authority. If they do not fit the admitted view, omit them.
+            // Provider artifacts are operational continuation aids, not semantic authority. If they do not fit the
+            // admitted semantic view, omit them.
             prompt
 
-    let assemble (budget: FrameBudget) (genesis: Genesis) (catalog: ToolCatalogView) (events: Event list) : Assembly =
+    let assemble
+        (budget: FrameBudget)
+        (genesis: Genesis)
+        (standing: StandingMaterial)
+        (catalog: ToolCatalogView)
+        (events: Event list)
+        : Assembly =
         let budgetChars = max 0 budget.chars
-        let system = frameSystem genesis
-        let projected = project events
-        let mandatory = addLength (partsLength system) (catalogLength catalog)
+        let system = frameSystem genesis standing
+        let groups = projectGroups events
+        let projected = groups |> List.collect _.messages
+        let head = SemanticSeq(int64 events.Length)
+        let systemLength = partsLength system
+        let catalogCost = catalogLength catalog
+        let mandatory = inputLength systemLength 0 catalogCost
+
+        let prompt recent elision =
+            { system = system
+              elision = elision
+              recent = recent
+              catalog = catalog
+              basedOn = head
+              frameDigest = Digest "" }
 
         if mandatory > budgetChars then
             Overflow
                 { budgetChars = budgetChars
                   requiredChars = mandatory }
         else
-            let available = budgetChars - mandatory
+            let full = prompt projected None
 
-            let recent =
-                if messagesLength projected <= available then
-                    Some projected
-                else
-                    let remaining = available - messageLength elisionMessage
+            if inputChars full <= budgetChars then
+                Fit(finish full)
+            else
+                let groups = List.toArray groups
+                let mutable index = groups.Length - 1
+                let mutable suffixLength = 0
+                let mutable bestStart: int option = None
+                let mutable minimumClosed = None
 
-                    if remaining < 0 then
-                        None
-                    else
-                        match newestClosedSuffix remaining projected with
-                        | Some kept, _ when not (List.isEmpty kept) -> Some(elisionMessage :: kept)
-                        | _ -> None
+                while index >= 0 do
+                    let group = groups.[index]
+                    suffixLength <- addLength suffixLength (messagesLength group.messages)
 
-            match recent with
-            | None ->
-                let _, minimumClosed = newestClosedSuffix 0 projected
+                    if index > 0 then
+                        let (SemanticSeq firstKept) = group.first
 
-                Overflow
-                    { budgetChars = budgetChars
-                      requiredChars = sumLength [ mandatory; messageLength elisionMessage; minimumClosed ] }
-            | Some recent ->
-                let basedOn =
-                    recent
-                    |> List.choose _.source
-                    |> List.map sequenceValue
-                    |> function
-                        | [] -> 0L
-                        | values -> List.max values
-                    |> SemanticSeq
+                        let cut =
+                            { omitted =
+                                { first = SemanticSeq 1L
+                                  last = SemanticSeq(firstKept - 1L) } }
 
-                let prompt =
-                    { system = system
-                      recent = recent
-                      catalog = catalog
-                      basedOn = basedOn
-                      frameDigest = Digest "" }
+                        let required =
+                            inputLength
+                                (addLength systemLength (partsLength (elisionParts cut)))
+                                suffixLength
+                                catalogCost
 
-                Fit
-                    { prompt with
-                        frameDigest = digestPrompt prompt }
+                        if minimumClosed.IsNone then
+                            minimumClosed <- Some required
+
+                        if required <= budgetChars then
+                            bestStart <- Some index
+
+                    index <- index - 1
+
+                match bestStart with
+                | Some start ->
+                    let (SemanticSeq firstKept) = groups.[start].first
+
+                    let cut =
+                        { omitted =
+                            { first = SemanticSeq 1L
+                              last = SemanticSeq(firstKept - 1L) } }
+
+                    let recent = groups.[start..] |> Array.toList |> List.collect _.messages
+
+                    Fit(finish (prompt recent (Some cut)))
+                | None ->
+                    Overflow
+                        { budgetChars = budgetChars
+                          requiredChars = minimumClosed |> Option.defaultValue System.Int32.MaxValue }

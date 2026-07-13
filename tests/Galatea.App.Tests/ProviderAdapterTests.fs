@@ -23,14 +23,16 @@ let private catalog tools = ToolCatalog.create tools
 let private responseText (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText text -> Some text
+        | ModelContent(Text text) -> Some text
+        | ModelContent(Referenced reference) -> Some(ContentRef.render reference)
+        | ModelContent(Image _) -> None
         | ModelToolCall _ -> None)
     |> String.concat ""
 
 let private responseCalls (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText _ -> None
+        | ModelContent _ -> None
         | ModelToolCall call -> Some call)
 
 let private testCallId (sequence: int, index: int) =
@@ -57,12 +59,26 @@ let private userMessage who text : Message =
 let ``renderSystem renders the framed system verbatim`` () =
     let p: Prompt =
         { system = [ Text "My constitution — the given I woke into:\nI am free.\n\n" ]
+          elision = None
           recent = []
           catalog = ToolCatalog.create []
           basedOn = SemanticSeq 0L
           frameDigest = Digest "test-frame" }
 
     Expect.stringContains (ModelAdapter.renderSystem p) "I am free." "should contain" // the framed standing frame, verbatim into the system field
+
+    let missing =
+        { hash = String.replicate 64 "a"
+          mediaType = "text/plain"
+          byteLength = 1L }
+
+    let referenced =
+        { p with
+            system = [ Referenced { blob = missing; preview = "preview" } ] }
+
+    Expect.throws
+        (fun () -> ModelCommon.validatePromptBlobs (blobsTmp ()) referenced |> _.Result)
+        "provider admission must stop when an exact-content handle is not recallable"
 
 let ``openAiMessages lays out native multi-message and pairs a ToolCall to its ToolResult by the shell's ToolCallId``
     ()
@@ -77,7 +93,7 @@ let ``openAiMessages lays out native multi-message and pairs a ToolCall to its T
             artifact = None }
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "a cat" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "a cat" ]) ]
             artifact = None } ]
 
     let body =
@@ -108,7 +124,7 @@ let ``anthropicMessages renders the frame as the system field and pairs tool_use
             artifact = None }
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "a cat" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "a cat" ]) ]
             artifact = None } ]
 
     let body =
@@ -206,17 +222,15 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
     ()
     =
     let toolAccess: ToolAccessConfig list =
-        [ { kind = "run"
-            timeoutSec = 10.0
-            command = ""
-            commandArgs = []
-            url = ""
-            prefix = ""
-            unconfined = true
-            shell = ""
-            shellArgs = [] } ]
+        [ Run
+              { timeoutSec = 10.0
+                unconfined = true
+                shell = None
+                shellArgs = [] } ]
 
-    let externalTools, _ = ExternalTools.provision toolAccess
+    use processHost = new ProcessSessions.Host()
+    let resolution = ExternalTools.resolve (Directory.GetCurrentDirectory()) toolAccess
+    let externalTools, _ = ExternalTools.provision processHost resolution
 
     let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
@@ -225,10 +239,9 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
           previewPinned = fun _ -> Task.FromResult [] }
 
     let tools =
-        BuiltinTools.registry mem clock ignore (Some(fun () -> Returned [ Text "ok" ])) None externalTools
+        BuiltinTools.registry mem clock (Some(fun () -> ToolOutcome.returned [ Text "ok" ])) None externalTools
 
-    let catalog =
-        ToolCatalog.create ((tools.catalog ()).tools @ [ Skills.schema; Spawn.schema ])
+    let catalog = ToolCatalog.create (tools.catalog.tools @ [ Skills.schema ])
     // every advertised schema must be VALID JSON: a typo would be silently swallowed by schemaObj's anyObj fallback,
     // dropping the typed args with no build or parse error to flag it.
     for s in catalog.tools do
@@ -246,7 +259,6 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
     Expect.stringContains an "\"pin\"" "remember id/pin schema reached the wire"
     Expect.stringContains an "\"seconds\"" "wake schema reached the wire"
     Expect.stringContains an "\"command\"" "run schema reached the wire"
-    Expect.stringContains an "\"task\"" "spawn schema reached the wire"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
     let blobs = blobsTmp ()
@@ -395,7 +407,7 @@ let ``Anthropic merges a tool-result message adjacent to a user message into one
             artifact = None }
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 1), ToolName "search", Returned [ Text "a cat" ]) ]
+            content = [ presentedResult (testCallId (0, 1), ToolName "search", ToolOutcome.returned [ Text "a cat" ]) ]
             artifact = None }
           userMessage "ada" "and now?" ]
 
@@ -449,7 +461,8 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
             artifact = None }
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 1), ToolName "pic", Returned [ Text "here:"; Image b ]) ]
+            content =
+              [ presentedResult (testCallId (0, 1), ToolName "pic", ToolOutcome.returned [ Text "here:"; Image b ]) ]
             artifact = None } ]
     // Anthropic: the tool_result content is a block array with a NATIVE image block (base64 bytes), not a flat text marker
     let an =
@@ -489,7 +502,8 @@ let ``provider adapters reject an orphaned tool result instead of silently dropp
     let recent =
         [ { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 99), ToolName "search", Returned [ Text "ORPHANED-RESULT" ]) ]
+            content =
+              [ presentedResult (testCallId (0, 99), ToolName "search", ToolOutcome.returned [ Text "ORPHANED-RESULT" ]) ]
             artifact = None }
           userMessage "ada" "continue" ]
 
@@ -536,7 +550,7 @@ let ``anthropic reasoning is replayed only to the same model and credential`` ()
           asst
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "ok" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "ok" ]) ]
             artifact = None } ]
 
     let bodyFor b =
@@ -662,14 +676,10 @@ let ``the remember tool keeps an input image via its handle (multimodal authorin
     let mem = FileMemory.create dir clock
     let hash = String.replicate 64 "a"
     // the handle carries the content address, media type, and trusted size.
-    memoryTool mem ignore "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png 3"]}""" hash)
+    memoryTool mem "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png 3"]}""" hash)
     |> ignore
 
-    memoryTool
-        mem
-        ignore
-        "remember"
-        """{"content":"not an image","images":["deadbeef image/png 3","../secret image/png 3"]}"""
+    memoryTool mem "remember" """{"content":"not an image","images":["deadbeef image/png 3","../secret image/png 3"]}"""
     |> ignore
 
     let items = (mem.readAll ()).Result
@@ -710,6 +720,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
 let ``stub model echoes honestly and never pretends to be a provider`` () =
     let p: Prompt =
         { system = []
+          elision = None
           recent = [ userMessage "ada" "hello" ]
           catalog = ToolCatalog.create []
           basedOn = SemanticSeq 0L
@@ -733,6 +744,7 @@ let ``fromConfig falls back to the stub when the active provider has no key`` ()
 
     let p: Prompt =
         { system = []
+          elision = None
           recent = [ userMessage "x" "hi" ]
           catalog = ToolCatalog.create []
           basedOn = SemanticSeq 0L
@@ -753,6 +765,7 @@ let ``fromConfig: Anthropic without maxTokens falls to the stub (the API require
 
     let p: Prompt =
         { system = []
+          elision = None
           recent = [ userMessage "x" "hi" ]
           catalog = ToolCatalog.create []
           basedOn = SemanticSeq 0L
@@ -823,12 +836,12 @@ let ``extractResponses preserves the authored order of text and function calls``
     let observed =
         response.parts
         |> List.map (function
-            | ModelText text -> "text:" + text
+            | ModelContent content -> "content:" + Format.partsText [ content ]
             | ModelToolCall call ->
                 let (ToolName name) = call.tool
                 "call:" + name)
 
-    Expect.equal observed [ "text:before"; "call:run"; "text:after" ] "provider-neutral replies preserve order"
+    Expect.equal observed [ "content:before"; "call:run"; "content:after" ] "provider-neutral replies preserve order"
 
 let ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId``
     ()
@@ -843,7 +856,7 @@ let ``responsesInput lays out flat sibling items and pairs a function_call to it
             artifact = None }
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "a cat" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "a cat" ]) ]
             artifact = None } ]
 
     let body =
@@ -994,7 +1007,7 @@ let ``responses reasoning item is replayed only to the same model and credential
           asst
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "ok" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "ok" ]) ]
             artifact = None } ]
 
     let bodyFor b =
@@ -1049,7 +1062,7 @@ let ``reasoning is not replayed across wire dialects on a shared gateway (same m
           asst
           { source = None
             role = Tool
-            content = [ presentedResult (testCallId (0, 7), ToolName "search", Returned [ Text "ok" ]) ]
+            content = [ presentedResult (testCallId (0, 7), ToolName "search", ToolOutcome.returned [ Text "ok" ]) ]
             artifact = None } ]
     // driving the OpenAI Responses dialect against the SAME model + credential: the Anthropic thinking block must NOT cross over
     let body =
@@ -1094,6 +1107,85 @@ let ``responsesInput carries an input image as a native input_image plus a copya
 
 
 // ================= ChatGPT subscription auth (openai-chatgpt kind: CodexAuth over the Responses wire) =================
+
+let private withUnauthorizedResponsesServer action =
+    use portProbe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    portProbe.Start()
+    let port = (portProbe.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    portProbe.Stop()
+
+    let prefix = sprintf "http://127.0.0.1:%d/" port
+    use listener = new System.Net.HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let requests = ref 0
+
+    let server =
+        System.Threading.Thread(
+            System.Threading.ThreadStart(fun () ->
+                try
+                    while listener.IsListening do
+                        let context = listener.GetContext()
+                        System.Threading.Interlocked.Increment requests |> ignore
+                        context.Request.InputStream.CopyTo(Stream.Null)
+                        let bytes = System.Text.Encoding.UTF8.GetBytes "{\"error\":\"expired credential\"}"
+                        context.Response.StatusCode <- 401
+                        context.Response.ContentType <- "application/json"
+                        context.Response.ContentLength64 <- int64 bytes.Length
+                        context.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                        context.Response.OutputStream.Close()
+                with _ ->
+                    ()),
+            IsBackground = true
+        )
+
+    server.Start()
+
+    try
+        action (prefix.TrimEnd '/') (fun () -> requests.Value)
+    finally
+        listener.Stop()
+
+let ``openai-chatgpt surfaces a 401 after one model HTTP dispatch`` () =
+    withUnauthorizedResponsesServer (fun baseUrl requestCount ->
+        let refreshes = ref 0
+
+        let model =
+            OpenAiResponses.createWithAuth
+                "openai-chatgpt"
+                "model"
+                baseUrl
+                (fun () -> [ "Authorization", "Bearer stale" ])
+                "account"
+                "session"
+                (fun () -> System.Threading.Interlocked.Increment refreshes |> ignore)
+                (blobsTmp ())
+                None
+                None
+                ignore
+                ignore
+
+        let prompt: Prompt =
+            { system = []
+              elision = None
+              recent = [ userMessage "ada" "hello" ]
+              catalog = ToolCatalog.create []
+              basedOn = SemanticSeq 1L
+              frameDigest = Digest "frame" }
+
+        let surfaced =
+            try
+                model.respond prompt System.Threading.CancellationToken.None
+                |> _.GetAwaiter().GetResult()
+                |> ignore
+
+                false
+            with ModelCommon.ProviderUnauthorized _ ->
+                true
+
+        Expect.equal (requestCount ()) 1 "one ModelAttempt performs one model HTTP dispatch"
+        Expect.isTrue surfaced "the credential rejection is surfaced to Runtime"
+        Expect.equal refreshes.Value 1 "the refresh hook prepares credentials for a later Runtime-owned attempt")
 
 let private b64url (s: string) =
     Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes s).TrimEnd('=').Replace('+', '-').Replace('/', '_')
@@ -2005,6 +2097,7 @@ let ``fromConfig: openai-chatgpt with no codex session falls to the stub (never 
 
     let p: Prompt =
         { system = []
+          elision = None
           recent = [ userMessage "x" "hi" ]
           catalog = ToolCatalog.create []
           basedOn = SemanticSeq 0L
@@ -2022,6 +2115,9 @@ let tests =
         [ testList
               "unit"
               [ testCase
+                    "openai-chatgpt surfaces a 401 after one model HTTP dispatch"
+                    ``openai-chatgpt surfaces a 401 after one model HTTP dispatch``
+                testCase
                     "CodexAuth decodes the JWT exp and the ChatGPT account id from the access token"
                     ``CodexAuth decodes the JWT exp and the ChatGPT account id from the access token``
                 testCase

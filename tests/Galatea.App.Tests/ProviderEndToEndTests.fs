@@ -28,18 +28,24 @@ let private jsonString value = JsonSerializer.Serialize value
 let private responseText (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText text -> Some text
+        | ModelContent(Text text) -> Some text
+        | ModelContent(Referenced reference) -> Some(ContentRef.render reference)
+        | ModelContent(Image _) -> None
         | ModelToolCall _ -> None)
     |> String.concat ""
 
 let private responseCalls (response: ModelResponse) =
     response.parts
     |> List.choose (function
-        | ModelText _ -> None
+        | ModelContent _ -> None
         | ModelToolCall call -> Some call)
 
 let private chatText text =
-    sse (sprintf """{"choices":[{"delta":{"content":%s}}]}""" (jsonString text))
+    sse (
+        sprintf
+            """{"choices":[{"delta":{"reasoning_content":"not replayable on this wire","content":%s},"finish_reason":"stop"}]}"""
+            (jsonString text)
+    )
     + sse """{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}"""
     + sse "[DONE]"
 
@@ -50,6 +56,10 @@ let private chatTool name args =
             (jsonString name)
             (jsonString args)
     )
+    + sse "[DONE]"
+
+let private chatOutputLimit text =
+    sse (sprintf """{"choices":[{"delta":{"content":%s},"finish_reason":"length"}]}""" (jsonString text))
     + sse "[DONE]"
 
 let private responsesText text =
@@ -68,7 +78,25 @@ let private anthropicText text =
         sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
     )
     + sse """{"type":"content_block_stop","index":0}"""
-    + sse """{"type":"message_delta","usage":{"output_tokens":7}}"""
+    + sse """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"""
+    + sse """{"type":"message_stop"}"""
+
+let private responsesOutputLimit text =
+    sse (sprintf """{"type":"response.output_text.delta","delta":%s}""" (jsonString text))
+    + sse (
+        sprintf
+            """{"type":"response.incomplete","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}],"incomplete_details":{"reason":"max_output_tokens"}}}"""
+            (jsonString text)
+    )
+
+let private anthropicOutputLimit text =
+    sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
+    + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
+    + sse (
+        sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
+    )
+    + sse """{"type":"content_block_stop","index":0}"""
+    + sse """{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}"""
     + sse """{"type":"message_stop"}"""
 
 let private withServer (script: (int * string) list) (action: string -> ConcurrentQueue<string> -> unit) =
@@ -118,6 +146,7 @@ let private withServer (script: (int * string) list) (action: string -> Concurre
 
 let private prompt =
     { system = [ Text "be concise" ]
+      elision = None
       recent =
         [ { source = Some(SemanticSeq 1L)
             role = User(Principal "tester")
@@ -163,23 +192,21 @@ let private withWiredChat script assertion =
                   memory = memory
                   spawnModel = model
                   clock = clock
-                  armWake = Store.armWake dir
                   budget = fun () -> { chars = 16000 }
-                  frameForPinned =
-                    fun pinned ->
-                        { constitution = [ Text "be exact" ]
-                          pinned = pinned }
+                  genesis = { constitution = [ Text "be exact" ] }
+                  standingForPinned = StandingMaterial
                   modelTimeout = TimeSpan.FromSeconds 5.0
-                  toolTimeout = TimeSpan.FromSeconds 5.0
-                  authorityRevision = authority
-                  authorityPayload = "provider-e2e-authority"
+                  reconcileTimeout = TimeSpan.FromSeconds 5.0
+                  providerAuthorityRevision = authority
+                  providerAuthorityPayload = "provider-e2e-authority"
+                  toolAuthorityRevision = authority
+                  toolAuthorityPayload = "provider-e2e-authority"
                   externalTools = Map.empty
-                  toolAccess = []
                   skillsDir = ""
                   status = None
                   recall = None }
 
-        Store.registerCatalogBindings dir (tools.catalog ()) (ToolRegistry.bindings tools)
+        Store.registerCatalogBindings dir tools.activation tools.catalog (ToolRegistry.bindings tools)
         let delivered = ConcurrentQueue<SemanticSeq * string>()
 
         let env: LoopEnv =
@@ -195,22 +222,23 @@ let private withWiredChat script assertion =
                   notify = fun _ -> Task.FromResult() }
               clock = clock
               budget = fun () -> { chars = 16000 }
-              genesis =
+              genesis = { constitution = [ Text "be exact" ] }
+              standing =
                 fun () ->
-                    { constitution = [ Text "be exact" ]
-                      pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts }
-              authorityRevision = authority
+                    memory.readAll().GetAwaiter().GetResult()
+                    |> FileMemory.pinnedParts
+                    |> StandingMaterial
+              providerAuthorityRevision = authority
+              toolAuthorityRevision = authority
               modelTimeout = TimeSpan.FromSeconds 5.0
-              toolTimeout = TimeSpan.FromSeconds 5.0
+              reconcileTimeout = TimeSpan.FromSeconds 5.0
               admitContent = Oversized.admitParts blobs
               admitResponse = Oversized.admitResponse blobs
               admitOutcome = Oversized.admitOutcome blobs
+              responseReservation = Oversized.reservedContent
               outcomeReservation = Oversized.reservedOutcome
               outcomeProjection =
-                { previewGenesis =
-                    FileMemory.previewResolvedGenesis memory (fun pinned ->
-                        { constitution = [ Text "be exact" ]
-                          pinned = pinned })
+                { previewStanding = FileMemory.previewResolvedStanding memory StandingMaterial
                   apply = FileMemory.projectResolved memory }
               report = ignore }
 
@@ -219,7 +247,9 @@ let private withWiredChat script assertion =
                 env
                 State.initial
                 (SemanticSeq 0L)
-                [ Input(InputId "e2e:1", Principal "tester", [ Text "remember this" ]) ]
+                [ { inputId = InputId "e2e:1"
+                    principal = Principal "tester"
+                    content = [ Text "remember this" ] } ]
             |> _.Result
 
         assertion dir memory delivered requests live)
@@ -232,6 +262,8 @@ let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
         let response = run model
         Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
         Expect.isEmpty (responseCalls response) "no tool call was emitted"
+        Expect.equal response.artifact None "Chat reasoning is not replayable on this wire and is not persisted"
+        Expect.equal response.termination ModelTermination.Complete "the provider reported a complete response"
         Expect.stringContains (requests |> Seq.exactlyOne) "\"messages\"" "the native request body crossed HTTP")
 
 let ``OpenAI Chat uses native content-before-calls order independent of SSE chunk arrival`` () =
@@ -245,7 +277,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
             ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
 
         match (run model).parts with
-        | [ ModelText "content"; ModelToolCall call ] ->
+        | [ ModelContent(Text "content"); ModelToolCall call ] ->
             Expect.equal call.tool (ToolName "run") "Chat's separate tool_calls field follows assistant content"
         | parts -> failtestf "unexpected OpenAI Chat logical order: %A" parts)
 
@@ -256,6 +288,7 @@ let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
 
         let response = run model
         Expect.equal (responseText response) "hello from responses" "the completed response item is accepted"
+        Expect.equal response.termination ModelTermination.Complete "the terminal event reported completion"
         Expect.stringContains (requests |> Seq.exactlyOne) "\"store\":false" "provider storage remains disabled")
 
 let ``Anthropic crosses the real HTTP and SSE boundary`` () =
@@ -265,16 +298,40 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
 
         let response = run model
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
+        Expect.equal response.termination ModelTermination.Complete "the stop reason reported completion"
         Expect.stringContains (requests |> Seq.exactlyOne) "\"max_tokens\":512" "the native request body crossed HTTP")
 
-let ``a transient provider failure retries before accepting one response`` () =
+let ``OpenAI Chat preserves length termination evidence`` () =
+    withServer [ 200, chatOutputLimit "partial chat answer" ] (fun baseUrl _ ->
+        let model =
+            ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
+
+        Expect.equal (run model).termination ModelTermination.OutputLimit "length is not stop")
+
+let ``Responses preserves max-output termination evidence`` () =
+    withServer [ 200, responsesOutputLimit "partial responses answer" ] (fun baseUrl _ ->
+        let model =
+            ModelAdapter.responses "model" baseUrl (fun () -> "key") (blobsIn ()) None None ignore ignore
+
+        Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
+
+let ``Anthropic preserves max-token termination evidence`` () =
+    withServer [ 200, anthropicOutputLimit "partial anthropic answer" ] (fun baseUrl _ ->
+        let model =
+            ModelAdapter.anthropic "model" baseUrl (fun () -> "key") (blobsIn ()) 512 None ignore ignore
+
+        Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
+
+let ``a transient provider failure does not redispatch an unproven-idempotent request`` () =
     withServer [ 503, "{\"error\":\"overloaded\"}"; 200, chatText "after retry" ] (fun baseUrl requests ->
         let model =
             ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
 
-        let response = run model
-        Expect.equal (responseText response) "after retry" "the later valid response is accepted"
-        Expect.equal requests.Count 2 "exactly one retry was needed")
+        Expect.throws
+            (fun () -> run model |> ignore)
+            "an ambiguous provider failure must return to the runtime attempt policy"
+
+        Expect.equal requests.Count 1 "the adapter must not redispatch without provider idempotency proof")
 
 let ``real provider wire drives a native tool continuation through atomic runtime commits`` () =
     withWiredChat
@@ -304,8 +361,22 @@ let ``malformed provider tool stream leaves only the input semantic and the mode
 
         Expect.equal
             (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
-            [ Input(InputId "e2e:1", Principal "tester", [ Text "remember this" ]) ]
+            [ Input(Principal "tester", [ Text "remember this" ]) ]
             "validation failure creates no Reply"
+
+        Expect.equal (Store.readModelAttempts dir |> List.exactlyOne).status ModelFailed "failure is operational")
+
+let ``an output-limited provider response leaves the semantic step due`` () =
+    withWiredChat [ 200, chatOutputLimit "partial answer" ] (fun dir memory delivered requests live ->
+        Expect.equal requests.Count 1 "the incomplete response is not silently redispatched"
+        Expect.isEmpty (memory.readAll().Result) "no tool projection ran"
+        Expect.isEmpty delivered "partial provider text is never delivered as a completed reply"
+        Expect.isTrue live.modelPaused "the still-due step is operationally paused"
+
+        Expect.equal
+            (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
+            [ Input(Principal "tester", [ Text "remember this" ]) ]
+            "output-limit termination creates no Reply"
 
         Expect.equal (Store.readModelAttempts dir |> List.exactlyOne).status ModelFailed "failure is operational")
 
@@ -327,11 +398,23 @@ let tests =
                     "Anthropic crosses the real HTTP and SSE boundary"
                     ``Anthropic crosses the real HTTP and SSE boundary``
                 testCase
-                    "a transient provider failure retries before accepting one response"
-                    ``a transient provider failure retries before accepting one response``
+                    "OpenAI Chat preserves length termination evidence"
+                    ``OpenAI Chat preserves length termination evidence``
+                testCase
+                    "Responses preserves max-output termination evidence"
+                    ``Responses preserves max-output termination evidence``
+                testCase
+                    "Anthropic preserves max-token termination evidence"
+                    ``Anthropic preserves max-token termination evidence``
+                testCase
+                    "a transient provider failure does not redispatch an unproven-idempotent request"
+                    ``a transient provider failure does not redispatch an unproven-idempotent request``
                 testCase
                     "real provider wire drives a native tool continuation through atomic runtime commits"
                     ``real provider wire drives a native tool continuation through atomic runtime commits``
                 testCase
                     "malformed provider tool stream leaves only the input semantic and the model attempt failed"
-                    ``malformed provider tool stream leaves only the input semantic and the model attempt failed`` ] ]
+                    ``malformed provider tool stream leaves only the input semantic and the model attempt failed``
+                testCase
+                    "an output-limited provider response leaves the semantic step due"
+                    ``an output-limited provider response leaves the semantic step due`` ] ]

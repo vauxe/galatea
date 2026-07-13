@@ -7,8 +7,8 @@
   <ItemGroup>
     <Compile Include="Types.fs" />
     <Compile Include="Ports.fs" />
-    <Compile Include="Assemble.fs" />
     <Compile Include="Decide.fs" />
+    <Compile Include="Assemble.fs" />
   </ItemGroup>
 
   <ItemGroup>

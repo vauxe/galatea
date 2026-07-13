@@ -22,12 +22,14 @@ module OpenAiChat =
                     for part in t.content do
                         match part with
                         | MessagePart.ToolCall _ -> sawCall <- true
-                        | MessagePart.Content(Text _) when sawCall ->
+                        | MessagePart.Content(Text _)
+                        | MessagePart.Content(Referenced _) when sawCall ->
                             invalidOp "OpenAI Chat cannot represent assistant text after a tool call"
                         | MessagePart.Content(Image _) ->
                             invalidOp "OpenAI Chat cannot represent an assistant-authored image"
                         | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
-                        | MessagePart.Content(Text _) -> ()
+                        | MessagePart.Content(Text _)
+                        | MessagePart.Content(Referenced _) -> ()
 
                     let toolCalls = callsOf t.content
 
@@ -122,13 +124,13 @@ module OpenAiChat =
         : Task<ModelResponse> =
         task {
             let text = StringBuilder()
-            let reasoning = StringBuilder()
 
             let toolCalls =
                 System.Collections.Generic.SortedDictionary<int, StringBuilder * StringBuilder>()
 
             let mutable completed = false
             let mutable finishReasonToolCalls = false
+            let mutable termination = None
             let mutable failure = None
 
             let onData (payload: string) =
@@ -161,10 +163,15 @@ module OpenAiChat =
                     match arrProp d.RootElement "choices" with
                     | first :: _ ->
                         match tryProp first "finish_reason" with
-                        | Some fr when fr.ValueKind = JsonValueKind.String && fr.GetString() = "content_filter" ->
-                            failure <- Some "content omitted by provider content filter"
-                        | Some fr when fr.ValueKind = JsonValueKind.String && fr.GetString() = "tool_calls" ->
-                            finishReasonToolCalls <- true
+                        | Some fr when fr.ValueKind = JsonValueKind.String ->
+                            match fr.GetString() with
+                            | "stop" -> termination <- Some ModelTermination.Complete
+                            | "tool_calls" ->
+                                finishReasonToolCalls <- true
+                                termination <- Some ModelTermination.Complete
+                            | "length" -> termination <- Some ModelTermination.OutputLimit
+                            | "content_filter" -> failure <- Some "content omitted by provider content filter"
+                            | reason -> failure <- Some("unsupported OpenAI finish_reason: " + reason)
                         | _ -> ()
 
                         match tryProp first "delta" with
@@ -180,8 +187,6 @@ module OpenAiChat =
                             | r ->
                                 text.Append r |> ignore
                                 stream r
-
-                            reasoning.Append(strProp delta "reasoning_content" "") |> ignore
 
                             for tc in arrProp delta "tool_calls" do
                                 let idx =
@@ -210,6 +215,7 @@ module OpenAiChat =
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why
             | None when not completed -> return failwith "openai stream ended before [DONE]"
+            | None when termination.IsNone -> return failwith "openai stream ended without a finish_reason"
             | None when
                 toolCalls
                 |> Seq.exists (fun kv -> let n, a = kv.Value in n.Length = 0 || a.Length = 0)
@@ -232,11 +238,10 @@ module OpenAiChat =
                         ((if text.Length = 0 then
                               []
                           else
-                              [ ModelText(text.ToString()) ])
+                              [ ModelContent(Text(text.ToString())) ])
                          @ (requests |> List.map ModelToolCall))
-                        (match reasoning.ToString() with
-                         | "" -> None
-                         | r -> Some r)
+                        None
+                    |> ModelResponse.withTermination termination.Value
         }
 
     let create
@@ -252,6 +257,7 @@ module OpenAiChat =
           respond =
             fun prompt ct ->
                 task {
+                    do! validatePromptBlobs blobs prompt
                     let! msgs = openAiMessages blobs prompt.recent
 
                     let body =

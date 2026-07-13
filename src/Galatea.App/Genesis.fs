@@ -77,9 +77,10 @@ module Genesis =
             Store.createGenesis dir created State.initial
             created
 
-    let frame (record: GenesisRecord) (pinned: ContentPart list) : Genesis =
-        { constitution = [ Text record.constitution ]
-          pinned = pinned }
+    let core (record: GenesisRecord) : Genesis =
+        { constitution = [ Text record.constitution ] }
+
+    let standing (pinned: ContentPart list) = StandingMaterial pinned
 
     let private writeProjection (dir: string) (name: string) (text: string) =
         let path = Path.Combine(dir, name)

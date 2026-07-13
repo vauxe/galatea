@@ -25,7 +25,7 @@ The model is stateless and the context window is finite. Therefore:
 | semantic history | append-only `Input`, `Reply`, and `ToolResolved` events; the agent's experience |
 | operational records | attempts, authority/catalog revisions, provider artifacts, delivery, and runtime failure; not agent experience |
 | current memory set | an App-owned map folded from the optional genesis profile plus successful journaled memory edits; pinned entries form standing material supplied to Core |
-| projected messages | model-facing view derived from semantic events and their recorded frontiers |
+| projected messages | append-order model-facing view derived from closed semantic groups |
 | recent window | bounded tail assembled for the next model call |
 | search index | deferred derived index; never source of truth |
 
@@ -43,8 +43,9 @@ outcome variant or treat arbitrary adapter completion as domain success.
 ## Tools
 
 - `remember`: append or update a memory entry. An optional `id` upserts in
-  place; an optional `pin` furnishes the entry into every model call's frame
-  (omitted keeps the entry's current pin). An omitted id is content-addressed —
+  place; an optional `pin` furnishes the entry into every model call's frame.
+  Omission preserves an existing entry's pin; a new non-profile entry defaults
+  to unpinned, while `profile` remains pinned. An omitted id is content-addressed —
   identical content yields the identical id — so a redriven call is an
   idempotent upsert. Explicit ids are opaque memory keys,
   not path fragments; accepted ids use only letters, digits, `_`, and `-`, with
@@ -122,9 +123,9 @@ when corrupt.
 
 ## Overflow
 
-The runtime trims only projected closed causal groups, never semantic history.
-A trimmed view records the exact omitted semantic prefix and fixed-snapshot
-`recall` coordinates. Every input, model response, and tool result is tested as
+The runtime trims only projected closed semantic groups, never semantic history.
+A trimmed view records the exact omitted semantic prefix in semantic sequence
+coordinates. Every input, model response, and tool result is tested as
 an actual Core-frame candidate before commit. Content that does not fit is
 durably published behind typed content-addressed blobs; the loop then admits the
 largest preview that satisfies the same frame predicate.
@@ -143,8 +144,9 @@ or ranked.
 
 Core `FrameFit` is exact under its documented character charge. Its progress
 reserve is derived from the canonical elision marker and bounded minimal
-content/result representations, then proven to close one minimal semantic group
-under the same measure. The App checks it when admitting genesis, publishing a
+content/result representations, then proven to admit the independently
+meaningful input and reply progress frontiers under the same measure. The App
+checks it when admitting genesis, publishing a
 catalog, and editing resulting pinned material. A change that would make the
 standing frame unschedulable is refused without changing memory.
 Provider-native token/request fit is a separate App gate; provider rejection
@@ -165,5 +167,8 @@ derived byte length. Memory admission and provider rendering resolve the entire
 tuple through the verified store before use. Missing, corrupt, relabeled, or
 resized handles fail rather than changing what a recorded frame digest means.
 
-`spawn` children have separate genesis, semantic history, and memory sets.
-Parent memory is not implicitly shared.
+The current joined `spawn` child has separate genesis, semantic history, and
+memory; parent memory is not implicitly shared. Its scratch store is deleted
+after successful rest and join. Stable call-linked child identity and recovery
+remain deferred, so an open parent attempt with no conclusive child evidence
+blocks rather than creating another child by replay.

@@ -27,20 +27,22 @@ let private profileGenesis text =
         profile = Some text
         profileDigest = Some(Digest "profile") }
 
-let private testCallId cid = ToolCallId(SemanticSeq 1L, cid)
+let private replySequence callNumber = int64 (callNumber * 2 - 1)
+
+let private testCallId callNumber =
+    ToolCallId(SemanticSeq(replySequence callNumber), 0)
+
+let private semanticRecord sequence timestamp event =
+    { sequence = SemanticSeq sequence
+      timestamp = timestamp
+      event = event }
 
 let private testContract tool =
     ToolDefinition.create (ToolName tool) "test" None
     |> fun definition -> definition.contract
 
-let private testTurn =
-    { basedOn = SemanticSeq 0L
-      frameDigest = Digest "test-frame"
-      model = ModelIdentity "test-model"
-      catalogRevision = CatalogRevision "test-catalog" }
-
-let private memoryCall cid tool args =
-    ReplyPart.ToolCall(testCallId cid, testContract tool, ToolArgs args)
+let private memoryCall tool args =
+    ReplyPart.ToolCall(testContract tool, ToolArgs args)
 
 
 // ================= multimodal parts + blobs =================
@@ -318,13 +320,23 @@ let ``FileMemory commit includes image mediaType in the content-addressed id`` (
         "both media types remain reachable"
 
 let private memorySucceeded callTs cid tool args answerTs =
-    [ callTs, Reply(testTurn, [ memoryCall cid tool args ])
-      answerTs, ToolResolved(testCallId cid, Returned [ Text "ok" ]) ]
+    let replySeq = replySequence cid
+
+    let edit =
+        match FileMemory.parseEditOf tool args with
+        | Some(Ok edit) -> edit
+        | parsed -> failwithf "memory fixture must contain a valid normalized edit, got %A" parsed
+
+    let outcome =
+        ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt edit) [ Text "ok" ]
+
+    [ semanticRecord replySeq callTs (Reply [ memoryCall tool args ])
+      semanticRecord (replySeq + 1L) answerTs (ToolResolved(testCallId cid, outcome)) ]
 
 let ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)``
     ()
     =
-    let events: (int64 * Event) list =
+    let events: SemanticRecord list =
         [ yield! memorySucceeded 90L 1 "remember" "{\"content\":\"alpha\"}" 100L
           yield! memorySucceeded 140L 2 "remember" "{\"content\":\"alpha\"}" 150L // identical → idempotent
           yield! memorySucceeded 190L 3 "remember" "{\"content\":\"beta\"}" 200L
@@ -354,18 +366,33 @@ let ``FileMemory.foldEdits: a Retire removes the item from the current memory se
 
 let ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits`` () =
     let events =
-        [ 100L, Reply(testTurn, [ memoryCall 1 "remember" "{\"content\":\"not committed\"}" ])
-          200L, ToolResolved(testCallId 1, ToolOutcome.refused "io_failed" "disk failed") ]
+        [ semanticRecord 1L 100L (Reply [ memoryCall "remember" "{\"content\":\"not committed\"}" ])
+          semanticRecord 2L 200L (ToolResolved(testCallId 1, ToolOutcome.refused "io_failed" "disk failed")) ]
 
     Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
 
+let ``FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit`` () =
+    let events =
+        [ semanticRecord 1L 100L (Reply [ memoryCall "remember" "{\"content\":\"intent only\"}" ])
+          semanticRecord
+              2L
+              200L
+              (ToolResolved(testCallId 1, ToolOutcome.returned [ Text "arbitrary adapter completion" ])) ]
+
+    Expect.isEmpty
+        (FileMemory.foldEdits events)
+        "only the normalized receipt produced by the memory tool may advance curated memory"
+
 let ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits`` () =
     let events =
-        [ 100L, Reply(testTurn, [ memoryCall 1 "remember" "{\"id\":\"../outside\",\"content\":\"escape\"}" ])
-          110L, ToolResolved(testCallId 1, Returned [ Text "(remember needs a valid id)" ])
+        [ semanticRecord 1L 100L (Reply [ memoryCall "remember" "{\"id\":\"../outside\",\"content\":\"escape\"}" ])
+          semanticRecord
+              2L
+              110L
+              (ToolResolved(testCallId 1, ToolOutcome.returned [ Text "(remember needs a valid id)" ]))
           yield! memorySucceeded 190L 2 "remember" "{\"content\":\"kept\"}" 200L
-          290L, Reply(testTurn, [ memoryCall 3 "retire" "{\"id\":\"../outside\"}" ])
-          300L, ToolResolved(testCallId 3, Returned [ Text "(retire needs a valid id)" ]) ]
+          semanticRecord 5L 290L (Reply [ memoryCall "retire" "{\"id\":\"../outside\"}" ])
+          semanticRecord 6L 300L (ToolResolved(testCallId 3, ToolOutcome.returned [ Text "(retire needs a valid id)" ])) ]
 
     let items = FileMemory.foldEdits events
     Expect.equal (List.length items) 1 "invalid attempts are validation responses, not replay-fatal schema corruption"
@@ -511,8 +538,8 @@ let ``FileMemory.reconcile ignores a refused profile update and preserves the se
     FileMemory.reconcile dir (profileGenesis "seeded profile") [] |> ignore
 
     let events =
-        [ 200L, Reply(testTurn, [ memoryCall 1 "remember" "{\"id\":\"profile\",\"content\":\"failed rewrite\"}" ])
-          250L, ToolResolved(testCallId 1, ToolOutcome.refused "io_failed" "disk failed") ]
+        [ semanticRecord 1L 200L (Reply [ memoryCall "remember" "{\"id\":\"profile\",\"content\":\"failed rewrite\"}" ])
+          semanticRecord 2L 250L (ToolResolved(testCallId 1, ToolOutcome.refused "io_failed" "disk failed")) ]
 
     let _, unreconciled =
         FileMemory.reconcile dir (profileGenesis "seeded profile") events
@@ -726,6 +753,9 @@ let tests =
                 testCase
                     "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits"
                     ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
+                testCase
+                    "FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit"
+                    ``FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit``
                 testCase
                     "FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits"
                     ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits``

@@ -24,7 +24,7 @@ module Skills =
 
     let handle (skillsDir: string) (raw: string) : ToolOutcome =
         if String.IsNullOrWhiteSpace skillsDir || not (Directory.Exists skillsDir) then
-            Returned [ Text "(no skills — none provisioned)" ]
+            ToolOutcome.returned [ Text "(no skills — none provisioned)" ]
         else
             match Format.jsonFieldOrBare "name" raw with
             | "" ->
@@ -48,7 +48,7 @@ module Skills =
                         let h = hintOf f
                         if h = "" then n else n + " — " + h)
 
-                Returned
+                ToolOutcome.returned
                     [ Text(
                           if items.Length = 0 then
                               "(no skills yet)"
@@ -67,8 +67,8 @@ module Skills =
                     let info = FileInfo(Path.Combine(skillsDir, name))
 
                     if not info.Exists then
-                        Returned [ Text(sprintf "(no such skill: %s)" name) ]
+                        ToolOutcome.returned [ Text(sprintf "(no such skill: %s)" name) ]
                     elif not (isNull info.LinkTarget) then
                         ToolOutcome.refused "not_permitted" "that skill is a symbolic link"
                     else
-                        Returned [ Text(File.ReadAllText info.FullName) ]
+                        ToolOutcome.returned [ Text(File.ReadAllText info.FullName) ]

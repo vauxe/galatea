@@ -24,11 +24,11 @@ boundary adapters validate external data and report effects honestly.
 | semantic history | Append-only `Input`, `Reply`, and `ToolResolved` events defining agent experience. |
 | operational record | Durable runtime evidence outside agent experience: attempts, owner authority, delivery, lifecycle, and provider artifacts. |
 | instance store | One transaction domain containing one agent's genesis, semantic history, operational records, and their atomic links. |
-| instance identity | Stable `InstanceId` recorded at genesis and retained by an exclusive writable restore of that instance. |
+| instance identity | Stable `InstanceId` recorded at genesis; same-identity writable continuation requires exclusive relocation, not copying. |
 | owner authority | Revocable permission to disclose data, spend resources, or reach an external capability. |
 | logical step | One still-owed model invocation, tool call, or adapter transition; it may have several fenced physical attempts. |
 | attempt generation | Monotonic identity of one physical try within a logical step; a newer generation fences older responses. |
-| quiescence | Operational proof that attempt-scoped execution cannot still dispatch or run: `ProvenStopped`, otherwise `MayStillRun`. |
+| quiescence | Operational proof that this adapter invocation cannot dispatch again or produce another observation: `ProvenStopped`, otherwise `MayStillRun`. Autonomous consequences already accepted by the target remain world state. |
 | loop | The single writer that folds events, opens attempts, records outcomes, and repeats when due. |
 | message | A model-facing projection derived from semantic history. |
 | command | A model-authored dispatch request; the command algebra consists of `CallTool`, while model invocation is cadence. |
@@ -37,7 +37,7 @@ boundary adapters validate external data and report effects honestly.
 | provider artifact | Operational continuation data bound to one exact provider/model-view lineage. |
 | adapter activation | Owner-driven operational work that makes one external adapter ready and publishes its tool bindings. |
 | resource generation | One activation-scoped external resource and its lease; catalog bindings name the generation they execute against. |
-| built-in tool | App-owned tool present independently of external tool configuration, such as memory, status, discovery, wake, skill, or spawn. |
+| built-in tool | App-owned tool present independently of external tool configuration, currently memory, status, discovery, wake, skill, and spawn. |
 | management plane | Optional owner lifecycle, budgets, approvals, scheduling, and orchestration around required authority gates. |
 
 ## Design Premises
@@ -76,8 +76,9 @@ The premises force these consequences:
 3. F2 + F3 require durable evidence around every non-atomic external action, a
    terminal semantic representation for ambiguity, and a separate proof of
    whether the target may still act.
-4. Concurrent input requires causal visibility to be recorded separately from
-   append order.
+4. F2 + S1 require an explicit ordering rule for concurrent ingress. The
+   minimal rule is one serialized semantic-admission boundary, making append
+   order causal order.
 5. Finite context requires a bounded attributed projection whose omitted source
    remains exactly reachable.
 6. F4 requires owner authority at every disclosure, spend, and external-reach
@@ -90,12 +91,12 @@ not the only logically possible implementations of those consequences.
 |---|---|
 | continuous identity | immutable genesis plus gapless semantic history |
 | deterministic evolution | pure `decide`, `due`, and `assemble` |
-| concurrent input | stable `InputId` and each reply's observed frontier |
+| concurrent ingress | stable `InputId` plus operational queueing while a semantic step is open |
 | model-authored external action | one command, `CallTool` |
 | honest external effects | attempt-before-IO and `Returned | Refused | Uncertain` |
 | serial world ordering | an operational quiescence barrier independent of semantic outcome |
 | owner-driven external lifecycle | operational adapter activation before catalog publication |
-| finite model input | closed causal groups, explicit elision, content handles, and exact `recall` |
+| finite model input | closed semantic groups, explicit elision, content handles, and exact `recall` |
 | crash consistency | one single-writer instance store plus content-addressed blobs |
 | optional product policy | App-owned tools and an optional management plane outside Core |
 
@@ -114,10 +115,14 @@ not the only logically possible implementations of those consequences.
   with a lossless bounded view, but never changes retry identity. Conflicting
   reuse is refused before another model cadence. The admission witness and the
   semantic `Input` commit atomically.
-- Replies record their actual observation frontier, frame digest, model, and
-  catalog revision. That frontier is effect-closed.
-- Model views are a unique causal projection: a reply and its ordered tool
-  results precede inputs that arrived after the reply's observed frontier.
+- Authenticated ingress may arrive concurrently, but semantic admission is
+  serialized. From model-attempt opening through its reply/tool continuation,
+  later ingress waits outside semantic history. Admission resumes only when the
+  loop rests or enters an operational model pause; input admitted after a pause
+  is an explicit continuation.
+- Replies record the exact semantic head they observed, plus frame digest,
+  model, and catalog revision. A reply commits only while that head is still
+  current, so semantic append order is also causal order.
 - `decide`, `due`, and `assemble` are pure and total. IO, time, persistence,
   providers, and tools remain in the shell.
 - Every model-authored external act is `CallTool`. Owner-driven activation,
@@ -154,12 +159,16 @@ not the only logically possible implementations of those consequences.
 
 ```text
 authenticated input
+  -> wait until no model/reply/tool step owns semantic admission
   -> atomically commit InputAdmission + Input
-  -> due: assemble at observation frontier -> open model attempt generation -> call model
-  -> validate whole response -> atomically commit Reply + close attempt
-  -> each call: authorize -> open effect attempt -> external IO -> ToolResolved
-  -> all calls terminal and barriers clear -> due again
-  -> no calls and no unseen input -> rest
+  -> due: assemble current head -> open model attempt generation -> call model
+       success -> validate whole response -> atomically commit Reply + close attempt
+         -> each call: authorize -> replay-safe invoke, or open effect attempt -> external IO
+              -> ToolResolved; retain a barrier independently when target may still run
+         -> all calls terminal and barriers clear -> due again without admitting ingress
+         -> call-free reply -> rest -> admit queued ingress
+       failure/interruption -> preserve due -> persist operational pause
+         -> admit queued ingress only as explicit continuation
 
 owner config
   -> open resource generation -> initialize/discover/reconcile
@@ -187,21 +196,19 @@ decisions remain model-authored.
 
 The conceptual types below show only load-bearing domain relationships;
 implementation types and tests define concrete fields and serialization.
-Opaque names such as `Digest`, `BlobRef`, and `RecallSnapshot` deliberately omit
+Opaque names such as `Digest` and `BlobRef` deliberately omit
 representation. Authority and catalog revisions are different types and cannot
 be substituted for one another.
 
 ```fsharp
 type SemanticSeq = SemanticSeq of int64
-type InputId = InputId of string
 type Principal = Principal of string
 type ToolArgs = ToolArgs of string
 type ToolCallId = ToolCallId of SemanticSeq * int
 
 type ContentRef =
     { blob: BlobRef
-      preview: string
-      source: SemanticRange }
+      preview: string }
 
 type ContentPart =
     | Text of string
@@ -209,14 +216,7 @@ type ContentPart =
     | Referenced of ContentRef
 
 type ElisionCut =
-    { omitted: SemanticRange
-      recallAt: RecallSnapshot }
-
-type ReplyBasis =
-    { basedOn: SemanticSeq
-      frameDigest: Digest
-      model: ModelIdentity
-      catalogRevision: CatalogRevision }
+    { omitted: SemanticRange }
 
 type ToolContractRef =
     { name: ToolName
@@ -225,29 +225,44 @@ type ToolContractRef =
 [<RequireQualifiedAccess>]
 type ReplyPart =
     | Content of ContentPart
-    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
+    | ToolCall of ToolContractRef * ToolArgs
 
 type ToolRefusal = { code: string; detail: string }
 
 type EffectAttemptStage = AttemptOpened | Dispatched | ResponseReceived | Cleanup
+
 type Quiescence = ProvenStopped | MayStillRun
 
 type EffectUncertainty =
     { stage: EffectAttemptStage
-      quiescence: Quiescence
       code: string
       detail: string
       evidence: BlobRef option }
 
+type ToolReceipt = private ToolReceipt of string
+
+type ToolReturn =
+    { content: ContentPart list
+      receipt: ToolReceipt option }
+
 type ToolOutcome =
-    | Returned of ContentPart list
+    | Returned of ToolReturn
     | Refused of ToolRefusal
     | Uncertain of EffectUncertainty
 
 type Event =
-    | Input of InputId * Principal * ContentPart list
-    | Reply of ReplyBasis * ReplyPart list
+    | Input of Principal * ContentPart list
+    | Reply of ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
+
+type Phase =
+    | Rest
+    | ModelDue
+    | ToolsDue of current: PendingToolCall * remaining: PendingToolCall list
+
+type State =
+    { head: SemanticSeq
+      phase: Phase }
 
 type Command =
     | CallTool of ToolCallId * ToolContractRef * ToolArgs
@@ -269,44 +284,47 @@ val assemble :
 
 Event constructors enforce provenance: input and returned content remain content,
 while tool calls and protocol parts require their dedicated constructors.
-Trusted ingress supplies `Principal`. The append boundary rejects
+Trusted ingress supplies `Principal`; Runtime keeps its retry `InputId` outside
+semantic history. The append boundary rejects
 duplicate/conflicting inputs, orphan or duplicate tool outcomes, conflicting
 replies, and calls absent from the recorded catalog view. Corrupt persisted
 history fails stop.
 
-`ToolCallId(s, k)` is the k-th call of the reply at semantic sequence `s`.
-`ReplyBasis.basedOn` is the frontier actually assembled, not the head when the
-reply later commits. Input arriving during a model attempt therefore remains
-unseen and keeps another model step due.
+`ToolCallId(s, k)` is derived as the k-th call of the reply at semantic sequence
+`s`; it is not caller-supplied reply data. The derivation is shared by folding,
+projection, persistence validation, and operational lineage, so replay cannot
+substitute an unrelated call identity.
+The operational `ModelAttempt` records the semantic head and exact frame lineage
+actually dispatched. That head must still be current when its reply commits.
+Input arriving during the attempt stays queued outside semantic history and is
+admitted only after the current reply/tool continuation rests.
 
 `Genesis` is immutable agent identity. `StandingMaterial` is an opaque
 App-supplied value such as pinned curated memory. Core orders and
-measures it but does not select, parse, or mutate it. Implementations may package
-both values in one frame-input record while preserving that ownership split.
+measures it but does not select, parse, or mutate it. They remain separate
+assembly inputs so mutable standing material cannot masquerade as identity.
 
 `ContentRef` is the bounded semantic representation of exact typed content; its
 blob remains authoritative. `ElisionCut` is projection metadata rather than
-model-authored text. It binds every omission to an exact semantic range and
-fixed recall snapshot.
+model-authored text. It binds every omission to an exact semantic range; exact
+recall uses semantic sequence coordinates rather than parsing a marker.
 
-## Causal Projection
+## Serial Semantic Projection
 
-Semantic sequence is durable commit order; `ReplyBasis.basedOn` records causal
-observation. A provider view is the unique stable projection of both:
+Semantic sequence is both durable commit order and causal order.
+The accepted `ModelAttempt` relationally links its reply sequence to the exact
+head and frame assembled for that physical dispatch. The single writer owns
+semantic admission from that attempt through its ordered reply/tool
+continuation; ingress that arrives meanwhile remains in the operational queue.
+Reply acceptance requires the transactional head to equal the attempt's
+`basedOn`.
 
-1. A reply may be accepted only from an effect-closed `basedOn` frontier. While
-   its model attempt is open, later semantic commits are inputs.
-2. For each reply in sequence order, project every still-unprojected input at or
-   before `basedOn`, then the reply and all of its tool results in call order.
-3. Inputs newer than `basedOn` follow that closed reply/tool group. After the
-   last group, project all remaining inputs in sequence order.
-
-This preserves every causal edge and produces provider-valid tool adjacency. In
-the common race `Input A, Input B, Reply(basedOn=A)`, the model view is `A,
-Reply, B`; the reply never appears to have observed B. Every projected message
-retains its source semantic sequence. Elision cuts only at a closed-group
-frontier and records the exact omitted prefix, so `recall` coordinates remain
-semantic rather than view-position coordinates.
+A provider view therefore projects semantic events in append order. Inputs
+cannot interleave a reply with its ordered tool results, so provider tool
+adjacency needs no compensating reorder or second causal index. Every projected
+message retains its source semantic sequence. Elision cuts only at a closed
+semantic-group boundary and records the exact omitted prefix, so `recall`
+coordinates remain semantic rather than view-position coordinates.
 
 ## Cadence
 
@@ -320,9 +338,9 @@ The scheduler preserves semantic order and external-world order independently:
 3. Otherwise execute the next accepted, unresolved call in reply order.
 4. When every call in that reply is terminal and every ordering barrier is
    clear, the model is due.
-5. With no unresolved call, input newer than the latest reply's `basedOn`
-   frontier makes the model due.
-6. Otherwise a call-free reply rests.
+5. A call-free reply rests and releases semantic admission.
+6. The loop then admits queued input; every newly committed input makes the
+   model due.
 
 Every call in the batch reaches a terminal semantic outcome in order. A
 `Refused` call permits the next call because non-execution is proven. A
@@ -333,8 +351,9 @@ waiting for results before issuing another call. Parallel or owner-authorized
 overlap changes world ordering and therefore requires an explicit protocol.
 
 Only a committed reply settles `due`. A failed or ambiguous model dispatch
-remains operational evidence; owner retry and spend policy controls another
-physical attempt for the still-owed step.
+remains operational evidence and pauses the still-owed step. Another physical
+attempt requires reconciliation, explicit owner continuation, or newly admitted
+input; it is never an adapter-internal blind replay.
 
 ## Operational Records And Recovery
 
@@ -370,9 +389,12 @@ not turn ambiguity into permission to create another one.
 
 Successful discovery is validated as untrusted data. It marks the resource
 `Ready(generation, lease)`. A catalog binding contains the public
-`ToolContractRef`, implementation digest, and resource generation. Catalog
-publication occurs only at an effect-closed boundary, so one model-visible
-catalog revision remains pinned for a complete reply/tool-result group. This
+`ToolContractRef`, implementation digest, and resource generation. The
+model-visible catalog revision hashes only public contracts. A separate binding
+set receipt binds that catalog to tool authority and concrete implementations;
+an accepted model attempt records both identities. Catalog publication occurs
+only at an effect-closed boundary, so one catalog and binding set remain pinned
+for a complete reply/tool-result group. This
 eliminates mid-group reservation invalidation instead of compensating for it.
 Additive publication also passes `FrameFit`; a ready resource whose catalog
 cannot fit remains undisclosed rather than making cadence unschedulable.
@@ -395,13 +417,50 @@ than making the generation immediately reusable.
 
 ### Tool Effects
 
-Binding and owner-authority validation plus effect-attempt opening form one
-transaction before external IO. An opened attempt may use trusted tool-specific
-reconciliation; bounded inconclusive reconciliation terminates as `Uncertain`.
-Pre-open refusal records the semantic outcome directly. `ToolResolved` and
-closure of an opened effect attempt commit atomically; its operational record
-also stores whether quiescence is proven. A semantic terminal with
-`MayStillRun` leaves its ordering barrier active.
+A binding is either immediate or effectful. Immediate means its handler can run
+before semantic commit without creating non-rebuildable external state; any
+materialized state is a projection of the committed outcome. Effectful means
+binding and owner-authority validation plus effect-attempt opening form one
+transaction before external IO. This distinction belongs to the App binding,
+not to Core or the model-visible tool contract.
+
+Effectful argument preparation is pure and precedes attempt opening. It either
+returns an exact refusal or a prepared invocation that captures the validated
+request; only that prepared invocation may cross the external-IO boundary.
+Therefore a deterministically invalid request cannot leave an operational
+attempt or recover later as an unknown effect.
+
+An opened attempt may use trusted tool-specific reconciliation. Inconclusive
+reconciliation blocks later cadence without inventing a result; a reconciler
+from a different activation is never substituted by name, and a result that
+contradicts an already committed outcome cannot clear its barrier. Pre-open
+refusal and immediate outcomes commit without fictional effect records.
+`ToolResolved` and the observed effect state commit atomically. Quiescence is
+separate operational evidence linked to that attempt, not a field in semantic
+`ToolOutcome`. A semantic terminal with `MayStillRun` leaves its ordering
+barrier active. If an in-process task has not finished, no terminal outcome is
+fabricated; targets that may outlive the task require durable adapter-specific
+reconciliation evidence.
+The effect record links to the authoritative `ToolResolved` sequence; it does
+not carry a second serialized copy of the semantic outcome.
+
+`Refused` asserts non-execution, so an adapter cannot pair it with
+`MayStillRun`. Runtime converts that contradictory observation to `Uncertain`
+and retains the barrier; persistence rejects the invalid pair.
+If reconciliation proves `InvocationStopped` before any semantic outcome was
+recovered, Runtime commits an `Uncertain` unavailable-result outcome with
+`ProvenStopped`. Result knowledge and world-order quiescence remain independent;
+their combination must not leave a permanent false barrier.
+
+No generic handler wrapper may infer `ProvenStopped` merely because an arbitrary
+task returned. Each effectful adapter names its completion boundary explicitly:
+for example, a completed MCP response closes that RPC invocation, and a
+completed `run` invocation closes after either the shell and captured streams
+end or ownership of the still-running command transfers to its process-local
+session. Autonomous work that a target has
+already accepted is a world consequence, not permission for this invocation to
+dispatch again. An exception after dispatch supplies no such proof and remains
+`MayStillRun` until adapter-specific reconciliation proves otherwise.
 
 Curated-memory edits are intent until a matching `Returned` result carries a
 validated memory receipt for the call id and edit digest. The current memory
@@ -409,17 +468,25 @@ view is a pure fold of those receipts and advances only with the semantic
 commit; its file projection follows that fold. Generic adapter completion is
 not silently reinterpreted as domain success.
 
+Scheduled wakes use the same authority pattern without pretending a local
+projection write is an external effect. A successful immediate call returns a
+versioned receipt containing the absolute instant. The `wakes` table advances
+only after that outcome commits and is rebuilt by folding semantic history. A
+due clock input repeats the absolute instant in semantic content, so recovery
+can derive consumption; the live projection is disarmed only after that exact
+input commits or is observed as an exact duplicate.
+
 ### Model Dispatch
 
-A logical model step remains due until one reply commits. It records separately:
-the immutable observation frontier and frame lineage, the mutable semantic
-append head, and the current physical attempt generation. Every provider
-dispatch opens a new generation before external IO and binds it to the
-semantic frontier, frame digest, provider/dialect, endpoint, credential
+A logical model step remains due until one reply commits. It records the exact
+semantic head and frame lineage plus the current physical attempt generation.
+Every provider dispatch opens a new generation before external IO and binds it
+to the semantic head, frame digest, provider/dialect, endpoint, credential
 principal, disclosure authority, catalog revision, and spend reservation.
-Adapter-internal redispatch is part of this ledger: each retry receives a new
-generation and budget admission, atomically fencing response acceptance from
-older generations.
+Any permitted redispatch returns to the Instance Runtime, which opens a new
+generation and obtains budget admission before external IO, atomically fencing
+response acceptance from older generations. Adapters do not hide redispatch
+inside one attempt.
 
 A definitely pre-dispatch failure may retry under owner policy. Once a request
 may have reached the provider, another dispatch requires policy that explicitly
@@ -430,27 +497,30 @@ The reservation records either a finite owner ceiling or an explicit unbounded
 policy; absence of a default quota never becomes an implicit finite promise.
 
 Only the unfenced current generation for the logical step may commit a reply.
-Acceptance checks its immutable observation frontier and frame lineage, then
-appends at the current semantic head only when the intervening tail contains
-inputs and no competing reply or tool-group transition. Late, fenced, or
-competing responses become operational evidence and never enter semantic
-history. Reply acceptance, attempt closure, spend settlement, and
-provider-artifact binding commit atomically at that current append head.
+Acceptance checks its immutable semantic head and frame lineage and requires
+that head to remain current; there is no admissible intervening semantic tail.
+Late, fenced, or competing responses become operational evidence and never
+enter semantic history. Reply acceptance, attempt closure, spend settlement,
+and provider-artifact binding commit atomically at the next sequence.
 
 `credentialPrincipal` identifies the authorized account/tenant and auth
 modality, never raw credential material. Token refresh within that principal is
-operational. Provider artifacts invalidate when any bound lineage changes:
-provider dialect, endpoint identity, model, credential principal, authority or
-catalog revision, semantic frontier, frame digest, or provider-declared session
-validity.
+operational. Provider artifacts invalidate when any disclosure lineage changes:
+provider dialect, endpoint identity, model, credential principal, provider
+authority or public catalog revision, semantic head, frame digest, or
+provider-declared session validity. Tool authority alone is recorded in the
+model attempt and does not rewrite an otherwise identical provider view.
+Artifact storage keeps only digest and payload under `reply_seq`; its complete
+lineage is reconstructed from the uniquely linked accepted model attempt rather
+than serialized a second time.
 
 An identical raw-input retry reuses the existing semantic fact without creating
 model cadence; conflicting reuse is refused. Committed output is a durable
 cursor: delivery is at least once and semantic sequence is its deduplication key.
 
-Ingress first writes an `InputAdmission` witness containing principal,
-`InputId`, raw-payload digest, normalization/projection identity, and the linked
-semantic sequence in the same transaction as `Input`. This preserves the fact
+Ingress writes an admission witness containing principal, `InputId`, raw-payload
+digest, and the linked semantic sequence in the same transaction as `Input`.
+This preserves the fact
 that idempotency is based on authenticated raw input even when its bounded
 semantic representation is a content reference. Delivery uses its durable
 cursor as the appropriate evidence; it does not open a fictional effect attempt
@@ -460,7 +530,7 @@ unless an adapter performs a distinct external dispatch that needs one.
 
 Every model call receives immutable genesis, App-supplied standing material, the
 presented tool catalog, mandatory provenance/elision metadata, and the newest
-closed causal groups that fit. Core treats standing material as opaque content;
+closed semantic groups that fit. Core treats standing material as opaque content;
 curated-memory policy remains in App.
 
 `FrameFit` has one falsifiable scope: under Core's documented pure character
@@ -468,9 +538,10 @@ charge, `Assemble.inputChars(prompt) <= FrameBudget.chars`. The charge includes
 standing content, catalog names/descriptions/schemas, projected messages,
 artifacts, and conservative image-handle cost. Standing-frame admission derives
 a progress reserve from the canonical elision marker and the bounded minimal
-content/result representations, using the same charge. Tests prove that reserve
-can close one minimal semantic group. This is a local boundedness and liveness
-invariant, not a token-count claim.
+content/result representations, using the same charge. Input and reply are
+independently meaningful progress frontiers, so admission reserves the larger
+of their two exact minimum projections. This is a local boundedness and
+liveness invariant, not a token-count claim.
 
 Provider acceptance is a separate `ProviderFit` gate in App. Before provider IO,
 the adapter measures the complete native request—roles, wrappers, tool schemas,
@@ -552,77 +623,115 @@ Responses uses `store:false`. Provider authentication and configuration are spec
 Every model-authored act other than reply content is a tool behind `CallTool`.
 Owner-driven adapter lifecycle and model cadence remain operational, as defined
 above. Tool reach and model-provider disclosure are separate owner authorities.
-The current build's external reach consists of unconfined `run` and
-owner-trusted MCP adapters. Stdio MCP grants local process reach under Galatea's
-OS identity; Streamable HTTP MCP grants disclosure and downstream reach to its
+The current build's external reach consists of unconfined `run`, pipe-backed
+process sessions, and owner-trusted MCP adapters. `run` is the only command-start
+operation. It waits adaptively and either returns a terminal observation or
+yields the same App-owned, process-local resource to `run_session`; there is no
+second synchronous process lifecycle. `run_session` has only `io` and `close`
+actions. Calls pull unread output instead of injecting it as semantic `Input`,
+and an explicit EOF half-closes stdin so pipe-driven commands can finish
+naturally. The App fixes the effective shell and selected-project working
+directory before publishing the binding; an omitted `cwd` uses that project and
+a relative `cwd` resolves against it. Natural completion immediately releases
+the live process and pipe resources. The Host retains at most the 128 most
+recent bounded terminal observations for one-shot consumption and discards the
+oldest completed entry on overflow. Session actions inherit the runtime's
+single-writer serial cadence; overlapping actions are refused before process
+I/O. Non-empty input after completion is refused without consuming the terminal
+observation. `run_session` is not a parallel command protocol, and the process
+protocol is not terminal emulation:
+there is no TTY, job control, window size, or signal-character interpretation.
+Normal App shutdown closes every owned session and the descendants the process
+API can still observe. This is lifecycle cleanup, not process-set confinement;
+an unconfined command that deliberately detaches is outside that guarantee. The
+process-local unread buffer retains the newest 65,536 characters;
+`droppedChars` makes older discarded text explicit, while capture failure is
+reported separately from command output. Because stdout and stderr are separate
+pipes, their merged observation order is not a causal ordering guarantee.
+Session ids and buffers are not durable, and crash recovery neither reopens nor
+replays a command. Stdio MCP grants local process reach under Galatea's OS
+identity; Streamable HTTP MCP grants disclosure and downstream reach to its
 configured endpoint. They share protocol semantics, not a trust mechanism.
 It exposes no path-string `fs_*` capability: bounded filesystem reach waits for
 an OS-backed boundary that can actually enforce it. Exact `recall` is built in
 and cannot be hidden by external tool policy.
 
-The App layer owns memory, status, discovery, wake, skill, and spawn. Spawn
-creates a separate child history for delegation. Its effect attempt opens before
-child creation; child identity is derived from parent instance identity plus
-`ToolCallId`, and child genesis records that lineage. Recovery finds or
-reconciles the same child and never creates a second one for an open attempt.
-Parent and child stores remain separate transaction domains; inconclusive join
-or cleanup is `Uncertain`. Availability and quotas vary without changing the
-command algebra.
+The current App layer owns memory, status, discovery, wake, skill, and spawn.
+Spawn is a joined, depth-bounded effect: the parent attempt opens before a fresh
+scratch child is created; the child receives only its authored brief and
+optional context, runs with separate semantic history and curated memory, and
+returns only after it rests, its output is collected, and local cleanup
+completes. Failure after attempt opening is `Uncertain` unless non-execution is
+proven. The current scratch child has no call-linked durable identity, so crash
+recovery remains blocked with inconclusive evidence and never creates another
+child by replay. Stable identity derived from the parent instance identity plus
+`ToolCallId`, durable lineage, and reconciliation of that same child remain the
+required recovery design. Parent and child stores are separate transaction
+domains. Availability and quotas vary without changing the command algebra.
 
 Current configuration mechanics are in
 [docs/layout-and-config.md](docs/layout-and-config.md); process confinement is in
-[docs/sandbox.md](docs/sandbox.md). Until that sandbox exists, unconfined `run`
-and stdio MCP are owner-trusted process reach; Streamable HTTP MCP remains an
-owner-trusted remote endpoint.
+[docs/sandbox.md](docs/sandbox.md). Until that sandbox exists, unconfined `run`,
+pipe-backed process sessions, and stdio MCP are owner-trusted process reach;
+Streamable HTTP MCP remains an owner-trusted remote endpoint.
 
 ## Persistence And Recovery
 
 The instance store has one durable SQLite transaction domain. Semantic history
 is append-only; operational records preserve the evidence needed to recover it.
 SQLite is authoritative for stable `InstanceId`, genesis, history, and
-operational facts. A new instance creates its id once. An exclusive writable
-restore retains it and therefore requires the source instance to be offline;
-copies with the same id are read-only inspection/export views.
+operational facts. A new instance creates its id once. Backups and copies are
+read-only inspection/export views. A same-identity writable continuation is an
+exclusive relocation: an external operational guarantee must make the source
+incapable of writing again. The local store lock proves only one cooperating
+writer for one directory, not global uniqueness across copies.
 Referenced blob files are immutable content named by those facts; other files
 are rebuildable projections. Concrete layout is in
 [docs/layout-and-config.md](docs/layout-and-config.md).
 
 SQLite and blob files cannot share one atomic commit, so publication is ordered:
 
-1. Encode media type and bytes, compute the content address, and write a unique
+1. Encode media type and bytes, compute the content address, reserve that final
+   address with the Instance Runtime publication coordinator, and write a unique
    temporary file in the blob directory.
 2. Flush the file, atomically publish it at the hash path, flush equivalent
    directory metadata, and verify the published envelope and address.
 3. Only then commit a SQLite row or semantic event containing its `BlobRef`.
+4. Release the final-address reservation after the referencing transaction
+   commits, or after publication is abandoned.
 
 A crash before step 3 may leave an unreferenced blob; a crash after step 3 must
-not leave a missing referenced blob. Every blob publisher registers its
-temporary address with the Instance Runtime publication coordinator before its
-first write and unregisters only after publication or abandonment. Garbage
-collection and backup share that barrier, read a consistent SQLite reference
-snapshot plus the active-publication set, and remove only old unreferenced
-files. Age is retention policy; the coordinator and active set provide race
-safety.
+not leave a missing referenced blob. Backup copies every blob referenced by its
+consistent SQLite snapshot while garbage-collection deletion is excluded.
+Garbage collection removes only sufficiently old final blobs absent from both
+the reference snapshot and the reserved final-address set. Age is retention
+policy; the reservation closes the publication-to-reference race.
 Projection files advance after the authoritative commit and are rebuilt when
 absent or divergent.
 
 Recovery folds a semantic snapshot and tail, then consults operational attempts.
 A call enters execution after current binding and authority checks open its
-attempt. Recovery reconciles open effects, preserves terminal calls, and keeps
-`due` unchanged for interrupted model attempts without an accepted reply.
+attempt. Recovery reconciles open effects and preserves terminal calls. It marks
+an open model attempt `Interrupted`, then derives the operational pause from
+durable failed or interrupted attempt evidence at the current semantic head.
+Repeated restarts therefore cannot redispatch the still-owed step; newly
+admitted input or an explicit owner continuation must advance its lineage.
 
 One process owns the store lock. Genesis, semantic append, attempts, outcomes,
-delivery, snapshot watermarks, and wake state commit without
-contradictory durable combinations. Process handles remain ephemeral while their
-attempt and recovery identities are durable.
+delivery, and snapshot watermarks commit without contradictory durable
+combinations. Process handles remain ephemeral while their attempt and recovery
+identities are durable. Wake state is a rebuildable projection of committed
+receipts and due clock inputs, not a second authority.
 Projection failure is surfaced and repaired from SQLite, which remains
 authoritative.
 
-An instance backup contains a consistent SQLite checkpoint plus every referenced
-blob and is taken under the same publication barrier at an effect-closed head
-with no open attempt, retained `MayStillRun` barrier, or active resource lease.
-Restore resumes that same `InstanceId` only while the source is offline. Copies
-and arbitrary semantic prefixes are read-only inspection/export views: later
+An instance backup contains a consistent SQLite checkpoint plus every blob
+referenced by that checkpoint, copied while garbage-collection deletion is
+excluded. It may contain open operational attempts; recovery pauses or
+reconciles those records rather than replaying them. A backup is read-only by
+default. Writable continuation preserving its `InstanceId` is supported only as
+an explicitly source-fenced relocation; without that fence, writable restore is
+unsupported. Arbitrary semantic prefixes remain read-only views because later
 external effects cannot be rolled back or hidden from a truthful continuation.
 
 ## Non-Goals And Honest Limits

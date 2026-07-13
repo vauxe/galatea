@@ -9,11 +9,12 @@ open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
-let private authorityRevision = AuthorityRevision "spawn-test-authority"
+let private providerAuthority = AuthorityRevision "spawn-test-provider-authority"
+let private toolAuthority = AuthorityRevision "spawn-test-tool-authority"
 
 let private response text calls artifact =
     ModelResponse.ofParts
-        ((if text = "" then [] else [ ModelText text ])
+        ((if text = "" then [] else [ ModelContent(Text text) ])
          @ (calls |> List.map ModelToolCall))
         artifact
 
@@ -22,9 +23,9 @@ let private binding () =
       provider = "test"
       endpoint = "local"
       credentialPrincipal = "none"
-      authorityRevision = authorityRevision }
+      authorityRevision = providerAuthority }
 
-// the text content of a recent tail (the brief reaches a child as a User message)
+// The text content of a recent tail (the brief reaches a child as a user message).
 let private recentText (recent: Message list) =
     recent
     |> List.collect (fun message ->
@@ -34,31 +35,30 @@ let private recentText (recent: Message list) =
             | _ -> None))
     |> Format.partsText
 
-// a model that echoes whatever reached the child (so we can see the brief landed), then rests.
+// A model that echoes whatever reached the child, then rests.
 let private echoModel: ModelClient =
     { binding = binding
       respond = fun prompt _ -> Task.FromResult(response ("child saw: " + recentText prompt.recent) [] None) }
 
-// a model that delegates ONCE, then reports what came back — so the depth guard's "too deep" refusal (raised when a
-// child would nest past maxDepth) bubbles up the chain to the top, proving the depth guard fired.
+// A model that delegates once, then reports what came back, so the depth refusal bubbles to the top.
 let private recursingModel: ModelClient =
     { binding = binding
       respond =
-        fun p _ ->
+        fun prompt _ ->
             let seen =
-                p.recent
-                |> List.collect (fun t -> t.content)
+                prompt.recent
+                |> List.collect _.content
                 |> List.map (function
-                    | MessagePart.Content(Text x) -> x
-                    | MessagePart.ToolResult(_, Returned ps) -> Format.partsText ps
-                    | MessagePart.ToolResult(_, Refused r) -> refusalText r
-                    | MessagePart.ToolResult(_, Uncertain u) -> u.detail
+                    | MessagePart.Content(Text text) -> text
+                    | MessagePart.ToolResult(_, Returned returned) -> Format.partsText returned.content
+                    | MessagePart.ToolResult(_, Refused refusal) -> refusalText refusal
+                    | MessagePart.ToolResult(_, Uncertain uncertainty) -> uncertainty.detail
                     | _ -> "")
                 |> String.concat "\n"
 
-            let r =
+            let result =
                 if seen.Contains "too deep" || seen.Contains "depth limit reached" then
-                    response "depth limit reached" [] None // a child's report (or the refusal) came back → pass it up
+                    response "depth limit reached" [] None
                 else
                     response
                         ""
@@ -66,46 +66,53 @@ let private recursingModel: ModelClient =
                             args = ToolArgs "{\"task\":\"go deeper\"}" } ]
                         None
 
-            Task.FromResult r }
+            Task.FromResult result }
 
-// build a spawn handler whose children get a shared tool map containing only spawn (so recursion works), driven by `model`.
-let private spawnWith (model: ModelClient) : ToolRegistry.Handler =
-    let sharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref =
-        ref Map.empty
+// Build the spawn runtime children receive, containing only spawn beyond their own inward built-ins.
+let private spawnWith (model: ModelClient) : ToolRuntime =
+    let rec spawnEntry () =
+        Spawn.entry
+            { model = model
+              blobs = blobsIn ()
+              clock = clock
+              budget = fun () -> { chars = 8000 }
+              modelTimeout = TimeSpan.FromSeconds 5.0
+              reconcileTimeout = TimeSpan.FromSeconds 5.0
+              providerAuthorityRevision = providerAuthority
+              providerAuthorityPayload = "spawn-test-provider-authority"
+              toolAuthorityRevision = toolAuthority
+              toolAuthorityPayload = "spawn-test-tool-authority"
+              childEntries = fun () -> Map.ofList [ "spawn", spawnEntry () ] }
 
-    let dependencies: Spawn.Dependencies =
-        { model = model
-          blobs = blobsIn ()
-          clock = clock
-          toolAccess = []
-          budget = fun () -> { chars = 8000 }
-          modelTimeout = TimeSpan.FromSeconds 5.0
-          toolTimeout = TimeSpan.FromSeconds 5.0
-          authorityRevision = authorityRevision
-          authorityPayload = "spawn-test-authority"
-          sharedTools = sharedTools }
-
-    let h = Spawn.handler dependencies
-    sharedTools.Value <- Map.ofList [ "spawn", (Spawn.schema, h) ]
-    h
+    ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry () ])
 
 let ``joined spawn runs a child to rest on the brief and returns its expressed result`` () =
-    let h = spawnWith echoModel
+    let tools = spawnWith echoModel
 
-    match (h (ToolArgs "{\"task\": \"summarize the report\"}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) "summarize the report" "should contain" // the brief reached the child; its output came back
-    | Refused e -> failwith (refusalText e)
-    // a missing task refuses honestly
-    match (h (ToolArgs "{}")).Result with
-    | Refused m -> Expect.stringContains (refusalText m) "task" "should contain"
+    match callTool tools (ToolName "spawn") (ToolArgs "{\"task\": \"summarize the report\"}") with
+    | Returned returned ->
+        Expect.stringContains (Format.partsText returned.content) "summarize the report" "should contain"
+    | Refused refusal -> failwith (refusalText refusal)
+
+    match callTool tools (ToolName "spawn") (ToolArgs "{}") with
+    | Refused refusal -> Expect.stringContains (refusalText refusal) "task" "should contain"
     | Returned _ -> failwith "spawn with no task must refuse"
 
-let ``spawn passes the context handed to it into the child's brief`` () =
-    let h = spawnWith echoModel
+    match callTool tools (ToolName "spawn") (ToolArgs "{\"task\":\"summarize\",\"context\":1}") with
+    | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid context is not silently removed"
+    | Returned _ -> failwith "spawn must refuse a malformed context before creating a child"
 
-    match (h (ToolArgs "{\"task\": \"do the thing\", \"context\": \"the secret is plover\"}")).Result with
-    | Returned p -> Expect.stringContains (Format.partsText p) "plover" "should contain" // the given context is in the child's view
-    | Refused e -> failwith (refusalText e)
+let ``spawn passes the context handed to it into the child's brief`` () =
+    let tools = spawnWith echoModel
+
+    match
+        callTool
+            tools
+            (ToolName "spawn")
+            (ToolArgs "{\"task\": \"do the thing\", \"context\": \"the secret is plover\"}")
+    with
+    | Returned returned -> Expect.stringContains (Format.partsText returned.content) "plover" "should contain"
+    | Refused refusal -> failwith (refusalText refusal)
 
 let ``spawned child furnishes its own pinned memory on the next model call`` () =
     let calls = ref 0
@@ -127,33 +134,35 @@ let ``spawned child furnishes its own pinned memory on the next model call`` () 
                 else
                     Task.FromResult(response ("child system: " + Format.partsText prompt.system) [] None) }
 
-    let result = (spawnWith model) (ToolArgs "{\"task\":\"pin this\"}")
-
-    match result.Result with
-    | Returned parts -> Expect.stringContains (Format.partsText parts) "child-pin" "child pin is furnished"
+    match callTool (spawnWith model) (ToolName "spawn") (ToolArgs "{\"task\":\"pin this\"}") with
+    | Returned returned ->
+        Expect.stringContains (Format.partsText returned.content) "child-pin" "child pin is furnished"
     | outcome -> failwithf "unexpected spawn outcome: %A" outcome
 
 let ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs`` () =
-    let h = spawnWith recursingModel
-    let t = h (ToolArgs "{\"task\": \"recurse\"}")
+    let task =
+        invokeTool (spawnWith recursingModel) (ToolName "spawn") (ToolArgs "{\"task\": \"recurse\"}")
 
     Expect.isTrue
-        (t.Wait(TimeSpan.FromSeconds 20.0))
+        (task.Wait(TimeSpan.FromSeconds 20.0))
         "spawn must terminate under the depth guard, never recurse forever"
-    // the depth guard must have fired: its "too deep" refusal bubbled up the chain
-    match t.Result with
-    | Returned p ->
+
+    match task.Result with
+    | Returned returned ->
         Expect.stringContains
-            (Format.partsText p)
+            (Format.partsText returned.content)
             "depth limit reached"
             "the depth guard's refusal must bubble to the top — proving maxDepth bounded the recursion"
-    | Refused m ->
-        Expect.stringContains (refusalText m) "too deep" "the top spawn itself was refused at the depth limit"
+    | Refused refusal ->
+        Expect.stringContains (refusalText refusal) "too deep" "the top spawn itself was refused at the depth limit"
 
 let ``spawn refuses background work because only joined children have an honest lifetime`` () =
-    let h = spawnWith echoModel
-
-    match (h (ToolArgs "{\"task\": \"background-marker-xyz\", \"background\": true}")).Result with
+    match
+        callTool
+            (spawnWith echoModel)
+            (ToolName "spawn")
+            (ToolArgs "{\"task\": \"background-marker-xyz\", \"background\": true}")
+    with
     | Refused refusal -> Expect.stringContains (refusalText refusal) "background" "the removed mode is explicit"
     | Returned _ -> failwith "spawn must not promise a result beyond the joined child lifetime"
 

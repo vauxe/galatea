@@ -5,10 +5,14 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 
+type InputId = InputId of string
+type AuthorityRevision = AuthorityRevision of string
+
 type RuntimeNotice =
     | ModelUnavailable of string
     | FrameOverflowed of FrameOverflow
     | InputRefused of string
+    | EffectBlocked of ToolCallId * string
 
 type ModelBinding =
     { identity: ModelIdentity
@@ -20,34 +24,110 @@ type ModelBinding =
 type ModelToolRequest = { tool: ToolName; args: ToolArgs }
 
 type ModelResponsePart =
-    | ModelText of string
+    | ModelContent of ContentPart
     | ModelToolCall of ModelToolRequest
+
+[<RequireQualifiedAccess>]
+type ModelTermination =
+    | Complete
+    | OutputLimit
 
 type ModelResponse =
     { parts: ModelResponsePart list
-      artifact: string option }
+      artifact: string option
+      termination: ModelTermination }
 
 module ModelResponse =
-    let ofParts parts artifact = { parts = parts; artifact = artifact }
+    let ofParts parts artifact =
+        { parts = parts
+          artifact = artifact
+          termination = ModelTermination.Complete }
+
+    let withTermination termination response =
+        { response with
+            termination = termination }
 
     let textOnly text artifact =
-        ofParts (if text = "" then [] else [ ModelText text ]) artifact
+        ofParts (if text = "" then [] else [ ModelContent(Text text) ]) artifact
 
 type ModelClient =
     { binding: unit -> ModelBinding
       respond: Prompt -> CancellationToken -> Task<ModelResponse> }
 
-type ToolBinding =
+type Quiescence =
+    | ProvenStopped
+    | MayStillRun
+
+type ToolInvocation =
+    { callId: ToolCallId
+      contract: ToolContractRef
+      args: ToolArgs }
+
+type EffectAttempt =
+    { callId: ToolCallId
+      contract: ToolContractRef
+      args: ToolArgs
+      implementationDigest: Digest
+      authorityRevision: AuthorityRevision
+      catalogRevision: CatalogRevision
+      bindingSetDigest: Digest
+      outcome: ToolOutcome option
+      quiescence: Quiescence }
+
+type EffectObservation =
+    { outcome: ToolOutcome
+      quiescence: Quiescence }
+
+type PreparedEffectInvocation = EffectAttempt -> Task<EffectObservation>
+
+type EffectReconciliation =
+    | OutcomeRecovered of EffectObservation
+    | InvocationStopped
+    | StillUnknown of string
+
+type ImmediateToolBinding =
     { contract: ToolContractRef
       implementationDigest: Digest
       invoke: ToolArgs -> Task<ToolOutcome> }
 
-type ToolRuntime =
-    { catalog: unit -> ToolCatalogView
-      resolve: ToolContractRef -> ToolBinding option
-      reconcile: EffectAttempt -> Task<ToolOutcome option> }
+type EffectfulToolBinding =
+    { contract: ToolContractRef
+      implementationDigest: Digest
+      preflight: ToolArgs -> Result<PreparedEffectInvocation, ToolRefusal>
+      reconcile: EffectAttempt -> Task<EffectReconciliation> }
 
-and ModelAttemptStatus =
+type ToolBinding =
+    | Immediate of ImmediateToolBinding
+    | Effectful of EffectfulToolBinding
+
+module ToolBinding =
+    let contract =
+        function
+        | Immediate binding -> binding.contract
+        | Effectful binding -> binding.contract
+
+    let implementationDigest =
+        function
+        | Immediate binding -> binding.implementationDigest
+        | Effectful binding -> binding.implementationDigest
+
+type ToolActivation =
+    { catalogRevision: CatalogRevision
+      authorityRevision: AuthorityRevision
+      bindingSetDigest: Digest }
+
+type ToolRuntime =
+    { catalog: ToolCatalogView
+      activation: ToolActivation
+      bindings: Map<ToolContractRef, ToolBinding> }
+
+module ToolRuntime =
+    let resolve contract runtime =
+        match Map.tryFind contract runtime.bindings with
+        | Some binding when ToolBinding.contract binding = contract -> Some binding
+        | _ -> None
+
+type ModelAttemptStatus =
     | ModelOpen
     | ModelAccepted
     | ModelFailed
@@ -63,34 +143,22 @@ and ModelAttempt =
       credentialPrincipal: string
       authorityRevision: AuthorityRevision
       catalogRevision: CatalogRevision
+      toolAuthorityRevision: AuthorityRevision
+      bindingSetDigest: Digest
       budgetChars: int
       status: ModelAttemptStatus
       error: string option
       replySeq: SemanticSeq option }
 
-and EffectAttemptStatus =
-    | EffectOpen
-    | EffectTerminal
-
-and EffectAttempt =
-    { callId: ToolCallId
-      contract: ToolContractRef
-      args: ToolArgs
-      implementationDigest: Digest
-      authorityRevision: AuthorityRevision
-      catalogRevision: CatalogRevision
-      status: EffectAttemptStatus
-      outcome: ToolOutcome option }
-
 // Projection work derived from a tool outcome. It may preview the next standing frame before ToolResolved commits, then
 // update rebuildable projections after that semantic commit. Ordinary effects use `none`.
 type ToolOutcomeProjection =
-    { previewGenesis: EffectAttempt -> ToolOutcome -> Task<Genesis option>
-      apply: int64 -> EffectAttempt -> ToolOutcome -> Task<unit> }
+    { previewStanding: ToolInvocation -> ToolOutcome -> Task<StandingMaterial option>
+      apply: int64 -> ToolInvocation -> ToolOutcome -> Task<unit> }
 
 module ToolOutcomeProjection =
     let none: ToolOutcomeProjection =
-        { previewGenesis = fun _ _ -> Task.FromResult None
+        { previewStanding = fun _ _ -> Task.FromResult None
           apply = fun _ _ _ -> Task.FromResult() }
 
 type ProviderArtifact =
@@ -132,6 +200,43 @@ type AuthenticatedInput =
       principal: Principal
       content: ContentPart list }
 
+// A scheduled wake becomes ordinary authenticated input when it is due. The absolute instant is repeated in the
+// semantic content because Event.Input intentionally does not retain the operational input id; this makes consumed
+// wakes derivable from semantic history without consulting a second authority.
+module WakeInput =
+
+    [<Literal>]
+    let private prefix = "(scheduled wake "
+
+    [<Literal>]
+    let private suffix = " is due)"
+
+    let create (Instant milliseconds) : AuthenticatedInput =
+        let instant = milliseconds.ToString(Globalization.CultureInfo.InvariantCulture)
+
+        { inputId = InputId("wake:" + instant)
+          principal = Principal "clock"
+          content = [ Text(prefix + instant + suffix) ] }
+
+    let tryInstant =
+        function
+        | Input(Principal "clock", [ Text text ]) when
+            text.StartsWith(prefix, StringComparison.Ordinal)
+            && text.EndsWith(suffix, StringComparison.Ordinal)
+            ->
+            let raw = text.Substring(prefix.Length, text.Length - prefix.Length - suffix.Length)
+
+            match
+                Int64.TryParse(
+                    raw,
+                    Globalization.NumberStyles.AllowLeadingSign,
+                    Globalization.CultureInfo.InvariantCulture
+                )
+            with
+            | true, milliseconds -> Some(Instant milliseconds)
+            | _ -> None
+        | _ -> None
+
 type InputCommit =
     | InputCommitted of SemanticSeq
     | InputDuplicate of SemanticSeq
@@ -158,7 +263,8 @@ type RuntimeStatus =
       openToolCalls: int
       watermark: SemanticSeq
       idle: bool
-      modelPaused: bool }
+      modelPaused: bool
+      blockedOnEffect: ToolCallId option }
 
 module RuntimeStatus =
     let empty =
@@ -166,4 +272,5 @@ module RuntimeStatus =
           openToolCalls = 0
           watermark = SemanticSeq 0L
           idle = true
-          modelPaused = false }
+          modelPaused = false
+          blockedOnEffect = None }

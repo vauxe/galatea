@@ -214,7 +214,8 @@ module ModelRegistry =
                     | None -> stub
                 | OpenAiChatGptKind ->
                     // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json), refreshing as
-                    // needed (src.onUnauthorized recovers a 401). Same Responses wire as OpenAiResponses, pointed at the
+                    // needed. A 401 prepares fresh credentials but is surfaced so Runtime owns any later redispatch. Same
+                    // Responses wire as OpenAiResponses, pointed at the
                     // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire). Reasoning
                     // defaults to the HIGHEST effort ("xhigh") unless the owner set one — these are reasoning models.
                     match CodexAuth.createSource (codexAuthPath p) "galatea" with

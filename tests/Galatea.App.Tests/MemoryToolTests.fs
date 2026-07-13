@@ -11,8 +11,9 @@ open Galatea.App.UnitTestSupport
 
 
 // ================= memory + scheduled wake tools (remember / retire / wake handlers) =================
-// Curated-memory/profile and scheduled wake behavior is exposed as plain tool handlers now (BuiltinTools.memoryAndWakeTools), called like
-// any tool — there is no adapter-side "toIntent" mapping. These pin each handler's write to memory / the wake-arm.
+// Curated-memory/profile and scheduled wake behavior is exposed as plain tool handlers
+// (BuiltinTools.memoryAndWakeTools). Successful handlers return normalized semantic receipts; the tests project or
+// rebuild those receipts separately from invocation.
 
 let ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
     ()
@@ -21,16 +22,16 @@ let ``the remember tool appends a plain memory item (it can never author the con
     let mem = FileMemory.create dir clock
     // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain memory Set — MemoryEdit
     // has no constructor that targets the seeded constitution.
-    memoryTool mem ignore "remember" """{"scope":"constitution","content":"ada likes cats"}"""
+    memoryTool mem "remember" """{"scope":"constitution","content":"ada likes cats"}"""
     |> ignore
 
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal"
     Expect.equal (Format.partsText all.[0].content) "ada likes cats" "should be equal"
 
-    match memoryTool mem ignore "remember" """{"content":""}""" with
+    match memoryTool mem "remember" """{"content":""}""" with
     | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "content" "should contain"
-    | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+    | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
     | Uncertain e -> failwith e.detail
 
     Expect.equal (List.length (mem.readAll ()).Result) 1 "the empty-content remember wrote nothing"
@@ -39,23 +40,23 @@ let ``remember with the reserved profile id pins the standing self-entry; empty 
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
 
-    memoryTool mem ignore "remember" """{"id":"profile","pin":true,"content":"I am Galatea, becoming who I choose."}"""
+    memoryTool mem "remember" """{"id":"profile","pin":true,"content":"I am Galatea, becoming who I choose."}"""
     |> ignore
 
     Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
-    memoryTool mem ignore "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
+    memoryTool mem "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
     Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
 
 let ``profile is the reserved standing self-entry — remember cannot write it unpinned`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
 
-    memoryTool mem ignore "remember" """{"id":"profile","content":"profile without an explicit pin"}"""
+    memoryTool mem "remember" """{"id":"profile","content":"profile without an explicit pin"}"""
     |> ignore
 
     Expect.equal (FileMemory.readPinned dir) [ Text "profile without an explicit pin" ] "profile is pinned by its id"
 
-    memoryTool mem ignore "remember" """{"id":"profile","pin":false,"content":"profile still pinned"}"""
+    memoryTool mem "remember" """{"id":"profile","pin":false,"content":"profile still pinned"}"""
     |> ignore
 
     Expect.equal
@@ -67,17 +68,17 @@ let ``remember and retire reject ids with path syntax — memory ids are map key
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
 
-    match memoryTool mem ignore "remember" """{"id":"../outside","content":"escape"}""" with
+    match memoryTool mem "remember" """{"id":"../outside","content":"escape"}""" with
     | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "memory id" "invalid id is refused"
-    | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+    | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
     | Uncertain e -> failwith e.detail
 
     Expect.isEmpty (mem.readAll ()).Result "invalid id wrote nothing"
     Expect.isFalse (File.Exists(Path.Combine(dir, "outside.md"))) "invalid id did not escape memory/"
 
-    match memoryTool mem ignore "retire" """{"id":"../outside"}""" with
+    match memoryTool mem "retire" """{"id":"../outside"}""" with
     | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "memory id" "invalid retire id is refused"
-    | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+    | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
     | Uncertain e -> failwith e.detail
 
 let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
@@ -89,9 +90,9 @@ let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
           """{"id":"abc ","content":"trailing space"}"""
           """{"id":"abc\n","content":"newline"}"""
           """{"id":"abc\r","content":"carriage return"}""" ] do
-        match memoryTool mem ignore "remember" raw with
+        match memoryTool mem "remember" raw with
         | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "memory id" "invalid remember id is refused"
-        | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+        | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
         | Uncertain e -> failwith e.detail
 
     Expect.isEmpty (mem.readAll ()).Result "invalid ids wrote nothing"
@@ -101,14 +102,14 @@ let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
           """{"id":"abc "}"""
           """{"id":"abc\n"}"""
           """{"id":"abc\r"}""" ] do
-        match memoryTool mem ignore "retire" raw with
+        match memoryTool mem "retire" raw with
         | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "memory id" "invalid retire id is refused"
-        | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+        | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
         | Uncertain e -> failwith e.detail
 
 let ``remember tool schema exposes id and pin because they are part of the public tool contract`` () =
     let mem = FileMemory.create (tmpDir ()) clock
-    let schema, _ = (BuiltinTools.memoryAndWakeTools mem clock ignore).["remember"]
+    let schema, _ = (BuiltinTools.memoryAndWakeTools mem clock).["remember"]
     let raw = schema.schema |> Option.defaultValue ""
     Expect.stringContains raw "\"id\"" "id must be typed in the tool schema"
     Expect.stringContains raw "\"pin\"" "pin must be typed in the tool schema"
@@ -129,18 +130,19 @@ let ``remember tool schema exposes id and pin because they are part of the publi
 let ``the retire tool retires a memory by id; an empty id is invalid and writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    memoryTool mem ignore "remember" """{"content":"retire this"}""" |> ignore
+    memoryTool mem "remember" """{"content":"retire this"}""" |> ignore
     let id = let (MemoryId i) = (mem.readAll ()).Result.[0].id in i
 
-    match memoryTool mem ignore "retire" """{"id":""}""" with
+    match memoryTool mem "retire" """{"id":""}""" with
     | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "memory id" "empty id is refused"
-    | Returned p -> failwithf "invalid args must not return: %s" (Format.partsText p)
+    | Returned returned -> failwithf "invalid args must not return: %s" (Format.partsText returned.content)
     | Uncertain e -> failwith e.detail
 
     Expect.equal (List.length (mem.readAll ()).Result) 1 "the empty-id retire dropped nothing"
 
-    match memoryTool mem ignore "retire" (sprintf """{"id":"%s"}""" id) with
-    | Returned p -> Expect.equal (Format.partsText p) "retired." "retire reports the prompt-visible success string"
+    match memoryTool mem "retire" (sprintf """{"id":"%s"}""" id) with
+    | Returned returned ->
+        Expect.equal (Format.partsText returned.content) "retired." "retire reports the prompt-visible success string"
     | Refused e -> failwith (ToolOutcome.refusalText e)
     | Uncertain e -> failwith e.detail
 
@@ -157,7 +159,7 @@ let ``memory tools return Refused when preflight proves an edit cannot start`` (
           readAll = fun () -> Task.FromResult []
           previewPinned = fun _ -> Task.FromResult [] }
 
-    match memoryTool mem ignore "retire" """{"id":"stuck"}""" with
+    match memoryTool mem "retire" """{"id":"stuck"}""" with
     | Refused refusal -> Expect.stringContains (ToolOutcome.refusalText refusal) "locked" "the edit did not start"
     | outcome -> failwithf "preflight failure must refuse: %A" outcome
 
@@ -173,41 +175,66 @@ let ``memory tools report success from the edit itself, without rereading memory
           readAll = fun () -> Task.FromException<MemoryItem list>(IOException "memory unavailable")
           previewPinned = fun _ -> Task.FromResult [] }
 
-    match memoryTool mem ignore "remember" """{"content":"durable enough"}""" with
-    | Returned parts ->
+    match memoryTool mem "remember" """{"content":"durable enough"}""" with
+    | Returned returned ->
         Expect.isTrue wrote.Value "the edit ran"
-        Expect.equal (Format.partsText parts) "remembered." "success does not depend on a follow-up readAll"
+        Expect.equal (Format.partsText returned.content) "remembered." "success does not depend on a follow-up readAll"
     | Refused why ->
         failwithf
             "a successful edit must not be refused because readAll is unavailable: %s"
             (ToolOutcome.refusalText why)
     | Uncertain error -> failwith ("memory edit unexpectedly uncertain: " + error.detail)
 
-let ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now`` () =
-    let mem = FileMemory.create (tmpDir ()) clock
+let ``the wake tool returns durable intent without mutating the wake projection before semantic commit`` () =
+    let dir = tmpDir ()
+    Store.init dir
+    let mem = FileMemory.create dir clock
+    let args = ToolArgs """{"seconds":60}"""
+    let (ToolArgs rawArgs) = args
+    let definition, _ = (BuiltinTools.memoryAndWakeTools mem clock).["wake"]
+    let outcome = memoryTool mem "wake" rawArgs
 
-    let arm secs =
-        let armed = ref None
+    Expect.isEmpty (Store.readWakes dir) "the immediate handler must not write an operational projection"
 
-        let outcome =
-            memoryTool mem (fun i -> armed.Value <- Some i) "wake" (sprintf """{"seconds":%s}""" secs)
+    match outcome with
+    | Returned returned ->
+        Expect.equal
+            (Format.partsText returned.content)
+            "armed — wake in about 60 seconds."
+            "wake reports the prompt-visible success string"
 
-        if secs = "60" then
-            match outcome with
-            | Returned p ->
-                Expect.equal
-                    (Format.partsText p)
-                    "armed — wake in about 60 seconds."
-                    "wake reports the prompt-visible success string"
-            | Refused e -> failwith (ToolOutcome.refusalText e)
-            | Uncertain e -> failwith e.detail
+        Expect.isSome returned.receipt "a successful semantic wake intent carries its opaque receipt"
+    | Refused e -> failwith (ToolOutcome.refusalText e)
+    | Uncertain e -> failwith e.detail
 
-        armed.Value
+    let instant = Instant 61_000L
 
-    Expect.equal (arm "60") (Some(Instant(1000L + 60_000L))) "should be equal" // clock now0 = 1000ms → absolute Instant
-    Expect.equal (arm "-5") None "should be equal" // negative → nothing
-    Expect.equal (arm "1e18") None "should be equal" // so-far-future it would overflow → arms nothing (never an immediate wake)
-    Expect.equal (arm "0") (Some(Instant 1000L)) "should be equal" // 0s = wake now (boundary still arms)
+    let scheduled =
+        [ { sequence = SemanticSeq 1L
+            timestamp = 1000L
+            event = Reply [ ReplyPart.ToolCall(definition.contract, args) ] }
+          { sequence = SemanticSeq 2L
+            timestamp = 1000L
+            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
+
+    Expect.isTrue (FileWake.reconcile dir scheduled) "startup rebuilds a projection lost after semantic commit"
+    Expect.equal (Store.readWakes dir) [ instant ] "the committed receipt is the scheduling authority"
+
+    let due = WakeInput.create instant
+
+    let consumed =
+        scheduled
+        @ [ { sequence = SemanticSeq 3L
+              timestamp = 61_000L
+              event = Input(due.principal, due.content) } ]
+
+    Expect.isTrue (FileWake.reconcile dir consumed) "a committed due input removes the projected wake"
+    Expect.isEmpty (Store.readWakes dir) "consumption is derivable from semantic history"
+
+    for invalid in [ "-5"; "1e18" ] do
+        match memoryTool mem "wake" (sprintf """{"seconds":%s}""" invalid) with
+        | Refused _ -> ()
+        | other -> failwithf "invalid wake arguments must be refused, got %A" other
 
 
 let tests =
@@ -243,5 +270,5 @@ let tests =
                     "memory tools report success from the edit itself, without rereading memory"
                     ``memory tools report success from the edit itself, without rereading memory``
                 testCase
-                    "the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now"
-                    ``the wake tool schedules the next wake at now + seconds; negative / overflow arm nothing; zero arms now`` ] ]
+                    "the wake tool returns durable intent without mutating the wake projection before semantic commit"
+                    ``the wake tool returns durable intent without mutating the wake projection before semantic commit`` ] ]

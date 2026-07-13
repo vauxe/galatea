@@ -108,6 +108,34 @@ module ModelCommon =
             | None -> return raise (InvalidOperationException "image blob is missing")
         }
 
+    // A reference is an exact-recall promise, not decorative text. Verify every prompt blob before provider IO so a
+    // missing or corrupt handle pauses the model step instead of disclosing a frame that claims unreachable content.
+    let validatePromptBlobs (blobs: BlobStore) (prompt: Prompt) =
+        let content =
+            Assemble.systemParts prompt
+            @ (prompt.recent
+               |> List.collect (fun message ->
+                   message.content
+                   |> List.collect (function
+                       | MessagePart.Content part -> [ part ]
+                       | MessagePart.ToolResult(_, outcome) -> ToolOutcome.project outcome
+                       | MessagePart.ToolCall _ -> [])))
+
+        let references =
+            content
+            |> List.choose (function
+                | Image blob -> Some blob
+                | Referenced reference -> Some reference.blob
+                | Text _ -> None)
+            |> Set.ofList
+
+        task {
+            for reference in references do
+                match! blobs.get reference with
+                | Some _ -> ()
+                | None -> return raise (InvalidOperationException "prompt references a missing or invalid blob")
+        }
+
     let private prefixSenders (recent: Message list) : Message list =
         recent
         |> List.map (fun t ->
@@ -181,6 +209,7 @@ module ModelCommon =
         task {
             match part with
             | Text x -> return [| textPart x |]
+            | Referenced reference -> return [| textPart (ContentRef.render reference) |]
             | Image im ->
                 let! native = img im
                 return [| textPart (imageMarker im); native |]
@@ -196,6 +225,8 @@ module ModelCommon =
         parts
         |> List.choose (function
             | MessagePart.Content(Text text) -> Some text
+            | MessagePart.Content(Referenced reference) -> Some(ContentRef.render reference)
+            | MessagePart.Content(Image image) -> Some(imageMarker image)
             | _ -> None)
         |> String.concat ""
 
@@ -217,7 +248,8 @@ module ModelCommon =
         ToolOutcome.project o
         |> List.map (function
             | Text t -> t
-            | Image b -> imageMarker b)
+            | Image b -> imageMarker b
+            | Referenced reference -> ContentRef.render reference)
         |> String.concat ""
 
     let argsObj (a: string) : obj =
@@ -241,9 +273,6 @@ module ModelCommon =
                 anyObj
         | None -> anyObj
 
-    let private retryBudget = TimeSpan.FromSeconds 20.0
-    let private baseDelayMs = 500.0
-    let private maxDelayMs = 8000.0
     let private streamIdle = TimeSpan.FromSeconds 120.0
 
     let private isContextOverflow (code: int) (body: string) : bool =
@@ -259,21 +288,11 @@ module ModelCommon =
              "request_too_large" ]
            |> List.exists b.Contains
 
-    let private nextDelayMs (n: int) (after: TimeSpan option) : float =
-        match after with
-        | Some d when d > TimeSpan.Zero -> d.TotalMilliseconds
-        | _ ->
-            let exp = min (baseDelayMs * 2.0 ** float (n - 1)) maxDelayMs
-            exp * (0.75 + 0.5 * Random.Shared.NextDouble())
-
-    // Raised on a 401 so a caller holding a refreshable credential (the openai-chatgpt path) can refresh + retry once.
-    // Uncaught elsewhere it propagates as a normal model error, exactly as a provider HTTP failure did before.
+    // Raised on a 401 so a caller holding a refreshable credential can prepare the next Runtime-owned attempt.
     exception ProviderUnauthorized of string
 
-    // A 429 that is a HARD usage/quota limit (not a transient rate spike) — retrying is pointless, so don't. Keyed on the
-    // specific hard-limit signals only; deliberately NOT on generic words like "billing"/"plan_type" that a transient
-    // rate-limit body can also carry (which would wrongly suppress a legitimate retry).
-    let private isTerminalRateLimit (body: string) : bool =
+    // Detect hard usage/quota limits so their provider details can be surfaced more clearly than a generic 429.
+    let private isUsageLimit (body: string) : bool =
         let b = body.ToLowerInvariant()
 
         [ "usage_limit_reached"
@@ -330,7 +349,7 @@ module ModelCommon =
         with _ ->
             None
 
-    let sendWithRetry
+    let private sendOnce
         (url: string)
         (headers: (string * string) list)
         (body: string)
@@ -341,7 +360,7 @@ module ModelCommon =
         // endpoint) then decompresses; fall back to plain JSON if compression is unavailable, so it never blocks the call.
         let compressed = if compress then zstdCompress body else None
 
-        let makeContent () : HttpContent =
+        let content: HttpContent =
             match compressed with
             | Some bytes ->
                 let c = new ByteArrayContent(bytes)
@@ -350,78 +369,41 @@ module ModelCommon =
                 c
             | None -> new StringContent(body, Encoding.UTF8, "application/json")
 
-        let elapsed = Diagnostics.Stopwatch.StartNew()
+        task {
+            try
+                use req = new HttpRequestMessage(HttpMethod.Post, url)
 
-        let rec attempt (n: int) : Task<HttpResponseMessage> =
-            task {
-                let! outcome =
-                    task {
-                        try
-                            let req = new HttpRequestMessage(HttpMethod.Post, url)
+                for k, v in headers do
+                    req.Headers.TryAddWithoutValidation(k, v) |> ignore
 
-                            for k, v in headers do
-                                req.Headers.TryAddWithoutValidation(k, v) |> ignore
+                req.Content <- content
+                let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
 
-                            req.Content <- makeContent ()
-                            let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+                if resp.IsSuccessStatusCode then
+                    return resp
+                else
+                    let! body = resp.Content.ReadAsStringAsync()
+                    let code = int resp.StatusCode
+                    resp.Dispose()
 
-                            if resp.IsSuccessStatusCode then
-                                return Ok resp
-                            else
-                                let! txt = resp.Content.ReadAsStringAsync()
-                                let code = int resp.StatusCode
+                    let usageLimit429 = code = 429 && isUsageLimit body
 
-                                let after =
-                                    match resp.Headers.RetryAfter with
-                                    | null -> None
-                                    | ra when ra.Delta.HasValue -> Some ra.Delta.Value
-                                    | ra when ra.Date.HasValue -> Some(ra.Date.Value - DateTimeOffset.UtcNow)
-                                    | _ -> None
+                    let message =
+                        if usageLimit429 then usageLimitMessage body
+                        elif body.Length > 300 then body.Substring(0, 300)
+                        else body
 
-                                resp.Dispose()
-                                // A hard usage/plan-limit 429 is NOT retried (retrying a hard limit is pointless); a
-                                // transient 429 still is, within the budget. Terminal 429s get a clearer surfaced message.
-                                let terminal429 = code = 429 && isTerminalRateLimit txt
-                                let retryable = code = 408 || code >= 500 || code = 429 && not terminal429
-
-                                let msg =
-                                    if terminal429 then usageLimitMessage txt
-                                    else if txt.Length > 300 then txt.Substring(0, 300)
-                                    else txt
-
-                                return Error(code, retryable, after, msg)
-                        with
-                        | :? HttpRequestException as ex -> return Error(0, true, None, ex.Message)
-                        | :? TaskCanceledException as ex -> return Error(0, true, None, ex.Message)
-                    }
-
-                match outcome with
-                | Ok resp -> return resp
-                | _ when ct.IsCancellationRequested -> return raise (OperationCanceledException ct)
-                | Error(code, retryable, after, msg) ->
-                    let delay = nextDelayMs n after
-
-                    if
-                        retryable
-                        && elapsed.Elapsed.TotalMilliseconds + delay <= retryBudget.TotalMilliseconds
-                    then
-                        do! Task.Delay(int delay, ct)
-                        return! attempt (n + 1)
-                    elif retryable then
-                        return
-                            failwithf
-                                "provider unavailable (no success within %.0fs): %s"
-                                elapsed.Elapsed.TotalSeconds
-                                msg
-                    elif isContextOverflow code msg then
-                        return raise (InvalidOperationException("context window exceeded: " + msg))
+                    if isContextOverflow code message then
+                        return raise (InvalidOperationException("context window exceeded: " + message))
                     elif code = 401 then
-                        return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" msg))
+                        return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" message))
                     else
-                        return failwithf "provider HTTP %d: %s" code msg
-            }
-
-        attempt 1
+                        return failwithf "provider HTTP %d: %s" code message
+            with
+            | :? HttpRequestException as error -> return failwithf "provider unavailable: %s" error.Message
+            | :? TaskCanceledException when ct.IsCancellationRequested -> return raise (OperationCanceledException ct)
+            | :? TaskCanceledException as error -> return failwithf "provider unavailable: %s" error.Message
+        }
 
     let readSse
         (url: string)
@@ -432,7 +414,7 @@ module ModelCommon =
         (ct: Threading.CancellationToken)
         : Task<unit> =
         task {
-            use! resp = sendWithRetry url (("Accept", "text/event-stream") :: headers) body compress ct
+            use! resp = sendOnce url (("Accept", "text/event-stream") :: headers) body compress ct
             use! stream = resp.Content.ReadAsStreamAsync ct
             use reader = new IO.StreamReader(stream)
             use idle = System.Threading.CancellationTokenSource.CreateLinkedTokenSource ct
@@ -452,7 +434,8 @@ module ModelCommon =
                 | _ -> ()
         }
 
-    let renderSystem (p: Prompt) : string = Format.partsText p.system
+    let renderSystem (p: Prompt) : string =
+        Format.partsText (Assemble.systemParts p)
 
     let cacheKeyOf (s: string) =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
