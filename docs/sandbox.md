@@ -2,7 +2,7 @@
 
 This document defines the portable contract for Galatea-managed external
 processes. Platform documents supply mechanisms and proof. The current build
-runs `run` and stdio MCP unconfined.
+runs `run`, pipe-backed process sessions, and stdio MCP unconfined.
 
 ## Contract
 
@@ -12,13 +12,13 @@ outlive one request. A meaningful sandbox therefore constrains the complete
 process set at an OS boundary.
 
 For every enforceable call, `Managed` and `Unconfined` preserve the same
-model-facing tool name, schema, arguments, shell behavior, streams, session
-operations, and exit-status semantics. They differ only in granted external
+model-facing tool name, schema, arguments, shell behavior, streams, and
+exit-status semantics. They differ only in granted external
 authority and the evidence available about enforcement.
 
 The contract covers:
 
-- shell-shaped `run`, interactive sessions, and descendants;
+- adaptive shell-shaped `run` calls, their yielded pipe sessions, and descendants;
 - stdio MCP initialization, discovery, calls, and the server lifetime; and
 - future local-process adapters.
 
@@ -60,7 +60,7 @@ The profile is content-addressed and covers:
 - **Resources:** wall time, output, process count, handles, and private
   temporary use; requested CPU, memory, disk, or inode limits are mandatory
   when present.
-- **Lifetime:** timeout, session close, MCP unmount, and App shutdown terminate
+- **Lifetime:** call timeout, session close, MCP unmount, and App shutdown terminate
   the complete contained process set.
 
 Profile compilation receives every protected Galatea store. A filesystem grant
@@ -234,10 +234,12 @@ resource/effect attempt generations, leases, quiescence barriers, and their
 atomic links to catalog publication and semantic outcomes. Core remains pure,
 total, and `CallTool`-only.
 
-Each spawned child has a separate store, profile compilation, stdio MCP
-activation, and backend session. Parent stores join the child's protected-store
-set. A deliberately shared adapter is reported as owner-trusted and still
-classifies its local launcher.
+The current joined spawn child has a separate scratch store and curated memory,
+but reuses the parent's already activated model and external bindings in the
+same unconstrained process. It is delegation, not an isolation boundary. A
+future durable child requires its own profile compilation, stdio MCP activation,
+backend session, and protected-store membership. A deliberately shared adapter
+is reported as owner-trusted and still classifies its local launcher.
 
 Portable profile semantics live here. Platform mechanisms and proof status live
 beside their App implementations:

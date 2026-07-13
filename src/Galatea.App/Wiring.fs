@@ -15,68 +15,62 @@ module Wiring =
     type ToolDependencies =
         { blobs: BlobStore
           memory: CuratedMemory
-          spawnModel: ModelClient // the model client a spawned child uses (the same client as the parent)
+          spawnModel: ModelClient
           clock: Clock
-          armWake: Instant -> unit // arm a durable scheduled wake (the `wake` tool's handler reaches it; Store.armWake bound to the store dir)
           budget: unit -> FrameBudget
-          frameForPinned: ContentPart list -> Genesis
+          genesis: Genesis
+          standingForPinned: ContentPart list -> StandingMaterial
           modelTimeout: TimeSpan
-          toolTimeout: TimeSpan // the generous per-tool-call backstop (LoopEnv.toolTimeout), passed to a spawned child's loop
-          authorityRevision: AuthorityRevision
-          authorityPayload: string
-          externalTools: Map<string, ToolDefinition * ToolRegistry.Handler> // provisioned run (+ mcp), merged by the caller
-          toolAccess: ToolAccessConfig list // external entries provisioned independently for each child
+          reconcileTimeout: TimeSpan
+          providerAuthorityRevision: AuthorityRevision
+          providerAuthorityPayload: string
+          toolAuthorityRevision: AuthorityRevision
+          toolAuthorityPayload: string
+          externalTools: Map<string, ToolRegistry.Entry> // provisioned run (+ mcp), merged by the caller
           skillsDir: string // "" = no skill tool
           status: (unit -> ToolOutcome) option // the live-situation reader (the status built-in)
           recall: (BuiltinTools.RecallFilter -> Threading.Tasks.Task<ToolOutcome>) option }
 
-    let private toolAccessToolNames = Set.singleton "run"
-
-    // `spawn` is always available. Parent handlers are wrapped once below; a child re-provisions external tools against
-    // its own store before wrapping them.
     let buildTools (t: ToolDependencies) : ToolRuntime =
         let catalog = ref None
 
         let memory =
-            FrameFit.guardMemory t.blobs t.budget t.frameForPinned (fun () -> catalog.Value) t.memory
-
-        let spawnSharedTools: Map<string, ToolDefinition * ToolRegistry.Handler> ref =
-            ref Map.empty
-
-        let spawnDependencies: Spawn.Dependencies =
-            { model = t.spawnModel
-              blobs = t.blobs
-              clock = t.clock
-              toolAccess = t.toolAccess
-              budget = t.budget
-              modelTimeout = t.modelTimeout
-              toolTimeout = t.toolTimeout
-              authorityRevision = t.authorityRevision
-              authorityPayload = t.authorityPayload
-              sharedTools = spawnSharedTools }
-
-        let withSpawn =
-            Map.add "spawn" (Spawn.schema, Spawn.handler spawnDependencies) t.externalTools
+            FrameFit.guardMemory t.blobs t.budget t.genesis t.standingForPinned (fun () -> catalog.Value) t.memory
 
         let withSkill =
             Map.add
                 "skill"
-                (Skills.schema, (fun (ToolArgs raw) -> task { return Skills.handle t.skillsDir raw }))
-                withSpawn
+                (ToolRegistry.immediate "builtin/skill:v1" Skills.schema (fun (ToolArgs raw) ->
+                    task { return Skills.handle t.skillsDir raw }))
+                t.externalTools
 
-        spawnSharedTools.Value <-
-            withSkill
-            |> Map.filter (fun name _ -> not (Set.contains name toolAccessToolNames))
+        // The thunk closes the recursive registry without making tool resolution dynamic: every parent and child gets
+        // its own immutable ToolRuntime snapshot, while the rebuilt spawn entry retains the same contract/implementation.
+        let rec spawnEntry () =
+            Spawn.entry
+                { model = t.spawnModel
+                  blobs = t.blobs
+                  clock = t.clock
+                  budget = t.budget
+                  modelTimeout = t.modelTimeout
+                  reconcileTimeout = t.reconcileTimeout
+                  providerAuthorityRevision = t.providerAuthorityRevision
+                  providerAuthorityPayload = t.providerAuthorityPayload
+                  toolAuthorityRevision = t.toolAuthorityRevision
+                  toolAuthorityPayload = t.toolAuthorityPayload
+                  childEntries = fun () -> Map.add "spawn" (spawnEntry ()) withSkill }
+
+        let withSpawn = Map.add "spawn" (spawnEntry ()) withSkill
 
         let tools =
-            BuiltinTools.handlers memory t.clock t.armWake t.status t.recall withSkill
-            |> ToolRegistry.createWithAuthority t.authorityRevision
+            BuiltinTools.handlers memory t.clock t.status t.recall withSpawn
+            |> ToolRegistry.createWithAuthority t.toolAuthorityRevision
 
-        let currentCatalog = tools.catalog ()
+        let currentCatalog = tools.catalog
         catalog.Value <- Some currentCatalog
 
         let currentPinned =
             t.memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
 
-        FrameFit.require (t.budget ()) (t.frameForPinned currentPinned) currentCatalog
+        FrameFit.require (t.budget ()) t.genesis (t.standingForPinned currentPinned) currentCatalog
         tools

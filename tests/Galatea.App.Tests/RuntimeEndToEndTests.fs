@@ -16,7 +16,7 @@ let private authority = AuthorityRevision "e2e-authority"
 
 let private response text calls artifact =
     ModelResponse.ofParts
-        ((if text = "" then [] else [ ModelText text ])
+        ((if text = "" then [] else [ ModelContent(Text text) ])
          @ (calls |> List.map ModelToolCall))
         artifact
 
@@ -45,7 +45,7 @@ let private createEnv
     (delivered: ConcurrentQueue<SemanticSeq * string>)
     : LoopEnv =
     Store.registerAuthority dir authority "e2e-authority"
-    Store.registerCatalogBindings dir (tools.catalog ()) (ToolRegistry.bindings tools)
+    Store.registerCatalogBindings dir tools.activation tools.catalog (ToolRegistry.bindings tools)
     let blobs = FileBlobStore.create dir
 
     { storeDir = dir
@@ -60,16 +60,16 @@ let private createEnv
           notify = fun _ -> Task.FromResult() }
       clock = clock
       budget = fun () -> { chars = 16000 }
-      genesis =
-        fun () ->
-            { constitution = [ Text "be exact" ]
-              pinned = [] }
-      authorityRevision = authority
+      genesis = { constitution = [ Text "be exact" ] }
+      standing = fun () -> StandingMaterial []
+      providerAuthorityRevision = authority
+      toolAuthorityRevision = authority
       modelTimeout = TimeSpan.FromSeconds 5.0
-      toolTimeout = TimeSpan.FromSeconds 5.0
+      reconcileTimeout = TimeSpan.FromSeconds 5.0
       admitContent = Oversized.admitParts blobs
       admitResponse = Oversized.admitResponse blobs
       admitOutcome = Oversized.admitOutcome blobs
+      responseReservation = Oversized.reservedContent
       outcomeReservation = Oversized.reservedOutcome
       outcomeProjection = ToolOutcomeProjection.none
       report = ignore }
@@ -104,15 +104,16 @@ let ``whole wired runtime executes an inward tool then delivers the following re
               memory = memory
               spawnModel = model
               clock = clock
-              armWake = Store.armWake dir
               budget = fun () -> { chars = 16000 }
-              frameForPinned = fun pinned -> { constitution = []; pinned = pinned }
+              genesis = { constitution = [] }
+              standingForPinned = StandingMaterial
               modelTimeout = TimeSpan.FromSeconds 5.0
-              toolTimeout = TimeSpan.FromSeconds 5.0
-              authorityRevision = authority
-              authorityPayload = "e2e-authority"
+              reconcileTimeout = TimeSpan.FromSeconds 5.0
+              providerAuthorityRevision = authority
+              providerAuthorityPayload = "e2e-authority"
+              toolAuthorityRevision = authority
+              toolAuthorityPayload = "e2e-authority"
               externalTools = Map.empty
-              toolAccess = []
               skillsDir = ""
               status = None
               recall = None }
@@ -123,10 +124,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
     let env =
         { createEnv dir model tools delivered with
             outcomeProjection =
-                { previewGenesis =
-                    FileMemory.previewResolvedGenesis memory (fun pinned ->
-                        { constitution = [ Text "be exact" ]
-                          pinned = pinned })
+                { previewStanding = FileMemory.previewResolvedStanding memory StandingMaterial
                   apply =
                     fun committedAt attempt outcome ->
                         task {
@@ -143,7 +141,9 @@ let ``whole wired runtime executes an inward tool then delivers the following re
         env
         State.initial
         (SemanticSeq 0L)
-        [ Input(InputId "console:1", Principal "tester", [ Text "remember this" ]) ]
+        [ { inputId = InputId "console:1"
+            principal = Principal "tester"
+            content = [ Text "remember this" ] } ]
     |> _.Result
     |> ignore
 
@@ -170,7 +170,6 @@ let ``whole wired runtime executes an inward tool then delivers the following re
 
     let rebuilt =
         Store.readSemanticAfter dir (SemanticSeq 0L)
-        |> List.map (fun record -> record.timestamp, record.event)
         |> FileMemory.current (genesis now0)
 
     let restarted = FileMemory.createCurrent (tmpDir ()) clock rebuilt
@@ -181,7 +180,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
         (memory.readAll().Result |> List.map (fun item -> item.content, item.createdAt))
         "a fresh live view rebuilds from genesis and semantic events alone"
 
-let ``input committed during a model attempt stays unseen and keeps the next model step due`` () =
+let ``input arriving during a model attempt waits until the observed reply commits`` () =
     let dir = tmpDir ()
     Store.init dir
     Store.createGenesis dir (genesis now0) State.initial
@@ -206,7 +205,7 @@ let ``input committed during a model attempt stays unseen and keeps the next mod
                 else
                     Task.FromResult(response "second" [] None) }
 
-    let tools = ToolRegistry.create Map.empty
+    let tools = ToolRegistry.createWithAuthority authority Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
     let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
@@ -226,25 +225,20 @@ let ``input committed during a model attempt stays unseen and keeps the next mod
           content = [ Text "second" ] }
     |> ignore
 
-    waitUntil (fun () -> Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length = 2)
-
-    Expect.equal
-        (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length)
-        2
-        "the second ingress commits while the first model attempt remains open"
-
     firstReply.SetResult(response "first" [] None)
 
     inbox.Writer.Complete()
     Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.0)) "the loop reaches rest after the second reply"
-    Expect.equal calls.Value 2 "input newer than the first attempt frontier causes another model step"
+    Expect.equal calls.Value 2 "queued input causes another model step after the first reply"
 
     let events = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event
 
     match events with
-    | [ Input _; Input _; Reply(firstTurn, _); Reply(secondTurn, _) ] ->
-        Expect.equal firstTurn.basedOn (SemanticSeq 1L) "the first reply records only the input it observed"
-        Expect.equal secondTurn.basedOn (SemanticSeq 3L) "the next reply observes the newer input and prior reply"
+    | [ Input _; Reply _; Input _; Reply _ ] ->
+        Expect.sequenceEqual
+            (Store.readModelAttempts dir |> List.map _.basedOn)
+            [ SemanticSeq 1L; SemanticSeq 3L ]
+            "operational attempts retain exact reply lineage"
     | other -> failwithf "unexpected semantic history: %A" other
 
 let ``an oversized model reply is committed only as a lossless view that fits the actual frame`` () =
@@ -257,7 +251,7 @@ let ``an oversized model reply is committed only as a lossless view that fits th
         { binding = modelBinding
           respond = fun _ _ -> Task.FromResult(response full [] None) }
 
-    let tools = ToolRegistry.create Map.empty
+    let tools = ToolRegistry.createWithAuthority authority Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
 
@@ -266,12 +260,14 @@ let ``an oversized model reply is committed only as a lossless view that fits th
             env
             State.initial
             (SemanticSeq 0L)
-            [ Input(InputId "large:1", Principal "tester", [ Text "answer fully" ]) ]
+            [ { inputId = InputId "large:1"
+                principal = Principal "tester"
+                content = [ Text "answer fully" ] } ]
         |> _.Result
 
     Expect.isFalse live.modelPaused "the loop admits a recoverable view instead of pausing on a guessed threshold"
     let projected = delivered |> Seq.exactlyOne |> snd
-    Expect.stringContains projected "response text preview" "the delivered semantic reply is explicit about projection"
+    Expect.stringContains projected "exact content" "the delivered semantic reply is explicit about projection"
     let marker = "blob "
     let start = projected.IndexOf(marker, StringComparison.Ordinal)
     let hash = projected.Substring(start + marker.Length, 64)
@@ -285,13 +281,13 @@ let ``an oversized model reply is committed only as a lossless view that fits th
 
         Expect.equal
             (Json.deserialize<ModelResponsePart list> (Text.Encoding.UTF8.GetString bytes))
-            [ ModelText full ]
+            [ ModelContent(Text full) ]
             "the complete ordered response is recoverable"
     | None -> failwith "the projected reply must name its durable full content"
 
     let events = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event
 
-    match Assemble.assemble (env.budget ()) (env.genesis ()) (tools.catalog ()) events with
+    match Assemble.assemble (env.budget ()) env.genesis (env.standing ()) tools.catalog events with
     | Fit _ -> ()
     | Overflow overflow -> failwithf "an admitted semantic frontier must assemble: %A" overflow
 
@@ -308,12 +304,14 @@ let ``an identical oversized input retry is deduplicated by its raw payload befo
                 calls.Value <- calls.Value + 1
                 Task.FromResult(response "ack" [] None) }
 
-    let tools = ToolRegistry.create Map.empty
+    let tools = ToolRegistry.createWithAuthority authority Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
 
     let input =
-        Input(InputId "large-retry", Principal "tester", [ Text(String.replicate 50000 "x") ])
+        { inputId = InputId "large-retry"
+          principal = Principal "tester"
+          content = [ Text(String.replicate 50000 "x") ] }
 
     let first = Loop.drive env State.initial (SemanticSeq 0L) [ input ] |> _.Result
     let before = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length
@@ -339,9 +337,11 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
     let definition =
         ToolDefinition.create (ToolName "many_parts") "return many parts" None
 
-    let handler: ToolRegistry.Handler = fun _ -> Task.FromResult(Returned original)
+    let handler: ToolRegistry.Handler =
+        fun _ -> Task.FromResult(ToolOutcome.returned original)
 
-    let tools = ToolRegistry.create (Map.ofList [ "many_parts", (definition, handler) ])
+    let tools =
+        ToolRegistry.createWithAuthority authority (Map.ofList [ "many_parts", immediateEntry definition handler ])
 
     let model: ModelClient =
         { binding = modelBinding
@@ -368,10 +368,13 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
             env
             State.initial
             (SemanticSeq 0L)
-            [ Input(InputId "many:1", Principal "tester", [ Text "call it" ]) ]
+            [ { inputId = InputId "many:1"
+                principal = Principal "tester"
+                content = [ Text "call it" ] } ]
         |> _.Result
 
     Expect.equal calls.Value 2 "the bounded terminal result leaves the next model cadence schedulable"
+
     Expect.sequenceEqual (delivered |> Seq.map snd) [ "done" ] "the loop reaches its call-free reply"
 
     let outcome =
@@ -384,10 +387,7 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
 
     let hash =
         match outcome with
-        | Returned [ Text marker ] ->
-            let prefix = "blob "
-            let start = marker.IndexOf(prefix, StringComparison.Ordinal)
-            marker.Substring(start + prefix.Length, 64)
+        | Returned { content = [ Referenced reference ] } -> reference.blob.hash
         | other -> failwithf "expected one composite result handle, got %A" other
 
     match (FileBlobStore.create dir).find hash |> _.Result with
@@ -403,8 +403,9 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
     match
         Assemble.assemble
             (env.budget ())
-            (env.genesis ())
-            (tools.catalog ())
+            env.genesis
+            (env.standing ())
+            tools.catalog
             (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
     with
     | Fit _ -> ()
@@ -421,8 +422,8 @@ let tests =
                     "whole wired runtime executes an inward tool then delivers the following reply"
                     ``whole wired runtime executes an inward tool then delivers the following reply``
                 testCase
-                    "input committed during a model attempt stays unseen and keeps the next model step due"
-                    ``input committed during a model attempt stays unseen and keeps the next model step due``
+                    "input arriving during a model attempt waits until the observed reply commits"
+                    ``input arriving during a model attempt waits until the observed reply commits``
                 testCase
                     "an oversized model reply is committed only as a lossless view that fits the actual frame"
                     ``an oversized model reply is committed only as a lossless view that fits the actual frame``

@@ -27,23 +27,8 @@ module Oversized =
 
         text.Substring(0, safeLength)
 
-    let private marker (reference: BlobRef) previewLength fullLength =
-        sprintf
-            "\n…[content preview %d/%d chars; full content: blob %s, %s, %d bytes; use recall scope:blob with this hash]\n"
-            previewLength
-            fullLength
-            reference.hash
-            reference.mediaType
-            reference.byteLength
-
-    let private responseMarker (reference: BlobRef) previewLength fullLength =
-        sprintf
-            "\n…[response text preview %d/%d chars at this position; full ordered response: blob %s, %s, %d bytes; use recall scope:blob with this hash]\n"
-            previewLength
-            fullLength
-            reference.hash
-            reference.mediaType
-            reference.byteLength
+    let private referenced reference preview =
+        Referenced { blob = reference; preview = preview }
 
     let private maximize total project fits =
         let mutable low = 0
@@ -62,16 +47,17 @@ module Oversized =
 
         best
 
-    let private validateImages (blobs: BlobStore) parts =
+    let private validateReferences (blobs: BlobStore) parts =
         let rec loop remaining =
             task {
                 match remaining with
                 | [] -> return ()
                 | Text _ :: rest -> return! loop rest
-                | Image reference :: rest ->
+                | Image reference :: rest
+                | Referenced { blob = reference } :: rest ->
                     match! blobs.get reference with
                     | Some _ -> return! loop rest
-                    | None -> return raise (InvalidOperationException "content references a missing image blob")
+                    | None -> return raise (InvalidOperationException "content references a missing or invalid blob")
             }
 
         loop parts
@@ -90,7 +76,7 @@ module Oversized =
 
     let admitParts (blobs: BlobStore) (fits: ContentPart list -> bool) (content: ContentPart list) =
         task {
-            do! validateImages blobs content
+            do! validateReferences blobs content
 
             if fits content then
                 return Some content
@@ -98,7 +84,7 @@ module Oversized =
                 let! reference, rendered = contentBlob blobs content
 
                 let project preview =
-                    [ Text(prefix preview rendered + marker reference preview rendered.Length) ]
+                    [ referenced reference (prefix preview rendered) ]
 
                 if fits (project 0) then
                     return maximize rendered.Length project fits
@@ -106,54 +92,54 @@ module Oversized =
                     return None
         }
 
-    let private coalesceTextRuns parts =
-        let output = Collections.Generic.List<ModelResponsePart>()
-        let text = Text.StringBuilder()
-
-        let flushText () =
-            if text.Length > 0 then
-                output.Add(ModelText(text.ToString()))
-                text.Clear() |> ignore
-
-        for part in parts do
-            match part with
-            | ModelText value -> text.Append value |> ignore
-            | ModelToolCall _ ->
-                flushText ()
-                output.Add part
-
-        flushText ()
-        List.ofSeq output
-
     let private responseProjection reference response preview =
         let mutable remaining = preview
+        let output = Collections.Generic.List<ModelResponsePart>()
+        let contentRun = Collections.Generic.List<ContentPart>()
 
-        let parts =
-            response.parts
-            |> coalesceTextRuns
-            |> List.map (function
-                | ModelText text ->
-                    let admitted = min remaining text.Length
+        let flushContent () =
+            if contentRun.Count > 0 then
+                let rendered = contentRun |> Seq.toList |> Format.partsText
+                contentRun.Clear()
+
+                if rendered <> "" then
+                    let admitted = min remaining rendered.Length
                     remaining <- remaining - admitted
-                    ModelText(prefix admitted text + responseMarker reference admitted text.Length)
-                | ModelToolCall call -> ModelToolCall call)
+                    output.Add(ModelContent(referenced reference (prefix admitted rendered)))
 
-        { response with parts = parts }
+        for part in response.parts do
+            match part with
+            | ModelContent content -> contentRun.Add content
+            | ModelToolCall _ ->
+                flushContent ()
+                output.Add part
+
+        flushContent ()
+
+        { response with
+            parts = List.ofSeq output }
 
     let admitResponse (blobs: BlobStore) (fits: ModelResponse -> bool) (response: ModelResponse) =
         task {
+            do!
+                response.parts
+                |> List.choose (function
+                    | ModelContent content -> Some content
+                    | ModelToolCall _ -> None)
+                |> validateReferences blobs
+
             if fits response then
                 return Some response
             else
-                let totalText =
+                let totalPreview =
                     response.parts
                     |> List.sumBy (function
-                        | ModelText text -> int64 text.Length
+                        | ModelContent content -> int64 (ContentPart.render content).Length
                         | ModelToolCall _ -> 0L)
                     |> min (int64 Int32.MaxValue)
                     |> int
 
-                if totalText = 0 then
+                if totalPreview = 0 then
                     return None
                 else
                     let bytes = response.parts |> Json.serialize |> Text.Encoding.UTF8.GetBytes
@@ -163,7 +149,7 @@ module Oversized =
                         responseProjection reference response preview
 
                     if fits (project 0) then
-                        return maximize totalText project fits
+                        return maximize totalPreview project fits
                     else
                         return None
         }
@@ -185,9 +171,12 @@ module Oversized =
             | _ -> ()
 
             match outcome with
-            | Returned content ->
-                match! admitParts blobs (Returned >> fits) content with
-                | Some admitted -> return Some(Returned admitted)
+            | Returned returned ->
+                let withContent content =
+                    Returned { returned with content = content }
+
+                match! admitParts blobs (withContent >> fits) returned.content with
+                | Some admitted -> return Some(withContent admitted)
                 | None -> return None
             | Refused refusal ->
                 let normalized =
@@ -231,15 +220,21 @@ module Oversized =
                                 detail
         }
 
+    // The worst-case handle-shaped content reserved by standing-frame admission and variable-content admission. The
+    // model-response media type is the longest composite type emitted here, so the same reservation safely covers
+    // ordinary content blobs too.
+    let reservedContent =
+        Referenced
+            { blob =
+                { hash = String.replicate 64 "f"
+                  mediaType = responseMediaType
+                  byteLength = Int64.MaxValue }
+              preview = "" }
+
     // The exact worst-case handle-shaped outcome reserved before a model reply with tool calls is accepted.
     let reservedOutcome =
-        let reference =
-            { hash = String.replicate 64 "f"
-              mediaType = contentMediaType
-              byteLength = Int64.MaxValue }
-
         Uncertain
             { stage = ResponseReceived
               code = String.replicate 128 "x"
-              detail = marker reference 0 Int32.MaxValue
+              detail = Format.partsText [ reservedContent ]
               evidence = None }

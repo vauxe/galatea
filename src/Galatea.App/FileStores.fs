@@ -463,9 +463,8 @@ module FileMemory =
         with _ ->
             None
 
-    // Parse a current memory-edit tool call into a MemoryEdit — the ONE definition, shared by the live tool handlers
-    // (BuiltinTools.memoryAndWakeTools) and the ledger-replay rebuild (foldEdits), so they can never drift.
-    // None = not a memory edit, or empty/invalid args (the handler messages that into its "(... needs ...)" message).
+    // Parse a current memory-edit tool call into its normalized edit. Only the live handler interprets model-authored
+    // arguments; committed outcomes and replay consume the normalized receipt below.
     let parseEditOf (tool: string) (rawArgs: string) : Result<MemoryEdit, string> option =
         match tool with
         | "remember" ->
@@ -485,43 +484,151 @@ module FileMemory =
             | Error reason -> Some(Error reason)
         | _ -> None
 
-    // Materialize the curated-memory view only from a successfully committed terminal effect. The loop invokes this
-    // after ToolResolved and its attempt close share one transaction; replay uses the same parser and timestamp.
-    let projectResolved (memory: CuratedMemory) committedAt (attempt: EffectAttempt) outcome =
-        task {
-            match outcome with
-            | Returned _ ->
-                let (ToolName tool) = attempt.contract.name
-                let (ToolArgs args) = attempt.args
+    let private parseCanonicalFields (raw: string) : string list option =
+        let rec loop offset fields =
+            if offset = raw.Length then
+                Some(List.rev fields)
+            else
+                let separator = raw.IndexOf(':', offset)
 
-                match parseEditOf tool args with
-                | Some(Ok edit) -> do! memory.commit committedAt edit
-                | _ -> ()
-            | Refused _
-            | Uncertain _ -> ()
+                if separator <= offset then
+                    None
+                else
+                    match
+                        Int32.TryParse(
+                            raw.Substring(offset, separator - offset),
+                            NumberStyles.None,
+                            CultureInfo.InvariantCulture
+                        )
+                    with
+                    | true, length when length >= 0 && length <= raw.Length - separator - 1 ->
+                        let valueStart = separator + 1
+                        loop (valueStart + length) (raw.Substring(valueStart, length) :: fields)
+                    | _ -> None
+
+        if isNull raw then None else loop 0 []
+
+    let private canonicalContent =
+        function
+        | Text text -> Canonical.fields [ "text"; text ]
+        | Image blob ->
+            Canonical.fields
+                [ "image"
+                  blob.hash
+                  blob.mediaType
+                  blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
+        | Referenced reference ->
+            Canonical.fields
+                [ "referenced"
+                  reference.preview
+                  reference.blob.hash
+                  reference.blob.mediaType
+                  reference.blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
+
+    let private parseBlob (hash: string) (mediaType: string) (byteLength: string) =
+        match Int64.TryParse(byteLength, NumberStyles.None, CultureInfo.InvariantCulture) with
+        | true, length when Format.isBlobHash hash && length > 0L ->
+            Some
+                { hash = hash
+                  mediaType = mediaType
+                  byteLength = length }
+        | _ -> None
+
+    let private parseCanonicalContent raw =
+        match parseCanonicalFields raw with
+        | Some [ "text"; text ] -> Some(Text text)
+        | Some [ "image"; hash; mediaType; byteLength ] -> parseBlob hash mediaType byteLength |> Option.map Image
+        | Some [ "referenced"; preview; hash; mediaType; byteLength ] ->
+            parseBlob hash mediaType byteLength
+            |> Option.map (fun blob -> Referenced { blob = blob; preview = preview })
+        | _ -> None
+
+    let private parseCanonicalContentList raw =
+        parseCanonicalFields raw
+        |> Option.bind (fun values ->
+            ((Some [], values)
+             ||> List.fold (fun parsed value ->
+                 match parsed, parseCanonicalContent value with
+                 | Some content, Some part -> Some(part :: content)
+                 | _ -> None))
+            |> Option.map List.rev)
+
+    let private parseOptional parseValue raw =
+        match parseCanonicalFields raw with
+        | Some [ "none" ] -> Some None
+        | Some [ "some"; value ] -> parseValue value |> Option.map Some
+        | _ -> None
+
+    let private canonicalEdit =
+        function
+        | Upsert(id, content, pin) ->
+            Canonical.fields
+                [ "upsert"
+                  id |> Option.map (fun (MemoryId value) -> value) |> Canonical.optional
+                  content |> List.map canonicalContent |> Canonical.fields
+                  pin
+                  |> Option.map (fun value -> if value then "true" else "false")
+                  |> Canonical.optional ]
+        | Retire(MemoryId id) -> Canonical.fields [ "retire"; id ]
+
+    let private parseCanonicalEdit raw =
+        match parseCanonicalFields raw with
+        | Some [ "upsert"; rawId; rawContent; rawPin ] ->
+            match
+                parseOptional (parseId >> Result.toOption) rawId,
+                parseCanonicalContentList rawContent,
+                parseOptional
+                    (function
+                    | "true" -> Some true
+                    | "false" -> Some false
+                    | _ -> None)
+                    rawPin
+            with
+            | Some id, Some content, Some pin -> Some(Upsert(id, content, pin))
+            | _ -> None
+        | Some [ "retire"; rawId ] -> parseId rawId |> Result.toOption |> Option.map Retire
+        | _ -> None
+
+    let memoryReceipt (edit: MemoryEdit) : ToolReceipt =
+        let normalized = canonicalEdit edit
+        let digest = normalized |> Text.Encoding.UTF8.GetBytes |> Format.hex
+        ToolReceipt(Canonical.fields [ "galatea.memory"; "1"; digest; normalized ])
+
+    let private editOfReceipt (ToolReceipt raw) =
+        match parseCanonicalFields raw with
+        | Some [ "galatea.memory"; "1"; digest; normalized ] when
+            digest = (normalized |> Text.Encoding.UTF8.GetBytes |> Format.hex)
+            ->
+            parseCanonicalEdit normalized
+        | _ -> None
+
+    let private editOfOutcome =
+        function
+        | Returned returned -> returned.receipt |> Option.bind editOfReceipt
+        | Refused _
+        | Uncertain _ -> None
+
+    // Materialize the curated-memory view only from the normalized receipt in a committed semantic outcome. The
+    // ToolResolved event itself binds that receipt to its ToolCallId; current tool names and raw args are never replayed.
+    let projectResolved (memory: CuratedMemory) committedAt (_invocation: ToolInvocation) outcome =
+        task {
+            match editOfOutcome outcome with
+            | Some edit -> do! memory.commit committedAt edit
+            | None -> ()
         }
 
-    // A memory edit changes the standing frame only if its terminal outcome is Returned. The loop uses this prospective
-    // frame while admitting that terminal event, before the semantic commit makes the edit current.
-    let previewResolvedGenesis (memory: CuratedMemory) frameForPinned (attempt: EffectAttempt) outcome =
+    // The loop previews the exact same normalized receipt before committing the terminal event.
+    let previewResolvedStanding (memory: CuratedMemory) standingForPinned (_invocation: ToolInvocation) outcome =
         task {
-            match outcome with
-            | Returned _ ->
-                let (ToolName tool) = attempt.contract.name
-                let (ToolArgs args) = attempt.args
-
-                match parseEditOf tool args with
-                | Some(Ok edit) ->
-                    let! pinned = memory.previewPinned edit
-                    return Some(frameForPinned pinned)
-                | _ -> return None
-            | Refused _
-            | Uncertain _ -> return None
+            match editOfOutcome outcome with
+            | Some edit ->
+                let! pinned = memory.previewPinned edit
+                return Some(standingForPinned pinned)
+            | None -> return None
         }
 
     type private FoldState =
         { current: Map<string, MemoryItem>
-          pendingEdits: Map<ToolCallId, MemoryEdit> // edits whose ToolCall has folded but whose committing ToolResolved has not, keyed by ToolCallId
           profileEdited: bool }
 
     let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
@@ -588,49 +695,23 @@ module FileMemory =
 
     let private foldEditState
         (initialProfile: MemoryItem option)
-        (events: (int64 * Event) list)
+        (records: SemanticRecord list)
         : MemoryItem list * bool =
         let initial =
             { current =
                 initialProfile
                 |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
                 |> Option.defaultValue Map.empty
-              pendingEdits = Map.empty
               profileEdited = false }
 
         let final =
-            (initial, events)
-            ||> List.fold (fun state (ts, ev) ->
-                match ev with
-                | Reply(_, parts) ->
-                    let pending =
-                        (state.pendingEdits, parts)
-                        ||> List.fold (fun pending part ->
-                            match part with
-                            | ReplyPart.ToolCall(cid, contract, ToolArgs a) ->
-                                let (ToolName t) = contract.name
-
-                                match parseEditOf t a with
-                                | Some(Ok edit) -> Map.add cid edit pending
-                                | Some(Error _) -> pending
-                                | None -> pending
-                            | _ -> pending)
-
-                    { state with pendingEdits = pending }
-                | ToolResolved(cid, Returned _) ->
-                    let edit = Map.tryFind cid state.pendingEdits
-
-                    let state =
-                        { state with
-                            pendingEdits = Map.remove cid state.pendingEdits }
-
-                    match edit with
-                    | Some edit -> applyCommit state ts edit
+            (initial, records)
+            ||> List.fold (fun state record ->
+                match record.event with
+                | ToolResolved(_, outcome) ->
+                    match editOfOutcome outcome with
+                    | Some edit -> applyCommit state record.timestamp edit
                     | None -> state
-                | ToolResolved(cid, Refused _)
-                | ToolResolved(cid, Uncertain _) ->
-                    { state with
-                        pendingEdits = Map.remove cid state.pendingEdits }
                 | _ -> state)
 
         sortedCurrent final.current, final.profileEdited
@@ -638,9 +719,9 @@ module FileMemory =
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
     // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Upsert remains
     // idempotent-first; an id-carrying Upsert updates in place; Retire removes. Failed/refused calls never become current memory.
-    let foldEdits (events: (int64 * Event) list) : MemoryItem list = foldEditState None events |> fst
+    let foldEdits (records: SemanticRecord list) : MemoryItem list = foldEditState None records |> fst
 
-    let current (genesis: GenesisRecord) (events: (int64 * Event) list) : MemoryItem list =
+    let current (genesis: GenesisRecord) (records: SemanticRecord list) : MemoryItem list =
         let initialProfile =
             genesis.profile
             |> Option.map (fun profile ->
@@ -649,7 +730,7 @@ module FileMemory =
                   createdAt = genesis.createdAt
                   pinned = true })
 
-        foldEditState initialProfile events |> fst
+        foldEditState initialProfile records |> fst
 
     let private quarantineMemoryFile (dir: string) (path: string) : string =
         let qdir = Path.Combine(memDir dir, "unreconciled")
@@ -677,8 +758,8 @@ module FileMemory =
     // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
-    let reconcile (dir: string) (genesis: GenesisRecord) (events: (int64 * Event) list) : string list * string list =
-        let expectedHeads = current genesis events
+    let reconcile (dir: string) (genesis: GenesisRecord) (records: SemanticRecord list) : string list * string list =
+        let expectedHeads = current genesis records
 
         let expectedFiles =
             expectedHeads
@@ -781,7 +862,6 @@ module FileMemory =
 
                             let state =
                                 { current = current
-                                  pendingEdits = Map.empty
                                   profileEdited = false }
 
                             let next = (applyCommit state committedAt edit).current
@@ -807,7 +887,6 @@ module FileMemory =
                 lock gate (fun () ->
                     let state =
                         { current = current
-                          pendingEdits = Map.empty
                           profileEdited = false }
 
                     let (Instant timestamp) = clock.now ()
@@ -818,3 +897,63 @@ module FileMemory =
                     |> Task.FromResult) }
 
     let create (dir: string) (clock: Clock) : CuratedMemory = createCurrent dir clock []
+
+// The wakes table is a rebuildable projection. A successful wake call carries only a versioned, opaque semantic
+// receipt; the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
+module FileWake =
+
+    [<Literal>]
+    let private receiptPrefix = "galatea.wake/v1:"
+
+    let receipt (Instant milliseconds) : ToolReceipt =
+        ToolReceipt(receiptPrefix + milliseconds.ToString(CultureInfo.InvariantCulture))
+
+    let private instantOfReceipt (ToolReceipt raw) =
+        if isNull raw || not (raw.StartsWith(receiptPrefix, StringComparison.Ordinal)) then
+            None
+        else
+            match
+                Int64.TryParse(
+                    raw.Substring(receiptPrefix.Length),
+                    NumberStyles.AllowLeadingSign,
+                    CultureInfo.InvariantCulture
+                )
+            with
+            | true, milliseconds -> Some(Instant milliseconds)
+            | _ -> None
+
+    let private instantOfOutcome =
+        function
+        | Returned returned -> returned.receipt |> Option.bind instantOfReceipt
+        | Refused _
+        | Uncertain _ -> None
+
+    let current (records: SemanticRecord list) : Instant list =
+        ((Set.empty, records)
+         ||> List.fold (fun armed record ->
+             match record.event with
+             | ToolResolved(_, outcome) ->
+                 match instantOfOutcome outcome with
+                 | Some instant -> Set.add instant armed
+                 | None -> armed
+             | event ->
+                 match WakeInput.tryInstant event with
+                 | Some instant -> Set.remove instant armed
+                 | None -> armed))
+        |> Set.toList
+
+    let projectResolved (dir: string) (_committedAt: int64) (_invocation: ToolInvocation) outcome =
+        task {
+            match instantOfOutcome outcome with
+            | Some instant -> Store.armWake dir instant
+            | None -> ()
+        }
+
+    let reconcile (dir: string) (records: SemanticRecord list) =
+        let expected = current records
+
+        if Store.readWakes dir = expected then
+            false
+        else
+            Store.replaceWakes dir expected
+            true

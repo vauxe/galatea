@@ -16,18 +16,23 @@ module Anthropic =
             match o with
             | Refused(refusal: ToolRefusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
             | Uncertain uncertainty -> return box (ModelCommon.outcomeWireText (Uncertain uncertainty))
-            | Returned ps when
-                ps
+            | Returned returned when
+                returned.content
                 |> List.exists (function
                     | Image _ -> true
                     | _ -> false)
                 ->
                 let! chunks =
-                    ps
+                    returned.content
                     |> List.map (fun b ->
                         task {
                             match b with
                             | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
+                            | Referenced reference ->
+                                return
+                                    [| box
+                                           {| ``type`` = "text"
+                                              text = ContentRef.render reference |} |]
                             | Image im ->
                                 let! native = anthropicImg blobs im
 
@@ -41,7 +46,7 @@ module Anthropic =
                     |> Task.WhenAll
 
                 return box (Array.concat chunks)
-            | Returned ps -> return box (Format.partsText ps)
+            | Returned returned -> return box (Format.partsText returned.content)
         }
 
     let anthropicMessages (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
@@ -146,6 +151,7 @@ module Anthropic =
             let mutable cacheRead, cacheWrite = 0, 0
             let mutable completed = false
             let mutable sawMessageDelta = false
+            let mutable termination = None
             let mutable failure = None
 
             let contentBlocks =
@@ -184,8 +190,14 @@ module Anthropic =
                     | None -> ()
 
                     match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
-                    | Some sr when sr.ValueKind = JsonValueKind.String && sr.GetString() = "refusal" ->
-                        failure <- Some "the model declined this request (classifier refusal)"
+                    | Some sr when sr.ValueKind = JsonValueKind.String ->
+                        match sr.GetString() with
+                        | "end_turn"
+                        | "tool_use"
+                        | "stop_sequence" -> termination <- Some ModelTermination.Complete
+                        | "max_tokens" -> termination <- Some ModelTermination.OutputLimit
+                        | "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
+                        | reason -> failure <- Some("unsupported Anthropic stop_reason: " + reason)
                     | _ -> ()
                 | "content_block_start" ->
                     match tryProp root "content_block" with
@@ -242,6 +254,7 @@ module Anthropic =
             | Some why -> return failwithf "anthropic stream failed: %s" why
             | None when not completed -> return failwith "anthropic stream ended before message_stop"
             | None when not sawMessageDelta -> return failwith "anthropic stream ended before message_delta"
+            | None when termination.IsNone -> return failwith "anthropic stream ended without a stop_reason"
             | None ->
                 if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
                     let cache =
@@ -261,7 +274,7 @@ module Anthropic =
                           let k, n, _, acc, _ = kv.Value in
 
                           match k with
-                          | "text" when acc.Length > 0 -> yield ModelText(acc.ToString())
+                          | "text" when acc.Length > 0 -> yield ModelContent(Text(acc.ToString()))
                           | "tool_use" when n.Value <> "" ->
                               yield
                                   ModelToolCall
@@ -292,7 +305,8 @@ module Anthropic =
                       artifact =
                         match thinkingEntries with
                         | [] -> None
-                        | xs -> Some("[" + String.concat "," xs + "]") }
+                        | xs -> Some("[" + String.concat "," xs + "]")
+                      termination = termination.Value }
         }
 
     let private cacheLastContentBlock (msgs: obj list) : obj list =
@@ -404,6 +418,7 @@ module Anthropic =
           respond =
             fun prompt ct ->
                 task {
+                    do! validatePromptBlobs blobs prompt
                     let k = key ()
                     let binding = artifactBinding "anthropic" model baseUrl k
                     let! msgs = anthropicMessages blobs binding prompt.recent

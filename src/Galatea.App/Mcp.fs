@@ -12,6 +12,7 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 // A Model Context Protocol (MCP) client: mounts an external MCP server's tools as registry entries behind the one
 // `CallTool` verb, so the whole open universe of MCP tools — and other agents, including Claude Code itself — becomes
@@ -367,21 +368,24 @@ module Mcp =
 
     // ---- mapping an MCP tools/call result to an honest, multimodal ToolOutcome ----
 
-    // The model's opaque ToolArgs string → the MCP `arguments` object. A JSON object passes through; anything else
-    // (a bare string, empty) becomes {} (the server validates against its own inputSchema and errors honestly).
-    let private parseArguments (argsJson: string) : JsonElement =
-        let fallback () =
-            JsonDocument.Parse("{}").RootElement.Clone()
+    // MCP tools/call requires an arguments object. Preserve valid input exactly and reject anything else; changing bad
+    // input into `{}` would fabricate a different request.
+    let private parseArguments (ToolArgs argsJson) : Result<JsonElement, string> =
+        try
+            use document = JsonDocument.Parse argsJson
 
-        let a = if isNull argsJson then "" else argsJson.Trim()
+            if document.RootElement.ValueKind = JsonValueKind.Object then
+                let names = document.RootElement.EnumerateObject() |> Seq.map _.Name |> Seq.toList
 
-        if a.StartsWith("{", StringComparison.Ordinal) then
-            try
-                JsonDocument.Parse(a).RootElement.Clone()
-            with _ ->
-                fallback ()
-        else
-            fallback ()
+                if names.Length = (names |> Set.ofList |> Set.count) then
+                    Ok(document.RootElement.Clone())
+                else
+                    Error "MCP tool arguments must not contain duplicate fields"
+            else
+                Error "MCP tool arguments must be a JSON object"
+        with
+        | :? JsonException
+        | :? ArgumentNullException -> Error "MCP tool arguments must be a valid JSON object"
 
     // The server is owner-trusted to run, but its bytes are untrusted. Text stays complete and flows through the one
     // Oversized boundary that preserves it in a blob. Binary media has a hard ingest bound; crossing it is Uncertain,
@@ -395,13 +399,27 @@ module Mcp =
     // result Uncertain rather than silently dropping bytes.
     let private resultToOutcome (blobs: BlobStore) (res: JsonElement) : Task<ToolOutcome> =
         task {
+            let parts = ResizeArray<ContentPart>()
+            let issues = ResizeArray<string>()
+
+            let structuredContent =
+                match res.TryGetProperty "structuredContent" with
+                | true, sc when sc.ValueKind = JsonValueKind.Object -> Some sc
+                | true, _ ->
+                    issues.Add "structuredContent was not an object"
+                    None
+                | false, _ -> None
+
             let contentItems =
                 match res.TryGetProperty "content" with
                 | true, arr when arr.ValueKind = JsonValueKind.Array -> [ for b in arr.EnumerateArray() -> b ]
-                | _ -> []
-
-            let parts = ResizeArray<ContentPart>()
-            let issues = ResizeArray<string>()
+                | false, _ when structuredContent.IsSome -> []
+                | false, _ ->
+                    issues.Add "result.content was missing"
+                    []
+                | true, _ ->
+                    issues.Add "result.content was not an array"
+                    []
 
             for item in contentItems do
                 match item.TryGetProperty "type" with
@@ -437,10 +455,11 @@ module Mcp =
             // Some servers (e.g. the Codex MCP server) return machine-readable fields — a thread / session id to
             // continue the conversation, structured results — ONLY in `structuredContent`, not in `content`. Surface
             // it as a text part (bounded) so the model can read those fields; without this they'd be silently dropped.
-            match res.TryGetProperty "structuredContent" with
-            | true, sc when sc.ValueKind = JsonValueKind.Object -> parts.Add(Text("\n" + sc.GetRawText())) // leading newline: it renders glued to content otherwise
-            | true, _ -> issues.Add "structuredContent was not an object"
-            | false, _ -> ()
+            match structuredContent with
+            | Some sc ->
+                let separator = if parts.Count = 0 then "" else "\n"
+                parts.Add(Text(separator + sc.GetRawText()))
+            | None -> ()
 
             if issues.Count > 0 then
                 return
@@ -451,7 +470,7 @@ module Mcp =
                           evidence = None }
             else
                 return
-                    Returned(
+                    ToolOutcome.returned (
                         if parts.Count = 0 then
                             [ Text "(no content)" ]
                         else
@@ -462,56 +481,114 @@ module Mcp =
     // ---- mounting ----
 
     // A registry entry: a namespaced tool name + its (schema, handler).
-    type Entry = string * (ToolDefinition * ToolRegistry.Handler)
+    type Entry = string * ToolRegistry.Entry
 
     // A tool-call handler bound to a connected client + the server-side tool name.
-    let private callHandler (blobs: BlobStore) (c: Client) (toolName: string) : ToolRegistry.Handler =
-        fun (ToolArgs a) ->
-            task {
-                let! res =
-                    c.call
-                        "tools/call"
-                        {| name = toolName
-                           arguments = parseArguments a |}
+    let private callHandler (blobs: BlobStore) (c: Client) (toolName: string) arguments =
+        task {
+            let! res =
+                c.call
+                    "tools/call"
+                    {| name = toolName
+                       arguments = arguments |}
 
-                return! resultToOutcome blobs res
-            }
+            return! resultToOutcome blobs res
+        }
 
-    // ---- resources + prompts (each a dual-mode tool: no arg → list; with arg → read/get) ----
+    let private observeRpcCompletion handler request (_: EffectAttempt) =
+        task {
+            let! outcome = handler request
 
-    let private strArg (name: string) (ToolArgs a) : string =
-        let a = if isNull a then "" else a.Trim()
+            // A completed JSON-RPC response closes this adapter invocation. Work that the remote endpoint accepted
+            // into its own lifecycle is external state, not a second unobserved dispatch from this invocation.
+            return
+                { outcome = outcome
+                  quiescence = ProvenStopped }
+        }
 
-        if a.StartsWith("{", StringComparison.Ordinal) then
-            try
-                use d = JsonDocument.Parse a
+    let private reconcileRpc (_: EffectAttempt) =
+        Task.FromResult(StillUnknown "the MCP endpoint supplied no call-linked reconciliation evidence")
 
-                match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
-                | _ -> ""
-            with _ ->
-                ""
-        elif name = "uri" || name = "name" then
-            a // a bare string is the uri / prompt name
-        else
-            ""
+    let private preflightRpc parse handler args : Result<PreparedEffectInvocation, ToolRefusal> =
+        match parse args with
+        | Error detail ->
+            Error
+                { code = "invalid_arguments"
+                  detail = detail }
+        | Ok request -> Ok(observeRpcCompletion handler request)
 
-    // the named sub-object (e.g. a prompt's arguments) as a server params value; {} if absent/malformed.
-    let private subObj (name: string) (ToolArgs a) : obj =
-        let a = if isNull a then "" else a.Trim()
+    let private effectfulRpc implementationId definition preflight =
+        ToolRegistry.effectfulWith implementationId definition preflight reconcileRpc
 
-        if a.StartsWith("{", StringComparison.Ordinal) then
-            try
-                use d = JsonDocument.Parse a
+    // ---- resources + prompts (each a dual-mode tool: {} → list; typed args → read/get) ----
 
-                match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = JsonValueKind.Object ->
-                    box (JsonSerializer.Deserialize<Dictionary<string, obj>>(v.GetRawText()))
-                | _ -> emptyObj
-            with _ ->
-                emptyObj
-        else
-            emptyObj
+    type private ResourceRequest =
+        | ListResources
+        | ReadResource of uri: string
+
+    type private PromptRequest =
+        | ListPrompts
+        | GetPrompt of name: string * arguments: JsonElement option
+
+    let private parseRequestObject (label: string) (ToolArgs raw) parse =
+        let raw = if isNull raw then "" else raw.Trim()
+
+        try
+            use document = JsonDocument.Parse raw
+
+            if document.RootElement.ValueKind = JsonValueKind.Object then
+                let names = document.RootElement.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+
+                if names.Length = (names |> Set.ofList |> Set.count) then
+                    parse document.RootElement
+                else
+                    Error(label + " arguments must not contain duplicate fields")
+            else
+                Error(label + " arguments must be a JSON object")
+        with
+        | :? JsonException
+        | :? ArgumentNullException -> Error(label + " arguments must be a valid JSON object")
+
+    let private parseResourceRequest args =
+        parseRequestObject "MCP resource" args (fun root ->
+            let fields = root.EnumerateObject() |> Seq.toList
+
+            match fields with
+            | [] -> Ok ListResources
+            | [ field ] when field.Name = "uri" && field.Value.ValueKind = JsonValueKind.String ->
+                let uri = field.Value.GetString()
+
+                if String.IsNullOrWhiteSpace uri then
+                    Error "MCP resource uri must be non-blank"
+                else
+                    Ok(ReadResource uri)
+            | _ -> Error "MCP resource arguments must be {} or {\"uri\": <non-blank string>}")
+
+    let private parsePromptRequest args =
+        parseRequestObject "MCP prompt" args (fun root ->
+            let fields = root.EnumerateObject() |> Seq.toList
+
+            if List.isEmpty fields then
+                Ok ListPrompts
+            elif
+                fields
+                |> List.exists (fun field -> field.Name <> "name" && field.Name <> "arguments")
+            then
+                Error "MCP prompt arguments contain an unknown field"
+            else
+                match root.TryGetProperty "name" with
+                | true, nameValue when nameValue.ValueKind = JsonValueKind.String ->
+                    let name = nameValue.GetString()
+
+                    if String.IsNullOrWhiteSpace name then
+                        Error "MCP prompt name must be non-blank"
+                    else
+                        match root.TryGetProperty "arguments" with
+                        | false, _ -> Ok(GetPrompt(name, None))
+                        | true, arguments when arguments.ValueKind = JsonValueKind.Object ->
+                            Ok(GetPrompt(name, Some(arguments.Clone())))
+                        | true, _ -> Error "MCP prompt arguments.arguments must be a JSON object"
+                | _ -> Error "MCP prompt arguments must be {} or contain a non-blank string name")
 
     let private strElem (el: JsonElement) (name: string) : string =
         match el.TryGetProperty name with
@@ -519,7 +596,7 @@ module Mcp =
         | _ -> ""
 
     let private listItemsOutcome (items: JsonElement list) (fmt: JsonElement -> string) : ToolOutcome =
-        Returned
+        ToolOutcome.returned
             [ Text(
                   if List.isEmpty items then
                       "(none)"
@@ -638,7 +715,7 @@ module Mcp =
                           evidence = None }
             else
                 return
-                    Returned(
+                    ToolOutcome.returned (
                         if parts.Count = 0 then
                             [ Text "(empty resource)" ]
                         else
@@ -667,7 +744,7 @@ module Mcp =
 
             (if role = "" then "" else role + ": ") + text
 
-        Returned
+        ToolOutcome.returned
             [ Text(
                   if List.isEmpty msgs then
                       "(empty prompt)"
@@ -676,47 +753,45 @@ module Mcp =
               ) ]
 
     // `<prefix>.resource`: no arg → resources/list; {uri} → resources/read.
-    let private resourceHandler (blobs: BlobStore) (c: Client) : ToolRegistry.Handler =
-        fun args ->
-            task {
-                match strArg "uri" args with
-                | "" ->
-                    let! items = listAll c "resources/list" "resources"
+    let private resourceHandler (blobs: BlobStore) (c: Client) request =
+        task {
+            match request with
+            | ListResources ->
+                let! items = listAll c "resources/list" "resources"
 
-                    return
-                        listItemsOutcome items (fun r ->
-                            strElem r "uri"
-                            + match strElem r "name" with
-                              | "" -> ""
-                              | n -> " — " + n)
-                | uri ->
-                    let! res = c.call "resources/read" {| uri = uri |}
-                    return! contentsToOutcome blobs res
-            }
+                return
+                    listItemsOutcome items (fun r ->
+                        strElem r "uri"
+                        + match strElem r "name" with
+                          | "" -> ""
+                          | n -> " — " + n)
+            | ReadResource uri ->
+                let! res = c.call "resources/read" {| uri = uri |}
+                return! contentsToOutcome blobs res
+        }
 
     // `<prefix>.prompt`: no arg → prompts/list; {name [, arguments]} → prompts/get.
-    let private promptHandler (c: Client) : ToolRegistry.Handler =
-        fun args ->
-            task {
-                match strArg "name" args with
-                | "" ->
-                    let! items = listAll c "prompts/list" "prompts"
+    let private promptHandler (c: Client) request =
+        task {
+            match request with
+            | ListPrompts ->
+                let! items = listAll c "prompts/list" "prompts"
 
-                    return
-                        listItemsOutcome items (fun p ->
-                            strElem p "name"
-                            + match strElem p "description" with
-                              | "" -> ""
-                              | d -> " — " + d)
-                | name ->
-                    let! res =
-                        c.call
-                            "prompts/get"
-                            {| name = name
-                               arguments = subObj "arguments" args |}
+                return
+                    listItemsOutcome items (fun p ->
+                        strElem p "name"
+                        + match strElem p "description" with
+                          | "" -> ""
+                          | d -> " — " + d)
+            | GetPrompt(name, arguments) ->
+                let! res =
+                    c.call
+                        "prompts/get"
+                        {| name = name
+                           arguments = arguments |> Option.map box |> Option.defaultValue emptyObj |}
 
-                    return promptOutcome res
-            }
+                return promptOutcome res
+        }
 
     // Initialize the connection, list the server's tools, and return one registry entry per tool — its name
     // namespaced as "<prefix>.<tool>" (so two servers' tools never collide), each proxying tools/call. The whole
@@ -777,32 +852,42 @@ module Mcp =
 
                                 Some(
                                     fullName,
-                                    ({ tool = ToolName fullName
-                                       description = desc
-                                       schema = schema },
-                                     callHandler blobs c toolName)
+                                    effectfulRpc
+                                        (sprintf "mcp/%s/%s/tool/%s:v1" protocolVersion prefix toolName)
+                                        { tool = ToolName fullName
+                                          description = desc
+                                          schema = schema }
+                                        (preflightRpc parseArguments (callHandler blobs c toolName))
                                 )
                             | _ -> None)
                     // resources / prompts: one dual-mode tool each, added only if the server advertised the MCP capability
                     let resourceEntries =
                         if hasCap "resources" then
                             [ (prefix + ".resource",
-                               ({ tool = ToolName(prefix + ".resource")
-                                  description =
-                                    "This server's resources. No args → list them (uri — name); {\"uri\": \"...\"} → read one."
-                                  schema = None },
-                                resourceHandler blobs c)) ]
+                               effectfulRpc
+                                   (sprintf "mcp/%s/%s/resources:v1" protocolVersion prefix)
+                                   { tool = ToolName(prefix + ".resource")
+                                     description =
+                                       "This server's resources. Use {} to list them (uri — name), or provide a uri to read one."
+                                     schema =
+                                       Some
+                                           """{"oneOf":[{"type":"object","properties":{},"additionalProperties":false},{"type":"object","properties":{"uri":{"type":"string","pattern":"\\S"}},"required":["uri"],"additionalProperties":false}]}""" }
+                                   (preflightRpc parseResourceRequest (resourceHandler blobs c))) ]
                         else
                             []
 
                     let promptEntries =
                         if hasCap "prompts" then
                             [ (prefix + ".prompt",
-                               ({ tool = ToolName(prefix + ".prompt")
-                                  description =
-                                    "This server's prompts. No args → list them (name — description); {\"name\": \"...\" [, \"arguments\": {...}]} → get one."
-                                  schema = None },
-                                promptHandler c)) ]
+                               effectfulRpc
+                                   (sprintf "mcp/%s/%s/prompts:v1" protocolVersion prefix)
+                                   { tool = ToolName(prefix + ".prompt")
+                                     description =
+                                       "This server's prompts. Use {} to list them (name — description), or provide a name and optional arguments object to get one."
+                                     schema =
+                                       Some
+                                           """{"oneOf":[{"type":"object","properties":{},"additionalProperties":false},{"type":"object","properties":{"name":{"type":"string","pattern":"\\S"},"arguments":{"type":"object"}},"required":["name"],"additionalProperties":false}]}""" }
+                                   (preflightRpc parsePromptRequest (promptHandler c))) ]
                         else
                             []
 

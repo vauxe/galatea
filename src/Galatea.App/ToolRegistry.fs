@@ -1,6 +1,5 @@
 namespace Galatea.App
 
-open System
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
@@ -10,78 +9,83 @@ open Galatea.Runtime
 module ToolRegistry =
     type Handler = ToolArgs -> Task<ToolOutcome>
 
-    let private implementationDigest authorityRevision name contract (handler: Handler) =
-        let moduleId =
-            Reflection.Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString "N"
+    type Entry =
+        { definition: ToolDefinition
+          binding: ToolBinding }
 
-        let handlerType = handler.GetType().FullName
+    let private implementationDigest mode implementationId contract =
         let (Digest contractDigest) = contract.contractDigest
-        let (AuthorityRevision authority) = authorityRevision
 
         let material =
-            Canonical.fields [ moduleId; handlerType; name; contractDigest; authority ]
+            Canonical.fields [ "tool-implementation"; mode; implementationId; contractDigest ]
 
         SHA256.HashData(Encoding.UTF8.GetBytes material)
         |> Array.map (fun value -> value.ToString "x2")
         |> String.concat ""
         |> Digest
 
-    let createWithAuthority
-        (authorityRevision: AuthorityRevision)
-        (handlers: Map<string, ToolDefinition * Handler>)
-        : ToolRuntime =
+    let immediate implementationId definition handler =
+        { definition = definition
+          binding =
+            Immediate
+                { contract = definition.contract
+                  implementationDigest = implementationDigest "immediate" implementationId definition.contract
+                  invoke = handler } }
+
+    let effectfulWith implementationId definition preflight reconcile =
+        { definition = definition
+          binding =
+            Effectful
+                { contract = definition.contract
+                  implementationDigest = implementationDigest "effectful" implementationId definition.contract
+                  preflight = preflight
+                  reconcile = reconcile } }
+
+    let createWithAuthority (authorityRevision: AuthorityRevision) (entries: Map<string, Entry>) : ToolRuntime =
         let publicCatalog =
-            handlers
+            entries
             |> Map.toList
-            |> List.map (fun (_, (definition, _)) -> definition)
+            |> List.map (fun (_, entry) -> entry.definition)
             |> ToolCatalog.create
 
-        let implementationBindings =
-            handlers
+        let bindings =
+            entries
             |> Map.toList
-            |> List.map (fun (name, (definition, handler)) ->
-                definition.contract, implementationDigest authorityRevision name definition.contract handler)
+            |> List.map (fun (_, entry) -> entry.definition.contract, entry.binding)
+            |> Map.ofList
 
         let (CatalogRevision publicRevision) = publicCatalog.revision
+        let (AuthorityRevision authority) = authorityRevision
 
         let activationMaterial =
-            publicRevision
-            :: (implementationBindings
-                |> List.map (fun (contract, Digest implementation) ->
-                    let (Digest contractDigest) = contract.contractDigest
-                    Canonical.fields [ contractDigest; implementation ]))
+            [ "tool-binding-set"; authority; publicRevision ]
+            @ (bindings
+               |> Map.toList
+               |> List.map (fun (contract, binding) ->
+                   let (Digest contractDigest) = contract.contractDigest
+                   let (Digest implementation) = ToolBinding.implementationDigest binding
+                   Canonical.fields [ contractDigest; implementation ]))
             |> Canonical.fields
 
-        let catalog =
-            { publicCatalog with
-                revision =
-                    CatalogRevision(
-                        SHA256.HashData(Encoding.UTF8.GetBytes activationMaterial)
-                        |> Array.map (fun value -> value.ToString "x2")
-                        |> String.concat ""
-                    ) }
+        let activation =
+            { catalogRevision = publicCatalog.revision
+              authorityRevision = authorityRevision
+              bindingSetDigest =
+                SHA256.HashData(Encoding.UTF8.GetBytes activationMaterial)
+                |> Array.map (fun value -> value.ToString "x2")
+                |> String.concat ""
+                |> Digest }
 
-        let resolve contract =
-            let (ToolName name) = contract.name
-
-            match Map.tryFind name handlers with
-            | Some(definition, handler) when definition.contract = contract ->
-                Some
-                    { contract = contract
-                      implementationDigest = implementationDigest authorityRevision name contract handler
-                      invoke = handler }
-            | _ -> None
-
-        { catalog = fun () -> catalog
-          resolve = resolve
-          reconcile = fun _ -> Task.FromResult None }
+        { catalog = publicCatalog
+          activation = activation
+          bindings = bindings }
 
     let create handlers =
         createWithAuthority (AuthorityRevision "unbound") handlers
 
     let bindings (tools: ToolRuntime) : (ToolContractRef * Digest) list =
-        (tools.catalog ()).tools
+        tools.catalog.tools
         |> List.map (fun definition ->
-            match tools.resolve definition.contract with
-            | Some binding -> definition.contract, binding.implementationDigest
+            match ToolRuntime.resolve definition.contract tools with
+            | Some binding -> definition.contract, ToolBinding.implementationDigest binding
             | None -> failwith "an activated catalog tool has no implementation binding")

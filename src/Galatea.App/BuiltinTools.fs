@@ -152,15 +152,10 @@ module BuiltinTools =
             with _ ->
                 None
 
-    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands): upsert memory,
-    // retire one, arm the next scheduled wake. Memory and the wake-arm are the shell's; these are the handlers the
-    // model reaches them through. (Multimodal memory authoring — attaching an input image — rides through `remember`'s
-    // optional "images" field: handles the model was shown rebuild into BlobRefs via Format.imagesField.)
-    let memoryAndWakeTools
-        (memory: CuratedMemory)
-        (clock: Clock)
-        (armWake: Instant -> unit)
-        : Map<string, ToolDefinition * ToolRegistry.Handler> =
+    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands). Successful mutations carry
+    // normalized receipts; committed ToolResolved events, not model-authored arguments or pre-commit handler effects,
+    // advance their rebuildable projections.
+    let memoryAndWakeTools (memory: CuratedMemory) (clock: Clock) : Map<string, ToolDefinition * ToolRegistry.Handler> =
         let mk name desc (h: ToolRegistry.Handler) =
             name,
             ({ tool = ToolName name
@@ -171,7 +166,7 @@ module BuiltinTools =
         let memoryReturned message edit =
             task {
                 match! memory.validate edit with
-                | Ok() -> return Returned [ Text message ]
+                | Ok() -> return ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt edit) [ Text message ]
                 | Error reason -> return ToolOutcome.refused "memory_edit_refused" reason
             }
 
@@ -204,14 +199,20 @@ module BuiltinTools =
                           match numField "seconds" raw with
                           | Some s when Double.IsFinite s && s >= 0.0 && s * 1000.0 < 9.0e18 ->
                               let (Instant now) = clock.now ()
-                              let at = now + int64 (s * 1000.0)
+                              let delay = int64 (s * 1000.0)
 
-                              if at >= now then
-                                  armWake (Instant at)
-                                  return Returned [ Text(sprintf "armed — wake in about %g seconds." s) ]
+                              if now <= Int64.MaxValue - delay then
+                                  let instant = Instant(now + delay)
+
+                                  return
+                                      ToolOutcome.returnedWithReceipt
+                                          (FileWake.receipt instant)
+                                          [ Text(sprintf "armed — wake in about %g seconds." s) ]
                               else
-                                  return Returned [ Text "(could not arm: time out of range)" ]
-                          | _ -> return Returned [ Text "(wake needs a non-negative number of seconds)" ]
+                                  return ToolOutcome.refused "wake_out_of_range" "wake time is out of range"
+                          | _ ->
+                              return
+                                  ToolOutcome.refused "invalid_args" "wake requires a non-negative number of seconds"
                       }) ]
         // attach each memory/wake tool's parameter schema (typed args for the model; same channel MCP tools now use)
         |> Map.map (fun name (s, h) ->
@@ -257,13 +258,11 @@ module BuiltinTools =
             records
             |> List.collect (fun record ->
                 match record.event with
-                | Reply(_, parts) ->
-                    parts
-                    |> List.choose (function
-                        | ReplyPart.ToolCall(callId, contract, _) ->
-                            let (ToolName name) = contract.name
-                            Some(callId, name)
-                        | _ -> None)
+                | Reply parts ->
+                    ReplyPart.calls record.sequence parts
+                    |> List.map (fun (callId, contract, _) ->
+                        let (ToolName name) = contract.name
+                        callId, name)
                 | _ -> [])
             |> Map.ofList
 
@@ -274,13 +273,13 @@ module BuiltinTools =
 
                 let entries =
                     match record.event with
-                    | Input(_, principal, parts) ->
+                    | Input(principal, parts) ->
                         if List.isEmpty parts then
                             [ 0, "heard", whoOf principal, "(empty input)" ]
                         else
                             parts
                             |> List.mapi (fun index part -> index, "heard", whoOf principal, Format.partsText [ part ])
-                    | Reply(_, parts) ->
+                    | Reply parts ->
                         if List.isEmpty parts then
                             [ 0, "said", "I", "(empty reply)" ]
                         else
@@ -288,7 +287,7 @@ module BuiltinTools =
                             |> List.mapi (fun index part ->
                                 match part with
                                 | ReplyPart.Content content -> Some(index, "said", "I", Format.partsText [ content ])
-                                | ReplyPart.ToolCall(_, contract, ToolArgs args) ->
+                                | ReplyPart.ToolCall(contract, ToolArgs args) ->
                                     let (ToolName name) = contract.name
                                     Some(index, "called", name, args))
                             |> List.choose id
@@ -296,11 +295,11 @@ module BuiltinTools =
                         let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
 
                         match o with
-                        | Returned parts ->
-                            if List.isEmpty parts then
+                        | Returned returned ->
+                            if List.isEmpty returned.content then
                                 [ 0, "noted", tool, "(empty result)" ]
                             else
-                                parts
+                                returned.content
                                 |> List.mapi (fun index part -> index, "noted", tool, Format.partsText [ part ])
                         | Refused(refusal: ToolRefusal) ->
                             [ 0, "noted", tool, "refused — " + ToolOutcome.refusalText refusal ]
@@ -359,7 +358,7 @@ module BuiltinTools =
             else
                 ""
 
-        Returned [ Text(body + cursor) ]
+        ToolOutcome.returned [ Text(body + cursor) ]
 
     let renderArtifacts (artifacts: ProviderArtifact list) (f: RecallFilter) : ToolOutcome =
         let sequenceValue (SemanticSeq sequence) = sequence
@@ -415,7 +414,7 @@ module BuiltinTools =
             else
                 ""
 
-        Returned [ Text(body + cursor) ]
+        ToolOutcome.returned [ Text(body + cursor) ]
 
     let readBlob (blobs: BlobStore) (f: RecallFilter) : Task<ToolOutcome> =
         task {
@@ -426,8 +425,9 @@ module BuiltinTools =
             | Some hash ->
                 try
                     match! blobs.find hash with
-                    | None -> return Returned [ Text("(blob not found: " + hash + ")") ]
-                    | Some(blob, _) when Format.isImageMediaType blob.mediaType -> return Returned [ Image blob ]
+                    | None -> return ToolOutcome.returned [ Text("(blob not found: " + hash + ")") ]
+                    | Some(blob, _) when Format.isImageMediaType blob.mediaType ->
+                        return ToolOutcome.returned [ Image blob ]
                     | Some(_, bytes) ->
                         let text = Text.Encoding.UTF8.GetString bytes
                         let offset = f.offset |> Option.defaultValue 0 |> min text.Length
@@ -442,7 +442,7 @@ module BuiltinTools =
                             else
                                 sprintf "[blob %s offset=%d length=%d complete]\n" hash offset text.Length
 
-                        return Returned [ Text(header + content) ]
+                        return ToolOutcome.returned [ Text(header + content) ]
                 with error ->
                     return ToolOutcome.refused "blob_read_failed" error.Message
         }
@@ -451,11 +451,10 @@ module BuiltinTools =
     let handlers
         (memory: CuratedMemory)
         (clock: Clock)
-        (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
         (recallStored: (RecallFilter -> Task<ToolOutcome>) option)
-        (extra: Map<string, ToolDefinition * ToolRegistry.Handler>)
-        : Map<string, ToolDefinition * ToolRegistry.Handler> =
+        (extra: Map<string, ToolRegistry.Entry>)
+        : Map<string, ToolRegistry.Entry> =
         let (ToolName name) = recallRef
 
         let schema =
@@ -487,7 +486,7 @@ module BuiltinTools =
                         let hasMore = List.length matching > List.length kept
 
                         if List.isEmpty kept && not (List.isEmpty all) then
-                            return Returned [ Text "(no matching memory)" ]
+                            return ToolOutcome.returned [ Text "(no matching memory)" ]
                         else
                             let content = renderMemoryParts kept
 
@@ -498,13 +497,15 @@ module BuiltinTools =
                                 else
                                     []
 
-                            return Returned(content @ cursor)
+                            return ToolOutcome.returned (content @ cursor)
                     | Some _, Some read -> return! read f
-                    | Some scope, None -> return Returned [ Text(sprintf "(%s is unavailable in this context)" scope) ]
+                    | Some scope, None ->
+                        return ToolOutcome.returned [ Text(sprintf "(%s is unavailable in this context)" scope) ]
                 }
         // recall layered on top of external tools so none can shadow it; then find_tool and status — all
         // un-gateable inward built-ins. A context without live status sources says so through the same stable tool.
-        let withRecall = Map.add name (schema, handler) extra
+        let withRecall =
+            Map.add name (ToolRegistry.immediate "builtin/recall:v1" schema handler) extra
         // find_tool: an exact-match search over external tools. It is a search aid, not a permission gate.
         let findSchema =
             { tool = findToolRef
@@ -525,46 +526,53 @@ module BuiltinTools =
                         let hits =
                             extra
                             |> Map.toList
-                            |> List.filter (fun (n, (s, _)) ->
-                                n.ToLowerInvariant().Contains q || s.description.ToLowerInvariant().Contains q)
-                            |> List.map (fun (n, (s, _)) -> n + " — " + s.description)
+                            |> List.filter (fun (n, entry) ->
+                                n.ToLowerInvariant().Contains q
+                                || entry.definition.description.ToLowerInvariant().Contains q)
+                            |> List.map (fun (n, entry) -> n + " — " + entry.definition.description)
 
                         if List.isEmpty hits then
                             "(no tool matches \"" + q + "\")"
                         else
                             String.concat "\n" hits
 
-                Task.FromResult(Returned [ Text body ])
+                Task.FromResult(ToolOutcome.returned [ Text body ])
 
         let (ToolName fname) = findToolRef
-        let withFind = Map.add fname (findSchema, findHandler) withRecall
+
+        let withFind =
+            Map.add fname (ToolRegistry.immediate "builtin/find-tool:v1" findSchema findHandler) withRecall
 
         let statusSchema =
             { tool = statusRef
               description =
-                "Read the current runtime situation: identity, time, cadence, in-flight commands, open sessions, armed wakes, the watermark, and substrate health. Runtime condition only — detailed system queries go through run. No args."
+                "Read the current runtime situation: identity, time, cadence, in-flight commands, armed wakes, the watermark, and substrate health. Runtime condition only — detailed system queries go through run. No args."
               schema = Some """{"type":"object","properties":{}}""" }
 
         let statusHandler: ToolRegistry.Handler =
             fun _ ->
                 statusReader
                 |> Option.map (fun reader -> reader ())
-                |> Option.defaultValue (Returned [ Text "(live status is unavailable in this context)" ])
+                |> Option.defaultValue (ToolOutcome.returned [ Text "(live status is unavailable in this context)" ])
                 |> Task.FromResult
 
         let (ToolName statusName) = statusRef
-        let inward = Map.add statusName (statusSchema, statusHandler) withFind
-        // Memory/profile and scheduled wake tools, layered on top (un-gateable — an external tool of the same name can't shadow them)
-        (inward, memoryAndWakeTools memory clock armWake)
-        ||> Map.fold (fun acc k v -> Map.add k v acc)
+
+        let inward =
+            Map.add statusName (ToolRegistry.immediate "builtin/status:v1" statusSchema statusHandler) withFind
+
+        // Memory/profile and scheduled wake tools, layered on top (un-gateable — an external tool of the same name can't shadow them).
+        // All are immediate semantic intents; their receipts are projected only after the terminal event commits.
+        (inward, memoryAndWakeTools memory clock)
+        ||> Map.fold (fun accumulated name (definition, handler) ->
+            Map.add name (ToolRegistry.immediate ("builtin/" + name + ":v1") definition handler) accumulated)
 
     // A tool runtime carrying the inward built-ins (recall + find_tool + status) plus any extra external handlers.
     let registry
         (memory: CuratedMemory)
         (clock: Clock)
-        (armWake: Instant -> unit)
         (statusReader: (unit -> ToolOutcome) option)
         (recallStored: (RecallFilter -> Task<ToolOutcome>) option)
-        (extra: Map<string, ToolDefinition * ToolRegistry.Handler>)
+        (extra: Map<string, ToolRegistry.Entry>)
         : ToolRuntime =
-        ToolRegistry.create (handlers memory clock armWake statusReader recallStored extra)
+        ToolRegistry.create (handlers memory clock statusReader recallStored extra)

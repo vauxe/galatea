@@ -25,11 +25,7 @@ module Format =
         | _ -> false
 
     let partsText (parts: ContentPart list) : string =
-        parts
-        |> List.map (function
-            | Text t -> t
-            | Image b -> sprintf "[image %s %s %d]" b.hash b.mediaType b.byteLength)
-        |> String.concat ""
+        parts |> List.map ContentPart.render |> String.concat ""
 
     // Extract a tool's single string argument: either a bare keyword, or the named string field of a {field: "..."}
     // JSON object. "" on absence / wrong shape / parse failure (the call site messages that into an honest-empty result).

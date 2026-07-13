@@ -21,6 +21,11 @@ let catalogBindings digestFor =
 
 let authorityRevision = AuthorityRevision "authority"
 
+let toolActivation =
+    { catalogRevision = catalog.revision
+      authorityRevision = authorityRevision
+      bindingSetDigest = Digest "binding-set" }
+
 let modelBinding =
     { identity = ModelIdentity "test-model"
       provider = "test"
@@ -29,13 +34,11 @@ let modelBinding =
       authorityRevision = authorityRevision }
 
 let input id text =
-    Input(InputId id, Principal "ada", [ Text text ])
+    { inputId = InputId id
+      principal = Principal "ada"
+      content = [ Text text ] }
 
-let turn basedOn =
-    { basedOn = seq basedOn
-      frameDigest = Digest "frame"
-      model = modelBinding.identity
-      catalogRevision = catalog.revision }
+let semanticInput input = Input(input.principal, input.content)
 
 let tmpDir () =
     let dir =
@@ -43,7 +46,7 @@ let tmpDir () =
 
     Store.init dir
     Store.registerAuthority dir authorityRevision "{}"
-    Store.registerCatalogBindings dir catalog (catalogBindings (fun name -> "implementation:" + name))
+    Store.registerCatalogBindings dir toolActivation catalog (catalogBindings (fun name -> "implementation:" + name))
     dir
 
 let clock = { now = fun () -> Instant 1000L }
@@ -53,4 +56,5 @@ let noOutput =
       stream = ignore
       notify = fun _ -> Task.FromResult() }
 
-let genesis = { constitution = []; pinned = [] }
+let genesis = { constitution = [] }
+let standing = StandingMaterial []

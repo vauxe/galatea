@@ -13,6 +13,8 @@ module ConsoleUi =
         match n with
         | ModelUnavailable detail -> "the model is unavailable — " + detail
         | InputRefused detail -> "input refused — " + detail
+        | EffectBlocked(ToolCallId(SemanticSeq sequence, index), detail) ->
+            sprintf "effect %d:%d is blocked — %s" sequence index detail
         | FrameOverflowed overflow ->
             sprintf
                 "the standing frame does not fit (%d required, %d available)"
