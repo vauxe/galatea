@@ -405,10 +405,13 @@ module FileMemory =
             Path.Combine(directory, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
 
         try
-            use fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-            let bytes = Text.Encoding.UTF8.GetBytes text
-            fs.Write(bytes, 0, bytes.Length)
-            fs.Flush true
+            let writeTemp () =
+                use fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+                let bytes = Text.Encoding.UTF8.GetBytes text
+                fs.Write(bytes, 0, bytes.Length)
+                fs.Flush true
+
+            writeTemp ()
             AtomicFile.replace temp path // the old projection remains intact until the new one is durable
         with error ->
             if File.Exists temp then
