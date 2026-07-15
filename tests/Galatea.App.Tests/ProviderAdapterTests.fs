@@ -305,7 +305,7 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
         ModelAdapter.anthropicBody "m" "sys" [] (ModelAdapter.anthropicTools catalog) 1024 false None
 
     Expect.stringContains an "\"pin\"" "remember id/pin schema reached the wire"
-    Expect.stringContains an "\"seconds\"" "wake schema reached the wire"
+    Expect.stringContains an "\"at\"" "wake schema reached the wire"
     Expect.stringContains an "\"command\"" "run schema reached the wire"
 
 let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it`` () =
@@ -431,9 +431,9 @@ let ``the Anthropic body enables the adaptive thinking field and effort only whe
     Expect.stringContains on "\"adaptive\"" "reasoningEffort set → adaptive thinking field enabled"
     Expect.stringContains on "\"effort\":\"high\"" "the owner's effort is sent in output_config"
     Expect.stringContains on "\"summarized\"" "display:summarized so the reasoning summary is recallable"
-    // the fixed-budget format is gone (it 400s on Opus 4.7+/Fable 5)
-    Expect.isFalse (on.Contains "budget_tokens") "no budget_tokens field"
-    Expect.isFalse (on.Contains "enabled") "no legacy thinking type:enabled"
+    // The current adaptive contract contains neither a fixed token budget nor a second thinking mode.
+    Expect.isFalse (on.Contains "budget_tokens") "adaptive thinking has no fixed token budget"
+    Expect.isFalse (on.Contains "enabled") "adaptive is the only emitted thinking mode"
     // None → no thinking / output_config field (the runtime never guesses provider reasoning support)
     let off =
         ModelAdapter.anthropicBody "m" "sys" msgs (ModelAdapter.anthropicTools (ToolCatalog.create [])) 1024 false None
@@ -1181,6 +1181,7 @@ let ``openai-chatgpt surfaces a 401 after one model HTTP dispatch`` () =
                 "openai-chatgpt"
                 "model"
                 baseUrl
+                (16 * 1024 * 1024)
                 (fun () -> [ "Authorization", "Bearer stale" ])
                 "account"
                 "session"
@@ -1329,7 +1330,7 @@ let ``CodexAuth.createSource builds subscription headers and binds reasoning to 
     | None -> failwith "expected a source from a valid ChatGPT session"
     // no ChatGPT session → no source (an explicit selection will be rejected)
     Expect.isNone
-        (CodexAuth.createSource (Path.Combine(dir, "absent.json")) "galatea")
+        (CodexAuth.createSource 4096 (Path.Combine(dir, "absent.json")) "galatea")
         "a missing auth.json yields no source"
 
 let ``CodexAuth.parse tolerates a ChatGPT session whose access token carries no exp (available, but treated as expired)``
@@ -2122,8 +2123,8 @@ let ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), 
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
     File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_X"))
-    let s1 = CodexAuth.createSource path "galatea" |> Option.get
-    let s2 = CodexAuth.createSource path "galatea" |> Option.get
+    let s1 = CodexAuth.createSource 4096 path "galatea" |> Option.get
+    let s2 = CodexAuth.createSource 4096 path "galatea" |> Option.get
     Expect.notEqual s1.sessionId "" "a session id is present"
 
     Expect.notEqual

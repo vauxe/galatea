@@ -59,8 +59,10 @@ External constraints:
 - **F2 World:** external actions are fallible, concurrent, and often
   irreversible. Local storage and arbitrary external effects share no
   universal transaction.
-- **F3 Host:** the process may die between any two instructions. Durable
-  atomic commit is available; storage is finite but growable.
+- **F3 Host:** live memory, queue capacity, and execution time are finite;
+  external operations may not terminate; and the process may die between any
+  two instructions. Durable atomic commit is available, and storage is finite
+  but growable.
 
 Galatea's chosen stances:
 
@@ -97,6 +99,10 @@ Given the external constraints and chosen stances, the substrate requires:
    omitted source remains exactly reachable.
 6. S6 requires authority checks at every disclosure, spend, and external-reach
    boundary.
+7. F3 + S2 require finite live-work envelopes at the boundary that owns each
+   operation. Saturation or exhaustion must remain visible as backpressure,
+   refusal, failure, or pause; it cannot silently become a dropped fact or a
+   partial protocol value.
 
 These constraints do not select a unique implementation. Galatea uses the
 following mechanisms:
@@ -110,6 +116,7 @@ following mechanisms:
 | honest external effects | attempt-before-IO and `Returned | Refused | Uncertain` |
 | ordered tool effects | an operational quiescence barrier independent of semantic outcome |
 | finite model input | closed semantic groups, explicit elision, content handles, and exact `recall` |
+| finite live work | bounded queues and history windows, deadlines, byte limits, and a per-activation cadence limit |
 | crash consistency | one single-writer instance store plus content-addressed blobs |
 | optional product policy | App-owned tools and an optional management plane outside Core |
 
@@ -225,11 +232,11 @@ subsystem notes.
   cadence without changing semantic history.
 - **I8** Materialized App state is a rebuildable projection, never authority.
   It changes only after the matching `ToolResolved` commits and is recoverable
-  by folding genesis and semantic history. A receipt may add validated domain
-  evidence absent from the event, but is accepted only when bound to the exact
-  recorded action and cannot duplicate or replace call lineage. A wake disarms
-  only after its canonical input commits or is found as an exact duplicate.
-  Curated-memory mechanics are in
+  by folding genesis and semantic history. The projection derives from the
+  recorded call contract and arguments, its terminal outcome, and the semantic
+  record; no additional hidden result metadata can replace or duplicate that
+  lineage. A wake disarms only after its canonical input commits
+  or is found as an exact duplicate. Curated-memory mechanics are in
   [docs/memory.md](docs/memory.md).
 
 ### Frames and exact content
@@ -241,10 +248,12 @@ subsystem notes.
   estimate. Charge overflow remains greater than every legal budget; it never
   collapses onto the maximum legal value. Groups retain append order, and
   accepted standing material leaves enough room to close the current progress
-  frontier. Elision occurs only at closed-group boundaries, records the exact
-  omitted sequence range, and
-  leaves that source reachable through exact, attributed, bounded `recall`;
-  external tool policy cannot hide recall.
+  frontier. Runtime retains only the budget-bounded newest complete-group
+  suffix needed for future assembly; durable history remains the source of
+  reachability. Elision occurs only at closed-group boundaries, records the
+  exact omitted sequence range, and leaves that source reachable through
+  exact, attributed, bounded-page `recall`; external tool policy cannot hide
+  recall.
 - **I10** Semantic admission is lossless-or-stop. Each actual candidate is
   tested before commit; oversized content is first published and verified as
   a typed content-addressed blob, then represented by the largest attributed
@@ -271,16 +280,29 @@ subsystem notes.
   semantic history, and operational facts, guarded by one cooperating writer
   and expected-head checks. Blobs are immutable referenced content; other
   files and the semantic snapshot are rebuildable projections and carry no
-  independent authority. Recovery reads one transaction-consistent fact set,
-  folds the complete semantic history, and validates all recovery-driving
-  lineage, ordering, barriers, and store identity before recovery-driven
-  repair, delivery, or reconciliation. It never redispatches: the exact
-  prevalidated open model attempt becomes `Interrupted`, while unresolved
-  effects remain reconcile-only. Strong integrity against unconfined code
-  starts at an OS confinement boundary.
+  independent authority. Under writer exclusion, recovery validates semantic
+  history and model attempts incrementally in sequence order and streams
+  projection folds instead of materializing the complete ledger. Store
+  identity and semantic head fence every recovery repair before commit; all
+  recovery-driving lineage, ordering, barriers, and pending delivery facts
+  validate before they can cause external work. Recovery never redispatches:
+  the exact prevalidated open model attempt becomes `Interrupted`, while
+  unresolved effects remain reconcile-only. Strong integrity against
+  unconfined code starts at an OS confinement boundary.
 - **I13** Reply delivery begins only after semantic commit, is at-least-once
   behind a durable cursor, and uses semantic sequence as its stable
   deduplication key.
+- **I14** Live runtime work has an explicit finite envelope. Provider and MCP
+  calls have deadlines; complete provider HTTP responses and MCP protocol
+  messages have byte limits; over-limit or invalidly encoded protocol input
+  fails as a whole rather than becoming a truncated value. Each console line
+  and image-file ingress has a byte limit; the ingress queue has finite capacity
+  and backpressures its writer instead of dropping accepted input. One
+  activation performs only a bounded number of due model/tool
+  actions; exhaustion preserves the still-due semantic state and records an
+  operational pause. Adapter-specific diagnostic truncation is allowed only
+  when the loss is explicit. These limits are mechanical safety, not semantic
+  approval, completion judgment, or a total spend/store quota.
 
 ### Guards on deferred features
 
@@ -375,9 +397,10 @@ Galatea does not promise:
 - immediate revocation of already admitted effects;
 - protection from a malicious provider, tool adapter, kernel, owner, or
   compromised host;
-- infinite capacity. Semantic admission is lossless-or-stop; bounded adapter
-  observations may truncate only when the truncation is explicit.
+- infinite capacity. Semantic admission is lossless-or-stop; complete protocol
+  observations fail on overflow, while adapter-specific diagnostic views may
+  truncate only when the loss is explicit.
 
 Provider/model drift, transport identity, OS confinement, proactive bit-rot
-scrubbing, back-pressure, and durable timers remain explicit boundary
-concerns rather than claims of the Semantic Core.
+scrubbing, durable timers, and total spend/store/process quotas remain explicit
+boundary concerns rather than claims of the Semantic Core.

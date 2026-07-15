@@ -174,7 +174,12 @@ let ``the only development schema separates semantic and operational records`` (
     let snapshotColumns = tableColumns dir "snapshots"
     Expect.contains snapshotColumns "phase_json" "the snapshot stores phase beside its relational watermark"
     Expect.isFalse (Set.contains "state_json" snapshotColumns) "the semantic head has one durable representation"
-    Expect.equal (metadataValue dir "schema_version") "1" "the development schema version remains 1"
+    Expect.equal (metadataValue dir "schema_version") "1" "the store has one current, migration-free schema"
+
+    Expect.equal
+        (tableColumns dir "semantic_events")
+        (set [ "seq"; "ts"; "event_json" ])
+        "semantic history stores one authoritative event representation"
 
     let indexes = indexNames dir
     Expect.contains indexes "model_attempts_one_open" "the single-open-attempt invariant has a relational constraint"
@@ -202,7 +207,12 @@ let ``schema validation requires the complete current index shape`` () =
 
     Expect.throws
         (fun () -> Store.init mirroredSnapshot)
-        "schema version 1 does not hide an obsolete mirrored snapshot layout"
+        "schema version 1 does not hide an incompatible mirrored snapshot layout"
+
+    let unsupportedVersion = tmpDir ()
+    executeSql unsupportedVersion "UPDATE metadata SET value='2' WHERE key='schema_version';"
+
+    Expect.throws (fun () -> Store.init unsupportedVersion) "only the current schema version is accepted"
 
     let missingInvariant = tmpDir ()
     executeSql missingInvariant "DROP INDEX model_attempts_one_open;"
@@ -224,6 +234,33 @@ let ``schema validation requires the complete current index shape`` () =
     Expect.throws
         (fun () -> Store.init malformedInvariant)
         "an index name cannot impersonate the unique partial constraint in the current schema"
+
+let ``semantic history pages descend by exclusive sequence and retain tool attribution`` () =
+    let dir = tmpDir ()
+    let definition = contract "first"
+    let state2, _ = acceptToolReply dir [ definition ]
+    let callId = ToolCallId(state2.head, 0)
+    let outcome = ToolOutcome.returned [ Text "done" ]
+    let state3 = accepted state2 (ToolResolved(callId, outcome))
+
+    Store.commitToolOutcomeWithoutEffect dir 1002L (ToolResolved(callId, outcome)) state3
+    |> ignore
+
+    let newest = Store.readSemanticBefore dir None 1
+
+    Expect.sequenceEqual (newest |> List.map (_.record.sequence)) [ SemanticSeq 3L ] "newest first"
+
+    Expect.equal
+        newest.Head.tool
+        (Some definition.tool)
+        "a result page is attributed even when its reply is outside the page"
+
+    let older = Store.readSemanticBefore dir (Some(SemanticSeq 3L)) 2
+
+    Expect.sequenceEqual
+        (older |> List.map (_.record.sequence))
+        [ SemanticSeq 2L; SemanticSeq 1L ]
+        "the cursor is exclusive"
 
 let ``reading an uninitialized directory does not create a store`` () =
     let dir =
@@ -313,7 +350,7 @@ let ``input commit is idempotent by principal and InputId`` () =
         InputConflict
         "conflicting reuse is refused"
 
-    Expect.equal (Store.readSemanticAfter dir (seq 0L) |> List.length) 1 "only one semantic event exists"
+    Expect.equal (semanticRecordsAfter dir (seq 0L) |> List.length) 1 "only one semantic event exists"
 
 let ``input identity is bound to the raw payload while semantic history stores the admitted view`` () =
     let dir = tmpDir ()
@@ -332,7 +369,7 @@ let ``input identity is bound to the raw payload while semantic history stores t
         "the same raw retry is recognized before context-sensitive admission"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
         [ semanticInput admitted ]
         "semantic history contains only the admitted lossless view"
 
@@ -357,7 +394,7 @@ let ``scheduled wake input identity is canonical at the append boundary`` () =
         (fun () -> Store.commitInput dir 10_000L forged forged.content state |> ignore)
         "clock input cannot commit under an identity not derived from its absolute instant"
 
-    Expect.isEmpty (Store.readSemanticAfter dir (seq 0L)) "the invalid reserved input leaves no semantic fact"
+    Expect.isEmpty (semanticRecordsAfter dir (seq 0L)) "the invalid reserved input leaves no semantic fact"
 
 let ``scheduled wake admission cannot change the canonical instant`` () =
     let dir = tmpDir ()
@@ -369,7 +406,7 @@ let ``scheduled wake admission cannot change the canonical instant`` () =
         (fun () -> Store.commitInput dir 10_000L raw admitted.content state |> ignore)
         "the raw wake identity and committed semantic wake must name the same instant"
 
-    Expect.isEmpty (Store.readSemanticAfter dir (seq 0L)) "a divergent wake admission leaves no semantic fact"
+    Expect.isEmpty (semanticRecordsAfter dir (seq 0L)) "a divergent wake admission leaves no semantic fact"
 
 let ``genesis is authoritative in SQLite`` () =
     let dir = tmpDir ()
@@ -424,7 +461,7 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
 
     Expect.equal sequence (seq 2L) "reply commits next"
 
-    let stored = Store.readModelAttempts dir |> List.exactlyOne
+    let stored = modelAttemptRecords dir |> List.exactlyOne
     Expect.equal stored.progress (ModelAttemptProgress.Accepted(seq 2L)) "attempt points to its accepted reply"
 
     use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
@@ -437,6 +474,13 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
         (Store.tryReadProviderArtifact dir (seq 2L) |> Option.map _.artifact)
         (Some "provider-private")
         "artifact is operational"
+
+    Expect.sequenceEqual
+        (Store.readProviderArtifactsBefore dir None 1 |> List.map _.replySeq)
+        [ seq 2L ]
+        "artifact pages are newest-first"
+
+    Expect.isEmpty (Store.readProviderArtifactsBefore dir (Some(seq 2L)) 1) "the artifact page cursor is exclusive"
 
     Expect.equal (Store.pendingDeliveries dir |> List.map _.sequence) [ seq 2L ] "delivery is owed after commit"
 
@@ -508,7 +552,7 @@ let ``an open model attempt owns semantic input admission`` () =
         "input cannot enter semantic history while a model attempt owns the current head"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
         [ semanticInput first ]
         "the rejected input remains outside semantic history"
 
@@ -532,7 +576,7 @@ let ``one due frontier admits only one physical model attempt`` () =
         "a terminal attempt cannot be followed by an unfenced retry at the same semantic frontier"
 
     Expect.equal
-        (Store.readModelAttempts dir |> List.map _.id)
+        (modelAttemptRecords dir |> List.map _.id)
         [ "first-attempt" ]
         "the rejected retry leaves the attempt ledger unchanged"
 
@@ -560,7 +604,7 @@ let ``relational model progress cannot hide an open attempt with an incomplete t
         "the rejected relational transition leaves the physical dispatch open"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.length)
+        (semanticRecordsAfter dir (seq 0L) |> List.length)
         1
         "the rejected input leaves semantic history unchanged"
 
@@ -591,10 +635,10 @@ let ``reply acceptance rejects contracts absent from the recorded catalog`` () =
         let reply = Reply parts
         let state2 = accepted state1 reply
         Expect.throws (fun () -> Store.acceptModelReply dir id 1001L parts state2 None |> ignore) "reply is refused"
-        Expect.equal (Store.readSemanticAfter dir (seq 0L) |> List.length) 1 "no invalid reply was appended"
+        Expect.equal (semanticRecordsAfter dir (seq 0L) |> List.length) 1 "no invalid reply was appended"
 
         Expect.equal
-            (Store.readModelAttempts dir |> List.exactlyOne |> _.progress)
+            (modelAttemptRecords dir |> List.exactlyOne |> _.progress)
             ModelAttemptProgress.Open
             "attempt stays open"
 
@@ -802,7 +846,7 @@ let ``semantic reads fail stop on a sequence gap`` () =
     command.ExecuteNonQuery() |> ignore
 
     Expect.throws
-        (fun () -> Store.readSemanticAfter dir (seq 0L) |> ignore)
+        (fun () -> semanticRecordsAfter dir (seq 0L) |> ignore)
         "a gap cannot be presented as a continuous agent history"
 
 let ``recovery repairs a logically corrupt snapshot from semantic history`` () =
@@ -826,11 +870,6 @@ let ``recovery repairs a logically corrupt snapshot from semantic history`` () =
     let recovered = Persistence.recover dir
     Expect.equal recovered.state.head (seq 1L) "recovery reaches the semantic head"
     Expect.equal recovered.state correct "semantic history, not the snapshot projection, defines state"
-
-    Expect.equal
-        (recovered.history |> List.map _.event)
-        [ semanticInput event ]
-        "recovery returns the validated history it folded"
 
     Expect.equal (Store.readSnapshot dir) (Some correct) "the projection is repaired"
 
@@ -1020,7 +1059,7 @@ let ``a quiescence barrier prevents later input admission`` () =
         "input admission cannot overtake a possibly live effect"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.length)
+        (semanticRecordsAfter dir (seq 0L) |> List.length)
         3
         "the rejected input leaves semantic history unchanged"
 
@@ -1045,7 +1084,7 @@ let ``a quiescence barrier prevents a later no-effect tool outcome`` () =
         "an immediate or pre-open result cannot overtake a possibly live effect"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.length)
+        (semanticRecordsAfter dir (seq 0L) |> List.length)
         3
         "the rejected result leaves semantic history unchanged"
 
@@ -1142,7 +1181,7 @@ let ``model attempt JSON contains only immutable dispatch lineage`` () =
     Expect.isFalse (json.Contains("model-row", StringComparison.Ordinal)) "the relational row key is not duplicated"
     Expect.isFalse (json.Contains("progress", StringComparison.OrdinalIgnoreCase)) "mutable progress is not duplicated"
     Expect.stringContains json "budgetCodeUnits" "the persisted lineage uses the domain unit name"
-    Expect.isFalse (json.Contains("budgetChars", StringComparison.Ordinal)) "the ambiguous legacy name is not persisted"
+    Expect.isFalse (json.Contains("budgetChars", StringComparison.Ordinal)) "the dispatch lineage has one budget field"
 
 let ``effect attempt JSON contains only immutable dispatch lineage`` () =
     let dir = tmpDir ()
@@ -1326,9 +1365,37 @@ let ``relational model progress rejects acceptance without reply lineage`` () =
         "accepted progress and its reply sequence must change atomically"
 
     Expect.equal
-        (Store.readModelAttempts dir |> List.exactlyOne).progress
+        (modelAttemptRecords dir |> List.exactlyOne).progress
         ModelAttemptProgress.Open
         "the rejected transition changes nothing"
+
+let ``recovery streams across multiple semantic and model-attempt pages`` () =
+    let dir = tmpDir ()
+    let mutable state = State.initial
+
+    for index in 1..257 do
+        let inputEvent = input (sprintf "page-%d" index) "continue"
+        let afterInput = accepted state (semanticInput inputEvent)
+
+        Store.commitInput dir (int64 index * 2L) inputEvent inputEvent.content afterInput
+        |> ignore
+
+        let attempt = modelAttempt (sprintf "model-%d" index) afterInput.head
+        Store.openModelAttempt dir attempt
+        let afterReply = accepted afterInput (Reply [])
+
+        Store.acceptModelReply dir attempt.id (int64 index * 2L + 1L) [] afterReply None
+        |> ignore
+
+        state <- afterReply
+
+    let recovered = Persistence.recover dir
+    Expect.equal recovered.state state "the merge cursor crosses both 256-row boundaries without losing lineage"
+
+    Expect.equal
+        (Store.foldSemantic dir (fun count _ -> count + 1) 0)
+        514
+        "the streaming fold visits the complete gapless history"
 
 let tests =
     testList
@@ -1341,6 +1408,9 @@ let tests =
                 testCase
                     "schema validation requires the complete current index shape"
                     ``schema validation requires the complete current index shape``
+                testCase
+                    "semantic history pages descend by exclusive sequence and retain tool attribution"
+                    ``semantic history pages descend by exclusive sequence and retain tool attribution``
                 testCase
                     "reading an uninitialized directory does not create a store"
                     ``reading an uninitialized directory does not create a store``
@@ -1453,4 +1523,9 @@ let tests =
                     ``recovery rejects a persisted Refused outcome with MayStillRun``
                 testCase
                     "relational model progress rejects acceptance without reply lineage"
-                    ``relational model progress rejects acceptance without reply lineage`` ] ]
+                    ``relational model progress rejects acceptance without reply lineage`` ]
+          testList
+              "integration"
+              [ testCase
+                    "recovery streams across multiple semantic and model-attempt pages"
+                    ``recovery streams across multiple semantic and model-attempt pages`` ] ]

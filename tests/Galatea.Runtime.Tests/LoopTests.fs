@@ -105,13 +105,14 @@ let private env dir model tools output =
       tools = tools
       output = output
       clock = clock
-      budget = fun () -> { codeUnits = 10000 }
+      budget = { codeUnits = 10000 }
       genesis = genesis
       standing = fun () -> standing
       providerAuthorityRevision = authorityRevision
       toolAuthorityRevision = authorityRevision
       modelTimeout = TimeSpan.FromSeconds 5.0
       reconcileTimeout = TimeSpan.FromSeconds 5.0
+      maxCadenceSteps = 100
       admitContent = fun fits content -> Task.FromResult(if fits content then Some content else None)
       admitResponse = fun fits response -> Task.FromResult(if fits response then Some response else None)
       admitOutcome = fun fits outcome -> Task.FromResult(if fits outcome then Some outcome else None)
@@ -280,7 +281,7 @@ let ``an effect preflight refusal commits without opening an operational attempt
         "pure argument refusal must happen before effect-attempt opening"
 
     match
-        Store.readSemanticAfter dir (seq 0L)
+        semanticRecordsAfter dir (seq 0L)
         |> List.map _.event
         |> List.tryPick (function
             | ToolResolved(_, outcome) -> Some outcome
@@ -319,7 +320,7 @@ let ``a malformed tool argument invalidates the whole model response before sema
     Expect.equal live.block OperationalBlock.ModelPaused "the still-owed model step pauses operationally"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
         [ Input(Principal "ada", [ Text "go" ]) ]
         "all-or-nothing validation commits none of the malformed reply"
 
@@ -357,7 +358,7 @@ let ``duplicate tool argument members are rejected before semantic commit and ca
         Expect.equal live.block OperationalBlock.Ready "a valid replacement reply completes the resumed cadence"
 
         Expect.equal
-            (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+            (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
             [ Input(Principal "ada", [ Text "first" ])
               Input(Principal "ada", [ Text "second" ])
               Reply [ ReplyPart.Content(Text "recovered") ] ]
@@ -732,9 +733,8 @@ let ``runRecovered rejects another store before reconciling its open effect`` ()
     Expect.equal reconciliations.Value 0 "store identity is checked before adapter reconciliation"
     Expect.isTrue rejected "an effect recovery cannot cross store boundaries"
 
-let ``input admission and model cadence each capture one frame budget snapshot`` () =
+let ``input admission and model cadence share one fixed budget and capture standing once`` () =
     let dir = tmpDir ()
-    let budgetReads = ref 0
     let standingReads = ref 0
 
     let model =
@@ -743,10 +743,6 @@ let ``input admission and model cadence each capture one frame budget snapshot``
 
     let boundary =
         { env dir model (immediateToolsWith (ResizeArray())) noOutput with
-            budget =
-                fun () ->
-                    budgetReads.Value <- budgetReads.Value + 1
-                    { codeUnits = 10000 }
             standing =
                 fun () ->
                     standingReads.Value <- standingReads.Value + 1
@@ -760,12 +756,57 @@ let ``input admission and model cadence each capture one frame budget snapshot``
 
     Loop.drive boundary [ input "one" "go" ] |> _.Wait()
 
-    Expect.equal budgetReads.Value 2 "admission takes one snapshot and the whole model cadence shares the next"
-
     Expect.equal
         standingReads.Value
         2
         "admission takes one standing snapshot and the whole model cadence shares the next"
+
+let ``cadence limit stops before dispatching the next due action`` () =
+    let dir = tmpDir ()
+    let modelCalls = ref 0
+    let toolCalls = ResizeArray<string>()
+    let notices = ResizeArray<RuntimeNotice>()
+
+    let model =
+        { binding = modelBinding
+          respond =
+            fun _ _ ->
+                modelCalls.Value <- modelCalls.Value + 1
+
+                Task.FromResult(
+                    response
+                        ""
+                        [ { tool = ToolName "first"
+                            args = ToolArgs "{}" } ]
+                        None
+                ) }
+
+    let output =
+        { noOutput with
+            notify =
+                fun notice ->
+                    notices.Add notice
+                    Task.FromResult() }
+
+    let boundary =
+        { env dir model (immediateToolsWith toolCalls) output with
+            maxCadenceSteps = 3 }
+
+    let live = Loop.drive boundary [ input "one" "go" ] |> _.Result
+
+    Expect.equal live.block (OperationalBlock.CadenceLimited 3) "the still-due frontier is explicit"
+    Expect.equal modelCalls.Value 2 "only the first and third cadence actions dispatch model IO"
+    Expect.sequenceEqual toolCalls [ "first" ] "the fourth due action is not invoked"
+
+    Expect.equal
+        (List.ofSeq notices)
+        [ CadenceLimitReached 3 ]
+        "resource exhaustion is reported once without a semantic placeholder"
+
+    Expect.equal
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event |> List.length)
+        4
+        "the ledger stops at input plus exactly three completed cadence actions"
 
 let ``drive fails explicitly instead of dropping inputs behind an effect barrier`` () =
     let dir = tmpDir ()
@@ -888,7 +929,7 @@ let ``model failure is operational and leaves the semantic step due`` () =
     Expect.isTrue (Decide.due live.semanticState) "the reply is still owed"
     Expect.equal live.block OperationalBlock.ModelPaused "an operational pause prevents a hot retry loop"
 
-    match (Store.readModelAttempts dir |> List.exactlyOne).progress with
+    match (modelAttemptRecords dir |> List.exactlyOne).progress with
     | ModelAttemptProgress.Failed _ -> ()
     | progress -> failtestf "expected durable model failure evidence, got %A" progress
 
@@ -960,7 +1001,7 @@ let ``restart pauses an interrupted model step instead of redispatching it`` () 
     Expect.equal paused.semanticState.head (seq 1L) "recovery adds no semantic event"
 
     Expect.equal
-        (Store.readModelAttempts dir |> List.exactlyOne |> _.progress)
+        (modelAttemptRecords dir |> List.exactlyOne |> _.progress)
         (ModelAttemptProgress.Interrupted "process interrupted")
         "the abandoned physical attempt remains operational evidence"
 
@@ -991,7 +1032,7 @@ let ``provider artifact is stored outside Reply and replayed only as view metada
         [ input "one" "hello" ]
     |> _.Wait()
 
-    let events = Store.readSemanticAfter dir (seq 0L) |> List.map _.event
+    let events = semanticRecordsAfter dir (seq 0L) |> List.map _.event
     Expect.isFalse ((Json.serialize events).Contains "provider-private") "artifact is absent from semantic history"
 
     Expect.equal
@@ -1074,7 +1115,7 @@ let ``inconclusive effect reconciliation keeps the attempt open and blocks caden
     Expect.equal persisted.progress EffectAttemptProgress.Open "the open attempt is the durable ordering barrier"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
         [ semanticInput inputEvent; reply ]
         "recovery adds no semantic fact until the target is known to have stopped"
 
@@ -1185,7 +1226,7 @@ let ``an accepted call is fenced when tool authority changes before external IO`
     Expect.isEmpty invoked "the old accepted call never reaches external IO"
     Expect.equal modelCalls.Value 1 "the explicit refusal returns cadence to the model"
 
-    match Store.readSemanticAfter dir (seq 2L) |> List.map _.event |> List.tryHead with
+    match semanticRecordsAfter dir (seq 2L) |> List.map _.event |> List.tryHead with
     | Some(ToolResolved(id, Refused refusal)) ->
         Expect.equal id callId "the fenced call closes exactly once"
         Expect.equal refusal.code "authority_changed" "the revocation reason is explicit"
@@ -1239,7 +1280,7 @@ let ``the runtime cannot fabricate uncertainty while a tool invocation is still 
     Expect.equal calls.Value 1 "no later model cadence starts behind the open effect"
 
     Expect.equal
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event |> List.length)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event |> List.length)
         2
         "the stable Uncertain outcome is committed only after the invocation task completes"
 
@@ -1251,7 +1292,7 @@ let ``the runtime cannot fabricate uncertainty while a tool invocation is still 
     Expect.equal calls.Value 2 "the model observes the terminal uncertainty only after the barrier clears"
 
     match
-        Store.readSemanticAfter dir (seq 0L)
+        semanticRecordsAfter dir (seq 0L)
         |> List.map _.event
         |> List.tryPick (function
             | ToolResolved(_, outcome) -> Some outcome
@@ -1316,7 +1357,7 @@ let ``a derived effect result is refused when its prospective standing frame can
     Expect.equal modelCalls.Value 2 "the proven refusal closes the call and returns cadence to the model"
 
     match
-        Store.readSemanticAfter dir (seq 0L)
+        semanticRecordsAfter dir (seq 0L)
         |> List.map _.event
         |> List.tryPick (function
             | ToolResolved(_, outcome) -> Some outcome
@@ -1360,9 +1401,9 @@ let ``a refused input admission leaves no identity or semantic fact and the loop
 
     Expect.equal modelCalls.Value 1 "only the accepted input creates model cadence"
 
-    match Store.readSemanticAfter dir (seq 0L) |> List.map _.event with
+    match semanticRecordsAfter dir (seq 0L) |> List.map _.event with
     | [ Input(Principal "ada", [ Text "accepted" ]); Reply [ ReplyPart.Content(Text "done") ] ] ->
-        let acceptedAttempt = Store.readModelAttempts dir |> List.exactlyOne
+        let acceptedAttempt = modelAttemptRecords dir |> List.exactlyOne
         Expect.equal acceptedAttempt.basedOn (seq 1L) "operational lineage observes only the accepted input"
     | other -> failtestf "refusal created an identity or semantic fact: %A" other
 
@@ -1400,7 +1441,7 @@ let ``an invalid principal is refused before content admission or semantic persi
     Loop.drive boundary [ invalid ] |> _.Wait()
 
     Expect.equal admissions.Value 0 "identity validation precedes variable-content work"
-    Expect.isEmpty (Store.readSemanticAfter dir (seq 0L)) "invalid identity creates no semantic fact"
+    Expect.isEmpty (semanticRecordsAfter dir (seq 0L)) "invalid identity creates no semantic fact"
 
     match List.ofSeq notices with
     | [ InputRefused reason ] -> Expect.stringContains reason "principal" "the boundary rejection is explicit"
@@ -1431,7 +1472,7 @@ let ``drive derives its state from authoritative semantic history`` () =
     Expect.equal live.semanticState.phase Rest "the call-free reply closes cadence"
 
     Expect.sequenceEqual
-        (Store.readSemanticAfter dir (seq 0L) |> List.map _.event)
+        (semanticRecordsAfter dir (seq 0L) |> List.map _.event)
         [ semanticInput committedInput; Reply [ ReplyPart.Content(Text "resumed") ] ]
         "drive folds and extends the store's semantic history"
 
@@ -1490,7 +1531,7 @@ let ``recovery preflight fails before interrupting attempts or delivering output
     Expect.equal deliveries.Value 0 "unproved output never reaches the delivery adapter"
 
     Expect.equal
-        (Store.readModelAttempts dir |> List.exactlyOne |> _.progress)
+        (modelAttemptRecords dir |> List.exactlyOne |> _.progress)
         ModelAttemptProgress.Open
         "preflight failure does not rewrite an open model attempt"
 
@@ -1518,7 +1559,7 @@ let ``delivery failure leaves the accepted reply pending without rewriting its m
             |> ignore)
         "delivery failure is visible to the caller"
 
-    let attempt = Store.readModelAttempts dir |> List.exactlyOne
+    let attempt = modelAttemptRecords dir |> List.exactlyOne
 
     Expect.equal
         attempt.progress
@@ -1578,8 +1619,11 @@ let tests =
                     "runRecovered rejects another store before reconciling its open effect"
                     ``runRecovered rejects another store before reconciling its open effect``
                 testCase
-                    "input admission and model cadence each capture one frame budget snapshot"
-                    ``input admission and model cadence each capture one frame budget snapshot``
+                    "input admission and model cadence share one fixed budget and capture standing once"
+                    ``input admission and model cadence share one fixed budget and capture standing once``
+                testCase
+                    "cadence limit stops before dispatching the next due action"
+                    ``cadence limit stops before dispatching the next due action``
                 testCase
                     "drive fails explicitly instead of dropping inputs behind an effect barrier"
                     ``drive fails explicitly instead of dropping inputs behind an effect barrier``

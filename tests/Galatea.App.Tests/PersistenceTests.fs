@@ -437,13 +437,7 @@ let ``FileMemory commit includes image mediaType in the content-addressed id`` (
 let private memorySucceeded callTs cid tool args answerTs =
     let replySeq = replySequence cid
 
-    let edit =
-        match parseMemoryEdit tool args with
-        | Ok edit -> edit
-        | parsed -> failwithf "memory fixture must contain a valid normalized edit, got %A" parsed
-
-    let outcome =
-        ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt edit) [ Text "ok" ]
+    let outcome = ToolOutcome.returned [ Text "ok" ]
 
     [ semanticRecord replySeq callTs (Reply [ memoryCall tool args ])
       semanticRecord (replySeq + 1L) answerTs (ToolResolved(testCallId cid, outcome)) ]
@@ -486,7 +480,7 @@ let ``FileMemory.foldEdits ignores refused memory calls because only a successfu
 
     Expect.isEmpty (FileMemory.foldEdits events) "a refused memory tool result must not become current memory on replay"
 
-let ``FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit`` () =
+let ``FileMemory.foldEdits derives a committed edit from its recorded call`` () =
     let events =
         [ semanticRecord 1L 100L (Reply [ memoryCall "remember" "{\"content\":\"intent only\"}" ])
           semanticRecord
@@ -494,15 +488,11 @@ let ``FileMemory.foldEdits does not reinterpret arbitrary Returned content as a 
               200L
               (ToolResolved(testCallId 1, ToolOutcome.returned [ Text "arbitrary adapter completion" ])) ]
 
-    Expect.isEmpty
-        (FileMemory.foldEdits events)
-        "only the normalized receipt produced by the memory tool may advance curated memory"
+    let items = FileMemory.foldEdits events
+    Expect.equal (items |> List.map (_.content >> Format.partsText)) [ "intent only" ] "the call is the edit authority"
 
-let ``FileMemory.foldEdits requires a receipt to resolve a recorded memory call`` () =
-    let edit = Upsert(None, [ Text "not authorized by this call" ], None)
-
-    let outcome =
-        ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt edit) [ Text "forged" ]
+let ``FileMemory.foldEdits requires a matching recorded memory call`` () =
+    let outcome = ToolOutcome.returned [ Text "forged" ]
 
     let orphan = [ semanticRecord 1L 100L (ToolResolved(testCallId 1, outcome)) ]
 
@@ -512,21 +502,15 @@ let ``FileMemory.foldEdits requires a receipt to resolve a recorded memory call`
 
     Expect.isEmpty (FileMemory.foldEdits orphan) "an outcome without its recorded call has no projection authority"
 
-    Expect.isEmpty (FileMemory.foldEdits unrelated) "a receipt cannot turn another tool's result into a memory edit"
+    Expect.isEmpty (FileMemory.foldEdits unrelated) "another tool's result cannot become a memory edit"
 
-let ``FileMemory.foldEdits requires the receipt to match the recorded arguments`` () =
-    let receiptEdit = Upsert(None, [ Text "receipt content" ], None)
-
-    let outcome =
-        ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt receiptEdit) [ Text "forged" ]
-
+let ``FileMemory.foldEdits never derives an edit from returned display content`` () =
     let events =
         [ semanticRecord 1L 100L (Reply [ memoryCall "remember" "{\"content\":\"called content\"}" ])
-          semanticRecord 2L 200L (ToolResolved(testCallId 1, outcome)) ]
+          semanticRecord 2L 200L (ToolResolved(testCallId 1, ToolOutcome.returned [ Text "returned content" ])) ]
 
-    Expect.isEmpty
-        (FileMemory.foldEdits events)
-        "a receipt cannot replace the edit expressed by the recorded tool arguments"
+    let items = FileMemory.foldEdits events
+    Expect.equal (items |> List.map (_.content >> Format.partsText)) [ "called content" ] "returned text is not state"
 
 let ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits`` () =
     let events =
@@ -913,14 +897,14 @@ let tests =
                     "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits"
                     ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
                 testCase
-                    "FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit"
-                    ``FileMemory.foldEdits does not reinterpret arbitrary Returned content as a memory commit``
+                    "FileMemory.foldEdits derives a committed edit from its recorded call"
+                    ``FileMemory.foldEdits derives a committed edit from its recorded call``
                 testCase
-                    "FileMemory.foldEdits requires a receipt to resolve a recorded memory call"
-                    ``FileMemory.foldEdits requires a receipt to resolve a recorded memory call``
+                    "FileMemory.foldEdits requires a matching recorded memory call"
+                    ``FileMemory.foldEdits requires a matching recorded memory call``
                 testCase
-                    "FileMemory.foldEdits requires the receipt to match the recorded arguments"
-                    ``FileMemory.foldEdits requires the receipt to match the recorded arguments``
+                    "FileMemory.foldEdits never derives an edit from returned display content"
+                    ``FileMemory.foldEdits never derives an edit from returned display content``
                 testCase
                     "FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits"
                     ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits``

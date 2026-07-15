@@ -13,10 +13,11 @@ module Wiring =
           memory: CuratedMemory
           spawnModel: ModelClient
           clock: Clock
-          budget: unit -> FrameBudget
+          budget: FrameBudget
           genesis: Genesis
           modelTimeout: TimeSpan
           reconcileTimeout: TimeSpan
+          maxCadenceSteps: int
           providerAuthorityRevision: AuthorityRevision
           providerAuthorityPayload: string
           toolAuthorityRevision: AuthorityRevision
@@ -30,7 +31,7 @@ module Wiring =
     let private assemble
         (blobs: BlobStore)
         (clock: Clock)
-        (budget: unit -> FrameBudget)
+        (budget: FrameBudget)
         (authority: AuthorityRevision)
         (status: (unit -> ToolOutcome) option)
         (recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option)
@@ -50,7 +51,7 @@ module Wiring =
         catalog.Value <- Some tools.catalog
 
         let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-        FrameFit.require (budget ()) genesis (StandingMaterial pinned) tools.catalog
+        FrameFit.require budget genesis (StandingMaterial pinned) tools.catalog
         tools
 
     // The tool surface a spawned child receives: the same assembly over per-child entries, without live status /
@@ -77,6 +78,7 @@ module Wiring =
                   budget = t.budget
                   modelTimeout = t.modelTimeout
                   reconcileTimeout = t.reconcileTimeout
+                  maxCadenceSteps = t.maxCadenceSteps
                   providerAuthorityRevision = t.providerAuthorityRevision
                   providerAuthorityPayload = t.providerAuthorityPayload
                   toolAuthorityRevision = t.toolAuthorityRevision

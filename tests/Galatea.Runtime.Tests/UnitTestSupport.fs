@@ -61,3 +61,19 @@ let noOutput =
 
 let genesis = { constitution = [] }
 let standing = StandingMaterial []
+
+let semanticRecordsAfter dir watermark =
+    let rec read cursor reversed =
+        match Store.readSemanticPageAfter dir cursor 256 with
+        | [] -> List.rev reversed
+        | page -> read (List.last page).sequence (List.rev page @ reversed)
+
+    read watermark []
+
+let modelAttemptRecords dir =
+    let rec read cursor reversed =
+        match Store.readModelAttemptsPageAfter dir cursor 256 with
+        | [] -> List.rev reversed
+        | page -> read (Some((List.last page).basedOn)) (List.rev page @ reversed)
+
+    read None []

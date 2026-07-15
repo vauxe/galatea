@@ -69,28 +69,29 @@ module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
 
-// A derived projection may interpret a receipt only together with the exact semantic call that its ToolResolved event
-// closes. The call map is transient fold state, not another authority.
+// A derived projection interprets a successful terminal event only together with the exact semantic call it closes.
+// The call map is transient fold state, not another authority.
 module private SemanticProjection =
 
+    let private advance folder (pending, projected) record =
+        match record.event with
+        | Reply parts ->
+            let pending' =
+                (pending, ReplyPart.calls record.sequence parts)
+                ||> List.fold (fun calls call -> Map.add call.id call calls)
+
+            pending', folder projected record None
+        | ToolResolved(id, outcome) ->
+            match Map.tryFind id pending with
+            | Some call -> Map.remove id pending, folder projected record (Some(call, outcome))
+            | None -> pending, folder projected record None
+        | Input _ -> pending, folder projected record None
+
     let fold folder initial (records: SemanticRecord list) =
-        let _, projected =
-            ((Map.empty, initial), records)
-            ||> List.fold (fun (pending, projected) record ->
-                match record.event with
-                | Reply parts ->
-                    let pending' =
-                        (pending, ReplyPart.calls record.sequence parts)
-                        ||> List.fold (fun calls call -> Map.add call.id call calls)
+        records |> List.fold (advance folder) (Map.empty, initial) |> snd
 
-                    pending', folder projected record None
-                | ToolResolved(id, outcome) ->
-                    match Map.tryFind id pending with
-                    | Some call -> Map.remove id pending, folder projected record (Some(call, outcome))
-                    | None -> pending, folder projected record None
-                | Input _ -> pending, folder projected record None)
-
-        projected
+    let foldStore dir folder initial =
+        Store.foldSemantic dir (advance folder) (Map.empty, initial) |> snd
 
 // Content-addressed blob store for input media. The address covers media type and bytes together, so a BlobRef is
 // a verifiable typed capability rather than an untrusted label attached to raw bytes.
@@ -595,120 +596,12 @@ module FileMemory =
     let private rememberFields = set [ "content"; "id"; "pin"; "images" ]
     let private retireFields = set [ "id" ]
 
-    // One parser defines both execution and replay. Replay accepts a receipt only when it equals the normalized edit
-    // expressed by the recorded arguments.
+    // One parser defines both execution and replay.
     let parseRemember (rawArgs: string) : Result<MemoryEdit, string> =
         parseObject "remember" rememberFields parseRememberFields rawArgs
 
     let parseRetire (rawArgs: string) : Result<MemoryEdit, string> =
         parseObject "retire" retireFields parseRetireFields rawArgs
-
-    let private parseCanonicalFields (raw: string) : string list option =
-        let rec loop offset fields =
-            if offset = raw.Length then
-                Some(List.rev fields)
-            else
-                let separator = raw.IndexOf(':', offset)
-
-                if separator <= offset then
-                    None
-                else
-                    match
-                        Int32.TryParse(
-                            raw.Substring(offset, separator - offset),
-                            NumberStyles.None,
-                            CultureInfo.InvariantCulture
-                        )
-                    with
-                    | true, length when length >= 0 && length <= raw.Length - separator - 1 ->
-                        let valueStart = separator + 1
-                        loop (valueStart + length) (raw.Substring(valueStart, length) :: fields)
-                    | _ -> None
-
-        if isNull raw then None else loop 0 []
-
-    let private parseBlob (hash: string) (mediaType: string) (byteLength: string) =
-        match Int64.TryParse(byteLength, NumberStyles.None, CultureInfo.InvariantCulture) with
-        | true, length when Format.isSha256Hex hash && length > 0L ->
-            Some
-                { hash = hash
-                  mediaType = mediaType
-                  byteLength = length }
-        | _ -> None
-
-    let private parseCanonicalContent raw =
-        match parseCanonicalFields raw with
-        | Some [ "text"; text ] -> Some(Text text)
-        | Some [ "image"; hash; mediaType; byteLength ] -> parseBlob hash mediaType byteLength |> Option.map Image
-        | Some [ "referenced"; preview; hash; mediaType; byteLength ] ->
-            parseBlob hash mediaType byteLength
-            |> Option.map (fun blob -> Referenced { blob = blob; preview = preview })
-        | _ -> None
-
-    let private parseCanonicalContentList raw =
-        parseCanonicalFields raw
-        |> Option.bind (fun values ->
-            ((Some [], values)
-             ||> List.fold (fun parsed value ->
-                 match parsed, parseCanonicalContent value with
-                 | Some content, Some part -> Some(part :: content)
-                 | _ -> None))
-            |> Option.map List.rev)
-
-    let private parseOptional parseValue raw =
-        match parseCanonicalFields raw with
-        | Some [ "none" ] -> Some None
-        | Some [ "some"; value ] -> parseValue value |> Option.map Some
-        | _ -> None
-
-    let private canonicalEdit =
-        function
-        | Upsert(id, content, pin) ->
-            Canonical.fields
-                [ "upsert"
-                  id |> Option.map (fun (MemoryId value) -> value) |> Canonical.optional
-                  content |> List.map canonicalContent |> Canonical.fields
-                  pin
-                  |> Option.map (fun value -> if value then "true" else "false")
-                  |> Canonical.optional ]
-        | Retire(MemoryId id) -> Canonical.fields [ "retire"; id ]
-
-    let private parseCanonicalEdit raw =
-        match parseCanonicalFields raw with
-        | Some [ "upsert"; rawId; rawContent; rawPin ] ->
-            match
-                parseOptional (parseId >> Result.toOption) rawId,
-                parseCanonicalContentList rawContent,
-                parseOptional
-                    (function
-                    | "true" -> Some true
-                    | "false" -> Some false
-                    | _ -> None)
-                    rawPin
-            with
-            | Some id, Some content, Some pin -> Some(Upsert(id, content, pin))
-            | _ -> None
-        | Some [ "retire"; rawId ] -> parseId rawId |> Result.toOption |> Option.map Retire
-        | _ -> None
-
-    let memoryReceipt (edit: MemoryEdit) : ToolReceipt =
-        let normalized = canonicalEdit edit
-        let digest = normalized |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex
-        ToolReceipt(Canonical.fields [ "galatea.memory"; "1"; digest; normalized ])
-
-    let private editOfReceipt (ToolReceipt raw) =
-        match parseCanonicalFields raw with
-        | Some [ "galatea.memory"; "1"; digest; normalized ] when
-            digest = (normalized |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex)
-            ->
-            parseCanonicalEdit normalized
-        | _ -> None
-
-    let private editOfOutcome =
-        function
-        | Returned returned -> returned.receipt |> Option.bind editOfReceipt
-        | Refused _
-        | Uncertain _ -> None
 
     let private editOfResolvedCall (call: ToolCall) outcome =
         let (ToolArgs args) = call.args
@@ -719,12 +612,11 @@ module FileMemory =
             | ToolName "retire" -> parseRetire args |> Result.toOption
             | _ -> None
 
-        match calledEdit, editOfOutcome outcome with
-        | Some expected, Some actual when expected = actual -> Some actual
+        match calledEdit, outcome with
+        | Some edit, Returned _ -> Some edit
         | _ -> None
 
-    // Materialize the curated-memory view only when the committed outcome closes a recorded memory call and its receipt
-    // exactly matches that call's normalized edit.
+    // Materialize the curated-memory view only when a successful terminal event closes a valid recorded memory call.
     let projectResolved (memory: CuratedMemory) committedAt call outcome =
         task {
             match editOfResolvedCall call outcome with
@@ -732,7 +624,7 @@ module FileMemory =
             | None -> ()
         }
 
-    // The loop previews the exact same normalized receipt before committing the terminal event.
+    // The loop previews the same recorded edit before committing the terminal event.
     let previewResolvedStanding (memory: CuratedMemory) call outcome =
         task {
             match editOfResolvedCall call outcome with
@@ -804,39 +696,44 @@ module FileMemory =
             (if index = 0 then [] else [ Text "\n" ]) @ header @ item.content)
         |> List.concat
 
-    let private foldCurrent (initialProfile: MemoryItem option) (records: SemanticRecord list) : MemoryItem list =
-        let initial =
-            initialProfile
-            |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
-            |> Option.defaultValue Map.empty
+    let private initialCurrent (initialProfile: MemoryItem option) =
+        initialProfile
+        |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
+        |> Option.defaultValue Map.empty
 
+    let private foldMemory current record resolved =
+        match resolved with
+        | Some(call, outcome) ->
+            match editOfResolvedCall call outcome with
+            | Some edit -> applyCommit current (Instant record.timestamp) edit
+            | None -> current
+        | None -> current
+
+    let private foldCurrent (initialProfile: MemoryItem option) (records: SemanticRecord list) : MemoryItem list =
         records
-        |> SemanticProjection.fold
-            (fun current record resolved ->
-                match resolved with
-                | Some(call, outcome) ->
-                    match editOfResolvedCall call outcome with
-                    | Some edit -> applyCommit current (Instant record.timestamp) edit
-                    | None -> current
-                | None -> current)
-            initial
+        |> SemanticProjection.fold foldMemory (initialCurrent initialProfile)
         |> sortedCurrent
 
-    // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
-    // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Upsert remains
-    // idempotent-first; an id-carrying Upsert updates in place; Retire removes. Failed/refused calls never become current memory.
+    let private foldCurrentStore (initialProfile: MemoryItem option) dir : MemoryItem list =
+        SemanticProjection.foldStore dir foldMemory (initialCurrent initialProfile)
+        |> sortedCurrent
+
+    let private genesisProfile (genesis: GenesisRecord) =
+        genesis.profile
+        |> Option.map (fun profile ->
+            { id = profileId
+              content = [ Text profile ]
+              committedAt = genesis.createdAt
+              pinned = true })
+
+    // List-based replay keeps the projection directly testable. Production startup streams the store fold.
     let foldEdits (records: SemanticRecord list) : MemoryItem list = foldCurrent None records
 
     let current (genesis: GenesisRecord) (records: SemanticRecord list) : MemoryItem list =
-        let initialProfile =
-            genesis.profile
-            |> Option.map (fun profile ->
-                { id = profileId
-                  content = [ Text profile ]
-                  committedAt = genesis.createdAt
-                  pinned = true })
+        foldCurrent (genesisProfile genesis) records
 
-        foldCurrent initialProfile records
+    let private currentStore dir (genesis: GenesisRecord) =
+        foldCurrentStore (genesisProfile genesis) dir
 
     let private quarantineMemoryFile (dir: string) (path: string) : string =
         let qdir = Path.Combine(memDir dir, "unreconciled")
@@ -867,10 +764,7 @@ module FileMemory =
     // unreconciled = a memory/*.md file that is not current,
     // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
-    // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
-    let reconcile (dir: string) (genesis: GenesisRecord) (records: SemanticRecord list) : Reconciliation =
-        let expectedHeads = current genesis records
-
+    let private reconcileExpected (dir: string) (expectedHeads: MemoryItem list) : Reconciliation =
         let expectedFiles =
             expectedHeads
             |> List.map (fun item -> Path.GetFileName(fileOf dir item.id))
@@ -912,6 +806,12 @@ module FileMemory =
         { current = expectedHeads
           repaired = repaired
           unreconciled = unreconciled }
+
+    let reconcile (dir: string) (genesis: GenesisRecord) (records: SemanticRecord list) : Reconciliation =
+        reconcileExpected dir (current genesis records)
+
+    let reconcileStore (dir: string) (genesis: GenesisRecord) : Reconciliation =
+        reconcileExpected dir (currentStore dir genesis)
 
     let createCurrent (dir: string) (clock: Clock) (initial: MemoryItem list) : CuratedMemory =
         Directory.CreateDirectory(memDir dir) |> ignore
@@ -975,71 +875,50 @@ module FileMemory =
 
     let create (dir: string) (clock: Clock) : CuratedMemory = createCurrent dir clock []
 
-// The wakes table is a rebuildable projection. A resolved wake receipt binds the exact recorded arguments and absolute
-// instant; the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
+// The wakes table is a rebuildable projection. A successful wake call records its absolute instant in the call args;
+// the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
 module FileWake =
 
-    [<Literal>]
-    let private receiptPrefix = "galatea.wake/v2:"
+    let private parseInstant (ToolArgs raw) =
+        match MachineJson.parseObject "wake arguments" raw with
+        | Ok root when root.EnumerateObject() |> Seq.forall (fun property -> property.Name = "at") ->
+            match root.TryGetProperty "at" with
+            | true, value when value.ValueKind = Text.Json.JsonValueKind.Number ->
+                let styles =
+                    NumberStyles.AllowLeadingSign
+                    ||| NumberStyles.AllowDecimalPoint
+                    ||| NumberStyles.AllowExponent
 
-    let private argsDigest (ToolArgs raw) =
-        raw |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex
-
-    let receipt args (Instant milliseconds) : ToolReceipt =
-        ToolReceipt(
-            receiptPrefix
-            + argsDigest args
-            + ":"
-            + milliseconds.ToString(CultureInfo.InvariantCulture)
-        )
-
-    let private instantOfReceipt (ToolReceipt raw) =
-        if isNull raw || not (raw.StartsWith(receiptPrefix, StringComparison.Ordinal)) then
-            None
-        else
-            let payload = raw.Substring(receiptPrefix.Length)
-            let separator = payload.IndexOf(':')
-
-            if separator <> 64 then
-                None
-            else
-                match
-                    Int64.TryParse(
-                        payload.Substring(separator + 1),
-                        NumberStyles.AllowLeadingSign,
-                        CultureInfo.InvariantCulture
-                    )
-                with
-                | true, milliseconds -> Some(payload.Substring(0, separator), Instant milliseconds)
+                match Int64.TryParse(value.GetRawText(), styles, CultureInfo.InvariantCulture) with
+                | true, milliseconds when milliseconds >= 0L -> Some(Instant milliseconds)
                 | _ -> None
-
-    let private instantOfOutcome =
-        function
-        | Returned returned -> returned.receipt |> Option.bind instantOfReceipt
-        | Refused _
-        | Uncertain _ -> None
-
-    let private instantOfResolvedCall (call: ToolCall) outcome =
-        match call.contract.name, instantOfOutcome outcome with
-        | ToolName "wake", Some(digest, instant) when digest = argsDigest call.args -> Some instant
+            | _ -> None
         | _ -> None
 
+    let private instantOfResolvedCall (call: ToolCall) outcome =
+        match call.contract.name, outcome with
+        | ToolName "wake", Returned _ -> parseInstant call.args
+        | _ -> None
+
+    let private foldWake (armed, consumed) record resolved =
+        match resolved with
+        | Some(call, outcome) ->
+            match instantOfResolvedCall call outcome with
+            | Some instant when not (Set.contains instant consumed) -> Set.add instant armed, consumed
+            | Some _
+            | None -> armed, consumed
+        | None ->
+            match WakeInput.tryInstant record.event with
+            | Some instant -> Set.remove instant armed, Set.add instant consumed
+            | None -> armed, consumed
+
     let current (records: SemanticRecord list) : Instant list =
-        let armed, _ =
-            records
-            |> SemanticProjection.fold
-                (fun (armed, consumed) record resolved ->
-                    match resolved with
-                    | Some(call, outcome) ->
-                        match instantOfResolvedCall call outcome with
-                        | Some instant when not (Set.contains instant consumed) -> Set.add instant armed, consumed
-                        | Some _
-                        | None -> armed, consumed
-                    | None ->
-                        match WakeInput.tryInstant record.event with
-                        | Some instant -> Set.remove instant armed, Set.add instant consumed
-                        | None -> armed, consumed)
-                (Set.empty, Set.empty)
+        let armed, _ = records |> SemanticProjection.fold foldWake (Set.empty, Set.empty)
+
+        Set.toList armed
+
+    let private currentStore dir =
+        let armed, _ = SemanticProjection.foldStore dir foldWake (Set.empty, Set.empty)
 
         Set.toList armed
 
@@ -1054,11 +933,14 @@ module FileWake =
             | None -> ()
         }
 
-    let reconcile (dir: string) (records: SemanticRecord list) =
-        let expected = current records
-
+    let private reconcileExpected dir expected =
         if Store.readWakes dir = expected then
             false
         else
             Store.replaceWakes dir expected
             true
+
+    let reconcile (dir: string) (records: SemanticRecord list) = reconcileExpected dir (current records)
+
+    let reconcileStore dir =
+        reconcileExpected dir (currentStore dir)

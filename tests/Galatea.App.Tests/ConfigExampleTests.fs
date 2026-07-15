@@ -51,7 +51,11 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
 
         Expect.isSome sub.contextWindow "the example sets the required contextWindow for the subscription kind"
         Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no external tools"
-        Expect.equal (Config.parseMcpTimeoutSec json) 600.0 "the example's mcpTimeoutSec parses"
+
+        Expect.equal
+            (Config.parseLimits json)
+            Config.defaults.limits
+            "the example declares the complete default envelope"
 
 
 let tests =

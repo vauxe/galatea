@@ -115,6 +115,7 @@ module OpenAiChat =
         |> Json.serialize
 
     let openAiStreamReply
+        (maxResponseBytes: int)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -199,7 +200,17 @@ module OpenAiChat =
                         | None -> ()
                     | [] -> ()
 
-            do! readSse url headers body false onData ct
+            do!
+                readSse
+                    maxResponseBytes
+                    url
+                    headers
+                    body
+                    false
+                    (fun payload ->
+                        onData payload
+                        not completed && failure.IsNone)
+                    ct
 
             match failure with
             | Some why -> return failwithf "openai stream failed: %s" why
@@ -236,6 +247,7 @@ module OpenAiChat =
         (model: string)
         (baseUrl: string)
         (key: string)
+        (maxResponseBytes: int)
         (blobs: BlobStore)
         (maxTokens: int option)
         (reportUsage: string -> unit)
@@ -252,6 +264,7 @@ module OpenAiChat =
 
                     return!
                         openAiStreamReply
+                            maxResponseBytes
                             reportUsage
                             (baseUrl.TrimEnd '/' + "/chat/completions")
                             [ "Authorization", "Bearer " + key ]

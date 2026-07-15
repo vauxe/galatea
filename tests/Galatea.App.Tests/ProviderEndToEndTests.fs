@@ -24,6 +24,7 @@ let private freePort () =
 
 let private sse json = "data: " + json + "\n\n"
 let private jsonString value = JsonSerializer.Serialize value
+let private responseLimit = 16 * 1024 * 1024
 
 let private responseText (response: ModelResponse) =
     response.parts
@@ -201,10 +202,11 @@ let private withWiredChatUsing createModel script assertion =
                   memory = memory
                   spawnModel = model
                   clock = clock
-                  budget = fun () -> { codeUnits = 16000 }
+                  budget = { codeUnits = 16000 }
                   genesis = { constitution = [ Text "be exact" ] }
                   modelTimeout = TimeSpan.FromSeconds 5.0
                   reconcileTimeout = TimeSpan.FromSeconds 5.0
+                  maxCadenceSteps = 100
                   providerAuthorityRevision = authority
                   providerAuthorityPayload = authorityPayload
                   toolAuthorityRevision = authority
@@ -228,7 +230,7 @@ let private withWiredChatUsing createModel script assertion =
                         Task.FromResult()
                   notify = fun _ -> Task.FromResult() }
               clock = clock
-              budget = fun () -> { codeUnits = 16000 }
+              budget = { codeUnits = 16000 }
               genesis = { constitution = [ Text "be exact" ] }
               standing =
                 fun () ->
@@ -239,6 +241,7 @@ let private withWiredChatUsing createModel script assertion =
               toolAuthorityRevision = authority
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
+              maxCadenceSteps = 100
               admitContent = Oversized.admitParts blobs
               admitResponse = Oversized.admitResponse blobs
               admitOutcome = Oversized.admitOutcome blobs
@@ -261,7 +264,7 @@ let private withWiredChatUsing createModel script assertion =
 
 let private withWiredChat script assertion =
     let createModel baseUrl blobs =
-        ModelAdapter.openAi "model" baseUrl "key" blobs None ignore,
+        ModelAdapter.openAi "model" baseUrl "key" responseLimit blobs None ignore,
         AuthorityRevision "provider-e2e-authority",
         "provider-e2e-authority"
 
@@ -270,7 +273,8 @@ let private withWiredChat script assertion =
 
 let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, chatText "hello from chat" ] (fun baseUrl requests ->
-        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
+        let model =
+            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
@@ -286,7 +290,8 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
         + sse "[DONE]"
 
     withServer [ 200, wire ] (fun baseUrl _ ->
-        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
+        let model =
+            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         match (run model).parts with
         | [ ModelContent(Text "content"); ModelToolCall call ] ->
@@ -296,7 +301,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
 let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, responsesText "hello from responses" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.responses "model" baseUrl "key" (blobsIn ()) None None ignore
+            ModelAdapter.responses "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from responses" "the completed response item is accepted"
@@ -306,7 +311,7 @@ let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
 let ``Anthropic crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, anthropicText "hello from anthropic" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl "key" (blobsIn ()) 512 None ignore
+            ModelAdapter.anthropic "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
@@ -315,27 +320,42 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
 
 let ``OpenAI Chat preserves length termination evidence`` () =
     withServer [ 200, chatOutputLimit "partial chat answer" ] (fun baseUrl _ ->
-        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
+        let model =
+            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "length is not stop")
 
 let ``Responses preserves max-output termination evidence`` () =
     withServer [ 200, responsesOutputLimit "partial responses answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.responses "model" baseUrl "key" (blobsIn ()) None None ignore
+            ModelAdapter.responses "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
 
 let ``Anthropic preserves max-token termination evidence`` () =
     withServer [ 200, anthropicOutputLimit "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl "key" (blobsIn ()) 512 None ignore
+            ModelAdapter.anthropic "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
 
+let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
+    withServer [ 200, chatText (String.replicate 512 "x") ] (fun baseUrl _ ->
+        let model = ModelAdapter.openAi "model" baseUrl "key" 128 (blobsIn ()) None ignore
+
+        let error =
+            try
+                run model |> ignore
+                failtest "an oversized provider stream must not be accepted or truncated"
+            with error ->
+                error
+
+        Expect.isTrue (error :? InvalidDataException) "the byte-boundary cause remains visible")
+
 let ``a transient provider failure does not redispatch an unproven-idempotent request`` () =
     withServer [ 503, "{\"error\":\"overloaded\"}"; 200, chatText "after retry" ] (fun baseUrl requests ->
-        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
+        let model =
+            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         Expect.throws
             (fun () -> run model |> ignore)
@@ -384,7 +404,7 @@ let ``key rotation after client construction cannot split authority attempt and 
                 Expect.sequenceEqual (delivered |> Seq.map snd) [ "done" ] "the final reply committed"
                 Expect.equal live.block OperationalBlock.Ready "the cadence reached rest"
 
-                let attempts = Store.readModelAttempts dir
+                let attempts = modelAttemptRecords dir
                 Expect.hasLength attempts 2 "each physical dispatch has one durable attempt"
 
                 for attempt in attempts do
@@ -411,7 +431,7 @@ let ``real provider wire drives a native tool continuation through atomic runtim
             Expect.equal live.block OperationalBlock.Ready "the complete continuation reached rest"
 
             Expect.equal
-                (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event |> List.length)
+                (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event |> List.length)
                 4
                 "Input, calling Reply, ToolResolved, and final Reply committed")
 
@@ -427,11 +447,11 @@ let ``malformed provider tool stream leaves only the input semantic and the mode
         Expect.equal live.block OperationalBlock.ModelPaused "the still-due step is operationally paused"
 
         Expect.equal
-            (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
+            (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
             [ Input(Principal "tester", [ Text "remember this" ]) ]
             "validation failure creates no Reply"
 
-        match (Store.readModelAttempts dir |> List.exactlyOne).progress with
+        match (modelAttemptRecords dir |> List.exactlyOne).progress with
         | ModelAttemptProgress.Failed _ -> ()
         | progress -> failwithf "expected an operational model failure, got %A" progress)
 
@@ -443,11 +463,11 @@ let ``an output-limited provider response leaves the semantic step due`` () =
         Expect.equal live.block OperationalBlock.ModelPaused "the still-due step is operationally paused"
 
         Expect.equal
-            (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
+            (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
             [ Input(Principal "tester", [ Text "remember this" ]) ]
             "output-limit termination creates no Reply"
 
-        match (Store.readModelAttempts dir |> List.exactlyOne).progress with
+        match (modelAttemptRecords dir |> List.exactlyOne).progress with
         | ModelAttemptProgress.Failed _ -> ()
         | progress -> failwithf "expected an operational model failure, got %A" progress)
 
@@ -477,6 +497,9 @@ let tests =
                 testCase
                     "Anthropic preserves max-token termination evidence"
                     ``Anthropic preserves max-token termination evidence``
+                testCase
+                    "provider SSE fails when the configured HTTP byte budget is crossed"
+                    ``provider SSE fails when the configured HTTP byte budget is crossed``
                 testCase
                     "a transient provider failure does not redispatch an unproven-idempotent request"
                     ``a transient provider failure does not redispatch an unproven-idempotent request``

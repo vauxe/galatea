@@ -176,6 +176,19 @@ module Assemble =
           charge: int64
           replyLed: bool }
 
+    type private HistoryGroup =
+        { first: SemanticSeq
+          messagesNewestFirst: Message list
+          charge: int64
+          replyLed: bool }
+
+    type HistoryWindow =
+        private
+            { budgetCodeUnits: int64
+              groupsNewestFirst: HistoryGroup list
+              recentCharge: int64
+              semanticHead: SemanticSeq }
+
     type FrameProjection =
         private
             { systemParts: ContentPart list
@@ -184,6 +197,8 @@ module Assemble =
               toolCatalog: ToolCatalogView
               semanticHead: SemanticSeq
               systemCharge: int64
+              baseElisionCut: ElisionCut option
+              baseSystemCharge: int64
               recentCharge: int64
               catalogCharge: int64 }
 
@@ -217,6 +232,70 @@ module Assemble =
               content = [ MessagePart.ToolResult(id, outcome) ]
               artifact = None }
 
+    module HistoryWindow =
+
+        let empty (budget: FrameBudget) =
+            { budgetCodeUnits = int64 (max 0 budget.codeUnits)
+              groupsNewestFirst = []
+              recentCharge = 0L
+              semanticHead = SemanticSeq 0L }
+
+        // A frame can contain only a newest complete-group suffix. Once adding the next older group exceeds the whole
+        // frame budget, that group and every predecessor can never re-enter a later frame.
+        let private retainNewest budgetCodeUnits groupsNewestFirst =
+            match groupsNewestFirst with
+            | [] -> [], 0L
+            | newest :: older ->
+                let rec take charge keptReversed =
+                    function
+                    | [] -> List.rev keptReversed, charge
+                    | group :: tail ->
+                        let nextCharge = addCharge charge group.charge
+
+                        if nextCharge > budgetCodeUnits then
+                            List.rev keptReversed, charge
+                        else
+                            take nextCharge (group :: keptReversed) tail
+
+                take newest.charge [ newest ] older
+
+        let append event (window: HistoryWindow) =
+            let (SemanticSeq head) = window.semanticHead
+            let source = SemanticSeq(head + 1L)
+            let message = projectEventAt source event
+            let messageChargeValue = messageCharge message
+
+            let groupsNewestFirst =
+                match event, window.groupsNewestFirst with
+                | ToolResolved _, newest :: older when newest.replyLed ->
+                    { newest with
+                        messagesNewestFirst = message :: newest.messagesNewestFirst
+                        charge = addCharge newest.charge messageChargeValue }
+                    :: older
+                | _ ->
+                    { first = source
+                      messagesNewestFirst = [ message ]
+                      charge = messageChargeValue
+                      replyLed =
+                        match event with
+                        | Reply _ -> true
+                        | Input _
+                        | ToolResolved _ -> false }
+                    :: window.groupsNewestFirst
+
+            let retained, retainedCharge = retainNewest window.budgetCodeUnits groupsNewestFirst
+
+            { window with
+                groupsNewestFirst = retained
+                recentCharge = retainedCharge
+                semanticHead = source }
+
+        let ofEvents budget events =
+            (empty budget, events) ||> List.fold (fun window event -> append event window)
+
+        let retainedEventCount (window: HistoryWindow) =
+            window.groupsNewestFirst |> List.sumBy (_.messagesNewestFirst.Length)
+
     // Inputs are independently meaningful append-order facts. A reply and the ordered tool outcomes immediately
     // following it form one indivisible group. This boundary is about causal projection, not whether cadence rests.
     let private group first replyLed messages =
@@ -248,47 +327,76 @@ module Assemble =
 
         collect [] indexed
 
-    let private projectGroups events = projectGroupsFrom 1L events
-
     let private prepareFrom
         (system: ContentPart list)
         systemCharge
         (catalog: ToolCatalogView)
         catalogChargeValue
-        (events: Event list)
+        (window: HistoryWindow)
         =
-        let groups = projectGroups events |> List.toArray
+        let groups =
+            window.groupsNewestFirst
+            |> List.rev
+            |> List.map (fun retained ->
+                { first = retained.first
+                  messages = List.rev retained.messagesNewestFirst
+                  charge = retained.charge
+                  replyLed = retained.replyLed })
+            |> List.toArray
+
         let messages = groups |> Array.toList |> List.collect _.messages
+
+        let baseElisionCut, baseSystemCharge =
+            match Array.tryHead groups with
+            | Some firstGroup when firstGroup.first > SemanticSeq 1L ->
+                let cut, framedSystemCharge = elisionBefore systemCharge firstGroup.first
+                Some cut, framedSystemCharge
+            | Some _
+            | None -> None, systemCharge
 
         { systemParts = system
           groups = groups
           messages = messages
           toolCatalog = catalog
-          semanticHead = SemanticSeq(int64 events.Length)
+          semanticHead = window.semanticHead
           systemCharge = systemCharge
-          recentCharge = groups |> Seq.map _.charge |> sumCharge
+          baseElisionCut = baseElisionCut
+          baseSystemCharge = baseSystemCharge
+          recentCharge = window.recentCharge
           catalogCharge = catalogChargeValue }
 
-    let prepare
-        (budget: FrameBudget)
-        (genesis: Genesis)
-        (standing: StandingMaterial)
-        (catalog: ToolCatalogView)
-        (events: Event list)
-        : Result<FrameProjection, FrameOverflow> =
-        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
+    let private mandatoryMaterial (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
         let system = frameSystem genesis standing
         let systemCharge = partsCharge system
         let catalogChargeValue = catalogCharge catalog
+        system, systemCharge, catalogChargeValue
+
+    let private prepareLazy
+        (budgetCodeUnits: int64)
+        (genesis: Genesis)
+        (standing: StandingMaterial)
+        (catalog: ToolCatalogView)
+        (window: unit -> HistoryWindow)
+        : Result<FrameProjection, FrameOverflow> =
+        let system, systemCharge, catalogChargeValue =
+            mandatoryMaterial genesis standing catalog
+
         let mandatory = frameChargeFrom systemCharge 0 catalogChargeValue
 
-        // Mandatory material is authoritative and cannot be elided. Gate it before inspecting semantic history.
         if mandatory > budgetCodeUnits then
             Error
                 { budgetCodeUnits = budgetCodeUnits
                   requiredCodeUnits = mandatory }
         else
-            Ok(prepareFrom system systemCharge catalog catalogChargeValue events)
+            Ok(prepareFrom system systemCharge catalog catalogChargeValue (window ()))
+
+    let prepareWindow genesis standing catalog (window: HistoryWindow) =
+        prepareLazy window.budgetCodeUnits genesis standing catalog (fun () -> window)
+
+    let private prepareEvents budget genesis standing catalog events =
+        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
+
+        prepareLazy budgetCodeUnits genesis standing catalog (fun () -> HistoryWindow.ofEvents budget events)
 
     let private canonicalContent =
         function
@@ -461,7 +569,7 @@ module Assemble =
                     )
 
         if mandatory <= budgetCodeUnits then
-            consider projection.systemCharge projection.recentCharge
+            consider projection.baseSystemCharge projection.recentCharge
 
             let mutable index = projection.groups.Length - 1
             let mutable suffixCharge = 0L
@@ -556,10 +664,10 @@ module Assemble =
                   requiredCodeUnits = mandatory }
         else
             let fullCharge =
-                frameChargeFrom projection.systemCharge projection.recentCharge projection.catalogCharge
+                frameChargeFrom projection.baseSystemCharge projection.recentCharge projection.catalogCharge
 
             if fullCharge <= budgetCodeUnits then
-                Ok(frameDraft projection.messages None projection.systemCharge)
+                Ok(frameDraft projection.messages projection.baseElisionCut projection.baseSystemCharge)
             else
                 let groups = projection.groups
                 let mutable index = groups.Length - 1
@@ -596,10 +704,19 @@ module Assemble =
                           requiredCodeUnits = minimumClosed |> Option.defaultValue aboveMaximumBudget }
 
     let draft budget genesis standing catalog events =
-        prepare budget genesis standing catalog events
+        prepareEvents budget genesis standing catalog events
         |> Result.bind (draftPrepared budget)
+
+    let draftWindow genesis standing catalog (window: HistoryWindow) =
+        prepareWindow genesis standing catalog window
+        |> Result.bind (draftPrepared { codeUnits = int window.budgetCodeUnits })
 
     let assemble budget genesis standing catalog events =
         match draft budget genesis standing catalog events with
+        | Ok frame -> Fit(finalize frame)
+        | Error overflow -> Overflow overflow
+
+    let assembleWindow genesis standing catalog window =
+        match draftWindow genesis standing catalog window with
         | Ok frame -> Fit(finalize frame)
         | Error overflow -> Overflow overflow

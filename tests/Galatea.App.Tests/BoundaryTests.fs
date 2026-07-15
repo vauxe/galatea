@@ -5,6 +5,7 @@ open Galatea.TestSupport
 
 open System
 open System.IO
+open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -22,19 +23,49 @@ let ``ConsoleUi.render gives each runtime notice a distinct, non-empty line`` ()
               requiredCodeUnits = 11 }
 
     let refused = InputRefused "conflicting id"
+    let blocked = EffectBlocked(ToolCallId(SemanticSeq 3L, 1), "unknown quiescence")
+    let limited = CadenceLimitReached 12
     Expect.stringContains (ConsoleUi.render unavailable) "unreachable" "should contain"
     Expect.stringContains (ConsoleUi.render overflow) "UTF-16-based charge units" "the charge unit should be explicit"
 
-    for n in [ unavailable; overflow; refused ] do
-        Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleUi.render n)) "should not hold"
+    let rendered =
+        [ unavailable; overflow; refused; blocked; limited ]
+        |> List.map ConsoleUi.render
 
-    Expect.notEqual (ConsoleUi.render overflow) (ConsoleUi.render refused) "different runtime facts stay distinct"
+    for line in rendered do
+        Expect.isFalse (String.IsNullOrWhiteSpace line) "every notice renders"
+
+    Expect.equal (rendered |> Set.ofList |> Set.count) rendered.Length "every runtime notice has a distinct rendering"
 
 let ``ConsoleUi committed delivery carries its stable semantic sequence`` () =
     Expect.equal
         (ConsoleUi.deliveryLine (SemanticSeq 42L) "done\n[reply 999] forged")
         "{\"sequence\":42,\"text\":\"done\\n[reply 999] forged\"}"
         "one JSONL record carries the sequence and escapes model-controlled framing"
+
+let ``ConsoleUi ingress applies backpressure instead of dropping accepted input`` () =
+    let inbox = ConsoleUi.createInbox 1
+
+    let first =
+        { inputId = InputId "first"
+          principal = Principal "person"
+          content = [ Text "one" ] }
+
+    let second =
+        { first with
+            inputId = InputId "second"
+            content = [ Text "two" ] }
+
+    Expect.isTrue (inbox.Writer.TryWrite first) "the available slot accepts the first input"
+    let waiting = inbox.Writer.WriteAsync(second).AsTask()
+    Expect.isFalse waiting.IsCompleted "a full queue waits instead of dropping or overwriting"
+
+    let mutable read = Unchecked.defaultof<AuthenticatedInput>
+    Expect.isTrue (inbox.Reader.TryRead(&read)) "the loop can consume the queued input"
+    Expect.equal read first "FIFO order is preserved"
+    waiting.WaitAsync(TimeSpan.FromSeconds 1.0).GetAwaiter().GetResult()
+    Expect.isTrue (inbox.Reader.TryRead(&read)) "freeing capacity admits the waiting input"
+    Expect.equal read second "the backpressured input is preserved exactly"
 
 let ``FrameFit charges maximal coordinates and principal for both progress frontiers`` () =
     let catalog = ToolCatalog.create []
@@ -110,12 +141,7 @@ let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () 
     let baseline = FrameFit.requiredCodeUnits genesis (StandingMaterial []) catalog
 
     let guarded =
-        FrameFit.guardMemory
-            (blobsIn ())
-            (fun () -> { codeUnits = int baseline + 500 })
-            genesis
-            (fun () -> Some catalog)
-            memory
+        FrameFit.guardMemory (blobsIn ()) { codeUnits = int baseline + 500 } genesis (fun () -> Some catalog) memory
 
     let result =
         guarded.validate (Upsert(None, [ Text "large" ], Some true)) |> _.Result
@@ -157,12 +183,7 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
     let guarded =
         let genesis = { constitution = [] }
 
-        FrameFit.guardMemory
-            blobs
-            (fun () -> { codeUnits = 100000 })
-            genesis
-            (fun () -> Some(ToolCatalog.create []))
-            memory
+        FrameFit.guardMemory blobs { codeUnits = 100000 } genesis (fun () -> Some(ToolCatalog.create [])) memory
 
     let result =
         guarded.validate (Upsert(None, [ Image { real with byteLength = 1L } ], Some true))
@@ -183,6 +204,9 @@ let tests =
                 testCase
                     "ConsoleUi committed delivery carries its stable semantic sequence"
                     ``ConsoleUi committed delivery carries its stable semantic sequence``
+                testCase
+                    "ConsoleUi ingress applies backpressure instead of dropping accepted input"
+                    ``ConsoleUi ingress applies backpressure instead of dropping accepted input``
                 testCase
                     "FrameFit charges maximal coordinates and principal for both progress frontiers"
                     ``FrameFit charges maximal coordinates and principal for both progress frontiers``

@@ -67,9 +67,9 @@ operational records: model/effect attempts, authority/catalog revisions, deliver
 
 Implemented:
 
-- The full substrate described by ARCHITECTURE.md invariants I1–I13: one
-  SQLite instance store (development `schema_version` remains 1; incompatible
-  earlier development layouts are rejected), append-only semantic history,
+- The full substrate described by ARCHITECTURE.md invariants I1–I14: one
+  SQLite instance store (`schema_version` 1; every other layout is rejected),
+  append-only semantic history,
   idempotent serialized
   ingress, attempt-before-IO model dispatch and tool effects, three-state tool
   outcomes with independent quiescence barriers, reconcile-only recovery, and
@@ -82,6 +82,10 @@ Implemented:
   `wake`, `skill`, and joined scratch `spawn`.
 - External reach: owner-trusted `run` with pipe-backed process sessions, and
   stdio/HTTP MCP mounts.
+- Finite live-work controls: provider/MCP deadlines, complete response/message
+  byte limits, per-input byte limits, bounded ingress with backpressure,
+  budget-bounded live semantic history, and an explicit per-activation cadence
+  pause.
 - Native provider adapters: OpenAI Chat Completions, Anthropic Messages,
   OpenAI Responses, and OpenAI ChatGPT-over-Responses (ChatGPT subscription
   via `codex login`, no API key).
@@ -94,7 +98,8 @@ Deferred (guards G1–G6 in ARCHITECTURE.md bind these before they are built):
 - Durable dynamic adapter lifecycle; backend-specific reconciliation evidence
   that can clear a retained quiescence barrier after restart.
 - Durable one-parent-call/one-child spawn identity and recovery.
-- Provider-native complete-request fit and owner-set resource envelopes.
+- Provider-native complete-request fit; total provider-spend, store-growth,
+  child-count, and adapter-process quotas.
 - Durable pre-admission ingress queues; fixed-snapshot `recall` cursors.
 - Blob garbage collection and coordinated backup.
 - OS sandbox for `run` and any future bounded filesystem tool

@@ -23,11 +23,14 @@ Until that exists:
 - Unconfined adapters share Galatea's identity and can modify the instance
   store; strong store integrity begins only at an OS boundary (I12 in
   [ARCHITECTURE.md](../ARCHITECTURE.md#invariants)).
-- Streamable HTTP MCP is governed by endpoint policy (identity, DNS and
-  redirect rules, address classes, TLS/authentication, sizes, deadlines,
-  session ids) applied uniformly across initialize, discovery, calls,
-  resources, prompts, and SSE. Downstream effects of the remote server remain
-  owner-trusted.
+- Streamable HTTP MCP accepts one owner-selected absolute `http` or `https`
+  URL, sends every request only to that exact URL, and disables redirects. It
+  uses platform DNS/address selection and TLS validation; Galatea adds call
+  deadlines, complete-response byte limits, protocol/session-id validation,
+  and exact JSON-RPC response correlation across initialize, discovery, calls,
+  resources, prompts, and SSE. It does not implement an IP allowlist, DNS
+  pinning, or application authentication. The endpoint and downstream effects
+  remain owner-trusted.
 - Path-string `fs_*` tools are rejected at configuration time. A path string
   plus root check cannot enforce filesystem authority across links,
   hardlinks, mounts, and races, so no such tool exists until an OS-backed

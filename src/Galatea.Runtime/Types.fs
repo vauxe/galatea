@@ -13,6 +13,7 @@ type RuntimeNotice =
     | FrameOverflowed of FrameOverflow
     | InputRefused of string
     | EffectBlocked of ToolCallId * string
+    | CadenceLimitReached of int
 
 type ModelBinding =
     { identity: ModelIdentity
@@ -79,6 +80,7 @@ type OperationalBlock =
     | Ready
     | ModelPaused
     | EffectBlocked of ToolCallId
+    | CadenceLimited of int
 
 type EffectObservation =
     { outcome: ToolOutcome
@@ -283,6 +285,7 @@ type RuntimeCadence =
     | ToolsActive of pending: int
     | ModelPaused
     | EffectBlocked of ToolCallId
+    | CadenceLimited of int
 
 type RuntimeStatus =
     { cadence: RuntimeCadence

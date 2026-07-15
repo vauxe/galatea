@@ -4,6 +4,8 @@ open Expecto
 
 open System
 open System.IO
+open System.Net.Http
+open System.Threading
 open Galatea.Core
 open Galatea.App
 open Galatea.App.UnitTestSupport
@@ -197,6 +199,33 @@ let ``Format.imageMediaTypeOf maps known extensions case-insensitively, None oth
     Expect.equal (Format.imageMediaTypeOf "notes.txt") None "non-image extension → None"
     Expect.equal (Format.imageMediaTypeOf "noext") None "no extension → None"
 
+let ``HttpBody.readUtf8 enforces the byte limit without truncating`` () =
+    use stream = new MemoryStream(Text.Encoding.UTF8.GetBytes "12345")
+    use content = new StreamContent(stream)
+
+    let error =
+        try
+            HttpBody.readUtf8 4 content CancellationToken.None
+            |> _.GetAwaiter().GetResult()
+            |> ignore
+
+            failtest "a response larger than the configured byte limit must fail"
+        with :? InvalidDataException as error ->
+            error
+
+    Expect.stringContains error.Message "4 bytes" "the failure reports the actual boundary"
+
+let ``HttpBody.readUtf8 rejects malformed UTF-8`` () =
+    use stream = new MemoryStream([| 0xC3uy; 0x28uy |])
+    use content = new StreamContent(stream)
+
+    Expect.throws
+        (fun () ->
+            HttpBody.readUtf8 8 content CancellationToken.None
+            |> _.GetAwaiter().GetResult()
+            |> ignore)
+        "external HTTP bytes must decode as strict UTF-8"
+
 let tests =
     testList
         "Galatea.App.UtilityTests"
@@ -234,4 +263,8 @@ let tests =
                     ``Program.classifyInput routes EOF / blank / image-command / speech``
                 testCase
                     "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise"
-                    ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise`` ] ]
+                    ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
+                testCase
+                    "HttpBody.readUtf8 enforces the byte limit without truncating"
+                    ``HttpBody.readUtf8 enforces the byte limit without truncating``
+                testCase "HttpBody.readUtf8 rejects malformed UTF-8" ``HttpBody.readUtf8 rejects malformed UTF-8`` ] ]
