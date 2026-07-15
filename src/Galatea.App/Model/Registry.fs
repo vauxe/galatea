@@ -150,7 +150,12 @@ module ModelRegistry =
                 { model.binding with
                     authorityRevision = revision } }
 
-    let fromResolvedConfig (blobs: BlobStore) (reportUsage: string -> unit) (cfg: ModelConfig) : ModelClient =
+    let fromResolvedConfig
+        (maxResponseBytes: int)
+        (blobs: BlobStore)
+        (reportUsage: string -> unit)
+        (cfg: ModelConfig)
+        : ModelClient =
         match Config.activeProvider cfg with
         | Some p ->
             let kind = p.kind
@@ -161,12 +166,30 @@ module ModelRegistry =
                 |> Option.defaultWith (fun () -> invalidOp "active provider credential became unavailable")
 
             match kind with
-            | OpenAiChatKind -> OpenAiChat.create p.model baseUrl (requireKey ()) blobs p.maxTokens reportUsage
+            | OpenAiChatKind ->
+                OpenAiChat.create p.model baseUrl (requireKey ()) maxResponseBytes blobs p.maxTokens reportUsage
             | OpenAiResponsesKind ->
-                OpenAiResponses.create p.model baseUrl (requireKey ()) blobs p.maxTokens p.reasoningEffort reportUsage
+                OpenAiResponses.create
+                    p.model
+                    baseUrl
+                    (requireKey ())
+                    maxResponseBytes
+                    blobs
+                    p.maxTokens
+                    p.reasoningEffort
+                    reportUsage
             | AnthropicKind ->
                 match p.maxTokens with
-                | Some mt -> Anthropic.create p.model baseUrl (requireKey ()) blobs mt p.reasoningEffort reportUsage
+                | Some mt ->
+                    Anthropic.create
+                        p.model
+                        baseUrl
+                        (requireKey ())
+                        maxResponseBytes
+                        blobs
+                        mt
+                        p.reasoningEffort
+                        reportUsage
                 | None -> invalidOp "active anthropic provider has no maxTokens"
             | OpenAiChatGptKind ->
                 // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json), refreshing as
@@ -174,7 +197,7 @@ module ModelRegistry =
                 // Responses wire as OpenAiResponses, pointed at the
                 // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire). Reasoning
                 // defaults to the HIGHEST effort ("xhigh") unless the owner set one — these are reasoning models.
-                match CodexAuth.createSource (codexAuthPath p) "galatea" with
+                match CodexAuth.createSource maxResponseBytes (codexAuthPath p) "galatea" with
                 | Some src ->
                     let effort = p.reasoningEffort |> Option.orElse (Some "xhigh")
 
@@ -182,6 +205,7 @@ module ModelRegistry =
                         "openai-chatgpt"
                         p.model
                         baseUrl
+                        maxResponseBytes
                         src.headers
                         src.bindingKey
                         src.sessionId

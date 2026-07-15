@@ -24,6 +24,11 @@ let private reply _ parts = Reply parts
 
 let private returned text = ToolOutcome.returned [ Text text ]
 
+let private prepare budget genesis standing catalog events =
+    events
+    |> Assemble.HistoryWindow.ofEvents budget
+    |> Assemble.prepareWindow genesis standing catalog
+
 let private toolCall sequence index name =
     { id = ToolCallId(seq sequence, index)
       contract = contract name
@@ -227,11 +232,6 @@ let ``mandatory overflow does not inspect semantic history`` () =
         Expect.equal overflow.budgetCodeUnits 0 "the caller's clamped budget is preserved"
         Expect.isGreaterThan overflow.requiredCodeUnits 0 "mandatory material alone explains the overflow"
     | Ok _ -> failtest "mandatory material cannot fit in a zero-character frame"
-
-    match Assemble.prepare budget requiredGenesis (standing []) emptyCatalog invalidHistory with
-    | Error overflow ->
-        Expect.isGreaterThan overflow.requiredCodeUnits 0 "prepared admission applies the same mandatory-first boundary"
-    | Ok _ -> failtest "prepared admission cannot admit an overflowing mandatory frame"
 
 let ``frame charge overflow remains greater than every legal budget`` () =
     let image =
@@ -452,7 +452,7 @@ let ``prepared fit preserves a reply group across the append boundary`` () =
     let exactBudget = { codeUnits = int (Assemble.frameCharge selected) }
 
     let projection =
-        Assemble.prepare exactBudget (genesis []) (standing []) emptyCatalog history
+        prepare exactBudget (genesis []) (standing []) emptyCatalog history
         |> Result.defaultWith (fun overflow -> failtestf "the base projection should fit: %A" overflow)
 
     let exact = Assemble.prepareFit exactBudget projection
@@ -466,7 +466,7 @@ let ``prepared fit preserves a reply group across the append boundary`` () =
 
 let ``prepared fit capacity is exact across decimal length boundaries`` () =
     let projection =
-        Assemble.prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog []
+        prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog []
         |> Result.defaultWith (fun overflow -> failtestf "the empty base projection should fit: %A" overflow)
 
     for size in [ 0; 8; 9; 10; 98; 99; 100; 998; 999; 1000 ] do
@@ -517,7 +517,7 @@ let ``prepared fit agrees at budget and semantic-coordinate boundaries`` () =
             |> Assemble.frameCharge
 
         let projection =
-            Assemble.prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog history
+            prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog history
             |> Result.defaultWith (fun overflow -> failtestf "the base projection should fit: %A" overflow)
 
         for codeUnits in

@@ -115,6 +115,7 @@ module Anthropic =
         |> List.toArray
 
     let anthropicStreamReply
+        (maxResponseBytes: int)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -214,7 +215,17 @@ module Anthropic =
                     failure <- Some why
                 | _ -> ()
 
-            do! readSse url headers body false onData ct
+            do!
+                readSse
+                    maxResponseBytes
+                    url
+                    headers
+                    body
+                    false
+                    (fun payload ->
+                        onData payload
+                        not completed && failure.IsNone)
+                    ct
 
             match failure with
             | Some why -> return failwithf "anthropic stream failed: %s" why
@@ -362,6 +373,7 @@ module Anthropic =
         (model: string)
         (baseUrl: string)
         (key: string)
+        (maxResponseBytes: int)
         (blobs: BlobStore)
         (maxTokens: int)
         (reasoningEffort: string option)
@@ -389,6 +401,7 @@ module Anthropic =
 
                     let! reply =
                         anthropicStreamReply
+                            maxResponseBytes
                             reportUsage
                             (baseUrl.TrimEnd '/' + "/v1/messages")
                             (anthropicAuth baseUrl key)

@@ -11,9 +11,12 @@ open System.Threading.Tasks
 // A reusable Model Context Protocol (MCP) server over stdio: newline-delimited JSON-RPC 2.0, one message per line on
 // stdin/stdout, diagnostics on stderr only. It speaks exactly the subset Galatea's MCP client drives — initialize,
 // notifications/initialized, tools/list, tools/call, ping — so any server written with it mounts as external tools with
-// ZERO client change. This lives outside src/ and references no core: it is an external adapter the owner runs and trusts,
-// not part of the core runtime. A second server in this directory reuses this module unchanged.
+// zero client change. This lives outside src/ and references no core: it is an external adapter the owner runs and trusts,
+// not part of the core runtime.
 module Server =
+
+    [<Literal>]
+    let MaxMessageBytes = 16_777_216
 
     // A content part of a tool result. Text is the common case; Image carries a base64 payload + mime for a native
     // image part (the client decodes it through its BlobStore port).
@@ -37,6 +40,59 @@ module Server =
     let private emptyArgsDoc = JsonDocument.Parse "{}" // held so its RootElement (below) stays valid for the process's life
     let private emptyArgs = emptyArgsDoc.RootElement // a stable empty arguments element
 
+    let private boundedLines (stream: Stream) =
+        let utf8 = UTF8Encoding(false, true)
+        let readBuffer = Array.zeroCreate<byte> 8192
+        let mutable readOffset = 0
+        let mutable readCount = 0
+
+        fun () ->
+            task {
+                use value = new MemoryStream 4096
+                let mutable complete = false
+                let mutable eof = false
+
+                while not complete && not eof do
+                    if readOffset = readCount then
+                        let! count = stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length))
+                        readOffset <- 0
+                        readCount <- count
+                        eof <- count = 0
+
+                    if readOffset < readCount then
+                        let mutable newline = readOffset
+
+                        while newline < readCount && readBuffer.[newline] <> byte '\n' do
+                            newline <- newline + 1
+
+                        let segmentLength = newline - readOffset
+
+                        if value.Length + int64 segmentLength > int64 MaxMessageBytes then
+                            raise (InvalidDataException "MCP message exceeds 16777216 bytes")
+
+                        value.Write(readBuffer, readOffset, segmentLength)
+
+                        if newline < readCount then
+                            readOffset <- newline + 1
+                            complete <- true
+                        else
+                            readOffset <- readCount
+
+                if eof && value.Length = 0L then
+                    return None
+                else
+                    let bytes = value.GetBuffer()
+                    let mutable length = int value.Length
+
+                    if length > 0 && bytes.[length - 1] = byte '\r' then
+                        length <- length - 1
+
+                    try
+                        return Some(utf8.GetString(bytes, 0, length))
+                    with :? DecoderFallbackException as error ->
+                        return raise (InvalidDataException("MCP message is not valid UTF-8", error))
+            }
+
     let private partObj (part: Part) : obj =
         match part with
         | Text s -> box {| ``type`` = "text"; text = s |}
@@ -51,15 +107,20 @@ module Server =
         task {
             // UTF-8 (no BOM) streams; '\n'-terminated lines; one JSON-RPC message per line. Nothing else may touch
             // stdout — all diagnostics go to stderr — or the framing breaks.
-            let stdout = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding false)
+            let utf8 = UTF8Encoding(false, true)
+            let stdout = new StreamWriter(Console.OpenStandardOutput(), utf8)
             stdout.NewLine <- "\n"
             stdout.AutoFlush <- true
-            let stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8)
-            let writeGate = new SemaphoreSlim(1, 1) // concurrent tool calls ⇒ serialize the non-thread-safe writer
+            let readLine = boundedLines (Console.OpenStandardInput())
+            let writeGate = new SemaphoreSlim(1, 1) // detached call completion can overlap a read-loop response
+            let handlerGate = new SemaphoreSlim(1, 1) // one active tools/call; additional calls fail instead of queueing
             let byName = tools |> List.map (fun t -> t.name, t) |> dict
 
             let writeLine (line: string) : Task<unit> =
                 task {
+                    if utf8.GetByteCount line > MaxMessageBytes then
+                        raise (InvalidDataException "MCP message exceeds 16777216 bytes")
+
                     do! writeGate.WaitAsync()
 
                     try
@@ -166,13 +227,10 @@ module Server =
                 let mutable go = true
 
                 while go do
-                    let! line = stdin.ReadLineAsync()
-
-                    if isNull line then
-                        go <- false // stdin closed → exit
-                    elif String.IsNullOrWhiteSpace line then
-                        ()
-                    else
+                    match! readLine () with
+                    | None -> go <- false // stdin closed → exit
+                    | Some line when String.IsNullOrWhiteSpace line -> ()
+                    | Some line ->
                         let parsed =
                             try
                                 use d = JsonDocument.Parse line
@@ -198,15 +256,22 @@ module Server =
                                 None
 
                         match parsed with
-                        | Some(Some method, Some idEl, paramsEl) ->
-                            // detached + self-contained error swallow: a write error while shutting down can't surface as unobserved
-                            (task {
-                                try
-                                    do! handle idEl method paramsEl
-                                with _ ->
-                                    ()
-                            })
-                            |> ignore
+                        | Some(Some "tools/call", Some idEl, paramsEl) ->
+                            if handlerGate.Wait 0 then
+                                // Exactly one detached call keeps EOF responsive without allowing an unbounded task queue.
+                                (task {
+                                    try
+                                        try
+                                            do! handle idEl "tools/call" paramsEl
+                                        with _ ->
+                                            ()
+                                    finally
+                                        handlerGate.Release() |> ignore
+                                })
+                                |> ignore
+                            else
+                                do! errorOf idEl -32000 "server busy"
+                        | Some(Some method, Some idEl, paramsEl) -> do! handle idEl method paramsEl
                         | _ -> () // a notification, or a line with no method — nothing to answer
             with _ ->
                 () // stdin broke / was closed mid-read → end the loop and let the process exit

@@ -321,8 +321,8 @@ let ``process tools publish one strict adaptive pipe protocol`` () =
             (ToolName ProcessSessions.runToolName)
             (ToolArgs "{\"command\":\"true\",\"interactive\":true}")
     with
-    | Refused refusal -> Expect.equal refusal.code "invalid_args" "legacy mode flags are rejected"
-    | other -> failtestf "legacy run arguments must be refused, got %A" other
+    | Refused refusal -> Expect.equal refusal.code "invalid_args" "fields outside the current run contract are rejected"
+    | other -> failtestf "an unsupported run field must be refused, got %A" other
 
 let ``process session uses pipes for one command and accepts stdin`` () =
     use host = new ProcessSessions.Host()

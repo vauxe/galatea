@@ -12,8 +12,7 @@ open Galatea.App.UnitTestSupport
 
 // ================= memory + scheduled wake tools (remember / retire / wake handlers) =================
 // Curated-memory/profile and scheduled wake behavior is exposed as plain tool handlers
-// (BuiltinTools.memoryAndWakeTools). Successful handlers return normalized semantic receipts; the tests project or
-// rebuild those receipts separately from invocation.
+// (BuiltinTools.memoryAndWakeTools). Projections derive their state from the recorded call and successful terminal event.
 
 let private standingMemory (memory: CuratedMemory) =
     memory.readAll().Result |> FileMemory.pinnedParts
@@ -119,7 +118,7 @@ let ``remember and retire enforce the advertised ASCII id schema exactly`` () =
 
 let ``remember tool schema exposes id and pin because they are part of the public tool contract`` () =
     let mem = FileMemory.create (tmpDir ()) clock
-    let schema, _ = (BuiltinTools.memoryAndWakeTools mem clock).["remember"]
+    let schema, _ = (BuiltinTools.memoryAndWakeTools mem).["remember"]
     let raw = schema.schema |> Option.defaultValue ""
     Expect.stringContains raw "\"id\"" "id must be typed in the tool schema"
     Expect.stringContains raw "\"pin\"" "pin must be typed in the tool schema"
@@ -194,9 +193,9 @@ let ``the wake tool returns durable intent without mutating the wake projection 
     let dir = tmpDir ()
     Store.init dir
     let mem = FileMemory.create dir clock
-    let args = ToolArgs """{"seconds":60}"""
+    let args = ToolArgs """{"at":61000}"""
     let (ToolArgs rawArgs) = args
-    let definition, _ = (BuiltinTools.memoryAndWakeTools mem clock).["wake"]
+    let definition, _ = (BuiltinTools.memoryAndWakeTools mem).["wake"]
     let outcome = memoryTool mem "wake" rawArgs
 
     Expect.isEmpty (Store.readWakes dir) "the immediate handler must not write an operational projection"
@@ -205,10 +204,8 @@ let ``the wake tool returns durable intent without mutating the wake projection 
     | Returned returned ->
         Expect.equal
             (Format.partsText returned.content)
-            "armed — wake in about 60 seconds."
+            "armed — wake at 61000."
             "wake reports the prompt-visible success string"
-
-        Expect.isSome returned.receipt "a successful semantic wake intent carries its opaque receipt"
     | Refused e -> failwith (ToolOutcome.refusalText e)
     | Uncertain e -> failwith e.detail
 
@@ -223,7 +220,7 @@ let ``the wake tool returns durable intent without mutating the wake projection 
             event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
 
     Expect.isTrue (FileWake.reconcile dir scheduled) "startup rebuilds a projection lost after semantic commit"
-    Expect.equal (Store.readWakes dir) [ instant ] "the committed receipt is the scheduling authority"
+    Expect.equal (Store.readWakes dir) [ instant ] "the recorded call is the scheduling authority"
 
     let unrelatedDefinition = ToolDefinition.create (ToolName "status") "status" None
 
@@ -235,19 +232,20 @@ let ``the wake tool returns durable intent without mutating the wake projection 
             timestamp = 1000L
             event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
 
-    Expect.isEmpty (FileWake.current unrelated) "a wake receipt cannot grant scheduling authority to another tool call"
+    Expect.isEmpty (FileWake.current unrelated) "another tool's result cannot grant scheduling authority"
 
     let differentArgs =
         [ { sequence = SemanticSeq 1L
             timestamp = 1000L
-            event = Reply [ ReplyPart.ToolCall(definition.contract, ToolArgs "{\"seconds\":120}") ] }
+            event = Reply [ ReplyPart.ToolCall(definition.contract, ToolArgs "{\"at\":121000}") ] }
           { sequence = SemanticSeq 2L
             timestamp = 1000L
             event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
 
-    Expect.isEmpty
+    Expect.equal
         (FileWake.current differentArgs)
-        "a wake receipt cannot replace the delay expressed by the recorded tool arguments"
+        [ Instant 121_000L ]
+        "the returned display content cannot replace the instant expressed by the recorded call"
 
     let due = WakeInput.create instant
 
@@ -260,22 +258,22 @@ let ``the wake tool returns durable intent without mutating the wake projection 
     Expect.isTrue (FileWake.reconcile dir consumed) "a committed due input removes the projected wake"
     Expect.isEmpty (Store.readWakes dir) "consumption is derivable from semantic history"
 
-    for equivalentInteger in [ "60.0"; "6e1" ] do
-        match memoryTool mem "wake" (sprintf """{"seconds":%s}""" equivalentInteger) with
+    for equivalentInteger in [ "61000.0"; "6.1e4" ] do
+        match memoryTool mem "wake" (sprintf """{"at":%s}""" equivalentInteger) with
         | Returned _ -> ()
         | other -> failwithf "schema-equivalent integer %s was rejected as %A" equivalentInteger other
 
-    for invalid in [ "-5"; "0.5"; "9223372036854776"; "1e18" ] do
-        match memoryTool mem "wake" (sprintf """{"seconds":%s}""" invalid) with
+    for invalid in [ "-5"; "0.5"; "9223372036854775808"; "1e30" ] do
+        match memoryTool mem "wake" (sprintf """{"at":%s}""" invalid) with
         | Refused refusal -> Expect.equal refusal.code "invalid_args" "static range errors belong to argument parsing"
         | other -> failwithf "invalid wake arguments must be refused, got %A" other
 
-    let wakeSchema, _ = (BuiltinTools.memoryAndWakeTools mem clock).["wake"]
+    let wakeSchema, _ = (BuiltinTools.memoryAndWakeTools mem).["wake"]
 
     Expect.stringContains
         (wakeSchema.schema |> Option.defaultValue "")
-        "\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775"
-        "the advertised range matches the parser's safe millisecond conversion"
+        "\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807"
+        "the advertised range matches the parser's absolute instant range"
 
     for invalid in
         [ null
@@ -284,9 +282,9 @@ let ``the wake tool returns durable intent without mutating the wake projection 
           "[]"
           "{bad"
           "{}"
-          """{"seconds":"60"}"""
-          """{"extra":60}"""
-          """{"seconds":60,"seconds":30}""" ] do
+          """{"at":"61000"}"""
+          """{"extra":61000}"""
+          """{"at":61000,"at":30000}""" ] do
         match memoryTool mem "wake" invalid with
         | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid wake input is explicit"
         | outcome -> failwithf "invalid wake args %A unexpectedly produced %A" invalid outcome
@@ -295,11 +293,10 @@ let ``a consumed wake instant cannot be rearmed`` () =
     let instant = Instant 61_000L
     let due = WakeInput.create instant
     let definition = ToolDefinition.create (ToolName "wake") "wake" None
-    let initialArgs = ToolArgs "{\"seconds\":60}"
-    let rearmArgs = ToolArgs "{\"seconds\":0}"
+    let initialArgs = ToolArgs "{\"at\":61000}"
+    let rearmArgs = ToolArgs "{\"at\":61000}"
 
-    let outcome args =
-        ToolOutcome.returnedWithReceipt (FileWake.receipt args instant) [ Text "armed" ]
+    let outcome = ToolOutcome.returned [ Text "armed" ]
 
     let records =
         [ { sequence = SemanticSeq 1L
@@ -307,7 +304,7 @@ let ``a consumed wake instant cannot be rearmed`` () =
             event = Reply [ ReplyPart.ToolCall(definition.contract, initialArgs) ] }
           { sequence = SemanticSeq 2L
             timestamp = 1_000L
-            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome initialArgs) }
+            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) }
           { sequence = SemanticSeq 3L
             timestamp = 61_000L
             event = Input(due.principal, due.content) }
@@ -316,7 +313,7 @@ let ``a consumed wake instant cannot be rearmed`` () =
             event = Reply [ ReplyPart.ToolCall(definition.contract, rearmArgs) ] }
           { sequence = SemanticSeq 5L
             timestamp = 61_000L
-            event = ToolResolved(ToolCallId(SemanticSeq 4L, 0), outcome rearmArgs) } ]
+            event = ToolResolved(ToolCallId(SemanticSeq 4L, 0), outcome) } ]
 
     Expect.isEmpty
         (FileWake.current records)
@@ -337,7 +334,7 @@ let ``a consumed wake instant cannot be rearmed`` () =
         { id = ToolCallId(SemanticSeq 4L, 0)
           contract = definition.contract
           args = rearmArgs }
-        (outcome rearmArgs)
+        outcome
     |> _.Wait()
 
     Expect.isEmpty (Store.readWakes dir) "incremental projection cannot arm an already-consumed instant"

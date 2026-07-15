@@ -19,6 +19,8 @@
     <Compile Include="ConsoleUi.fs" />
     <Compile Include="ProcessExecution.fs" />
     <Compile Include="ExternalTools.fs" />
+    <Compile Include="BoundedIO.fs" />
+    <Compile Include="HttpBody.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Model/Common.fs" />
     <Compile Include="Model/CodexAuth.fs" />

@@ -24,9 +24,10 @@ module Spawn =
         { model: ModelClient
           blobs: BlobStore
           clock: Clock
-          budget: unit -> FrameBudget
+          budget: FrameBudget
           modelTimeout: TimeSpan
           reconcileTimeout: TimeSpan
+          maxCadenceSteps: int
           providerAuthorityRevision: AuthorityRevision
           providerAuthorityPayload: string
           toolAuthorityRevision: AuthorityRevision
@@ -112,6 +113,7 @@ module Spawn =
                       toolAuthorityRevision = dependencies.toolAuthorityRevision
                       modelTimeout = dependencies.modelTimeout
                       reconcileTimeout = dependencies.reconcileTimeout
+                      maxCadenceSteps = dependencies.maxCadenceSteps
                       admitContent = Oversized.admitParts dependencies.blobs
                       admitResponse = Oversized.admitResponse dependencies.blobs
                       admitOutcome = Oversized.admitOutcome dependencies.blobs
@@ -133,6 +135,8 @@ module Spawn =
                     raise (InvalidOperationException(sprintf "spawned child is blocked on effect %A" callId))
                 | OperationalBlock.ModelPaused, _ ->
                     raise (InvalidOperationException "spawned child paused before reaching rest")
+                | OperationalBlock.CadenceLimited limit, _ ->
+                    raise (InvalidOperationException(sprintf "spawned child reached cadence limit %d" limit))
                 | OperationalBlock.Ready, _ ->
                     raise (InvalidOperationException "spawned child stopped before reaching rest")
 

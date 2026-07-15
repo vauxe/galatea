@@ -3,6 +3,8 @@ module Galatea.Mcp.ClaudeCode
 open System
 open System.Collections.Concurrent
 open System.Diagnostics
+open System.IO
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -33,6 +35,34 @@ let private timeoutSeconds () =
         match Int32.TryParse s with
         | true, n when n > 0 -> n
         | _ -> 600
+
+let private capture (label: string) (stream: Stream) : Task<Result<string, string>> =
+    task {
+        use value = new MemoryStream 8192
+        let buffer = Array.zeroCreate<byte> 8192
+        let mutable total = 0
+        let mutable overflow = false
+        let mutable reading = true
+
+        while reading do
+            let! count = stream.ReadAsync(buffer.AsMemory())
+
+            if count = 0 then
+                reading <- false
+            elif not overflow && count > Server.MaxMessageBytes - total then
+                overflow <- true
+            elif not overflow then
+                value.Write(buffer, 0, count)
+                total <- total + count
+
+        if overflow then
+            return Error(sprintf "claude %s exceeds %d bytes" label Server.MaxMessageBytes)
+        else
+            try
+                return Ok(UTF8Encoding(false, true).GetString(value.GetBuffer(), 0, total))
+            with :? DecoderFallbackException ->
+                return Error(sprintf "claude %s is not valid UTF-8" label)
+    }
 
 // Run `claude -p ... --output-format json <prompt>` once and capture (exitCode, stdout, stderr). The prompt and any
 // extra flags (e.g. --resume <id>) are argv items passed without a shell, so nothing is interpolated into a command
@@ -76,8 +106,8 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
         use cts =
             new CancellationTokenSource(TimeSpan.FromSeconds(float (timeoutSeconds ())))
 
-        let outT = p.StandardOutput.ReadToEndAsync()
-        let errT = p.StandardError.ReadToEndAsync()
+        let outT = capture "stdout" p.StandardOutput.BaseStream
+        let errT = capture "stderr" p.StandardError.BaseStream
 
         try
             try
@@ -89,11 +119,21 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
                     with _ ->
                         ()
 
+                try
+                    do! Task.WhenAll [| outT :> Task; errT :> Task |]
+                with _ ->
+                    ()
+
                 failwithf "claude timed out after %ds (killed)" (timeoutSeconds ())
 
-            let! out = outT
-            let! err = errT
-            return p.ExitCode, out, err
+            do! Task.WhenAll [| outT :> Task; errT :> Task |]
+            let capturedOut = outT.Result
+            let capturedErr = errT.Result
+
+            match capturedOut, capturedErr with
+            | Error error, _
+            | _, Error error -> return failwith error
+            | Ok out, Ok err -> return p.ExitCode, out, err
         finally
             live.TryRemove p.Id |> ignore
     }

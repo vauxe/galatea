@@ -36,6 +36,29 @@ let private callMounted prefix toolName transport args =
     finally
         client.dispose ()
 
+let ``in-repo Claude Code MCP executable mounts without invoking Claude`` () =
+    let root = findRoot (DirectoryInfo AppContext.BaseDirectory)
+
+    let server =
+        Path.Combine(root, "mcp", "Galatea.Mcp.ClaudeCode", "bin", "Debug", "net10.0", "Galatea.Mcp.ClaudeCode.dll")
+
+    Expect.isTrue (File.Exists server) "build galatea.slnx before the integration test"
+
+    let entries, client =
+        Mcp.mount
+            (blobsIn ())
+            "cc"
+            (TimeSpan.FromSeconds 10.0)
+            (TimeSpan.FromSeconds 10.0)
+            (Mcp.stdioTransport (16 * 1024 * 1024) "dotnet" [ server ])
+        |> _.GetAwaiter().GetResult()
+
+    try
+        let names = entries |> List.map fst |> Set.ofList
+        Expect.equal names (set [ "cc.claude"; "cc.claude_reply" ]) "the built executable publishes its exact catalog"
+    finally
+        client.dispose ()
+
 let ``LIVE opt-in Claude Code MCP answers through the real subprocess boundary`` () =
     requireOptIn ()
     let root = findRoot (DirectoryInfo AppContext.BaseDirectory)
@@ -48,7 +71,7 @@ let ``LIVE opt-in Claude Code MCP answers through the real subprocess boundary``
     callMounted
         "cc"
         "claude"
-        (Mcp.stdioTransport "dotnet" [ server ])
+        (Mcp.stdioTransport (16 * 1024 * 1024) "dotnet" [ server ])
         "{\"prompt\":\"Reply with exactly HELLO\",\"cwd\":\"/tmp\"}"
 
 let ``LIVE opt-in Codex MCP answers through the real subprocess boundary`` () =
@@ -57,13 +80,18 @@ let ``LIVE opt-in Codex MCP answers through the real subprocess boundary`` () =
     callMounted
         "cx"
         "codex"
-        (Mcp.stdioTransport "codex" [ "mcp-server" ])
+        (Mcp.stdioTransport (16 * 1024 * 1024) "codex" [ "mcp-server" ])
         "{\"prompt\":\"Reply with exactly HELLO\",\"approval-policy\":\"never\",\"cwd\":\"/tmp\"}"
 
 let tests =
     testList
         "Galatea.App.AgentMcpEndToEndTests"
         [ testList
+              "integration"
+              [ testCase
+                    "in-repo Claude Code MCP executable mounts without invoking Claude"
+                    ``in-repo Claude Code MCP executable mounts without invoking Claude`` ]
+          testList
               "live"
               [ testCase
                     "LIVE opt-in Claude Code MCP answers through the real subprocess boundary"

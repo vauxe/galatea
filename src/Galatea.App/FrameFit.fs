@@ -50,7 +50,7 @@ module FrameFit =
 
     let guardMemory
         (blobs: BlobStore)
-        (budget: unit -> FrameBudget)
+        (budget: FrameBudget)
         (genesis: Genesis)
         (catalog: unit -> ToolCatalogView option)
         (memory: CuratedMemory)
@@ -89,7 +89,7 @@ module FrameFit =
 
                                 match catalog () with
                                 | Some current ->
-                                    match check (budget ()) genesis (StandingMaterial pinned) current with
+                                    match check budget genesis (StandingMaterial pinned) current with
                                     | Ok() -> return Ok()
                                     | Error reason -> return Error reason
                                 | None -> return Error "tool catalog is not ready for FrameFit admission"

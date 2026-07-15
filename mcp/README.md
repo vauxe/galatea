@@ -24,9 +24,13 @@ In-repo servers are standalone stdio JSON-RPC 2.0 processes:
 
 - requests/responses over stdin/stdout,
 - diagnostics on stderr,
-- `initialize`, `tools/list`, and `tools/call` supported by the reusable server module.
+- `initialize`, `tools/list`, and `tools/call` supported by the reusable server module,
+- complete protocol messages capped at 16 MiB and at most one active tool call.
 
 Galatea can also mount owner-trusted MCP Streamable HTTP endpoints through `url`; responses may be JSON or `text/event-stream`.
+The App applies its configured MCP call deadline and complete-message byte limit
+to both stdio and HTTP transports; an oversized or malformed response fails the
+mount or call rather than entering semantic history as a partial value.
 
 Factor the reusable module into a shared library when a second in-repo server needs it.
 
@@ -43,6 +47,9 @@ Environment:
 
 - `GALATEA_CLAUDE_BIN`: binary path, default `claude`.
 - `GALATEA_CLAUDE_TIMEOUT_SECONDS`: subprocess timeout, default `600`.
+
+Claude stdout and stderr are each captured under the same 16 MiB bound. An
+overflow or malformed UTF-8 stream fails the tool result as a whole.
 
 Example tool access entry:
 

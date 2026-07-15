@@ -72,7 +72,7 @@ let private recursingModel: ModelClient =
 // surface itself comes from the one Wiring assembly, exactly as production wiring passes it.
 let private spawnWith (model: ModelClient) : ToolRuntime =
     let blobs = blobsIn ()
-    let budget = fun () -> { codeUnits = 8000 }
+    let budget = { codeUnits = 8000 }
 
     let rec spawnEntry () =
         Spawn.entry
@@ -82,6 +82,7 @@ let private spawnWith (model: ModelClient) : ToolRuntime =
               budget = budget
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
+              maxCadenceSteps = 100
               providerAuthorityRevision = providerAuthority
               providerAuthorityPayload = "spawn-test-provider-authority"
               toolAuthorityRevision = toolAuthority

@@ -155,11 +155,7 @@ type EffectUncertainty =
       detail: string
       evidence: BlobRef option }
 
-type ToolReceipt = ToolReceipt of string
-
-type ToolReturn =
-    { content: ContentPart list
-      receipt: ToolReceipt option }
+type ToolReturn = { content: ContentPart list }
 
 type ToolOutcome =
     | Returned of ToolReturn
@@ -167,13 +163,7 @@ type ToolOutcome =
     | Uncertain of EffectUncertainty
 
 module ToolOutcome =
-    let returned content =
-        Returned { content = content; receipt = None }
-
-    let returnedWithReceipt receipt content =
-        Returned
-            { content = content
-              receipt = Some receipt }
+    let returned content = Returned { content = content }
 
     let refused code detail =
         Refused { code = code; detail = detail }

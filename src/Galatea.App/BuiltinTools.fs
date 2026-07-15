@@ -281,39 +281,34 @@ module BuiltinTools =
             | Some property -> Error(sprintf "%s does not accept field '%s'" tool property.Name)
             | None -> parse root
 
-    let private maximumWakeSeconds = Int64.MaxValue / 1000L
-
-    // JSON Schema's `integer` is a mathematical value, not a lexical form: 1, 1.0, and 1e0 are equivalent. Int64.TryParse
-    // with the decimal-point/exponent styles parses that value exactly (a fractional or out-of-Int64 value fails); the
-    // wake range check then bounds it to a non-negative value with a safe millisecond conversion.
-    let private tryParseWakeSeconds (value: Text.Json.JsonElement) =
+    // JSON Schema's `integer` is a mathematical value, not a lexical form: 1, 1.0, and 1e0 are equivalent. Parsing the
+    // raw token preserves the exact Int64 value instead of routing an absolute instant through floating point.
+    let private tryParseWakeInstant (value: Text.Json.JsonElement) =
         let styles =
             Globalization.NumberStyles.AllowLeadingSign
             ||| Globalization.NumberStyles.AllowDecimalPoint
             ||| Globalization.NumberStyles.AllowExponent
 
         match Int64.TryParse(value.GetRawText(), styles, Globalization.CultureInfo.InvariantCulture) with
-        | true, seconds when 0L <= seconds && seconds <= maximumWakeSeconds -> Some seconds
+        | true, milliseconds when milliseconds >= 0L -> Some(Instant milliseconds)
         | _ -> None
 
-    let private parseWakeArgs (raw: string) : Result<int64, string> =
-        parseClosedToolObject "wake" (set [ "seconds" ]) raw (fun root ->
-            match root.TryGetProperty "seconds" with
-            | false, _ -> Error "wake requires field 'seconds'"
+    let private parseWakeArgs (raw: string) : Result<Instant, string> =
+        parseClosedToolObject "wake" (set [ "at" ]) raw (fun root ->
+            match root.TryGetProperty "at" with
+            | false, _ -> Error "wake requires field 'at'"
             | true, value when value.ValueKind = Text.Json.JsonValueKind.Number ->
-                match tryParseWakeSeconds value with
-                | Some seconds -> Ok seconds
-                | _ -> Error(sprintf "wake field 'seconds' must be an integer between 0 and %d" maximumWakeSeconds)
-            | _ -> Error "wake field 'seconds' must be an integer")
+                match tryParseWakeInstant value with
+                | Some instant -> Ok instant
+                | _ -> Error "wake field 'at' must be an integer between 0 and 9223372036854775807"
+            | _ -> Error "wake field 'at' must be an integer")
 
     let private parseNoArgs (tool: string) (raw: string) : Result<unit, string> =
         parseClosedToolObject tool Set.empty raw (fun _ -> Ok())
 
-    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands). Successful mutations carry
-    // normalized receipts; committed ToolResolved events, not model-authored arguments or pre-commit handler effects,
-    // advance their rebuildable projections. Each tool's parameter schema is attached at its definition (typed args
-    // for the model; the same channel MCP tools use).
-    let memoryAndWakeTools (memory: CuratedMemory) (clock: Clock) : Map<string, ToolDefinition * ToolRegistry.Handler> =
+    // Memory/profile and scheduled wake handlers are un-gateable tools (not core commands). Their rebuildable
+    // projections advance only from a recorded call closed by a successful terminal event.
+    let memoryAndWakeTools (memory: CuratedMemory) : Map<string, ToolDefinition * ToolRegistry.Handler> =
         let mk name desc schema (h: ToolRegistry.Handler) =
             name,
             ({ tool = ToolName name
@@ -331,7 +326,7 @@ module BuiltinTools =
         let memoryReturned message edit =
             task {
                 match! memory.validate edit with
-                | Ok() -> return ToolOutcome.returnedWithReceipt (FileMemory.memoryReceipt edit) [ Text message ]
+                | Ok() -> return ToolOutcome.returned [ Text message ]
                 | Error reason -> return ToolOutcome.refused "memory_edit_refused" reason
             }
 
@@ -362,26 +357,13 @@ module BuiltinTools =
                       })
               mk
                   "wake"
-                  "Schedule the next wake: rest now and receive a wake input later: {\"seconds\": <whole seconds from now>}."
-                  (sprintf
-                      """{"type":"object","additionalProperties":false,"properties":{"seconds":{"type":"integer","minimum":0,"maximum":%d,"description":"whole seconds from now to schedule the wake"}},"required":["seconds"]}"""
-                      maximumWakeSeconds)
+                  "Schedule the next wake at an absolute Unix millisecond instant: {\"at\": <unix milliseconds>}."
+                  """{"type":"object","additionalProperties":false,"properties":{"at":{"type":"integer","minimum":0,"maximum":9223372036854775807,"description":"absolute Unix time in milliseconds"}},"required":["at"]}"""
                   (fun (ToolArgs raw) ->
                       task {
                           match parseWakeArgs raw with
-                          | Ok s ->
-                              let (Instant now) = clock.now ()
-                              let delay = s * 1000L
-
-                              if now <= Int64.MaxValue - delay then
-                                  let instant = Instant(now + delay)
-
-                                  return
-                                      ToolOutcome.returnedWithReceipt
-                                          (FileWake.receipt (ToolArgs raw) instant)
-                                          [ Text(sprintf "armed — wake in about %d seconds." s) ]
-                              else
-                                  return ToolOutcome.refused "wake_out_of_range" "wake time is out of range"
+                          | Ok(Instant milliseconds) ->
+                              return ToolOutcome.returned [ Text(sprintf "armed — wake at %d." milliseconds) ]
                           | Error reason -> return ToolOutcome.refused "invalid_args" reason
                       }) ]
 
@@ -394,105 +376,80 @@ module BuiltinTools =
     // recall scope:history — project semantic history into a transcript, filtered by exact fields. Each selected
     // semantic event is one cursor unit, so an event with several parts is never split across beforeSeq pages.
     // Channels are `heard`, `said`, `called`, and `noted`; operational attempts and failures never appear here.
-    let renderHistory (records: SemanticRecord list) (filter: HistoryRecall) : ToolOutcome =
+    let private projectHistory (history: Store.SemanticHistoryRecord) =
+        let record = history.record
+        let (SemanticSeq sequence) = record.sequence
         let whoOf (Principal principal) = principal
 
-        let toolByCid =
-            records
-            |> List.collect (fun record ->
-                match record.event with
-                | Reply parts ->
-                    ReplyPart.calls record.sequence parts
-                    |> List.map (fun call ->
-                        let (ToolName name) = call.contract.name
-                        call.id, name)
-                | _ -> [])
-            |> Map.ofList
+        let entries =
+            match record.event with
+            | Input(principal, parts) ->
+                if List.isEmpty parts then
+                    [ 0, HistoryKind.Heard, whoOf principal, "(empty input)" ]
+                else
+                    parts
+                    |> List.mapi (fun index part ->
+                        index, HistoryKind.Heard, whoOf principal, Format.partsText [ part ])
+            | Reply parts ->
+                if List.isEmpty parts then
+                    [ 0, HistoryKind.Said, "I", "(empty reply)" ]
+                else
+                    parts
+                    |> List.mapi (fun index part ->
+                        match part with
+                        | ReplyPart.Content content -> index, HistoryKind.Said, "I", Format.partsText [ content ]
+                        | ReplyPart.ToolCall(contract, ToolArgs args) ->
+                            let (ToolName name) = contract.name
+                            index, HistoryKind.Called, name, args)
+            | ToolResolved(_, outcome) ->
+                let tool =
+                    history.tool
+                    |> Option.map (fun (ToolName name) -> name)
+                    |> Option.defaultWith (fun () -> invalidOp "a recalled tool result has no tool attribution")
 
-        let events =
-            records
-            |> List.choose (fun record ->
-                let (SemanticSeq sequence) = record.sequence
+                match outcome with
+                | Returned returned ->
+                    if List.isEmpty returned.content then
+                        [ 0, HistoryKind.Noted, tool, "(empty result)" ]
+                    else
+                        returned.content
+                        |> List.mapi (fun index part -> index, HistoryKind.Noted, tool, Format.partsText [ part ])
+                | Refused refusal -> [ 0, HistoryKind.Noted, tool, "refused — " + ToolOutcome.refusalText refusal ]
+                | Uncertain uncertainty ->
+                    [ 0, HistoryKind.Noted, tool, Format.partsText (ToolOutcome.project (Uncertain uncertainty)) ]
 
-                let entries =
-                    match record.event with
-                    | Input(principal, parts) ->
-                        if List.isEmpty parts then
-                            [ 0, HistoryKind.Heard, whoOf principal, "(empty input)" ]
-                        else
-                            parts
-                            |> List.mapi (fun index part ->
-                                index, HistoryKind.Heard, whoOf principal, Format.partsText [ part ])
-                    | Reply parts ->
-                        if List.isEmpty parts then
-                            [ 0, HistoryKind.Said, "I", "(empty reply)" ]
-                        else
-                            parts
-                            |> List.mapi (fun index part ->
-                                match part with
-                                | ReplyPart.Content content ->
-                                    Some(index, HistoryKind.Said, "I", Format.partsText [ content ])
-                                | ReplyPart.ToolCall(contract, ToolArgs args) ->
-                                    let (ToolName name) = contract.name
-                                    Some(index, HistoryKind.Called, name, args))
-                            |> List.choose id
-                    | ToolResolved(cid, o) ->
-                        let tool = Map.tryFind cid toolByCid |> Option.defaultValue "tool"
+        sequence, record.timestamp, entries
 
-                        match o with
-                        | Returned returned ->
-                            if List.isEmpty returned.content then
-                                [ 0, HistoryKind.Noted, tool, "(empty result)" ]
-                            else
-                                returned.content
-                                |> List.mapi (fun index part ->
-                                    index, HistoryKind.Noted, tool, Format.partsText [ part ])
-                        | Refused(refusal: ToolRefusal) ->
-                            [ 0, HistoryKind.Noted, tool, "refused — " + ToolOutcome.refusalText refusal ]
-                        | Uncertain uncertainty ->
-                            [ 0,
-                              HistoryKind.Noted,
-                              tool,
-                              Format.partsText (ToolOutcome.project (Uncertain uncertainty)) ]
-
-                match entries with
-                | [] -> None
-                | values -> Some(sequence, record.timestamp, values))
-
+    let private selectHistory (filter: HistoryRecall) history =
+        let sequence, timestamp, entries = projectHistory history
         let lowercase (text: string) = text.ToLowerInvariant()
 
-        let matching =
-            events
-            |> List.rev
-            |> List.choose (fun (sequence, timestamp, entries) ->
-                let before = filter.beforeSeq |> Option.forall (fun cursor -> sequence < cursor)
+        let selected =
+            entries
+            |> List.filter (fun (_, kind, source, body) ->
+                (filter.query
+                 |> Option.forall (fun query -> (lowercase body).Contains(lowercase query)))
+                && (filter.since |> Option.forall (fun since -> timestamp >= since))
+                && (filter.until |> Option.forall (fun until -> timestamp <= until))
+                && (filter.kind |> Option.forall ((=) kind))
+                && (filter.source
+                    |> Option.forall (fun expected -> (lowercase source).Contains(lowercase expected))))
 
-                let selected =
-                    entries
-                    |> List.filter (fun (_, kind, source, body) ->
-                        (filter.query
-                         |> Option.forall (fun query -> (lowercase body).Contains(lowercase query)))
-                        && (filter.since |> Option.forall (fun since -> timestamp >= since))
-                        && (filter.until |> Option.forall (fun until -> timestamp <= until))
-                        && (filter.kind |> Option.forall ((=) kind))
-                        && (filter.source
-                            |> Option.forall (fun expected -> (lowercase source).Contains(lowercase expected))))
+        if
+            (filter.beforeSeq |> Option.forall (fun cursor -> sequence < cursor))
+            && not (List.isEmpty selected)
+        then
+            Some(sequence, timestamp, selected)
+        else
+            None
 
-                if before && not (List.isEmpty selected) then
-                    Some(sequence, timestamp, selected)
-                else
-                    None)
-
-        let size = pageSize filter.limit
-        let kept = matching |> List.truncate size
-        let hasMore = List.length matching > List.length kept
-
+    let private historyOutcome hadHistory hasMore kept =
         let body =
             if List.isEmpty kept then
-                if List.isEmpty events then
-                    "(no history yet)"
-                else
+                if hadHistory then
                     "(no matching history)"
+                else
+                    "(no history yet)"
             else
                 kept
                 |> List.collect (fun (sequence, timestamp, entries) ->
@@ -517,24 +474,54 @@ module BuiltinTools =
 
         ToolOutcome.returned [ Text(body + cursor) ]
 
-    let renderArtifacts (artifacts: ProviderArtifact list) (filter: ArtifactRecall) : ToolOutcome =
-        let sequenceValue (SemanticSeq sequence) = sequence
+    // Pure page rendering for tests and adapters that already own a bounded descending page.
+    let renderHistory (records: Store.SemanticHistoryRecord list) (filter: HistoryRecall) : ToolOutcome =
+        let matching = records |> List.choose (selectHistory filter)
+        let size = pageSize filter.limit
+        let kept = matching |> List.truncate size
+        historyOutcome (not (List.isEmpty records)) (List.length matching > List.length kept) kept
 
-        let matching =
-            artifacts
-            |> List.sortByDescending (fun (artifact: ProviderArtifact) -> sequenceValue artifact.replySeq)
-            |> List.filter (fun (artifact: ProviderArtifact) ->
-                let sequence = sequenceValue artifact.replySeq
+    // Exact filtered recall over a bounded page reader. Rare matches may scan the whole store, but live memory never
+    // grows with store history: only one fixed page and at most limit + 1 matching semantic events are retained.
+    let recallHistory
+        (readPage: SemanticSeq option -> int -> Store.SemanticHistoryRecord list)
+        (filter: HistoryRecall)
+        : ToolOutcome =
+        let size = pageSize filter.limit
+        let batchSize = 64
+        let hadHistory = not (List.isEmpty (readPage None 1))
 
-                (filter.replySeq |> Option.forall ((=) sequence))
-                && (filter.beforeSeq |> Option.forall (fun cursor -> sequence < cursor))
-                && (filter.query
-                    |> Option.forall (fun query ->
-                        artifact.artifact.ToLowerInvariant().Contains(query.ToLowerInvariant()))))
+        let found =
+            Collections.Generic.List<int64 * int64 * (int * HistoryKind * string * string) list>()
 
-        let kept = matching |> List.truncate (pageSize filter.limit)
-        let hasMore = List.length matching > List.length kept
+        let mutable cursor = filter.beforeSeq |> Option.map SemanticSeq
+        let mutable scanning = true
 
+        while scanning && found.Count <= size do
+            let page = readPage cursor batchSize
+
+            for record in page do
+                if found.Count <= size then
+                    match selectHistory filter record with
+                    | Some selected -> found.Add selected
+                    | None -> ()
+
+            match List.tryLast page with
+            | Some last when List.length page = batchSize && found.Count <= size -> cursor <- Some last.record.sequence
+            | _ -> scanning <- false
+
+        let kept = found |> Seq.truncate size |> List.ofSeq
+        historyOutcome hadHistory (found.Count > size) kept
+
+    let private matchesArtifact (filter: ArtifactRecall) (artifact: ProviderArtifact) =
+        let (SemanticSeq sequence) = artifact.replySeq
+
+        (filter.replySeq |> Option.forall ((=) sequence))
+        && (filter.beforeSeq |> Option.forall (fun cursor -> sequence < cursor))
+        && (filter.query
+            |> Option.forall (fun query -> artifact.artifact.ToLowerInvariant().Contains(query.ToLowerInvariant())))
+
+    let private artifactOutcome hadArtifacts hasMore (artifacts: ProviderArtifact list) =
         let render (artifact: ProviderArtifact) =
             let (SemanticSeq replySequence) = artifact.replySeq
             let (SemanticSeq basedOn) = artifact.basedOn
@@ -559,19 +546,65 @@ module BuiltinTools =
                 artifact.artifact
 
         let body =
-            match kept with
-            | [] when List.isEmpty artifacts -> "(no provider artifacts yet)"
+            match artifacts with
+            | [] when not hadArtifacts -> "(no provider artifacts yet)"
             | [] -> "(no matching provider artifacts)"
             | values -> values |> List.map render |> String.concat "\n"
 
         let cursor =
             if hasMore then
-                let (SemanticSeq sequence) = (List.last kept).replySeq
+                let (SemanticSeq sequence) = (List.last artifacts).replySeq
                 sprintf "\n[nextBeforeSeq: %d]" sequence
             else
                 ""
 
         ToolOutcome.returned [ Text(body + cursor) ]
+
+    let renderArtifacts (artifacts: ProviderArtifact list) (filter: ArtifactRecall) : ToolOutcome =
+        let matching =
+            artifacts
+            |> List.sortByDescending (fun artifact -> let (SemanticSeq sequence) = artifact.replySeq in sequence)
+            |> List.filter (matchesArtifact filter)
+
+        let size = pageSize filter.limit
+        let kept = matching |> List.truncate size
+        artifactOutcome (not (List.isEmpty artifacts)) (List.length matching > List.length kept) kept
+
+    let recallArtifacts
+        (readPage: SemanticSeq option -> int -> ProviderArtifact list)
+        (readExact: SemanticSeq -> ProviderArtifact option)
+        (filter: ArtifactRecall)
+        : ToolOutcome =
+        let hadArtifacts = not (List.isEmpty (readPage None 1))
+        let size = pageSize filter.limit
+
+        match filter.replySeq with
+        | Some sequence ->
+            let kept =
+                readExact (SemanticSeq sequence)
+                |> Option.filter (matchesArtifact filter)
+                |> Option.toList
+
+            artifactOutcome hadArtifacts false kept
+        | None ->
+            let batchSize = 64
+            let found = Collections.Generic.List<ProviderArtifact>()
+            let mutable cursor = filter.beforeSeq |> Option.map SemanticSeq
+            let mutable scanning = true
+
+            while scanning && found.Count <= size do
+                let page = readPage cursor batchSize
+
+                for artifact in page do
+                    if found.Count <= size && matchesArtifact filter artifact then
+                        found.Add artifact
+
+                match List.tryLast page with
+                | Some last when List.length page = batchSize && found.Count <= size -> cursor <- Some last.replySeq
+                | _ -> scanning <- false
+
+            let kept = found |> Seq.truncate size |> List.ofSeq
+            artifactOutcome hadArtifacts (found.Count > size) kept
 
     let readBlob (blobs: BlobStore) (request: BlobRecall) : Task<ToolOutcome> =
         task {
@@ -763,8 +796,7 @@ module BuiltinTools =
             Map.add statusName (ToolRegistry.immediate "builtin/status:v1" statusSchema statusHandler) withRecall
 
         // Memory/profile and scheduled wake tools, layered on top (un-gateable — an external tool of the same name can't shadow them).
-        // All are immediate semantic intents; their receipts are projected only after the terminal event commits.
-        (inward, memoryAndWakeTools memory clock)
+        (inward, memoryAndWakeTools memory)
         ||> Map.fold (fun accumulated name (definition, handler) ->
             Map.add name (ToolRegistry.immediate ("builtin/" + name + ":v1") definition handler) accumulated)
 

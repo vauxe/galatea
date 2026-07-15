@@ -62,7 +62,7 @@ let callTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) = (invokeToo
 let refusalText = ToolOutcome.refusalText
 
 let memoryTool (memory: CuratedMemory) (name: string) (args: string) : ToolOutcome =
-    let definition, handler = (BuiltinTools.memoryAndWakeTools memory clock).[name]
+    let definition, handler = (BuiltinTools.memoryAndWakeTools memory).[name]
     let toolArgs = ToolArgs args
 
     let outcome = (handler toolArgs).Result
@@ -85,6 +85,22 @@ let modelFromConfig (blobs: BlobStore) (reportUsage: string -> unit) (cfg: Model
     if cfg.active.IsNone then
         ModelAdapter.stub
     elif resolved.canUseProvider then
-        ModelAdapter.fromResolvedConfig blobs reportUsage cfg
+        ModelAdapter.fromResolvedConfig (Config.parseLimits "{}").maxResponseBytes blobs reportUsage cfg
     else
         invalidOp (resolved.readinessError |> Option.defaultValue "active provider is unavailable")
+
+let semanticRecordsAfter dir watermark =
+    let rec read cursor reversed =
+        match Store.readSemanticPageAfter dir cursor 256 with
+        | [] -> List.rev reversed
+        | page -> read (List.last page).sequence (List.rev page @ reversed)
+
+    read watermark []
+
+let modelAttemptRecords dir =
+    let rec read cursor reversed =
+        match Store.readModelAttemptsPageAfter dir cursor 256 with
+        | [] -> List.rev reversed
+        | page -> read (Some((List.last page).basedOn)) (List.rev page @ reversed)
+
+    read None []
