@@ -57,12 +57,32 @@ module ModelCommon =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
+    // The display-only usage status line shared by the provider adapters; cache segments appear only when non-zero.
+    let formatUsage (inputTokens: int) (outputTokens: int) (cacheRead: int) (cacheWrite: int) : string =
+        sprintf
+            "in=%d out=%d%s%s"
+            inputTokens
+            outputTokens
+            (if cacheRead > 0 then
+                 sprintf " cache_read=%d" cacheRead
+             else
+                 "")
+            (if cacheWrite > 0 then
+                 sprintf " cache_write=%d" cacheWrite
+             else
+                 "")
+
     let private sameClass (a: MessageRole) (b: MessageRole) =
         match a, b with
         | User _, User _ -> true
         | Agent, Agent -> true
         | Tool, Tool -> true
         | _ -> false
+
+    let private objectJson kind (json: string) : obj =
+        match MachineJson.parseObject kind json with
+        | Ok root -> box root
+        | Error reason -> invalidArg kind reason
 
     let private mergeAdjacentMessages (recent: Message list) : Message list =
         ([], recent)
@@ -82,7 +102,10 @@ module ModelCommon =
         let callIds =
             allParts
             |> List.choose (function
-                | MessagePart.ToolCall(c, _, _) -> Some c
+                | MessagePart.ToolCall call ->
+                    let (ToolArgs args) = call.args
+                    objectJson "tool arguments" args |> ignore
+                    Some call.id
                 | _ -> None)
             |> Set.ofList
 
@@ -108,12 +131,12 @@ module ModelCommon =
             | None -> return raise (InvalidOperationException "image blob is missing")
         }
 
-    // A reference is an exact-recall promise, not decorative text. Verify every prompt blob before provider IO so a
+    // A reference is an exact-recall promise, not decorative text. Verify every frame blob before provider IO so a
     // missing or corrupt handle pauses the model step instead of disclosing a frame that claims unreachable content.
-    let validatePromptBlobs (blobs: BlobStore) (prompt: Prompt) =
+    let validateFrameBlobs (blobs: BlobStore) (frame: ModelFrame) =
         let content =
-            Assemble.systemParts prompt
-            @ (prompt.recent
+            Assemble.systemParts frame
+            @ (frame.recent
                |> List.collect (fun message ->
                    message.content
                    |> List.collect (function
@@ -133,7 +156,7 @@ module ModelCommon =
             for reference in references do
                 match! blobs.get reference with
                 | Some _ -> ()
-                | None -> return raise (InvalidOperationException "prompt references a missing or invalid blob")
+                | None -> return raise (InvalidOperationException "frame references a missing or invalid blob")
         }
 
     let private prefixSenders (recent: Message list) : Message list =
@@ -233,9 +256,10 @@ module ModelCommon =
     let callsOf (parts: MessagePart list) =
         parts
         |> List.choose (function
-            | MessagePart.ToolCall(id, contract, ToolArgs args) ->
-                let (ToolName name) = contract.name
-                Some(id, name, args)
+            | MessagePart.ToolCall call ->
+                let (ToolName name) = call.contract.name
+                let (ToolArgs args) = call.args
+                Some(call.id, name, args)
             | _ -> None)
 
     let resultsOf (parts: MessagePart list) =
@@ -252,12 +276,7 @@ module ModelCommon =
             | Referenced reference -> ContentRef.render reference)
         |> String.concat ""
 
-    let argsObj (a: string) : obj =
-        try
-            use d = JsonDocument.Parse(if String.IsNullOrWhiteSpace a then "{}" else a)
-            box (d.RootElement.Clone())
-        with _ ->
-            box {| |}
+    let argsObj (a: string) : obj = objectJson "tool arguments" a
 
     let private anyObj =
         box
@@ -266,11 +285,7 @@ module ModelCommon =
 
     let schemaObj (s: ToolDefinition) : obj =
         match s.schema with
-        | Some j ->
-            try
-                use d = JsonDocument.Parse j in box (d.RootElement.Clone())
-            with _ ->
-                anyObj
+        | Some j -> objectJson "tool schema" j
         | None -> anyObj
 
     let private streamIdle = TimeSpan.FromSeconds 120.0
@@ -434,8 +449,8 @@ module ModelCommon =
                 | _ -> ()
         }
 
-    let renderSystem (p: Prompt) : string =
-        Format.partsText (Assemble.systemParts p)
+    let renderSystem (frame: ModelFrame) : string =
+        Format.partsText (Assemble.systemParts frame)
 
     let cacheKeyOf (s: string) =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)

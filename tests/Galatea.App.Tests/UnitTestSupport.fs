@@ -47,8 +47,7 @@ let invokeTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) =
                           authorityRevision = activation.authorityRevision
                           catalogRevision = activation.catalogRevision
                           bindingSetDigest = activation.bindingSetDigest
-                          outcome = None
-                          quiescence = MayStillRun }
+                          progress = EffectAttemptProgress.Open }
 
                 return observation.outcome
             }
@@ -64,16 +63,28 @@ let refusalText = ToolOutcome.refusalText
 
 let memoryTool (memory: CuratedMemory) (name: string) (args: string) : ToolOutcome =
     let definition, handler = (BuiltinTools.memoryAndWakeTools memory clock).[name]
+    let toolArgs = ToolArgs args
 
-    let outcome = (handler (ToolArgs args)).Result
+    let outcome = (handler toolArgs).Result
     let (Instant committedAt) = clock.now ()
 
-    let invocation =
-        { callId = ToolCallId(SemanticSeq 0L, 0)
+    let call =
+        { id = ToolCallId(SemanticSeq 0L, 0)
           contract = definition.contract
-          args = ToolArgs args }
+          args = toolArgs }
 
-    FileMemory.projectResolved memory committedAt invocation outcome
+    FileMemory.projectResolved memory committedAt call outcome
     |> _.GetAwaiter().GetResult()
 
     outcome
+
+// Production wiring (Program) branches on readiness itself; tests keep this compact construct-or-reject helper.
+let modelFromConfig (blobs: BlobStore) (reportUsage: string -> unit) (cfg: ModelConfig) : ModelClient =
+    let resolved = ModelAdapter.resolve cfg
+
+    if cfg.active.IsNone then
+        ModelAdapter.stub
+    elif resolved.canUseProvider then
+        ModelAdapter.fromResolvedConfig blobs reportUsage cfg
+    else
+        invalidOp (resolved.readinessError |> Option.defaultValue "active provider is unavailable")

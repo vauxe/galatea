@@ -99,12 +99,16 @@ let private anthropicOutputLimit text =
     + sse """{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}"""
     + sse """{"type":"message_stop"}"""
 
-let private withServer (script: (int * string) list) (action: string -> ConcurrentQueue<string> -> unit) =
+let private withCapturedServer
+    (script: (int * string) list)
+    (action: string -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> unit)
+    =
     let prefix = sprintf "http://localhost:%d/" (freePort ())
     use listener = new HttpListener()
     listener.Prefixes.Add prefix
     listener.Start()
     let requests = ConcurrentQueue<string>()
+    let authorizations = ConcurrentQueue<string>()
     let responses = ConcurrentQueue<int * string> script
 
     let thread =
@@ -115,6 +119,12 @@ let private withServer (script: (int * string) list) (action: string -> Concurre
                         let context = listener.GetContext()
                         use reader = new StreamReader(context.Request.InputStream)
                         requests.Enqueue(reader.ReadToEnd())
+
+                        authorizations.Enqueue(
+                            context.Request.Headers["Authorization"]
+                            |> Option.ofObj
+                            |> Option.defaultValue ""
+                        )
 
                         let status, body =
                             match responses.TryDequeue() with
@@ -140,9 +150,12 @@ let private withServer (script: (int * string) list) (action: string -> Concurre
     thread.Start()
 
     try
-        action (prefix.TrimEnd '/') requests
+        action (prefix.TrimEnd '/') requests authorizations
     finally
         listener.Stop()
+
+let private withServer (script: (int * string) list) (action: string -> ConcurrentQueue<string> -> unit) =
+    withCapturedServer script (fun baseUrl requests _ -> action baseUrl requests)
 
 let private prompt =
     { system = [ Text "be concise" ]
@@ -159,10 +172,9 @@ let private prompt =
 let private run (model: ModelClient) : ModelResponse =
     model.respond prompt CancellationToken.None |> _.GetAwaiter().GetResult()
 
-let private withWiredChat script assertion =
-    withServer script (fun baseUrl requests ->
+let private withWiredChatUsing createModel script assertion =
+    withCapturedServer script (fun baseUrl requests authorizations ->
         let dir = tmpDir ()
-        let authority = AuthorityRevision "provider-e2e-authority"
         Store.init dir
 
         Store.createGenesis
@@ -171,20 +183,17 @@ let private withWiredChat script assertion =
               projectIdentity = "e2e"
               constitutionSource = "e2e"
               constitution = "be exact"
-              constitutionDigest = Digest "e2e"
               profileSource = None
               profile = None
-              profileDigest = None
               createdAt = now0 }
             State.initial
 
-        Store.registerAuthority dir authority "provider-e2e-authority"
         let blobs = FileBlobStore.create dir
         let memory = FileMemory.create dir clock
+        let rawModel, authority, authorityPayload = createModel baseUrl blobs
+        Store.registerAuthority dir authority authorityPayload
 
-        let model =
-            ModelAdapter.openAi "model" baseUrl (fun () -> "key") blobs None ignore ignore
-            |> ModelAdapter.authorize authority
+        let model = rawModel |> ModelAdapter.authorize authority
 
         let tools =
             Wiring.buildTools
@@ -192,17 +201,16 @@ let private withWiredChat script assertion =
                   memory = memory
                   spawnModel = model
                   clock = clock
-                  budget = fun () -> { chars = 16000 }
+                  budget = fun () -> { codeUnits = 16000 }
                   genesis = { constitution = [ Text "be exact" ] }
-                  standingForPinned = StandingMaterial
                   modelTimeout = TimeSpan.FromSeconds 5.0
                   reconcileTimeout = TimeSpan.FromSeconds 5.0
                   providerAuthorityRevision = authority
-                  providerAuthorityPayload = "provider-e2e-authority"
+                  providerAuthorityPayload = authorityPayload
                   toolAuthorityRevision = authority
-                  toolAuthorityPayload = "provider-e2e-authority"
+                  toolAuthorityPayload = authorityPayload
                   externalTools = Map.empty
-                  skillsDir = ""
+                  skillsDir = None
                   status = None
                   recall = None }
 
@@ -218,10 +226,9 @@ let private withWiredChat script assertion =
                     fun sequence text ->
                         delivered.Enqueue(sequence, text)
                         Task.FromResult()
-                  stream = ignore
                   notify = fun _ -> Task.FromResult() }
               clock = clock
-              budget = fun () -> { chars = 16000 }
+              budget = fun () -> { codeUnits = 16000 }
               genesis = { constitution = [ Text "be exact" ] }
               standing =
                 fun () ->
@@ -238,26 +245,32 @@ let private withWiredChat script assertion =
               responseReservation = Oversized.reservedContent
               outcomeReservation = Oversized.reservedOutcome
               outcomeProjection =
-                { previewStanding = FileMemory.previewResolvedStanding memory StandingMaterial
+                { previewStanding = FileMemory.previewResolvedStanding memory
                   apply = FileMemory.projectResolved memory }
               report = ignore }
 
         let live =
             Loop.drive
                 env
-                State.initial
-                (SemanticSeq 0L)
                 [ { inputId = InputId "e2e:1"
                     principal = Principal "tester"
                     content = [ Text "remember this" ] } ]
             |> _.Result
 
+        assertion dir memory delivered requests authorizations live)
+
+let private withWiredChat script assertion =
+    let createModel baseUrl blobs =
+        ModelAdapter.openAi "model" baseUrl "key" blobs None ignore,
+        AuthorityRevision "provider-e2e-authority",
+        "provider-e2e-authority"
+
+    withWiredChatUsing createModel script (fun dir memory delivered requests _ live ->
         assertion dir memory delivered requests live)
 
 let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, chatText "hello from chat" ] (fun baseUrl requests ->
-        let model =
-            ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
+        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
@@ -273,8 +286,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
         + sse "[DONE]"
 
     withServer [ 200, wire ] (fun baseUrl _ ->
-        let model =
-            ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
+        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
 
         match (run model).parts with
         | [ ModelContent(Text "content"); ModelToolCall call ] ->
@@ -284,7 +296,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
 let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, responsesText "hello from responses" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.responses "model" baseUrl (fun () -> "key") (blobsIn ()) None None ignore ignore
+            ModelAdapter.responses "model" baseUrl "key" (blobsIn ()) None None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from responses" "the completed response item is accepted"
@@ -294,7 +306,7 @@ let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
 let ``Anthropic crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, anthropicText "hello from anthropic" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl (fun () -> "key") (blobsIn ()) 512 None ignore ignore
+            ModelAdapter.anthropic "model" baseUrl "key" (blobsIn ()) 512 None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
@@ -303,35 +315,90 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
 
 let ``OpenAI Chat preserves length termination evidence`` () =
     withServer [ 200, chatOutputLimit "partial chat answer" ] (fun baseUrl _ ->
-        let model =
-            ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
+        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "length is not stop")
 
 let ``Responses preserves max-output termination evidence`` () =
     withServer [ 200, responsesOutputLimit "partial responses answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.responses "model" baseUrl (fun () -> "key") (blobsIn ()) None None ignore ignore
+            ModelAdapter.responses "model" baseUrl "key" (blobsIn ()) None None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
 
 let ``Anthropic preserves max-token termination evidence`` () =
     withServer [ 200, anthropicOutputLimit "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl (fun () -> "key") (blobsIn ()) 512 None ignore ignore
+            ModelAdapter.anthropic "model" baseUrl "key" (blobsIn ()) 512 None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
 
 let ``a transient provider failure does not redispatch an unproven-idempotent request`` () =
     withServer [ 503, "{\"error\":\"overloaded\"}"; 200, chatText "after retry" ] (fun baseUrl requests ->
-        let model =
-            ModelAdapter.openAi "model" baseUrl (fun () -> "key") (blobsIn ()) None ignore ignore
+        let model = ModelAdapter.openAi "model" baseUrl "key" (blobsIn ()) None ignore
 
         Expect.throws
             (fun () -> run model |> ignore)
             "an ambiguous provider failure must return to the runtime attempt policy"
 
         Expect.equal requests.Count 1 "the adapter must not redispatch without provider idempotency proof")
+
+let ``key rotation after client construction cannot split authority attempt and dispatch lineage`` () =
+    let keyEnv = "GALATEA_E2E_ROTATING_KEY"
+    let previous = Environment.GetEnvironmentVariable keyEnv
+    let expectedAuthority = ref None
+
+    try
+        Environment.SetEnvironmentVariable(keyEnv, "first-key")
+
+        let createModel baseUrl blobs =
+            let cfg =
+                Config.parse (
+                    sprintf
+                        """{"model":{"active":"rotating","providers":{"rotating":{"kind":"openai","model":"model","baseUrl":%s,"keyEnv":"%s","contextWindow":16000}}}}"""
+                        (jsonString baseUrl)
+                        keyEnv
+                )
+
+            let raw = modelFromConfig blobs ignore cfg
+
+            let authorities =
+                Authority.derive cfg.active (Config.activeProvider cfg) raw.binding None []
+
+            expectedAuthority.Value <- Some authorities.providerRevision
+            Environment.SetEnvironmentVariable(keyEnv, "second-key")
+            raw, authorities.providerRevision, authorities.providerPayload
+
+        withWiredChatUsing
+            createModel
+            [ 200, chatTool "remember" "{\"content\":\"wire fact\"}"; 200, chatText "done" ]
+            (fun dir memory delivered requests authorizations live ->
+                Expect.equal requests.Count 2 "the tool continuation performs two model dispatches"
+
+                Expect.sequenceEqual
+                    authorizations
+                    [ "Bearer first-key"; "Bearer first-key" ]
+                    "every dispatch uses the credential captured when the immutable client was constructed"
+
+                Expect.equal (memory.readAll().Result |> List.length) 1 "the continuation completed"
+                Expect.sequenceEqual (delivered |> Seq.map snd) [ "done" ] "the final reply committed"
+                Expect.equal live.block OperationalBlock.Ready "the cadence reached rest"
+
+                let attempts = Store.readModelAttempts dir
+                Expect.hasLength attempts 2 "each physical dispatch has one durable attempt"
+
+                for attempt in attempts do
+                    Expect.equal
+                        attempt.credentialPrincipal
+                        (ModelAdapter.credFingerprint attempt.endpoint "first-key")
+                        "attempt lineage names the credential actually sent"
+
+                    Expect.equal
+                        attempt.authorityRevision
+                        expectedAuthority.Value.Value
+                        "the same captured principal derived the registered provider authority")
+    finally
+        Environment.SetEnvironmentVariable(keyEnv, previous)
 
 let ``real provider wire drives a native tool continuation through atomic runtime commits`` () =
     withWiredChat
@@ -341,7 +408,7 @@ let ``real provider wire drives a native tool continuation through atomic runtim
             Expect.equal requests.Count 2 "the tool result caused one provider continuation"
             Expect.equal (memory.readAll().Result |> List.length) 1 "the native tool call executed"
             Expect.sequenceEqual (delivered |> Seq.map snd) [ "done after tool" ] "only committed text was delivered"
-            Expect.isFalse live.modelPaused "the complete continuation reached rest"
+            Expect.equal live.block OperationalBlock.Ready "the complete continuation reached rest"
 
             Expect.equal
                 (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event |> List.length)
@@ -357,28 +424,32 @@ let ``malformed provider tool stream leaves only the input semantic and the mode
         Expect.equal requests.Count 1 "the malformed response is not retried as a transport failure"
         Expect.isEmpty (memory.readAll().Result) "no malformed call executed"
         Expect.isEmpty delivered "no uncommitted provider text was delivered"
-        Expect.isTrue live.modelPaused "the still-due step is operationally paused"
+        Expect.equal live.block OperationalBlock.ModelPaused "the still-due step is operationally paused"
 
         Expect.equal
             (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
             [ Input(Principal "tester", [ Text "remember this" ]) ]
             "validation failure creates no Reply"
 
-        Expect.equal (Store.readModelAttempts dir |> List.exactlyOne).status ModelFailed "failure is operational")
+        match (Store.readModelAttempts dir |> List.exactlyOne).progress with
+        | ModelAttemptProgress.Failed _ -> ()
+        | progress -> failwithf "expected an operational model failure, got %A" progress)
 
 let ``an output-limited provider response leaves the semantic step due`` () =
     withWiredChat [ 200, chatOutputLimit "partial answer" ] (fun dir memory delivered requests live ->
         Expect.equal requests.Count 1 "the incomplete response is not silently redispatched"
         Expect.isEmpty (memory.readAll().Result) "no tool projection ran"
         Expect.isEmpty delivered "partial provider text is never delivered as a completed reply"
-        Expect.isTrue live.modelPaused "the still-due step is operationally paused"
+        Expect.equal live.block OperationalBlock.ModelPaused "the still-due step is operationally paused"
 
         Expect.equal
             (Store.readSemanticAfter dir (SemanticSeq 0L) |> List.map _.event)
             [ Input(Principal "tester", [ Text "remember this" ]) ]
             "output-limit termination creates no Reply"
 
-        Expect.equal (Store.readModelAttempts dir |> List.exactlyOne).status ModelFailed "failure is operational")
+        match (Store.readModelAttempts dir |> List.exactlyOne).progress with
+        | ModelAttemptProgress.Failed _ -> ()
+        | progress -> failwithf "expected an operational model failure, got %A" progress)
 
 let tests =
     testList
@@ -409,6 +480,9 @@ let tests =
                 testCase
                     "a transient provider failure does not redispatch an unproven-idempotent request"
                     ``a transient provider failure does not redispatch an unproven-idempotent request``
+                testCase
+                    "key rotation after client construction cannot split authority attempt and dispatch lineage"
+                    ``key rotation after client construction cannot split authority attempt and dispatch lineage``
                 testCase
                     "real provider wire drives a native tool continuation through atomic runtime commits"
                     ``real provider wire drives a native tool continuation through atomic runtime commits``

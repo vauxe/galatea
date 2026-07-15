@@ -2,8 +2,8 @@
 
 Status: proof plan; `Managed v1` support is `Unsupported`.
 
-This document refines the portable
-[sandbox contract](../../../../docs/sandbox.md) for Windows. It defines the
+This document refines the [backend research vocabulary](../README.md)
+under the boundary rules of [docs/sandbox.md](../../../../docs/sandbox.md) for Windows. It defines the
 preferred identity boundary, privileged setup, launch ordering, recovery, and
 remaining blockers.
 
@@ -77,9 +77,11 @@ Lexical paths are never the boundary, and broad deny ACL rewrites are forbidden.
 
 ## Atomic Setup and Launch
 
-The Instance Runtime opens the matching resource or tool-effect attempt
-generation before broker/boundary setup. Recovery may inspect matching journaled
-objects but never resume or recreate the target for an already-open generation.
+Before a model-authored process launch, the Instance Runtime opens the durable
+tool-effect attempt identified by its `AttemptKey`. Recovery may inspect matching
+journaled objects for that exact attempt but never resume or recreate its target.
+Startup and dynamic adapter resource identity is a separate deferred design and
+is not specified by this broker contract.
 
 Session setup is a recoverable transaction:
 

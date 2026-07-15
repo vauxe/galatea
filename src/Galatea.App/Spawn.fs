@@ -31,7 +31,9 @@ module Spawn =
           providerAuthorityPayload: string
           toolAuthorityRevision: AuthorityRevision
           toolAuthorityPayload: string
-          childEntries: unit -> Map<string, ToolRegistry.Entry> }
+          // The child's complete tool surface for its genesis and curated memory. Wiring closes this over the same
+          // assembly the parent surface uses, so a child's tool wiring cannot drift from the parent's.
+          childTools: Genesis -> CuratedMemory -> ToolRuntime }
 
     let schema =
         { tool = spawnRef
@@ -46,34 +48,9 @@ module Spawn =
           projectIdentity = childDir
           constitutionSource = "spawn"
           constitution = ""
-          constitutionDigest = Digest(Format.hex [||])
           profileSource = None
           profile = None
-          profileDigest = None
           createdAt = createdAt }
-
-    let private childTools (dependencies: Dependencies) (childDir: string) (genesis: Genesis) (memory: CuratedMemory) =
-        let catalog = ref None
-
-        let guardedMemory =
-            FrameFit.guardMemory
-                dependencies.blobs
-                dependencies.budget
-                genesis
-                Genesis.standing
-                (fun () -> catalog.Value)
-                memory
-
-        let tools =
-            BuiltinTools.handlers guardedMemory dependencies.clock None None (dependencies.childEntries ())
-            |> ToolRegistry.createWithAuthority dependencies.toolAuthorityRevision
-
-        catalog.Value <- Some tools.catalog
-
-        let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-        FrameFit.require (dependencies.budget ()) genesis (Genesis.standing pinned) tools.catalog
-        Store.registerCatalogBindings childDir tools.activation tools.catalog (ToolRegistry.bindings tools)
-        tools
 
     let private runChild (dependencies: Dependencies) (brief: string) : Task<string> =
         let childDir =
@@ -99,23 +76,23 @@ module Spawn =
                 Store.registerAuthority childDir dependencies.toolAuthorityRevision dependencies.toolAuthorityPayload
 
                 let memory = FileMemory.createCurrent childDir dependencies.clock []
-                let tools = childTools dependencies childDir genesis memory
+                let tools = dependencies.childTools genesis memory
+                Store.registerCatalogBindings childDir tools.activation tools.catalog (ToolRegistry.bindings tools)
 
                 let output: OutputSink =
                     { deliver =
                         fun _ text ->
                             lock gate (fun () -> captured.Add text)
                             Task.FromResult()
-                      stream = ignore
                       notify = fun _ -> Task.FromResult() }
 
                 let projection =
-                    { previewStanding = FileMemory.previewResolvedStanding memory Genesis.standing
+                    { previewStanding = FileMemory.previewResolvedStanding memory
                       apply =
-                        fun committedAt invocation outcome ->
+                        fun committedAt call outcome ->
                             task {
-                                do! FileMemory.projectResolved memory committedAt invocation outcome
-                                do! FileWake.projectResolved childDir committedAt invocation outcome
+                                do! FileMemory.projectResolved memory committedAt call outcome
+                                do! FileWake.projectResolved childDir committedAt call outcome
                             } }
 
                 let env: LoopEnv =
@@ -130,7 +107,7 @@ module Spawn =
                         fun () ->
                             memory.readAll().GetAwaiter().GetResult()
                             |> FileMemory.pinnedParts
-                            |> Genesis.standing
+                            |> StandingMaterial
                       providerAuthorityRevision = dependencies.providerAuthorityRevision
                       toolAuthorityRevision = dependencies.toolAuthorityRevision
                       modelTimeout = dependencies.modelTimeout
@@ -148,14 +125,16 @@ module Spawn =
                       principal = Principal "spawn"
                       content = [ Text brief ] }
 
-                let! final = Loop.drive env State.initial (SemanticSeq 0L) [ input ]
+                let! final = Loop.drive env [ input ]
 
-                match final.blockedOnEffect, final.modelPaused, final.semanticState.phase with
-                | None, false, Rest -> ()
-                | Some callId, _, _ ->
+                match final.block, final.semanticState.phase with
+                | OperationalBlock.Ready, Rest -> ()
+                | OperationalBlock.EffectBlocked callId, _ ->
                     raise (InvalidOperationException(sprintf "spawned child is blocked on effect %A" callId))
-                | None, true, _ -> raise (InvalidOperationException "spawned child paused before reaching rest")
-                | None, false, _ -> raise (InvalidOperationException "spawned child stopped before reaching rest")
+                | OperationalBlock.ModelPaused, _ ->
+                    raise (InvalidOperationException "spawned child paused before reaching rest")
+                | OperationalBlock.Ready, _ ->
+                    raise (InvalidOperationException "spawned child stopped before reaching rest")
 
                 let result = lock gate (fun () -> String.concat "\n" (List.ofSeq captured))
 
@@ -173,49 +152,28 @@ module Spawn =
 
     type private SpawnRequest = { brief: string; depth: int }
 
-    type private SpawnArgs =
-        | Joined of task: string * context: string
-        | BackgroundRequested
-
     let private parseArgs (ToolArgs raw) =
         let invalid = "expected exactly {task, context?}"
 
-        try
-            use document = JsonDocument.Parse(if isNull raw then "" else raw)
-            let root = document.RootElement
+        match MachineJson.parseObject "spawn arguments" raw with
+        | Error _ -> Error invalid
+        | Ok root ->
+            let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
 
-            if root.ValueKind <> JsonValueKind.Object then
+            if names |> List.exists (fun name -> name <> "task" && name <> "context") then
                 Error invalid
             else
-                let fields = root.EnumerateObject() |> Seq.toList
-                let names = fields |> List.map _.Name
-
-                if names.Length <> (names |> Set.ofList |> Set.count) then
-                    Error invalid
-                elif
-                    names
-                    |> List.exists (fun name -> name <> "task" && name <> "context" && name <> "background")
-                then
-                    Error invalid
-                else
-                    match root.TryGetProperty "task" with
-                    | true, task when
-                        task.ValueKind = JsonValueKind.String
-                        && not (String.IsNullOrWhiteSpace(task.GetString()))
-                        ->
-                        match root.TryGetProperty "background" with
-                        | true, background when background.ValueKind = JsonValueKind.True -> Ok BackgroundRequested
-                        | true, _ -> Error invalid
-                        | false, _ ->
-                            match root.TryGetProperty "context" with
-                            | false, _ -> Ok(Joined(task.GetString(), ""))
-                            | true, context when context.ValueKind = JsonValueKind.String ->
-                                Ok(Joined(task.GetString(), context.GetString()))
-                            | true, _ -> Error invalid
-                    | _ -> Error invalid
-        with
-        | :? JsonException
-        | :? ArgumentNullException -> Error invalid
+                match root.TryGetProperty "task" with
+                | true, task when
+                    task.ValueKind = JsonValueKind.String
+                    && not (String.IsNullOrWhiteSpace(task.GetString()))
+                    ->
+                    match root.TryGetProperty "context" with
+                    | false, _ -> Ok(task.GetString(), "")
+                    | true, context when context.ValueKind = JsonValueKind.String ->
+                        Ok(task.GetString(), context.GetString())
+                    | true, _ -> Error invalid
+                | _ -> Error invalid
 
     let private invoke (dependencies: Dependencies) (request: SpawnRequest) (_: EffectAttempt) =
         task {
@@ -237,11 +195,7 @@ module Spawn =
             Error
                 { code = "invalid_args"
                   detail = detail }
-        | Ok BackgroundRequested ->
-            Error
-                { code = "background_unavailable"
-                  detail = "background spawn has no honest lifetime; use joined spawn" }
-        | Ok(Joined(taskBrief, context)) ->
+        | Ok(taskBrief, context) ->
             let currentDepth = depth.Value
 
             if currentDepth >= maxDepth then

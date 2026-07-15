@@ -40,6 +40,10 @@ let input id text =
 
 let semanticInput input = Input(input.principal, input.content)
 
+let accepted state event =
+    Decide.decide state event
+    |> Option.defaultWith (fun () -> failwithf "expected %A to be admissible in %A" event state)
+
 let tmpDir () =
     let dir =
         Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString "N")
@@ -53,7 +57,6 @@ let clock = { now = fun () -> Instant 1000L }
 
 let noOutput =
     { deliver = fun _ _ -> Task.FromResult()
-      stream = ignore
       notify = fun _ -> Task.FromResult() }
 
 let genesis = { constitution = [] }

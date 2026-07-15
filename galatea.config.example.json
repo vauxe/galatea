@@ -1,5 +1,6 @@
-// galatea.config.example.json - copy to <project>/galatea.config.json or ~/.config/galatea/config.json and fill in.
-// Optional local overrides live at <project>/galatea.config.local.json or ~/.config/galatea/config.local.json.
+// galatea.config.example.json - copy to ~/.config/galatea/config.json, or pass a copy explicitly with --config.
+// Optional automatically discovered overrides live at ~/.config/galatea/config.local.json. Project selection never
+// grants authority; a config stored in a project is used only when selected explicitly with --config.
 // This file is JSONC: // and /* */ comments and trailing commas are allowed (parsed with System.Text.Json's lenient
 // options). Config files hold only the NAMES of env vars to read keys from (keyEnv) - never a secret.
 {
@@ -18,7 +19,7 @@
         "kind": "anthropic",
         "model": "replace-with-anthropic-model-id", // choose a model id supported by the Anthropic Messages API
         "baseUrl": null, // null = the provider's default endpoint
-        "keyEnv": "REPLACE_WITH_ANTHROPIC_API_KEY_ENV", // replace with e.g. ANTHROPIC_API_KEY; the placeholder prevents accidental provider calls
+        "keyEnv": "REPLACE_WITH_ANTHROPIC_API_KEY_ENV", // replace with e.g. ANTHROPIC_API_KEY; an unset name rejects startup
         // REQUIRED by the Anthropic API. The runtime never guesses or probes model metadata at startup.
         // OpenAI dialects omit their optional maxTokens field when unset.
         "maxTokens": 8192,
@@ -27,7 +28,7 @@
         // continuation. Omit -> reasoning is not requested. A resource knob, never a disposition.
         "reasoningEffort": "low",
         // REQUIRED owner-provisioned input-token limit. Startup performs no provider IO; this value defines the
-        // conservative framing envelope, while the provider remains authoritative for its own token accounting.
+        // heuristic UTF-16 code-unit envelope, while the provider remains authoritative for token accounting.
         "contextWindow": 256000
       },
       "openai": {
@@ -36,7 +37,7 @@
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
-        // REQUIRED owner-provisioned input-token limit. Omit it and this provider falls to the stub.
+        // REQUIRED owner-provisioned input-token limit. Omitting it rejects the configuration.
         "contextWindow": 256000
       },
       "openai-responses": {

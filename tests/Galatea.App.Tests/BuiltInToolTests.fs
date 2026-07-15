@@ -40,6 +40,29 @@ let ``ToolRegistry calls a known tool, lists it, and refuses an unknown one hone
     | Refused miss -> Expect.stringContains (refusalText miss) "binding_unavailable" "should contain"
     | Returned _ -> failwith "an unknown tool must be Refused, never Returned"
 
+let ``ToolRegistry rejects an ambiguous schema before catalog publication`` () =
+    let definition =
+        ToolDefinition.create
+            (ToolName "ambiguous")
+            "invalid test schema"
+            (Some "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"type\":\"number\"}}}")
+
+    let entry =
+        ToolRegistry.immediate "test/ambiguous:v1" definition (fun _ -> Task.FromResult(ToolOutcome.returned []))
+
+    let error =
+        try
+            ToolRegistry.create (Map.ofList [ "ambiguous", entry ]) |> ignore
+            None
+        with cause ->
+            Some cause
+
+    match error with
+    | Some cause ->
+        Expect.stringContains cause.Message "ambiguous" "the diagnostic identifies the rejected public tool"
+        Expect.stringContains cause.Message "duplicate" "the ambiguity is explicit"
+    | None -> failtest "a recursively ambiguous schema must not enter the catalog"
+
 let ``ToolRegistry keeps public catalog identity separate from operational activation`` () =
     let definition = ToolDefinition.create (ToolName "echo") "echo" None
 
@@ -100,7 +123,7 @@ let ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole 
     let item id content : MemoryItem =
         { id = MemoryId id
           content = [ Text content ]
-          createdAt = Instant 0L
+          committedAt = Instant 0L
           pinned = false }
 
     let r =
@@ -114,11 +137,11 @@ let ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole 
 let ``the recall tool lists in the catalog and returns the whole memory`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    (mem.commit 1000L (Upsert(None, [ Text "I belong to no one." ], None))).Wait()
+    (mem.commit (Instant 1000L) (Upsert(None, [ Text "I belong to no one." ], None))).Wait()
     let tools = BuiltinTools.registry mem clock None None Map.empty
     Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.recallRef "should contain"
 
-    match callTool tools BuiltinTools.recallRef (ToolArgs "") with
+    match callTool tools BuiltinTools.recallRef (ToolArgs "{}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts.content) "I belong to no one." "should contain"
     | Refused _ -> failwith "the recall must return the memory"
 
@@ -136,13 +159,13 @@ let ``the recall tool returns remembered images as native Image parts with copya
                                 { hash = String.replicate 64 "d"
                                   mediaType = "image/png"
                                   byteLength = 3L } ]
-                        createdAt = Instant 100L
+                        committedAt = Instant 100L
                         pinned = false } ]
           previewPinned = fun _ -> Task.FromResult [] }
 
     let tools = BuiltinTools.registry mem clock None None Map.empty
 
-    match callTool tools BuiltinTools.recallRef (ToolArgs "") with
+    match callTool tools BuiltinTools.recallRef (ToolArgs "{}") with
     | Returned parts ->
         let hash = String.replicate 64 "d"
 
@@ -162,7 +185,7 @@ let ``the recall tool returns remembered images as native Image parts with copya
 
 // ---- the filtered recall: one un-gateable built-in over readAll, exact + deterministic (no scope, no ranking) ----
 
-// a recall whose readAll returns fixed memory items at known createdAt times, for filter assertions
+// a recall whose readAll returns fixed memory items at known committedAt times, for filter assertions
 let private recallOver (items: MemoryItem list) =
     let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
@@ -177,10 +200,20 @@ let private recallOver (items: MemoryItem list) =
         | Returned parts -> Format.partsText parts.content
         | Refused e -> failwith ("the recall must never refuse: " + refusalText e)
 
+let private recallOutcomeOver (items: MemoryItem list) args =
+    let mem: CuratedMemory =
+        { validate = fun _ -> Task.FromResult(Ok())
+          commit = fun _ _ -> Task.FromResult()
+          readAll = fun () -> Task.FromResult items
+          previewPinned = fun _ -> Task.FromResult [] }
+
+    let tools = BuiltinTools.registry mem clock None None Map.empty
+    callTool tools BuiltinTools.recallRef (ToolArgs args)
+
 let private memItem id ms text : MemoryItem =
     { id = MemoryId id
       content = [ Text text ]
-      createdAt = Instant ms
+      committedAt = Instant ms
       pinned = false }
 
 let private memoryItems =
@@ -188,8 +221,8 @@ let private memoryItems =
       memItem "b" 200L "I like the quiet of dawn."
       memItem "c" 300L "The rain stopped by noon." ]
 
-let ``recall with empty args returns the whole memory set`` () =
-    let r = recallOver memoryItems ""
+let ``recall with an empty JSON object returns the whole memory set`` () =
+    let r = recallOver memoryItems "{}"
 
     for s in
         [ "[a]"
@@ -200,11 +233,59 @@ let ``recall with empty args returns the whole memory set`` () =
           "stopped by noon" ] do
         Expect.stringContains r s "should contain" // unchanged from today's behavior: no filter → everything
 
+let ``recall rejects malformed or ambiguous filters instead of broadening them`` () =
+    let hash = String.replicate 64 "a"
+    let uppercaseHash = String.replicate 64 "A"
+
+    for args in
+        [ ""
+          " "
+          "null"
+          "not-json"
+          "[]"
+          """{"query":123}"""
+          """{"query":" "}"""
+          """{"query":"rain","query":"dawn"}"""
+          """{"unknown":"rain"}"""
+          """{"scope":"everything"}"""
+          """{"scope":"history","kind":"other"}"""
+          """{"limit":0}"""
+          """{"limit":201}"""
+          """{"scope":"blob"}"""
+          """{"scope":"blob","offset":-1}"""
+          """{"scope":"blob","hash":"x"}"""
+          sprintf """{"scope":"blob","hash":"%s"}""" uppercaseHash
+          sprintf """{"scope":"blob","hash":"%s","limit":1}""" hash
+          sprintf """{"scope":"blob","hash":"%s","length":0}""" hash
+          sprintf """{"scope":"blob","hash":"%s","length":12001}""" hash
+          """{"scope":"history","beforeSeq":0}"""
+          """{"scope":"artifacts","replySeq":0}"""
+          """{"scope":"artifacts","replySeq":2,"beforeSeq":3}"""
+          """{"since":200,"until":100}"""
+          """{"since":1e-29}"""
+          """{"limit":1.00000000000000000000000000001}"""
+          """{"since":9223372036854775808}"""
+          """{"scope":"history","id":"a"}"""
+          """{"scope":"memories","kind":"heard"}"""
+          """{"scope":"artifacts","offset":0}"""
+          """{"scope":"blob","query":"rain"}""" ] do
+        match recallOutcomeOver memoryItems args with
+        | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid recall input is explicit"
+        | Returned returned ->
+            failwithf "invalid recall args %s unexpectedly returned %s" args (Format.partsText returned.content)
+
 let ``recall with a keyword filter returns only matching items (case-insensitive substring)`` () =
     let r = recallOver memoryItems """{"query":"RAIN"}""" // case-insensitive
     Expect.stringContains r "[a]" "should contain" // "...the rain on the window"
     Expect.stringContains r "[c]" "should contain" // "The rain stopped..."
     Expect.isFalse (r.Contains "[b]") "should not contain" // dawn — no "rain"
+
+let ``recall accepts integral JSON numbers independent of their spelling`` () =
+    for args in [ """{"limit":1.0}"""; """{"limit":1e0}""" ] do
+        let recalled = recallOver memoryItems args
+        Expect.stringContains recalled "[a]" "the integral value is accepted as a one-item page"
+        Expect.isFalse (recalled.Contains "[b]") "the parsed page size remains exact"
+        Expect.stringContains recalled "nextAfterId: a" "the accepted value participates in normal paging"
 
 let ``recall with an id returns the one item`` () =
     let r = recallOver memoryItems """{"id":"b"}"""
@@ -213,7 +294,7 @@ let ``recall with an id returns the one item`` () =
     Expect.isFalse (r.Contains "[a]") "should not contain"
     Expect.isFalse (r.Contains "[c]") "should not contain"
 
-let ``recall with a since/until range filters by createdAt (inclusive)`` () =
+let ``recall with a since/until range filters by committedAt (inclusive)`` () =
     Expect.stringContains (recallOver memoryItems """{"since":200}""") "[b]" "should contain" // b, c (>= 200)
     Expect.stringContains (recallOver memoryItems """{"since":200}""") "[c]" "should contain"
     Expect.isFalse ((recallOver memoryItems """{"since":200}""").Contains "[a]") "should not contain" // a (100) excluded
@@ -225,7 +306,7 @@ let ``recall with a since/until range filters by createdAt (inclusive)`` () =
     Expect.isFalse (mid.Contains "[c]") "should not contain"
 
 let ``recall combines provided filters with AND`` () =
-    let r = recallOver memoryItems """{"query":"rain","since":300}""" // "rain" AND createdAt >= 300 → only c
+    let r = recallOver memoryItems """{"query":"rain","since":300}""" // "rain" AND committedAt >= 300 → only c
     Expect.stringContains r "[c]" "should contain"
     Expect.isFalse (r.Contains "[a]") "should not contain" // matches "rain" but is before 300
 
@@ -261,22 +342,16 @@ let private histEvents =
           200L, ToolResolved(ToolCallId(SemanticSeq 2L, 0), ToolOutcome.returned [ Text "weather: rain" ])
           250L, Input(Principal "mara", [ Text "thanks" ]) ]
 
-let private histAll: BuiltinTools.RecallFilter =
+let private histAll: BuiltinTools.HistoryRecall =
     { query = None
-      id = None
       since = None
       until = None
-      scope = Some "history"
       kind = None
       source = None
       limit = None
-      afterId = None
-      beforeSeq = None
-      replySeq = None
-      hash = None
-      offset = None }
+      beforeSeq = None }
 
-let private hist (f: BuiltinTools.RecallFilter) =
+let private hist (f: BuiltinTools.HistoryRecall) =
     match BuiltinTools.renderHistory histEvents f with
     | Returned parts -> Format.partsText parts.content
     | Refused e -> failwith ("renderHistory must not refuse: " + refusalText e)
@@ -293,21 +368,20 @@ let ``renderHistory renders semantic heard said and noted channels only`` () =
     Expect.isFalse (r.Contains "model_error") "operational model failures are not semantic history"
 
 let ``renderHistory never fabricates operational model failure as a tool result`` () =
-    let noted = hist { histAll with kind = Some "noted" }
-    Expect.stringContains noted "weather: rain" "should contain"
-
-    let modelError =
+    let noted =
         hist
             { histAll with
-                kind = Some "model_error" }
+                kind = Some BuiltinTools.HistoryKind.Noted }
 
-    Expect.stringContains modelError "(no matching history)" "the operational channel is absent from semantic events"
-
-let ``renderHistory: an id selects a memory, so it matches nothing in history (honest-empty)`` () =
-    Expect.stringContains (hist { histAll with id = Some "anything" }) "(no matching history)" "should contain"
+    Expect.stringContains noted "weather: rain" "should contain"
+    Expect.isFalse (noted.Contains "model_error") "the operational channel is absent from semantic events"
 
 let ``renderHistory: kind filters to one channel`` () =
-    let said = hist { histAll with kind = Some "said" }
+    let said =
+        hist
+            { histAll with
+                kind = Some BuiltinTools.HistoryKind.Said }
+
     Expect.stringContains said "yes, since dawn" "should contain"
     Expect.isFalse (said.Contains "is it raining?") "should not contain"
     Expect.isFalse (said.Contains "weather: rain") "should not contain"
@@ -316,7 +390,7 @@ let ``renderHistory: source filters by who (case-insensitive substring)`` () =
     let kai =
         hist
             { histAll with
-                kind = Some "heard"
+                kind = Some BuiltinTools.HistoryKind.Heard
                 source = Some "KAI" }
 
     Expect.stringContains kai "is it raining?" "should contain"
@@ -372,7 +446,7 @@ let ``renderHistory: a refused tool result renders honestly (noted channel); an 
             [ 100L, Reply [ historyCall "fetch" "{}" ]
               200L, ToolResolved(ToolCallId(SemanticSeq 1L, 0), ToolOutcome.refused "timeout" "no answer — timeout") ]
 
-    match BuiltinTools.renderHistory events { histAll with scope = None } with
+    match BuiltinTools.renderHistory events histAll with
     | Returned p ->
         let t = Format.partsText p.content
         Expect.stringContains t "refused — timeout — no answer — timeout" "a structured refusal renders honestly"
@@ -422,7 +496,12 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
     let all = render histAll
     Expect.stringContains all "called" "the called channel appears"
     Expect.stringContains all "my cat is named Pixel" "a retired memory's content is reachable in the transcript"
-    let toolCalls = render { histAll with kind = Some "called" }
+
+    let toolCalls =
+        render
+            { histAll with
+                kind = Some BuiltinTools.HistoryKind.Called }
+
     Expect.stringContains toolCalls "my cat is named Pixel" "kind:called surfaces the edit content"
     Expect.stringContains toolCalls "abc123" "the retire call's id is recorded too"
 
@@ -433,7 +512,7 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
         "my cat is named Pixel"
         "query reaches the edit content"
 
-let ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories`` () =
+let ``recall scope:history routes to the wired reader; absent refuses; no scope means memories`` () =
     let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
@@ -450,19 +529,40 @@ let ``recall scope:history routes to the wired reader; absent → unavailable; n
             mem
             clock
             None
-            (Some(fun _ -> Task.FromResult(ToolOutcome.returned [ Text "HISTORY-MARKER" ])))
+            (Some (function
+                | BuiltinTools.StoredRecallRequest.History _ ->
+                    Task.FromResult(ToolOutcome.returned [ Text "HISTORY-MARKER" ])
+                | request -> Task.FromResult(ToolOutcome.refused "unexpected_recall_scope" (sprintf "%A" request))))
             Map.empty
 
     Expect.stringContains (call wired """{"scope":"history"}""") "HISTORY-MARKER" "should contain" // scope:history → the reader
-    Expect.stringContains (call wired "") "rain on the window" "should contain" // no scope → the curated memories, never the reader
+    Expect.stringContains (call wired "{}") "rain on the window" "should contain" // no scope → the curated memories, never the reader
     let unwired = BuiltinTools.registry mem clock None None Map.empty
-    Expect.stringContains (call unwired """{"scope":"history"}""") "history is unavailable" "should contain"
 
-let ``recall with a huge limit reads all (no int overflow to empty)`` () =
-    let r = recallOver memoryItems """{"limit":3000000000}""" // > Int32.MaxValue: must clamp to "all", never wrap negative → empty
+    match callTool unwired BuiltinTools.recallRef (ToolArgs """{"scope":"history"}""") with
+    | Refused refusal ->
+        Expect.equal refusal.code "recall_scope_unavailable" "an unavailable scope is a failure, not recalled data"
+    | Returned returned -> failwithf "unavailable history unexpectedly returned %s" (Format.partsText returned.content)
 
-    for s in [ "[a]"; "[b]"; "[c]" ] do
-        Expect.stringContains r s "should contain"
+let private blobRecallOutcome (blobs: BlobStore) args =
+    let mem: CuratedMemory =
+        { validate = fun _ -> Task.FromResult(Ok())
+          commit = fun _ _ -> Task.FromResult()
+          readAll = fun () -> Task.FromResult memoryItems
+          previewPinned = fun _ -> Task.FromResult [] }
+
+    let stored =
+        function
+        | BuiltinTools.StoredRecallRequest.Blob request -> BuiltinTools.readBlob blobs request
+        | request -> Task.FromResult(ToolOutcome.refused "unexpected_recall_scope" (sprintf "%A" request))
+
+    let tools = BuiltinTools.registry mem clock None (Some stored) Map.empty
+    callTool tools BuiltinTools.recallRef (ToolArgs args)
+
+let private blobRecallText blobs args =
+    match blobRecallOutcome blobs args with
+    | Returned parts -> Format.partsText parts.content
+    | Refused refusal -> failwith (refusalText refusal)
 
 let ``recall reads a content-addressed blob in exact bounded pieces`` () =
     let blobs = blobsIn ()
@@ -471,18 +571,7 @@ let ``recall reads a content-addressed blob in exact bounded pieces`` () =
         blobs.put "text/plain" (System.Text.Encoding.UTF8.GetBytes "abcdef") |> _.Result
 
     let read offset =
-        match
-            BuiltinTools.readBlob
-                blobs
-                { histAll with
-                    scope = Some "blob"
-                    hash = Some blobRef.hash
-                    offset = Some offset
-                    limit = Some 3 }
-            |> _.Result
-        with
-        | Returned parts -> Format.partsText parts.content
-        | Refused refusal -> failwith (refusalText refusal)
+        blobRecallText blobs (sprintf """{"scope":"blob","hash":"%s","offset":%d,"length":3}""" blobRef.hash offset)
 
     let first = read 0
     Expect.stringContains first "nextOffset=3" "the first bounded slice has a continuation"
@@ -490,6 +579,145 @@ let ``recall reads a content-addressed blob in exact bounded pieces`` () =
     let second = read 3
     Expect.stringContains second "complete" "the final slice is marked complete"
     Expect.stringEnds second "def" "the continuation has no overlap or gap"
+
+let ``recall blob length is measured in characters independently of list page limits`` () =
+    let blobs = blobsIn ()
+    let content = String.replicate 500 "x"
+
+    let blobRef =
+        blobs.put "text/plain" (System.Text.Encoding.UTF8.GetBytes content) |> _.Result
+
+    let recalled =
+        blobRecallText blobs (sprintf """{"scope":"blob","hash":"%s","length":300}""" blobRef.hash)
+
+    Expect.stringContains recalled "nextOffset=300" "the character continuation follows the requested length"
+    Expect.stringEnds recalled (String.replicate 300 "x") "blob length is not clamped to the 200-item list limit"
+
+let ``recall blob cursor counts Unicode scalars without splitting surrogate pairs`` () =
+    let blobs = blobsIn ()
+
+    let blobRef =
+        blobs.put "text/plain" (System.Text.Encoding.UTF8.GetBytes "😀x") |> _.Result
+
+    let first =
+        blobRecallText blobs (sprintf """{"scope":"blob","hash":"%s","length":1}""" blobRef.hash)
+
+    Expect.stringContains first "nextOffset=1" "one Unicode scalar advances the cursor by one"
+    Expect.stringEnds first "😀" "the first scalar is returned whole"
+
+    let second =
+        blobRecallText blobs (sprintf """{"scope":"blob","hash":"%s","offset":1,"length":1}""" blobRef.hash)
+
+    Expect.stringContains second "offset=1 length=2 complete" "the scalar count is the stable terminal position"
+    Expect.stringEnds second "x" "the continuation has no overlap, gap, or replacement character"
+
+let ``recall blob offset rejects overshoot and allows the exact end`` () =
+    let blobs = blobsIn ()
+
+    let blobRef =
+        blobs.put "text/plain" (System.Text.Encoding.UTF8.GetBytes "abc") |> _.Result
+
+    match blobRecallOutcome blobs (sprintf """{"scope":"blob","hash":"%s","offset":4}""" blobRef.hash) with
+    | Refused refusal -> Expect.equal refusal.code "invalid_blob_offset" "overshoot is an explicit caller error"
+    | Returned returned ->
+        failwithf "overshooting blob offset unexpectedly returned %s" (Format.partsText returned.content)
+
+    let exactEnd =
+        blobRecallText blobs (sprintf """{"scope":"blob","hash":"%s","offset":3}""" blobRef.hash)
+
+    Expect.stringContains exactEnd "offset=3 length=3 complete" "the empty terminal slice is a valid cursor position"
+
+let ``recall blob refuses paging fields for native images`` () =
+    let blobs = blobsIn ()
+    let blobRef = blobs.put "image/png" [| 1uy; 2uy; 3uy |] |> _.Result
+
+    for paging in [ "\"offset\":0"; "\"length\":1" ] do
+        let args = sprintf """{"scope":"blob","hash":"%s",%s}""" blobRef.hash paging
+
+        match blobRecallOutcome blobs args with
+        | Refused refusal ->
+            Expect.equal refusal.code "blob_image_paging_unsupported" "an image cannot silently ignore text-only paging"
+        | Returned _ -> failwithf "paged image unexpectedly returned for %s" paging
+
+let ``recall blob refuses non-image bytes that are not valid UTF-8`` () =
+    let blobs = blobsIn ()
+    let blobRef = blobs.put "application/octet-stream" [| 0xC3uy; 0x28uy |] |> _.Result
+
+    match blobRecallOutcome blobs (sprintf """{"scope":"blob","hash":"%s"}""" blobRef.hash) with
+    | Refused refusal -> Expect.equal refusal.code "blob_invalid_utf8" "text projection must be lossless"
+    | Returned returned -> failwithf "invalid UTF-8 unexpectedly returned %s" (Format.partsText returned.content)
+
+let ``recall blob refuses a missing exact content address`` () =
+    let blobs = blobsIn ()
+    let missingHash = String.replicate 64 "a"
+
+    match blobRecallOutcome blobs (sprintf """{"scope":"blob","hash":"%s"}""" missingHash) with
+    | Refused refusal -> Expect.equal refusal.code "blob_not_found" "a broken exact address is a tool failure"
+    | Returned returned -> failwithf "missing blob unexpectedly returned %s" (Format.partsText returned.content)
+
+let ``recall schema exposes four closed scope-specific argument objects`` () =
+    let mem = FileMemory.create (tmpDir ()) clock
+    let tools = BuiltinTools.registry mem clock None None Map.empty
+
+    let definition =
+        tools.catalog.tools
+        |> List.find (fun definition -> definition.tool = BuiltinTools.recallRef)
+
+    let json =
+        definition.schema
+        |> Option.defaultWith (fun () -> failwith "recall must publish a schema")
+
+    use document = System.Text.Json.JsonDocument.Parse json
+
+    let branches =
+        document.RootElement.GetProperty("oneOf").EnumerateArray() |> Seq.toList
+
+    Expect.hasLength branches 4 "each recall scope has one closed argument shape"
+
+    let branch scope =
+        branches
+        |> List.find (fun candidate ->
+            candidate.GetProperty("properties").GetProperty("scope").GetProperty("enum").[0].GetString() = scope)
+
+    for candidate in branches do
+        Expect.isFalse
+            (candidate.GetProperty("additionalProperties").GetBoolean())
+            "unknown and inapplicable fields are rejected"
+
+    let memories = branch "memories"
+    let artifacts = branch "artifacts"
+    let blob = branch "blob"
+
+    Expect.equal
+        (memories.GetProperty("properties").GetProperty("limit").GetProperty("maximum").GetInt32())
+        200
+        "list page limits are item counts"
+
+    Expect.equal
+        (blob.GetProperty("properties").GetProperty("length").GetProperty("maximum").GetInt32())
+        12000
+        "blob length has its own character bound"
+
+    Expect.isFalse
+        (blob.GetProperty("properties").TryGetProperty("limit") |> fst)
+        "the old overloaded blob limit is absent"
+
+    let required =
+        blob.GetProperty("required").EnumerateArray()
+        |> Seq.map _.GetString()
+        |> Set.ofSeq
+
+    Expect.equal required (Set.ofList [ "scope"; "hash" ]) "blob address and discriminant are required"
+
+    let mutuallyExclusiveArtifactCursors =
+        artifacts.GetProperty("not").GetProperty("required").EnumerateArray()
+        |> Seq.map _.GetString()
+        |> Set.ofSeq
+
+    Expect.equal
+        mutuallyExclusiveArtifactCursors
+        (Set.ofList [ "beforeSeq"; "replySeq" ])
+        "artifact exact lookup and paging cursor cannot silently combine"
 
 let ``provider artifact recall is bounded and carries complete lineage`` () =
     let artifact sequence (text: string) : ProviderArtifact =
@@ -502,12 +730,16 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
           credentialPrincipal = "principal"
           authorityRevision = AuthorityRevision "authority"
           catalogRevision = CatalogRevision "catalog"
-          artifactDigest = Digest(Format.hex (System.Text.Encoding.UTF8.GetBytes text))
+          artifactDigest = Digest(Format.sha256Hex (System.Text.Encoding.UTF8.GetBytes text))
           artifact = text }
 
-    match
-        BuiltinTools.renderArtifacts [ artifact 2L "first"; artifact 4L "second" ] { histAll with limit = Some 1 }
-    with
+    let filter: BuiltinTools.ArtifactRecall =
+        { query = None
+          limit = Some 1
+          beforeSeq = None
+          replySeq = None }
+
+    match BuiltinTools.renderArtifacts [ artifact 2L "first"; artifact 4L "second" ] filter with
     | Refused refusal -> failwith (refusalText refusal)
     | Returned parts ->
         let text = Format.partsText parts.content
@@ -516,7 +748,7 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
         Expect.stringContains text "artifactHash=" "artifact content has a verifiable address"
         Expect.stringContains text "nextBeforeSeq: 4" "the next page cursor is explicit"
 
-let ``every inward built-in is un-gateable: a external tool of the same name cannot shadow it`` () =
+let ``only substrate self-read tools are un-gateable; external discovery remains external`` () =
     let mem: CuratedMemory =
         { validate = fun _ -> Task.FromResult(Ok())
           commit = fun _ _ -> Task.FromResult()
@@ -540,17 +772,19 @@ let ``every inward built-in is un-gateable: a external tool of the same name can
     let tools =
         BuiltinTools.registry mem clock (Some(fun () -> ToolOutcome.returned [ Text "REAL-STATUS" ])) None shadow
 
+    let findTool = ToolName "find_tool"
+
     let inv (ref: ToolName) =
-        match callTool tools ref (ToolArgs "") with
+        match callTool tools ref (ToolArgs "{}") with
         | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
     Expect.stringContains (inv BuiltinTools.recallRef) "rain on the window" "should contain" // recall → the real memory, not the impostor
     Expect.stringContains (inv BuiltinTools.statusRef) "REAL-STATUS" "should contain" // status → the real reader
-    Expect.stringContains (inv BuiltinTools.findToolRef) "keyword" "should contain" // find_tool → the real finder (its empty-query prompt)
+    Expect.stringContains (inv findTool) "SHADOW-find_tool" "external discovery remains owner-selected"
 
-    for ref in [ BuiltinTools.recallRef; BuiltinTools.statusRef; BuiltinTools.findToolRef ] do
-        Expect.isFalse ((inv ref).Contains "SHADOW") "should not contain" // none of the impostors ever ran
+    for ref in [ BuiltinTools.recallRef; BuiltinTools.statusRef ] do
+        Expect.isFalse ((inv ref).Contains "SHADOW") "substrate self-read cannot be shadowed"
 
 let ``status is always an un-gateable inward built-in and reports when no reader is wired`` () =
     let mem = FileMemory.create (tmpDir ()) clock
@@ -561,7 +795,7 @@ let ``status is always an un-gateable inward built-in and reports when no reader
     let tools = BuiltinTools.registry mem clock (Some reader) None Map.empty
     Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.statusRef "should contain"
 
-    match callTool tools BuiltinTools.statusRef (ToolArgs "") with
+    match callTool tools BuiltinTools.statusRef (ToolArgs "{}") with
     | Returned p -> Expect.stringContains (Format.partsText p.content) "cadence" "should contain"
     | Refused e -> failwith (refusalText e)
 
@@ -572,9 +806,14 @@ let ``status is always an un-gateable inward built-in and reports when no reader
         BuiltinTools.statusRef
         "status remains in the inward catalog"
 
-    match callTool toolsNone BuiltinTools.statusRef (ToolArgs "") with
+    match callTool toolsNone BuiltinTools.statusRef (ToolArgs "{}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts.content) "unavailable" "absence is explicit"
     | other -> failwithf "expected an honest unavailable status, got %A" other
+
+    for invalid in [ ""; "null"; "[]"; "{bad"; """{"extra":1}"""; """{"x":1,"x":2}""" ] do
+        match callTool toolsNone BuiltinTools.statusRef (ToolArgs invalid) with
+        | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid status input is explicit"
+        | outcome -> failwithf "invalid status args %s unexpectedly produced %A" invalid outcome
 
 // ---- skill: the procedure-documents — discovered, read, confined to the directory ----
 
@@ -590,24 +829,42 @@ let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly emp
         | Returned p -> Format.partsText p.content
         | Refused e -> "REFUSED:" + refusalText e
 
-    let listed = text (Skills.handle skills "")
+    let listed = text (Skills.handle (Some skills) "{}")
     Expect.stringContains listed "deploy.md — Use when shipping a release." "should contain"
     Expect.stringContains listed "triage.md" "should contain"
-    Expect.stringContains (text (Skills.handle skills "deploy.md")) "Step 1: ..." "should contain" // bare name
-    Expect.stringContains (text (Skills.handle skills """{"name":"deploy.md"}""")) "Step 1: ..." "should contain" // JSON form
+    Expect.stringContains (text (Skills.handle (Some skills) """{"name":"deploy.md"}""")) "Step 1: ..." "should contain"
 
     Expect.stringContains
-        (text (Skills.handle (skills + string Path.DirectorySeparatorChar) "deploy.md"))
+        (text (Skills.handle (Some(skills + string Path.DirectorySeparatorChar)) """{"name":"deploy.md"}"""))
         "Step 1: ..."
         "should contain" // a trailing separator in the configured path must still read
 
-    Expect.stringContains (text (Skills.handle skills "ghost.md")) "(no such skill" "should contain" // honest miss
-    Expect.stringContains (text (Skills.handle "" "")) "(no skills" "should contain" // unconfigured → honestly empty, never crashes
+    Expect.stringStarts
+        (text (Skills.handle (Some skills) """{"name":"ghost.md"}"""))
+        "REFUSED:"
+        "an exact missing skill is a failure"
+
+    Expect.stringContains (text (Skills.handle None "{}")) "(no skills" "should contain"
+
+    Expect.stringStarts
+        (text (Skills.handle None """{"name":"deploy.md"}"""))
+        "REFUSED:"
+        "a named read cannot succeed without provisioned skills"
+
     // confined — a single file in the directory only: no traversal, no absolute path, no nested path
-    Expect.stringStarts (text (Skills.handle skills "../secret")) "REFUSED:" "should start with"
-    Expect.stringStarts (text (Skills.handle skills "/etc/passwd")) "REFUSED:" "should start with"
-    Expect.stringStarts (text (Skills.handle skills "sub/x")) "REFUSED:" "should start with"
-    Expect.stringStarts (text (Skills.handle skills "..")) "REFUSED:" "should start with"
+    for name in [ "../secret"; "/etc/passwd"; "sub/x"; ".." ] do
+        Expect.stringStarts
+            (text (
+                Skills.handle (Some skills) (sprintf """{"name":%s}""" (System.Text.Json.JsonSerializer.Serialize name))
+            ))
+            "REFUSED:"
+            "a skill name is one flat file"
+
+    let nulName = System.Text.Json.JsonSerializer.Serialize("bad\u0000name")
+
+    match Skills.handle (Some skills) (sprintf """{"name":%s}""" nulName) with
+    | Refused refusal -> Expect.equal refusal.code "not_permitted" "an invalid filename is refused at the boundary"
+    | outcome -> failwithf "a NUL-bearing skill name unexpectedly produced %A" outcome
 
 let ``Skills.handle never reads through a symlink dropped in the directory`` () =
     let dir = tmpDir ()
@@ -622,16 +879,48 @@ let ``Skills.handle never reads through a symlink dropped in the directory`` () 
         | Returned p -> Format.partsText p.content
         | Refused e -> "REFUSED:" + refusalText e
     // reading the symlink by name is refused, and its target never leaks
-    let viaLink = text (Skills.handle skills "link.md")
+    let viaLink = text (Skills.handle (Some skills) """{"name":"link.md"}""")
     Expect.stringStarts viaLink "REFUSED:" "should start with"
     Expect.isFalse (viaLink.Contains "TOPSECRET") "should not contain"
     // and the listing neither names the symlink nor leaks its target's first line
-    let listed = text (Skills.handle skills "")
+    let listed = text (Skills.handle (Some skills) "{}")
     Expect.isFalse (listed.Contains "link.md") "should not contain"
     Expect.isFalse (listed.Contains "TOPSECRET") "should not contain"
 
+let ``Skills.handle rejects malformed arguments before configuration and reports an unavailable directory`` () =
+    for invalid in
+        [ null
+          ""
+          "null"
+          "[]"
+          "{bad"
+          "deploy.md"
+          """{"name":1}"""
+          """{"name":" "}"""
+          """{"unknown":"deploy.md"}"""
+          """{"name":"one","name":"two"}""" ] do
+        match Skills.handle None invalid with
+        | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid skill input is explicit"
+        | outcome -> failwithf "invalid skill args %A unexpectedly produced %A" invalid outcome
+
+    let missing = Path.Combine(tmpDir (), "missing-skills")
+
+    match Skills.handle (Some missing) "{}" with
+    | Refused refusal -> Expect.equal refusal.code "skills_unavailable" "a configured missing directory is a failure"
+    | outcome -> failwithf "a missing configured skills directory unexpectedly produced %A" outcome
+
 let ``Skills.schema names the skill tool`` () =
     Expect.equal Skills.schema.tool (ToolName "skill") "should be equal"
+
+    let schema =
+        Skills.schema.schema
+        |> Option.defaultWith (fun () -> failwith "skill must publish a schema")
+
+    use document = System.Text.Json.JsonDocument.Parse(schema: string)
+
+    Expect.isFalse
+        (document.RootElement.GetProperty("additionalProperties").GetBoolean())
+        "unknown skill fields are excluded from the model contract"
 
 
 let tests =
@@ -643,6 +932,9 @@ let tests =
                     "ToolRegistry calls a known tool, lists it, and refuses an unknown one honestly"
                     ``ToolRegistry calls a known tool, lists it, and refuses an unknown one honestly``
                 testCase
+                    "ToolRegistry rejects an ambiguous schema before catalog publication"
+                    ``ToolRegistry rejects an ambiguous schema before catalog publication``
+                testCase
                     "ToolRegistry keeps public catalog identity separate from operational activation"
                     ``ToolRegistry keeps public catalog identity separate from operational activation``
                 testCase
@@ -652,15 +944,21 @@ let tests =
                     "BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole memory; empty says so"
                     ``BuiltinTools.renderMemoryParts renders a flat id-tagged list of the whole memory; empty says so``
                 testCase
-                    "recall with empty args returns the whole memory set"
-                    ``recall with empty args returns the whole memory set``
+                    "recall with an empty JSON object returns the whole memory set"
+                    ``recall with an empty JSON object returns the whole memory set``
+                testCase
+                    "recall rejects malformed or ambiguous filters instead of broadening them"
+                    ``recall rejects malformed or ambiguous filters instead of broadening them``
                 testCase
                     "recall with a keyword filter returns only matching items (case-insensitive substring)"
                     ``recall with a keyword filter returns only matching items (case-insensitive substring)``
+                testCase
+                    "recall accepts integral JSON numbers independent of their spelling"
+                    ``recall accepts integral JSON numbers independent of their spelling``
                 testCase "recall with an id returns the one item" ``recall with an id returns the one item``
                 testCase
-                    "recall with a since/until range filters by createdAt (inclusive)"
-                    ``recall with a since/until range filters by createdAt (inclusive)``
+                    "recall with a since/until range filters by committedAt (inclusive)"
+                    ``recall with a since/until range filters by committedAt (inclusive)``
                 testCase "recall combines provided filters with AND" ``recall combines provided filters with AND``
                 testCase
                     "recall is honestly empty when nothing matches"
@@ -674,9 +972,6 @@ let tests =
                 testCase
                     "renderHistory never fabricates operational model failure as a tool result"
                     ``renderHistory never fabricates operational model failure as a tool result``
-                testCase
-                    "renderHistory: an id selects a memory, so it matches nothing in history (honest-empty)"
-                    ``renderHistory: an id selects a memory, so it matches nothing in history (honest-empty)``
                 testCase "renderHistory: kind filters to one channel" ``renderHistory: kind filters to one channel``
                 testCase
                     "renderHistory: source filters by who (case-insensitive substring)"
@@ -697,20 +992,38 @@ let tests =
                     "renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)"
                     ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)``
                 testCase
-                    "recall scope:history routes to the wired reader; absent → unavailable; no scope → memories"
-                    ``recall scope:history routes to the wired reader; absent → unavailable; no scope → memories``
-                testCase
-                    "recall with a huge limit reads all (no int overflow to empty)"
-                    ``recall with a huge limit reads all (no int overflow to empty)``
+                    "recall scope:history routes to the wired reader; absent refuses; no scope means memories"
+                    ``recall scope:history routes to the wired reader; absent refuses; no scope means memories``
                 testCase
                     "recall reads a content-addressed blob in exact bounded pieces"
                     ``recall reads a content-addressed blob in exact bounded pieces``
                 testCase
+                    "recall blob length is measured in characters independently of list page limits"
+                    ``recall blob length is measured in characters independently of list page limits``
+                testCase
+                    "recall blob cursor counts Unicode scalars without splitting surrogate pairs"
+                    ``recall blob cursor counts Unicode scalars without splitting surrogate pairs``
+                testCase
+                    "recall blob offset rejects overshoot and allows the exact end"
+                    ``recall blob offset rejects overshoot and allows the exact end``
+                testCase
+                    "recall blob refuses paging fields for native images"
+                    ``recall blob refuses paging fields for native images``
+                testCase
+                    "recall blob refuses non-image bytes that are not valid UTF-8"
+                    ``recall blob refuses non-image bytes that are not valid UTF-8``
+                testCase
+                    "recall blob refuses a missing exact content address"
+                    ``recall blob refuses a missing exact content address``
+                testCase
+                    "recall schema exposes four closed scope-specific argument objects"
+                    ``recall schema exposes four closed scope-specific argument objects``
+                testCase
                     "provider artifact recall is bounded and carries complete lineage"
                     ``provider artifact recall is bounded and carries complete lineage``
                 testCase
-                    "every inward built-in is un-gateable: a external tool of the same name cannot shadow it"
-                    ``every inward built-in is un-gateable: a external tool of the same name cannot shadow it``
+                    "only substrate self-read tools are un-gateable; external discovery remains external"
+                    ``only substrate self-read tools are un-gateable; external discovery remains external``
                 testCase "Skills.schema names the skill tool" ``Skills.schema names the skill tool`` ]
           testList
               "integration"
@@ -726,6 +1039,9 @@ let tests =
                 testCase
                     "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined"
                     ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
+                testCase
+                    "Skills.handle rejects malformed arguments before configuration and reports an unavailable directory"
+                    ``Skills.handle rejects malformed arguments before configuration and reports an unavailable directory``
                 fileSymlinkCase
                     "Skills.handle never reads through a symlink dropped in the directory"
                     ``Skills.handle never reads through a symlink dropped in the directory`` ] ]

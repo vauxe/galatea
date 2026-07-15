@@ -6,7 +6,6 @@
 
   <ItemGroup>
     <Compile Include="Types.fs" />
-    <Compile Include="Memory.fs" />
     <Compile Include="Serialization.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Persistence.fs" />

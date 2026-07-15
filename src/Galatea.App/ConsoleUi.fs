@@ -17,9 +17,9 @@ module ConsoleUi =
             sprintf "effect %d:%d is blocked — %s" sequence index detail
         | FrameOverflowed overflow ->
             sprintf
-                "the standing frame does not fit (%d required, %d available)"
-                overflow.requiredChars
-                overflow.budgetChars
+                "the standing frame does not fit (required %d, available %d; UTF-16-based charge units)"
+                overflow.requiredCodeUnits
+                overflow.budgetCodeUnits
 
     let deliveryLine (SemanticSeq sequence) (text: string) =
         JsonSerializer.Serialize {| sequence = sequence; text = text |}
@@ -29,7 +29,6 @@ module ConsoleUi =
     // stable idempotency key for redirected or machine-consumed output.
     let create () : OutputSink =
         { deliver = fun sequence text -> task { printfn "%s" (deliveryLine sequence text) }
-          stream = ignore
           notify =
             fun n ->
                 task {

@@ -55,27 +55,39 @@ let ``Program.parseImageCommand splits path and caption, supporting quoted paths
         ("C:\\Users\\Ada\\My Photos\\a.png", "")
         "quoted Windows path may contain spaces"
 
-let ``Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored``
-    ()
-    =
-    let flags, pos =
-        Program.parseArgs
+let ``Program.parseArgs returns one typed interpretation of a valid command line`` () =
+    Expect.equal
+        (Program.parseArgs
             [| "--role"
                "scholar"
-               "/srv/store"
                "--project"
                "/p"
+               "--store"
+               "/s"
                "--config"
-               "/c.json" |]
+               "/c.json" |])
+        { role = Some "scholar"
+          project = Some "/p"
+          store = Some "/s"
+          config = Some "/c.json" }
+        "every supported option has exactly one typed destination"
 
-    Expect.equal (Map.tryFind "role" flags) (Some "scholar") "a --key value pair is read"
-    Expect.equal (Map.tryFind "project" flags) (Some "/p") "another pair is read"
-    Expect.equal (Map.tryFind "config" flags) (Some "/c.json") "and another"
-    Expect.equal pos [ "/srv/store" ] "a bare arg remains an unexpected positional"
-    let flags2, pos2 = Program.parseArgs [| "/store"; "--store" |] // trailing valueless flag
-    Expect.equal pos2 [ "/store" ] "the positional still parses as unexpected"
-    Expect.isFalse (Map.containsKey "store" flags2) "a trailing valueless flag is dropped, not assigned an empty value"
-    Expect.equal (Program.parseArgs [||]) (Map.empty, []) "no args → no flags, no positionals"
+    Expect.equal
+        (Program.parseArgs [||])
+        { role = None
+          project = None
+          store = None
+          config = None }
+        "an empty command line has no explicit selections"
+
+let ``Program.parseArgs rejects ambiguous command lines instead of continuing`` () =
+    [ [| "--confg"; "revoke.json" |], "an unknown option"
+      [| "--config=revoke.json" |], "an unsupported equals form"
+      [| "--config" |], "a missing value"
+      [| "--role"; "one"; "--role"; "two" |], "a duplicate option"
+      [| "unexpected" |], "a positional argument" ]
+    |> List.iter (fun (argv, reason) ->
+        Expect.throws (fun () -> Program.parseArgs argv |> ignore) (reason + " must reject the complete invocation"))
 
 let ``Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role`` () =
     let cfgRoot = tmpDir ()
@@ -128,6 +140,47 @@ let ``Program.resolveStore uses only --store or the derived role-project store``
         (Layout.derivedStore "default" project)
         "without --store, the store is derived from role and project"
 
+let ``Program.ownerConfigFiles never grants authority from an implicitly selected project`` () =
+    let project = Path.Combine(tmpDir (), "untrusted-project")
+    let explicit = Path.Combine(project, "owner-selected.json")
+    let implicitFiles, implicitRequired = Program.ownerConfigFiles None
+    let explicitFiles, explicitRequired = Program.ownerConfigFiles (Some explicit)
+
+    Expect.isFalse
+        (implicitFiles
+         |> List.exists (fun path -> path.StartsWith(project, StringComparison.Ordinal)))
+        "selecting a project does not add project-local authority files"
+
+    Expect.equal implicitRequired None "without --config only optional user-root files are considered"
+
+    Expect.equal
+        explicitRequired
+        (Some(Path.GetFullPath explicit))
+        "an owner may still select any config file explicitly"
+
+    Expect.throws
+        (fun () -> Program.ownerConfigFiles (Some "") |> ignore)
+        "an explicit but empty --config value is rejected"
+
+let ``Layout rejects relative XDG roots instead of resolving them through the current directory`` () =
+    let previousConfig = Environment.GetEnvironmentVariable "XDG_CONFIG_HOME"
+    let previousState = Environment.GetEnvironmentVariable "XDG_STATE_HOME"
+
+    try
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", ".project-config")
+        Environment.SetEnvironmentVariable("XDG_STATE_HOME", ".project-state")
+
+        Expect.throws
+            (fun () -> Layout.configHome () |> ignore)
+            "a relative config root must never discover authority under the current project"
+
+        Expect.throws
+            (fun () -> Layout.stateHome () |> ignore)
+            "a relative state root must never place an instance under the current project"
+    finally
+        Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", previousConfig)
+        Environment.SetEnvironmentVariable("XDG_STATE_HOME", previousState)
+
 let ``Program.classifyInput routes EOF / blank / image-command / speech`` () =
     Expect.equal (Program.classifyInput null) Program.Eof "null is EOF"
     Expect.equal (Program.classifyInput "   ") Program.Blank "whitespace-only is blank"
@@ -144,14 +197,6 @@ let ``Format.imageMediaTypeOf maps known extensions case-insensitively, None oth
     Expect.equal (Format.imageMediaTypeOf "notes.txt") None "non-image extension → None"
     Expect.equal (Format.imageMediaTypeOf "noext") None "no extension → None"
 
-let ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise`` () =
-    Expect.equal (Format.jsonFieldOrBare "query" "weather") "weather" "bare keyword passes through"
-    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":\"cats\"}") "cats" "named field read"
-    Expect.equal (Format.jsonFieldOrBare "query" "{\"other\":\"x\"}") "" "missing field → empty"
-    Expect.equal (Format.jsonFieldOrBare "query" "{\"query\":5}") "" "non-string field → empty"
-    Expect.equal (Format.jsonFieldOrBare "query" "{bad json") "" "malformed JSON → empty, never a throw"
-    Expect.equal (Format.jsonFieldOrBare "query" null) "" "null → empty"
-
 let tests =
     testList
         "Galatea.App.UtilityTests"
@@ -167,8 +212,11 @@ let tests =
                     "Program.parseImageCommand splits path and caption, supporting quoted paths with spaces"
                     ``Program.parseImageCommand splits path and caption, supporting quoted paths with spaces``
                 testCase
-                    "Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored"
-                    ``Program.parseArgs splits --key value flags from unexpected positional args; a valueless trailing flag is ignored``
+                    "Program.parseArgs returns one typed interpretation of a valid command line"
+                    ``Program.parseArgs returns one typed interpretation of a valid command line``
+                testCase
+                    "Program.parseArgs rejects ambiguous command lines instead of continuing"
+                    ``Program.parseArgs rejects ambiguous command lines instead of continuing``
                 testCase
                     "Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role"
                     ``Program.resolveRole requires an explicit role or configured default and does not auto-pick a lone role``
@@ -176,11 +224,14 @@ let tests =
                     "Program.resolveStore uses only --store or the derived role-project store"
                     ``Program.resolveStore uses only --store or the derived role-project store``
                 testCase
+                    "Program.ownerConfigFiles never grants authority from an implicitly selected project"
+                    ``Program.ownerConfigFiles never grants authority from an implicitly selected project``
+                testCase
+                    "Layout rejects relative XDG roots instead of resolving them through the current directory"
+                    ``Layout rejects relative XDG roots instead of resolving them through the current directory``
+                testCase
                     "Program.classifyInput routes EOF / blank / image-command / speech"
                     ``Program.classifyInput routes EOF / blank / image-command / speech``
                 testCase
                     "Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise"
-                    ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise``
-                testCase
-                    "Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise"
-                    ``Format.jsonFieldOrBare reads a bare keyword or a named string field, honest-empty otherwise`` ] ]
+                    ``Format.imageMediaTypeOf maps known extensions case-insensitively, None otherwise`` ] ]

@@ -23,22 +23,21 @@ depends on the reach and provider access configured by the owner.
 - Tool and provider output is untrusted content even when attributed and
   bounded; it may be false, stale, or prompt-injecting.
 
-## Target Contract
+## Effect Contract
 
-[ARCHITECTURE.md](ARCHITECTURE.md) additionally requires revocable config
-layers, ingress-bound principals, separate semantic and operational records,
-attempt-before-external-IO authority for adapter activation, provider dispatch,
-and tool effects, attempt-generation fencing, `Returned | Refused | Uncertain`,
-quiescence barriers for possibly live targets, de-publication before resource
-drain, bounded reconciliation without blind replay, coordinated durable
-blob-before-reference publication, and resource limits that never grant reach.
-`Returned` proves only that the bound adapter supplied content, not that the
-content is true or its business goal succeeded.
+The binding rules are the numbered invariants in
+[ARCHITECTURE.md](ARCHITECTURE.md#invariants): a durable attempt before
+provider dispatch or effectful tool IO (I3, I6), three-state tool outcomes
+with an independent quiescence barrier and reconcile-without-replay (I6–I7,
+I12), blob publication before reference (I10), and revocable complete-domain
+config authority (I11). `Returned` proves only that the bound adapter supplied
+content, not that the content is true or its business goal succeeded (I6).
 
 Implemented and deferred boundaries are listed in
-[README.md § Current Status](README.md#current-status). Detailed confinement
-requirements remain target contracts in [docs/sandbox.md](docs/sandbox.md), not
-claims about the current unconfined adapters.
+[README.md § Current Status](README.md#current-status); guards G1–G6 bind
+deferred features before they exist. The current unconfined process boundary
+and the evidence rules for any future sandbox backend are in
+[docs/sandbox.md](docs/sandbox.md).
 
 ## Reporting
 

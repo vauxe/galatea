@@ -1,140 +1,129 @@
 namespace Galatea.Core
 
-open System.Security.Cryptography
-open System.Text
-
 module Assemble =
 
-    let private sequenceValue (SemanticSeq sequence) = sequence
+    // Every public budget is an int. One value above Int32.MaxValue therefore preserves the only overflow distinction
+    // admission needs without allocating unbounded arithmetic for impossible frames.
+    let private aboveMaximumBudget = int64 System.Int32.MaxValue + 1L
 
-    let private addLength left right =
-        if left >= System.Int32.MaxValue - right then
-            System.Int32.MaxValue
+    let private addCharge left right =
+        if left >= aboveMaximumBudget - right then
+            aboveMaximumBudget
         else
             left + right
 
-    let private sumLength values = values |> Seq.fold addLength 0
+    let private sumCharge values = values |> Seq.fold addCharge 0L
 
     let private decimalLength (value: int64) =
-        value.ToString(System.Globalization.CultureInfo.InvariantCulture).Length
+        int64 (value.ToString(System.Globalization.CultureInfo.InvariantCulture).Length)
 
     // Charge the same length-prefixed structure used by Canonical.fields without allocating a string of that size.
     // This makes empty roles, sources, containers, and protocol cases visible to the budget instead of treating them
-    // as free. It remains a deterministic character measure, not a provider token estimate.
-    let private fieldLength valueLength =
-        sumLength [ decimalLength (int64 valueLength); 1; valueLength ]
+    // as free. It remains a deterministic UTF-16-based charge, not a provider token estimate.
+    let private fieldCharge valueCharge =
+        sumCharge [ decimalLength valueCharge; 1L; valueCharge ]
 
-    let private fieldsLength valueLengths =
-        valueLengths |> Seq.map fieldLength |> sumLength
+    let private fieldsCharge valueCharges =
+        valueCharges |> Seq.map fieldCharge |> sumCharge
 
-    let private optionalLength =
+    let private optionalCharge =
         function
-        | None -> fieldsLength [ "none".Length ]
-        | Some valueLength -> fieldsLength [ "some".Length; valueLength ]
+        | None -> fieldsCharge [ int64 "none".Length ]
+        | Some valueCharge -> fieldsCharge [ int64 "some".Length; valueCharge ]
 
-    let private stageText =
+    let private contentCharge =
         function
-        | AttemptOpened -> "attempt_opened"
-        | Dispatched -> "dispatched"
-        | ResponseReceived -> "response_received"
-        | Cleanup -> "cleanup"
-
-    let private contentLength =
-        function
-        | Text text -> fieldsLength [ "text".Length; text.Length ]
+        | Text text -> fieldsCharge [ int64 "text".Length; int64 text.Length ]
         | Image blob ->
             if blob.byteLength <= 0L then
-                System.Int32.MaxValue
+                aboveMaximumBudget
             else
                 let metadata =
-                    fieldsLength
-                        [ "image".Length
-                          blob.hash.Length
-                          blob.mediaType.Length
+                    fieldsCharge
+                        [ int64 "image".Length
+                          int64 blob.hash.Length
+                          int64 blob.mediaType.Length
                           decimalLength blob.byteLength ]
 
                 // A conservative native-image charge: fixed request structure plus base64-scale payload.
-                let maxBytes = max 0L ((int64 System.Int32.MaxValue - int64 metadata - 4096L) / 4L)
-                let boundedBytes = min blob.byteLength maxBytes
-                addLength metadata (int (4096L + boundedBytes * 4L))
+                let payload =
+                    if blob.byteLength > (aboveMaximumBudget - 4096L) / 4L then
+                        aboveMaximumBudget
+                    else
+                        4096L + blob.byteLength * 4L
+
+                addCharge metadata payload
         | Referenced reference ->
-            fieldsLength
-                [ "referenced".Length
-                  (ContentRef.render reference).Length
-                  reference.blob.hash.Length
-                  reference.blob.mediaType.Length
+            fieldsCharge
+                [ int64 "referenced".Length
+                  int64 (ContentRef.render reference).Length
+                  int64 reference.blob.hash.Length
+                  int64 reference.blob.mediaType.Length
                   decimalLength reference.blob.byteLength ]
 
-    let partsLength parts =
-        parts |> Seq.map contentLength |> sumLength
+    let partsCharge parts =
+        parts |> Seq.map contentCharge |> sumCharge
 
-    let private outcomeLength =
+    let private outcomeCharge outcome =
+        fieldsCharge [ int64 "outcome".Length; outcome |> ToolOutcome.project |> partsCharge ]
+
+    let private messagePartCharge =
         function
-        | Returned returned -> fieldsLength [ "returned".Length; partsLength returned.content ]
-        | Refused refusal -> fieldsLength [ "refused".Length; refusal.code.Length; refusal.detail.Length ]
-        | Uncertain uncertainty ->
-            let evidenceLength =
-                uncertainty.evidence |> Option.map (Image >> contentLength) |> optionalLength
+        | MessagePart.Content part -> fieldsCharge [ int64 "content".Length; contentCharge part ]
+        | MessagePart.ToolCall call ->
+            let (ToolCallId(SemanticSeq sequence, index)) = call.id
+            let (ToolName name) = call.contract.name
+            let (Digest digest) = call.contract.contractDigest
+            let (ToolArgs args) = call.args
 
-            fieldsLength
-                [ "uncertain".Length
-                  (stageText uncertainty.stage).Length
-                  uncertainty.code.Length
-                  uncertainty.detail.Length
-                  evidenceLength ]
-
-    let private messagePartLength =
-        function
-        | MessagePart.Content part -> fieldsLength [ "content".Length; contentLength part ]
-        | MessagePart.ToolCall(ToolCallId(SemanticSeq sequence, index), contract, ToolArgs args) ->
-            let (ToolName name) = contract.name
-            let (Digest digest) = contract.contractDigest
-
-            fieldsLength
-                [ "call".Length
+            fieldsCharge
+                [ int64 "call".Length
                   decimalLength sequence
                   decimalLength (int64 index)
-                  name.Length
-                  digest.Length
-                  args.Length ]
+                  int64 name.Length
+                  int64 digest.Length
+                  int64 args.Length ]
         | MessagePart.ToolResult(ToolCallId(SemanticSeq sequence, index), outcome) ->
-            fieldsLength
-                [ "result".Length
+            fieldsCharge
+                [ int64 "result".Length
                   decimalLength sequence
                   decimalLength (int64 index)
-                  outcomeLength outcome ]
+                  outcomeCharge outcome ]
 
-    let messageLength message =
-        let sourceLength =
+    let messageCharge message =
+        let sourceCharge =
             message.source
             |> Option.map (fun (SemanticSeq sequence) -> decimalLength sequence)
-            |> optionalLength
+            |> optionalCharge
 
-        let roleLength =
+        let roleCharge =
             match message.role with
-            | User(Principal principal) -> fieldsLength [ "user".Length; principal.Length ]
-            | Agent -> fieldsLength [ "agent".Length ]
-            | Tool -> fieldsLength [ "tool".Length ]
+            | User(Principal principal) -> fieldsCharge [ int64 "user".Length; int64 principal.Length ]
+            | Agent -> fieldsCharge [ int64 "agent".Length ]
+            | Tool -> fieldsCharge [ int64 "tool".Length ]
 
-        let contentLength = message.content |> Seq.map messagePartLength |> sumLength
-        let artifactLength = message.artifact |> Option.map String.length |> optionalLength
-        fieldsLength [ sourceLength; roleLength; contentLength; artifactLength ]
+        let contentCharge = message.content |> Seq.map messagePartCharge |> sumCharge
 
-    let messagesLength messages =
-        messages |> Seq.map messageLength |> sumLength
+        let artifactCharge =
+            message.artifact |> Option.map (String.length >> int64) |> optionalCharge
 
-    let private catalogLength catalog =
+        fieldsCharge [ sourceCharge; roleCharge; contentCharge; artifactCharge ]
+
+    let messagesCharge messages =
+        messages |> Seq.map messageCharge |> sumCharge
+
+    let private catalogCharge catalog =
         catalog.tools
         |> Seq.map (fun tool ->
             let (ToolName name) = tool.tool
             let (Digest digest) = tool.contract.contractDigest
 
-            fieldsLength
-                [ name.Length
-                  digest.Length
-                  tool.description.Length
-                  (tool.schema |> Option.map String.length |> optionalLength) ])
-        |> sumLength
+            fieldsCharge
+                [ int64 name.Length
+                  int64 digest.Length
+                  int64 tool.description.Length
+                  (tool.schema |> Option.map (String.length >> int64) |> optionalCharge) ])
+        |> sumCharge
 
     let private frame label parts =
         match parts with
@@ -145,30 +134,72 @@ module Assemble =
         frame "Constitution — seeded required context:" genesis.constitution
         @ frame "Pinned — model-authored, furnished every model call:" standing
 
-    let private elisionText cut =
-        let (SemanticSeq first) = cut.omitted.first
-        let (SemanticSeq last) = cut.omitted.last
+    let private elisionText (cut: ElisionCut) =
+        let (SemanticSeq first) = cut.first
+        let (SemanticSeq last) = cut.last
 
         sprintf "semantic history seq %d..%d omitted" first last
 
     let private elisionParts cut =
         frame "Elision — substrate projection metadata:" [ Text(elisionText cut) ]
 
+    let private elisionBefore systemCharge (SemanticSeq firstKept) =
+        let cut =
+            { first = SemanticSeq 1L
+              last = SemanticSeq(firstKept - 1L) }
+
+        cut, addCharge systemCharge (partsCharge (elisionParts cut))
+
     let systemParts prompt =
         prompt.system
         @ (prompt.elision |> Option.map elisionParts |> Option.defaultValue [])
 
-    let private inputLength systemLength recentLength catalogLength =
-        fieldsLength [ systemLength; recentLength; catalogLength ]
+    let private frameChargeFrom systemCharge recentCharge catalogCharge =
+        fieldsCharge [ systemCharge; recentCharge; catalogCharge ]
 
-    let inputChars prompt =
-        inputLength (partsLength (systemParts prompt)) (messagesLength prompt.recent) (catalogLength prompt.catalog)
+    let frameCharge prompt =
+        frameChargeFrom (partsCharge (systemParts prompt)) (messagesCharge prompt.recent) (catalogCharge prompt.catalog)
+
+    type FrameDraft =
+        private
+            { systemParts: ContentPart list
+              elisionCut: ElisionCut option
+              messages: Message list
+              toolCatalog: ToolCatalogView
+              semanticHead: SemanticSeq
+              systemCharge: int64
+              catalogCharge: int64 }
 
     type private SemanticGroup =
         { first: SemanticSeq
-          messages: Message list }
+          messages: Message list
+          charge: int64
+          replyLed: bool }
 
-    let private projectEvent source =
+    type FrameProjection =
+        private
+            { systemParts: ContentPart list
+              groups: SemanticGroup array
+              messages: Message list
+              toolCatalog: ToolCatalogView
+              semanticHead: SemanticSeq
+              systemCharge: int64
+              recentCharge: int64
+              catalogCharge: int64 }
+
+    type FitProbe =
+        private
+            { budgetCodeUnits: int64
+              systemCharge: int64
+              catalogCharge: int64
+              semanticHead: SemanticSeq
+              baseAppendCapacity: int64 option
+              baseEndsInReplyGroup: bool
+              mandatoryFits: bool }
+
+    // The canonical Event -> Message projection is also used by App's standing-frame admission proof. Keeping one
+    // projector prevents that proof from drifting from assembly.
+    let projectEventAt source =
         function
         | Input(principal, parts) ->
             { source = Some source
@@ -176,20 +207,9 @@ module Assemble =
               content = parts |> List.map MessagePart.Content
               artifact = None }
         | Reply parts ->
-            let content =
-                parts
-                |> List.mapFold
-                    (fun callIndex part ->
-                        match part with
-                        | ReplyPart.Content content -> MessagePart.Content content, callIndex
-                        | ReplyPart.ToolCall(contract, args) ->
-                            MessagePart.ToolCall(ToolCallId(source, callIndex), contract, args), callIndex + 1)
-                    0
-                |> fst
-
             { source = Some source
               role = Agent
-              content = content
+              content = ReplyPart.project source parts
               artifact = None }
         | ToolResolved(id, outcome) ->
             { source = Some source
@@ -199,14 +219,21 @@ module Assemble =
 
     // Inputs are independently meaningful append-order facts. A reply and the ordered tool outcomes immediately
     // following it form one indivisible group. This boundary is about causal projection, not whether cadence rests.
-    let private projectGroups events =
+    let private group first replyLed messages =
+        { first = first
+          messages = messages
+          charge = messagesCharge messages
+          replyLed = replyLed }
+
+    let private projectGroupsFrom firstSequence events =
         let indexed =
-            events |> List.mapi (fun index event -> SemanticSeq(int64 index + 1L), event)
+            events
+            |> List.mapi (fun index event -> SemanticSeq(firstSequence + int64 index), event)
 
         let rec takeToolOutcomes collected =
             function
             | (source, (ToolResolved _ as event)) :: tail ->
-                takeToolOutcomes (projectEvent source event :: collected) tail
+                takeToolOutcomes (projectEventAt source event :: collected) tail
             | remaining -> List.rev collected, remaining
 
         let rec collect groups =
@@ -214,20 +241,54 @@ module Assemble =
             | [] -> List.rev groups
             | (source, (Reply _ as event)) :: tail ->
                 let outcomes, remaining = takeToolOutcomes [] tail
+                let messages = projectEventAt source event :: outcomes
 
-                collect
-                    ({ first = source
-                       messages = projectEvent source event :: outcomes }
-                     :: groups)
-                    remaining
-            | (source, event) :: tail ->
-                collect
-                    ({ first = source
-                       messages = [ projectEvent source event ] }
-                     :: groups)
-                    tail
+                collect (group source true messages :: groups) remaining
+            | (source, event) :: tail -> collect (group source false [ projectEventAt source event ] :: groups) tail
 
         collect [] indexed
+
+    let private projectGroups events = projectGroupsFrom 1L events
+
+    let private prepareFrom
+        (system: ContentPart list)
+        systemCharge
+        (catalog: ToolCatalogView)
+        catalogChargeValue
+        (events: Event list)
+        =
+        let groups = projectGroups events |> List.toArray
+        let messages = groups |> Array.toList |> List.collect _.messages
+
+        { systemParts = system
+          groups = groups
+          messages = messages
+          toolCatalog = catalog
+          semanticHead = SemanticSeq(int64 events.Length)
+          systemCharge = systemCharge
+          recentCharge = groups |> Seq.map _.charge |> sumCharge
+          catalogCharge = catalogChargeValue }
+
+    let prepare
+        (budget: FrameBudget)
+        (genesis: Genesis)
+        (standing: StandingMaterial)
+        (catalog: ToolCatalogView)
+        (events: Event list)
+        : Result<FrameProjection, FrameOverflow> =
+        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
+        let system = frameSystem genesis standing
+        let systemCharge = partsCharge system
+        let catalogChargeValue = catalogCharge catalog
+        let mandatory = frameChargeFrom systemCharge 0 catalogChargeValue
+
+        // Mandatory material is authoritative and cannot be elided. Gate it before inspecting semantic history.
+        if mandatory > budgetCodeUnits then
+            Error
+                { budgetCodeUnits = budgetCodeUnits
+                  requiredCodeUnits = mandatory }
+        else
+            Ok(prepareFrom system systemCharge catalog catalogChargeValue events)
 
     let private canonicalContent =
         function
@@ -246,32 +307,17 @@ module Assemble =
                   reference.blob.mediaType
                   reference.blob.byteLength.ToString(System.Globalization.CultureInfo.InvariantCulture) ]
 
-    let private canonicalOutcome =
-        function
-        | Returned returned ->
-            Canonical.fields
-                [ "returned"
-                  returned.content |> List.map canonicalContent |> Canonical.fields ]
-        | Refused refusal -> Canonical.fields [ "refused"; refusal.code; refusal.detail ]
-        | Uncertain uncertainty ->
-            let evidence =
-                uncertainty.evidence
-                |> Option.map (Image >> canonicalContent)
-                |> Canonical.optional
-
-            Canonical.fields
-                [ "uncertain"
-                  stageText uncertainty.stage
-                  uncertainty.code
-                  uncertainty.detail
-                  evidence ]
+    let private canonicalOutcome outcome =
+        outcome |> ToolOutcome.project |> List.map canonicalContent |> Canonical.fields
 
     let private canonicalMessagePart =
         function
         | MessagePart.Content part -> Canonical.fields [ "content"; canonicalContent part ]
-        | MessagePart.ToolCall(ToolCallId(SemanticSeq sequence, index), contract, ToolArgs args) ->
-            let (ToolName name) = contract.name
-            let (Digest digest) = contract.contractDigest
+        | MessagePart.ToolCall call ->
+            let (ToolCallId(SemanticSeq sequence, index)) = call.id
+            let (ToolName name) = call.contract.name
+            let (Digest digest) = call.contract.contractDigest
+            let (ToolArgs args) = call.args
 
             Canonical.fields
                 [ "call"
@@ -287,16 +333,16 @@ module Assemble =
                   index.ToString(System.Globalization.CultureInfo.InvariantCulture)
                   canonicalOutcome outcome ]
 
-    let private digestPrompt (prompt: Prompt) =
-        let (CatalogRevision catalogRevision) = prompt.catalog.revision
+    let private digestFrame systemParts elisionCut recentMessages catalog =
+        let (CatalogRevision catalogRevision) = catalog.revision
 
-        let system = prompt.system |> List.map canonicalContent |> Canonical.fields
+        let system = systemParts |> List.map canonicalContent |> Canonical.fields
 
         let elision =
-            prompt.elision
-            |> Option.map (fun cut ->
-                let (SemanticSeq first) = cut.omitted.first
-                let (SemanticSeq last) = cut.omitted.last
+            elisionCut
+            |> Option.map (fun (cut: ElisionCut) ->
+                let (SemanticSeq first) = cut.first
+                let (SemanticSeq last) = cut.last
 
                 Canonical.fields
                     [ first.ToString(System.Globalization.CultureInfo.InvariantCulture)
@@ -304,7 +350,7 @@ module Assemble =
             |> Canonical.optional
 
         let recent =
-            prompt.recent
+            recentMessages
             |> List.map (fun message ->
                 let source =
                     message.source
@@ -326,116 +372,234 @@ module Assemble =
 
         let material = Canonical.fields [ system; elision; recent; catalogRevision ]
 
-        SHA256.HashData(Encoding.UTF8.GetBytes material)
-        |> Array.map (fun value -> value.ToString "x2")
-        |> String.concat ""
-        |> Digest
+        ContentAddress.digest material
 
-    let private finish (prompt: Prompt) =
-        { prompt with
-            frameDigest = digestPrompt prompt }
+    let finalize (draft: FrameDraft) =
+        { system = draft.systemParts
+          elision = draft.elisionCut
+          recent = draft.messages
+          catalog = draft.toolCatalog
+          basedOn = draft.semanticHead
+          frameDigest = digestFrame draft.systemParts draft.elisionCut draft.messages draft.toolCatalog }
 
-    let withArtifacts (budget: FrameBudget) (artifacts: Map<SemanticSeq, string>) (prompt: Prompt) =
-        let recent =
-            prompt.recent
-            |> List.map (fun message ->
-                match message.source with
-                | Some sequence ->
-                    { message with
-                        artifact = Map.tryFind sequence artifacts }
-                | None -> message)
+    let oldestSource (draft: FrameDraft) =
+        match draft.messages |> List.choose _.source with
+        | [] -> None
+        | sources -> Some(List.min sources)
 
-        let enriched =
-            { prompt with
-                recent = recent
-                frameDigest = Digest "" }
+    let withArtifacts (budget: FrameBudget) (artifacts: Map<SemanticSeq, string>) (draft: FrameDraft) =
+        let artifactsAlreadyAbsent =
+            Map.isEmpty artifacts
+            && (draft.messages |> List.forall (fun message -> message.artifact.IsNone))
 
-        if inputChars enriched <= max 0 budget.chars then
-            finish enriched
+        if artifactsAlreadyAbsent then
+            draft
         else
-            // Provider artifacts are operational continuation aids, not semantic authority. If they do not fit the
-            // admitted semantic view, omit them.
-            prompt
+            let selected =
+                draft.messages
+                |> List.map (fun message ->
+                    match message.source with
+                    | Some sequence ->
+                        { message with
+                            artifact = Map.tryFind sequence artifacts }
+                    | None -> message)
 
-    let assemble
-        (budget: FrameBudget)
-        (genesis: Genesis)
-        (standing: StandingMaterial)
-        (catalog: ToolCatalogView)
-        (events: Event list)
-        : Assembly =
-        let budgetChars = max 0 budget.chars
-        let system = frameSystem genesis standing
-        let groups = projectGroups events
-        let projected = groups |> List.collect _.messages
-        let head = SemanticSeq(int64 events.Length)
-        let systemLength = partsLength system
-        let catalogCost = catalogLength catalog
-        let mandatory = inputLength systemLength 0 catalogCost
+            let enrichedCharge =
+                frameChargeFrom draft.systemCharge (messagesCharge selected) draft.catalogCharge
 
-        let prompt recent elision =
-            { system = system
-              elision = elision
-              recent = recent
-              catalog = catalog
-              basedOn = head
-              frameDigest = Digest "" }
-
-        if mandatory > budgetChars then
-            Overflow
-                { budgetChars = budgetChars
-                  requiredChars = mandatory }
-        else
-            let full = prompt projected None
-
-            if inputChars full <= budgetChars then
-                Fit(finish full)
+            if enrichedCharge <= int64 (max 0 budget.codeUnits) then
+                { draft with messages = selected }
             else
-                let groups = List.toArray groups
+                // Provider artifacts are operational continuation aids, not semantic authority. If they do not fit the
+                // admitted semantic view, omit them.
+                { draft with
+                    messages = selected |> List.map (fun message -> { message with artifact = None }) }
+
+    let private maximumFieldValue availableCharge =
+        if availableCharge < fieldCharge 0L then
+            None
+        else
+            // A field costs `digits(value) + 1 + value`. `availableCharge - 2` is an upper bound; using its
+            // digit width yields a fitting value, at most one step below the exact decimal-boundary answer.
+            let upperBound = availableCharge - 2L
+            let width = decimalLength upperBound
+            let mutable value = availableCharge - width - 1L
+
+            while value < int64 System.Int32.MaxValue
+                  && fieldCharge (value + 1L) <= availableCharge do
+                value <- value + 1L
+
+            Some value
+
+    let private appendCapacity budgetCodeUnits systemCharge recentCharge catalogChargeValue =
+        let fixedCharge =
+            addCharge (fieldCharge systemCharge) (fieldCharge catalogChargeValue)
+
+        if fixedCharge > budgetCodeUnits then
+            None
+        else
+            match maximumFieldValue (budgetCodeUnits - fixedCharge) with
+            | Some maximumRecent when recentCharge <= maximumRecent -> Some(maximumRecent - recentCharge)
+            | Some _
+            | None -> None
+
+    let prepareFit (budget: FrameBudget) (projection: FrameProjection) =
+        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
+        let mandatory = frameChargeFrom projection.systemCharge 0 projection.catalogCharge
+        let mutable bestCapacity = None
+        let mutable baseEndsInReplyGroup = false
+
+        let consider systemCharge recentCharge =
+            match appendCapacity budgetCodeUnits systemCharge recentCharge projection.catalogCharge with
+            | None -> ()
+            | Some capacity ->
+                bestCapacity <-
+                    Some(
+                        match bestCapacity with
+                        | None -> capacity
+                        | Some current -> max current capacity
+                    )
+
+        if mandatory <= budgetCodeUnits then
+            consider projection.systemCharge projection.recentCharge
+
+            let mutable index = projection.groups.Length - 1
+            let mutable suffixCharge = 0L
+
+            while index > 0 do
+                let group = projection.groups.[index]
+                suffixCharge <- addCharge suffixCharge group.charge
+                let _, framedSystemCharge = elisionBefore projection.systemCharge group.first
+
+                consider framedSystemCharge suffixCharge
+                index <- index - 1
+
+            baseEndsInReplyGroup <-
+                projection.groups.Length > 0
+                && projection.groups.[projection.groups.Length - 1].replyLed
+
+        { budgetCodeUnits = budgetCodeUnits
+          systemCharge = projection.systemCharge
+          catalogCharge = projection.catalogCharge
+          semanticHead = projection.semanticHead
+          baseAppendCapacity = bestCapacity
+          baseEndsInReplyGroup = baseEndsInReplyGroup
+          mandatoryFits = mandatory <= budgetCodeUnits }
+
+    let private leadingToolResultCount events =
+        let rec count total =
+            function
+            | ToolResolved _ :: tail -> count (total + 1) tail
+            | _ -> total
+
+        count 0 events
+
+    let fits (probe: FitProbe) (extra: Event list) =
+        if not probe.mandatoryFits then
+            false
+        else
+            let (SemanticSeq head) = probe.semanticHead
+            let allExtraGroups = projectGroupsFrom (head + 1L) extra
+            let extraCharge = allExtraGroups |> Seq.map _.charge |> sumCharge
+
+            let fitsFromBase =
+                probe.baseAppendCapacity
+                |> Option.exists (fun capacity -> extraCharge <= capacity)
+
+            if fitsFromBase then
+                true
+            else
+                let candidateGroups =
+                    if probe.baseEndsInReplyGroup then
+                        allExtraGroups |> List.skip (leadingToolResultCount extra)
+                    else
+                        allExtraGroups
+
+                let groups = List.toArray candidateGroups
                 let mutable index = groups.Length - 1
-                let mutable suffixLength = 0
-                let mutable bestStart: int option = None
-                let mutable minimumClosed = None
+                let mutable suffixCharge = 0L
+                let mutable found = false
+
+                while index >= 0 && not found do
+                    let group = groups.[index]
+                    suffixCharge <- addCharge suffixCharge group.charge
+                    let (SemanticSeq firstKept) = group.first
+
+                    if firstKept > 1L then
+                        let _, framedSystemCharge = elisionBefore probe.systemCharge group.first
+
+                        found <-
+                            frameChargeFrom framedSystemCharge suffixCharge probe.catalogCharge
+                            <= probe.budgetCodeUnits
+
+                    index <- index - 1
+
+                found
+
+    let draftPrepared (budget: FrameBudget) (projection: FrameProjection) : Result<FrameDraft, FrameOverflow> =
+        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
+
+        let mandatory = frameChargeFrom projection.systemCharge 0 projection.catalogCharge
+
+        let frameDraft recent elision framedSystemCharge =
+            { systemParts = projection.systemParts
+              elisionCut = elision
+              messages = recent
+              toolCatalog = projection.toolCatalog
+              semanticHead = projection.semanticHead
+              systemCharge = framedSystemCharge
+              catalogCharge = projection.catalogCharge }
+
+        if mandatory > budgetCodeUnits then
+            Error
+                { budgetCodeUnits = budgetCodeUnits
+                  requiredCodeUnits = mandatory }
+        else
+            let fullCharge =
+                frameChargeFrom projection.systemCharge projection.recentCharge projection.catalogCharge
+
+            if fullCharge <= budgetCodeUnits then
+                Ok(frameDraft projection.messages None projection.systemCharge)
+            else
+                let groups = projection.groups
+                let mutable index = groups.Length - 1
+                let mutable suffixCharge = 0L
+                let mutable best: (int * ElisionCut * int64) option = None
+
+                let mutable minimumClosed = if groups.Length = 1 then Some fullCharge else None
 
                 while index >= 0 do
                     let group = groups.[index]
-                    suffixLength <- addLength suffixLength (messagesLength group.messages)
+                    suffixCharge <- addCharge suffixCharge group.charge
 
                     if index > 0 then
-                        let (SemanticSeq firstKept) = group.first
-
-                        let cut =
-                            { omitted =
-                                { first = SemanticSeq 1L
-                                  last = SemanticSeq(firstKept - 1L) } }
+                        let cut, framedSystemCharge = elisionBefore projection.systemCharge group.first
 
                         let required =
-                            inputLength
-                                (addLength systemLength (partsLength (elisionParts cut)))
-                                suffixLength
-                                catalogCost
+                            frameChargeFrom framedSystemCharge suffixCharge projection.catalogCharge
 
                         if minimumClosed.IsNone then
                             minimumClosed <- Some required
 
-                        if required <= budgetChars then
-                            bestStart <- Some index
+                        if required <= budgetCodeUnits then
+                            best <- Some(index, cut, framedSystemCharge)
 
                     index <- index - 1
 
-                match bestStart with
-                | Some start ->
-                    let (SemanticSeq firstKept) = groups.[start].first
-
-                    let cut =
-                        { omitted =
-                            { first = SemanticSeq 1L
-                              last = SemanticSeq(firstKept - 1L) } }
-
+                match best with
+                | Some(start, cut, framedSystemCharge) ->
                     let recent = groups.[start..] |> Array.toList |> List.collect _.messages
-
-                    Fit(finish (prompt recent (Some cut)))
+                    Ok(frameDraft recent (Some cut) framedSystemCharge)
                 | None ->
-                    Overflow
-                        { budgetChars = budgetChars
-                          requiredChars = minimumClosed |> Option.defaultValue System.Int32.MaxValue }
+                    Error
+                        { budgetCodeUnits = budgetCodeUnits
+                          requiredCodeUnits = minimumClosed |> Option.defaultValue aboveMaximumBudget }
+
+    let draft budget genesis standing catalog events =
+        prepare budget genesis standing catalog events
+        |> Result.bind (draftPrepared budget)
+
+    let assemble budget genesis standing catalog events =
+        match draft budget genesis standing catalog events with
+        | Ok frame -> Fit(finalize frame)
+        | Error overflow -> Overflow overflow

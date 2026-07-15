@@ -46,13 +46,14 @@ module OpenAiResponses =
                             )
                         | MessagePart.Content(Image _) ->
                             invalidOp "OpenAI Responses cannot represent an assistant-authored image"
-                        | MessagePart.ToolCall(id, contract, ToolArgs args) ->
-                            let (ToolName name) = contract.name
+                        | MessagePart.ToolCall call ->
+                            let (ToolName name) = call.contract.name
+                            let (ToolArgs args) = call.args
 
                             out.Add(
                                 box
                                     {| ``type`` = "function_call"
-                                       call_id = wireId id
+                                       call_id = wireId call.id
                                        name = name
                                        arguments = args |}
                             )
@@ -199,7 +200,6 @@ module OpenAiResponses =
           termination = ModelTermination.Complete }
 
     let responsesStreamReply
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -246,13 +246,7 @@ module OpenAiResponses =
                             |> Option.map (fun d -> intProp d "cached_tokens")
                             |> Option.defaultValue 0
 
-                        reportUsage (
-                            sprintf
-                                "in=%d out=%d%s"
-                                (intProp u "input_tokens")
-                                (intProp u "output_tokens")
-                                (if cached > 0 then sprintf " cache_read=%d" cached else "")
-                        )
+                        reportUsage (formatUsage (intProp u "input_tokens") (intProp u "output_tokens") cached 0)
                     | None -> ()
 
                     match tryProp r "output" with
@@ -283,10 +277,7 @@ module OpenAiResponses =
                 let root = d.RootElement
 
                 match strProp root "type" "" with
-                | "response.output_text.delta" ->
-                    let delta = strProp root "delta" ""
-                    outputText.Append delta |> ignore
-                    stream delta
+                | "response.output_text.delta" -> outputText.Append(strProp root "delta" "") |> ignore
                 | "response.output_text.done" ->
                     let text =
                         match tryProp root "text" with
@@ -316,7 +307,6 @@ module OpenAiResponses =
                             refusalTextDone <- Some text
                         else
                             refusalText.Append text |> ignore
-                            stream text
                 | "response.completed" -> terminalResponse ModelTermination.Complete root
                 | "response.incomplete" ->
                     match incompleteReason root with
@@ -367,9 +357,10 @@ module OpenAiResponses =
                     |> ModelResponse.withTermination termination.Value
         }
 
-    // The Responses respond loop, parameterized by its auth: `authHeaders` is evaluated before each call (so a rotating
-    // token is picked up), `bindingKey` supplies the credential fingerprint for reasoning replay, and `dialect` names the
-    // wire so reasoning is never replayed across dialects. Shared by the static-key `create` and dynamic `createWithAuth`.
+    // The Responses respond loop, parameterized by its auth. `bindingKey` is immutable for the client's lifetime and
+    // supplies both attempt identity and the credential binding for reasoning replay. `authHeaders` may still refresh an
+    // access token within that stable principal before each ChatGPT-subscription dispatch. `dialect` names the wire so
+    // reasoning is never replayed across dialects. Shared by static-key `create` and dynamic `createWithAuth`.
     // `promptCacheKey`: None → derive a stable key from the frame (api-key path); Some k → use k as the cache-routing key
     // (the openai-chatgpt path passes its per-session id, so parallel instances route independently). `onUnauthorized`
     // may prepare fresh credentials after a 401, but the rejection is still surfaced; a later model dispatch requires a
@@ -379,22 +370,22 @@ module OpenAiResponses =
         (model: string)
         (baseUrl: string)
         (authHeaders: unit -> (string * string) list)
-        (bindingKey: unit -> string)
+        (bindingKey: string)
         (promptCacheKey: string option)
         (onUnauthorized: (unit -> unit) option)
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         : ModelClient =
-        { binding = fun () -> modelBinding dialect model baseUrl (bindingKey ())
+        let artifact = artifactBinding dialect model baseUrl bindingKey
+
+        { binding = modelBinding dialect model baseUrl bindingKey
           respond =
             fun prompt ct ->
                 task {
-                    do! validatePromptBlobs blobs prompt
-                    let binding = artifactBinding dialect model baseUrl (bindingKey ())
-                    let! input = responsesInput blobs binding prompt.recent
+                    do! validateFrameBlobs blobs prompt
+                    let! input = responsesInput blobs artifact prompt.recent
                     let instructions = renderSystem prompt
                     let cacheKey = promptCacheKey |> Option.defaultValue (cacheKeyOf instructions)
 
@@ -414,7 +405,7 @@ module OpenAiResponses =
                     // authHeaders () performs any needed pre-dispatch refresh. This send is deliberately single-shot:
                     // credential rejection belongs to this model attempt and cannot authorize another model dispatch.
                     let send () =
-                        responsesStreamReply stream reportUsage url (authHeaders ()) body compress ct
+                        responsesStreamReply reportUsage url (authHeaders ()) body compress ct
 
                     let! reply =
                         task {
@@ -425,31 +416,29 @@ module OpenAiResponses =
                                 return raise error
                         }
 
-                    return envelopeArtifact binding reply
+                    return envelopeArtifact artifact reply
                 } }
 
     let create
         (model: string)
         (baseUrl: string)
-        (key: unit -> string)
+        (key: string)
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         : ModelClient =
         makeModel
             "openai-responses"
             model
             baseUrl
-            (fun () -> [ "Authorization", "Bearer " + key () ])
+            (fun () -> [ "Authorization", "Bearer " + key ])
             key
             None
             None
             blobs
             maxTokens
             reasoningEffort
-            stream
             reportUsage
 
     // As `create`, but authenticated by a caller-supplied dynamic header set (evaluated per call) under an explicit wire
@@ -468,7 +457,6 @@ module OpenAiResponses =
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         : ModelClient =
         makeModel
@@ -476,11 +464,10 @@ module OpenAiResponses =
             model
             baseUrl
             authHeaders
-            (fun () -> bindingKey)
+            bindingKey
             (Some promptCacheKey)
             (Some onUnauthorized)
             blobs
             maxTokens
             reasoningEffort
-            stream
             reportUsage

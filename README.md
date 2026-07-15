@@ -1,23 +1,25 @@
 # Galatea
 
-Galatea is a self-hosted minimal continuous-agent substrate for stateless large
-language models. One transactional instance store keeps semantic history and
-operational evidence distinct; a pure core assembles model views and emits
-`CallTool` commands, while the runtime and adapters authorize execution and
+Galatea is a self-hosted minimal continuous-agent substrate for stateless
+large language models. One transactional instance store keeps semantic history
+and operational evidence distinct; a pure core assembles model views and emits
+pending tool calls, while the runtime and adapters authorize execution and
 record honest effect outcomes.
 
-In the default runtime, the model remains the only component that chooses what to
-say or which tools to call. The runtime supplies continuity, persistence, tool
-execution, and honest failure reporting. Prefer precise terms such as
-**runtime**, **loop**, **semantic history**, **operational record**, **instance
-store**, **owner authority**, **tool access**, or **provider adapter**.
+In the default runtime, the model remains the only component that chooses what
+to say or which tools to call. The runtime supplies continuity, persistence,
+tool execution, and honest failure reporting. Prefer precise terms such as
+**runtime**, **loop**, **semantic history**, **operational record**,
+**instance store**, **owner authority**, **tool access**, or **provider
+adapter**.
 
 ## Read First
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) - design contract, terminology, and
-  invariants.
-- [docs/README.md](docs/README.md) - focused design notes for memory, layout,
-  config, and sandboxing.
+- [ARCHITECTURE.md](ARCHITECTURE.md) - design contract, terminology, and the
+  numbered invariants.
+- [docs/README.md](docs/README.md) - subsystem notes for memory, layout,
+  config, and sandboxing. Mechanics and operational limits live there, not in
+  the architecture contract.
 - [AGENTS.md](AGENTS.md) - contributor and coding-agent workflow rules.
 
 ## Quick Start
@@ -31,12 +33,14 @@ dotnet run --project src/Galatea.App -- --role <role>
 
 The full test matrix and run variants are in [AGENTS.md](AGENTS.md).
 
-Without provider config, the app uses the honest stub model adapter. To use a real
-provider, copy `galatea.config.example.json` to
-`<project>/galatea.config.json` or `~/.config/galatea/config.json`, choose an
-active provider profile, set that profile's `kind` to the native wire dialect,
-set `keyEnv` to an environment variable name, and set that variable outside the
-repo.
+Without provider config, the app uses the honest stub model adapter. To use a
+real provider, copy `galatea.config.example.json` to
+`~/.config/galatea/config.json` (or pass its path with `--config`), choose an
+active provider profile, set its `kind` and `keyEnv`, and set that environment
+variable outside the repo. Configuration rules, provider requirements, and
+tool-access entries are specified in
+[docs/layout-and-config.md](docs/layout-and-config.md); secrets are named,
+never stored.
 
 Runtime input:
 
@@ -44,9 +48,9 @@ Runtime input:
 - Use `@image <path> [caption]` for image input.
 - Send Ctrl-D to end input; the loop ends and the process exits.
 
-Committed replies are written to stdout as one JSONL record with `sequence` and
-`text`; embedded newlines remain escaped inside that record. Operational logs
-and notices use stderr.
+Committed replies are written to stdout as one JSONL record with `sequence`
+and `text`; embedded newlines remain escaped inside that record. Operational
+logs and notices use stderr.
 
 ## Architecture At A Glance
 
@@ -54,145 +58,63 @@ and notices use stderr.
 authenticated input -> semantic history -> pure Core -> model
                             ^                       |
                             |                       v
-                     honest outcome <- Runtime <- CallTool command
+                     honest outcome <- Runtime <- pending tool call
 
-operational records: model/effect attempts, activation, authority, delivery, artifacts
+operational records: model/effect attempts, authority/catalog revisions, delivery, artifacts
 ```
-
-Core invariants and their rationale are specified in
-[ARCHITECTURE.md](ARCHITECTURE.md). Contributor guardrails live in
-[AGENTS.md](AGENTS.md). Architecture and subsystem documents describe the target
-contract; the list below is the source of truth for implementation status.
 
 ## Current Status
 
 Implemented:
 
-- Core/runtime/app test suites.
-- One SQLite instance-store transaction domain with append-only semantic history, snapshots,
-  model/effect attempts, genesis, authority/catalog/binding-set revisions,
-  delivery, provider artifacts, and wakes. The current development schema is version 1;
-  older development stores are intentionally unsupported.
-- Collision-resistant derived store paths with full role/project identity
-  verification, authoritative genesis constitution/profile baselines, and
-  rebuildable file projections.
-- Operationally idempotent `InputId`, trusted semantic `Principal`, and
-  relational exact-head model-attempt lineage. `InputId` and provider/frame
-  lineage stay outside semantic `Input` / `Reply` events. Semantic
-  ingress is serialized: input arriving during model/reply/tool work waits
-  outside history until the current step rests or pauses. Input admitted after
-  a pause is an explicit continuation. Retry identity binds the raw
-  authenticated payload, not its context-dependent admitted projection.
-- Content-addressed tool contracts and explicit implementation identities,
-  reply-derived `ToolCallId`s, serial ordered calls, typed `Returned` /
-  `Refused` / `Uncertain` outcomes, and a binding-level split: replay-safe
-  in-process tools commit without a fictional effect attempt, while effectful
-  tools purely validate and prepare their request before opening an attempt and
-  performing IO.
-- Semantic outcome and adapter-invocation quiescence are independent. `MayStillRun` remains
-  a durable ordering barrier after an outcome commits; recovery only reconciles
-  the exact recorded activation and never blindly invokes the target again.
-- Model-visible catalog identity is derived only from public contracts; a
-  separate binding-set receipt binds tool authority and implementations, and
-  revocation fences accepted calls before external IO.
-- Provider-private continuation artifacts outside semantic replies, bound to
-  exact provider/frame/catalog/authority lineage and verified by content digest.
-- Generic provider requests do not redispatch ambiguous HTTP/transport failures,
-  and a refreshable 401 prepares credentials without hiding a second model
-  dispatch inside the same attempt. Such failures and crash-interrupted attempts
-  remain durably paused until new input explicitly continues the lineage.
-- Adapter execution deadlines do not authorize later work to overtake an
-  unfinished target. A failure after dispatch records `Uncertain` with
-  `MayStillRun` until adapter-specific reconciliation proves otherwise. If the
-  interactive runner cannot clear that barrier, it reports blocked and exits
-  nonzero rather than claiming the instance is at rest.
-- Commit-before-delivery replies with a durable at-least-once cursor and stable
-  sequence deduplication key, plus replacing config arrays so higher-precedence
-  layers can revoke inherited reach. Present malformed config layers fail
-  closed instead of silently preserving lower-precedence authority.
-- Character-budget candidate-frame admission for every input, model reply, and
-  tool result; `FrameFit` also protects genesis, catalog registration, and
-  pinned-memory edits.
-  Content that needs projection is durably published in a typed blob first, and
-  reads verify its content address; structured content lists reduce to one
-  bounded composite handle, while mixed model responses retain text/call order
-  through one ordered-response blob.
-- Bounded `recall` responses for memories and semantic history, exact
-  provider-artifact inspection, and content-addressed blob reads with explicit
-  continuations.
-- `recall`, `status`, `wake`, `remember` (an upsert with an optional id and a
-  model-controlled pin), and `retire`.
-- Tools behind `CallTool`: explicit external reach through adaptive owner-trusted
-  `run`, process-local pipe-backed command sessions, and MCP mounts;
-  completed sessions release live process resources immediately while retaining
-  up to 128 recent bounded final observations for one-shot consumption;
-  inward/context/delegation tools through `recall`, `status`, `find_tool`,
-  memory tools, `wake`, `skill`, and joined, depth-bounded `spawn` with an
-  isolated scratch history and memory.
-- Native provider adapters for OpenAI Chat Completions, Anthropic Messages,
-  OpenAI Responses, and OpenAI ChatGPT-over-Responses (a ChatGPT subscription
+- The full substrate described by ARCHITECTURE.md invariants I1–I13: one
+  SQLite instance store (development `schema_version` remains 1; incompatible
+  earlier development layouts are rejected), append-only semantic history,
+  idempotent serialized
+  ingress, attempt-before-IO model dispatch and tool effects, three-state tool
+  outcomes with independent quiescence barriers, reconcile-only recovery, and
+  commit-before-delivery output. If the interactive runner cannot clear a
+  retained barrier, it reports blocked and exits nonzero rather than claiming
+  the instance is at rest.
+- Frame admission with content-addressed blobs, explicit elision, and bounded
+  exact `recall` over memory, history, blobs, and provider artifacts.
+- Built-in tools: `recall`, `status`, `remember`/`retire`,
+  `wake`, `skill`, and joined scratch `spawn`.
+- External reach: owner-trusted `run` with pipe-backed process sessions, and
+  stdio/HTTP MCP mounts.
+- Native provider adapters: OpenAI Chat Completions, Anthropic Messages,
+  OpenAI Responses, and OpenAI ChatGPT-over-Responses (ChatGPT subscription
   via `codex login`, no API key).
 
-Deferred:
+Deferred (guards G1–G6 in ARCHITECTURE.md bind these before they are built):
 
-- Durable adapter-activation attempts around MCP startup/discovery, atomic
-  resource generations and leases, effect-closed catalog publication,
-  de-publication before drain, and reconcile-before-reactivation recovery.
-- Fixed-snapshot `recall` cursors.
-- Provider-native request-fit estimation and explicit physical-attempt/spend
-  accounting with generation fencing for provider retries and late responses.
-- Backend-specific reconciliation evidence that can clear a retained
-  quiescence barrier after restart.
-- Durable input-admission witnesses and stable `InstanceId` restore identity.
-- Blob-publication coordination across backup/garbage collection, consistent
-  backup, and orphan-blob collection.
-- Stable spawn child identity and reconcile-only recovery derived from the
-  parent `ToolCallId`.
-- Owner-set resource-envelope enforcement beyond the existing effect deadlines,
-  and actual-frame content admission.
-- OS sandbox for `run` and any future bounded filesystem tool. Path-string
-  `fs_*` tools remain absent until an OS-backed boundary can enforce them.
-- Semantic `search` and large-scale recall indexing.
-- Authenticated peer bus.
-- Rich web / 3D UIs.
+- A fenced model-dispatch retry protocol — today one semantic frontier admits
+  one physical attempt; an ambiguous failure pauses until admitted input
+  advances the frontier.
+- Durable dynamic adapter lifecycle; backend-specific reconciliation evidence
+  that can clear a retained quiescence barrier after restart.
+- Durable one-parent-call/one-child spawn identity and recovery.
+- Provider-native complete-request fit and owner-set resource envelopes.
+- Durable pre-admission ingress queues; fixed-snapshot `recall` cursors.
+- Blob garbage collection and coordinated backup.
+- OS sandbox for `run` and any future bounded filesystem tool
+  ([docs/sandbox.md](docs/sandbox.md)); path-string `fs_*` tools remain
+  absent until then.
+- Semantic `search`, authenticated peer bus, rich UIs.
 
-Outside the minimal substrate:
-
-- Durable workflow, supervisor, agenda, and multi-agent mailbox control planes.
-  A deployment may add them without changing the semantic Core.
-- Curated memory/pinning, status, discovery, wake, skill, spawn, and any
-  explicit concurrency protocol are application capabilities, not substrate
-  invariants.
-
-## Configuration
-
-Provider keys are read only from environment variables named by `keyEnv`. A
-provider selection authorizes both spend and disclosure of the assembled frame;
-it is separate from external tool access. Never commit raw secrets.
-Project-local overrides live at
-`<project>/galatea.config.local.json` and are ignored by this repo; XDG config
-files must be excluded from any dotfiles or backup repository separately.
-
-Every external provider requires an owner-set `contextWindow`; Anthropic also
-requires `maxTokens`. Provider resolution is local and performs no unrecorded
-startup request. `maxTokens` remains optional for OpenAI provider kinds.
-
-Tool access entries are opt-in. The configuration contract is in
-[docs/layout-and-config.md](docs/layout-and-config.md); the target process
-sandbox boundary is in [docs/sandbox.md](docs/sandbox.md).
+Outside the minimal substrate: durable workflow, supervisor, agenda, and
+mailbox control planes, plus any explicit concurrency protocol. A deployment
+may add them without changing the semantic Core.
 
 ## Seed And Role
 
 Roles live under `~/.config/galatea/roles/<name>/` unless `--role <path>` is
 used. A role must provide `constitution.md` and may provide `profile.md` and
-`skills/`. Without `--role`, Galatea uses `roles/default` if it exists; otherwise
-startup fails.
-
-The repository `seed/constitution.md` is seed material an owner may copy into a
-role. The design contract requires genesis to record the exact role constitution
-and optional initial profile authoritatively in SQLite with their source and
-digests, then write readable projections. Existing stores do not follow later
-role edits. After genesis, the model curates pinned entries through memory tools.
+`skills/`; the repository `seed/constitution.md` is seed material an owner may
+copy into a role. Genesis records the exact constitution and optional profile
+authoritatively in SQLite; existing stores do not follow later role edits, and
+after genesis the model curates pinned entries through memory tools.
+Resolution rules are in [docs/layout-and-config.md](docs/layout-and-config.md).
 
 ## License
 

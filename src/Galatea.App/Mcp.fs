@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.Collections.Generic
 open System.Collections.Concurrent
 open System.Net.Http
+open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -14,11 +15,8 @@ open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
-// A Model Context Protocol (MCP) client: mounts an external MCP server's tools as registry entries behind the one
-// `CallTool` verb, so the whole open universe of MCP tools — and other agents, including Claude Code itself — becomes
-// data the model can reach, with ZERO core change. The server is external code the OWNER configures and trusts; its tool
-// results are untrusted text/media, quarantined as a `Returned` ToolOutcome exactly like any other tool. Transport is
-// either stdio (a spawned process) or owner-trusted MCP Streamable HTTP; concurrent calls are matched to responses by id.
+// Mounts an owner-configured MCP server's tools as App bindings behind `tools/call`. Results are untrusted text/media
+// admitted as `Returned`; stdio and Streamable HTTP responses are correlated by JSON-RPC id.
 module Mcp =
 
     // The MCP protocol revision this client advertises in `initialize` — the current stable (date = last
@@ -53,8 +51,8 @@ module Mcp =
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
         proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
-        // A model call step's CallTools dispatch concurrently, so two calls can hit `send` at once; StandardInput is a non-thread-
-        // safe StreamWriter, so serialize the writes (else concurrent WriteLineAsync throws or interleaves, breaking framing).
+        // Calls may overlap, and a timed-out call can leave its deliberately unawaited send in flight. StandardInput is a
+        // non-thread-safe StreamWriter, so serialize writes to preserve line framing.
         let sendGate = new SemaphoreSlim(1, 1)
 
         { send =
@@ -108,6 +106,12 @@ module Mcp =
         // id — `connect` does not await this, so a server that holds the SSE stream open never stalls the call).
         let pump (line: string) : Task<unit> =
             task {
+                use outgoing = JsonDocument.Parse line
+
+                if outgoing.RootElement.ValueKind <> JsonValueKind.Object then
+                    raise (InvalidDataException "mcp HTTP request must be a JSON object")
+
+                let expectsResponse = outgoing.RootElement.TryGetProperty("id") |> fst
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
                 req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
 
@@ -151,11 +155,13 @@ module Mcp =
                         use! stream = resp.Content.ReadAsStreamAsync cts.Token
                         use reader = new StreamReader(stream)
                         let sb = StringBuilder()
+                        let mutable receivedMessage = false
 
                         let dispatch () =
                             if sb.Length > 0 then
                                 incoming.Writer.TryWrite(sb.ToString().TrimEnd '\n') |> ignore
                                 sb.Clear() |> ignore
+                                receivedMessage <- true
 
                         let mutable go = true
 
@@ -183,11 +189,16 @@ module Mcp =
                                 () // ignore event: / id: / retry: / comments
 
                         dispatch () // a stream that ends without a final blank line still delivers its message
+
+                        if expectsResponse && not receivedMessage then
+                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
                     else
                         let! body = resp.Content.ReadAsStringAsync cts.Token
 
                         if not (String.IsNullOrWhiteSpace body) then
                             incoming.Writer.TryWrite body |> ignore
+                        elif expectsResponse then
+                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
             }
 
         { send = fun line -> pump line
@@ -228,49 +239,69 @@ module Mcp =
     let connect (callTimeout: TimeSpan) (t: Transport) : Client =
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
-        let mutable closed = false // read/written via Volatile so a call sees the reader's close promptly
+        let mutable closeReason: exn = null // null while open; published atomically when the reader stops
 
-        let failAllPending () =
+        let failAllPending (reason: exn) =
             for kv in pending do
-                kv.Value.TrySetException(Exception "mcp transport closed") |> ignore
+                match pending.TryRemove kv.Key with
+                | true, waiter -> waiter.TrySetException reason |> ignore
+                | false, _ -> ()
 
-        // a single response is routed to its waiter; a notification (no id) or unknown id is ignored; a malformed
-        // line is skipped (never crashes the reader).
+        // A single response is routed to its waiter. Notifications and unknown ids are unrelated to our calls and are
+        // ignored. Malformed transport bytes abort the reader so every affected waiter receives the actual cause.
         let dispatch (line: string) =
-            try
-                use doc = JsonDocument.Parse line
-                let root = doc.RootElement
+            use doc = JsonDocument.Parse line
+            let root = doc.RootElement
 
+            if root.ValueKind <> JsonValueKind.Object then
+                raise (InvalidDataException "mcp message must be a JSON object")
+
+            match root.TryGetProperty "jsonrpc" with
+            | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
+            | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
+
+            match root.TryGetProperty "method" with
+            | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
+                if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
+                    raise (InvalidDataException "mcp request or notification cannot contain result or error")
+
+                () // server request/notification — we advertise no client capabilities, so no response is owed
+            | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
+            | false, _ ->
                 match root.TryGetProperty "id" with
                 | true, idEl when idEl.ValueKind = JsonValueKind.Number ->
-                    match pending.TryRemove(idEl.GetInt32()) with
-                    | true, tcs ->
-                        match root.TryGetProperty "error" with
-                        | true, err ->
-                            // the server is byte-untrusted: bound the error text (the success path caps content/
-                            // structuredContent; this error path must too) so a huge error payload can't flood the ledger.
-                            let raw = err.GetRawText()
+                    match idEl.TryGetInt32() with
+                    | true, id ->
+                        match pending.TryRemove id with
+                        | true, tcs ->
+                            match root.TryGetProperty "error", root.TryGetProperty "result" with
+                            | (true, err), (false, _) ->
+                                // The server is byte-untrusted: bound the error text (the success path caps content/
+                                // structuredContent; this error path must too) so a huge error payload can't flood the ledger.
+                                let raw = err.GetRawText()
 
-                            let raw =
-                                if raw.Length > 2000 then
-                                    raw.Substring(0, 2000) + "… (truncated)"
-                                else
-                                    raw
+                                let raw =
+                                    if raw.Length > 2000 then
+                                        raw.Substring(0, 2000) + "… (truncated)"
+                                    else
+                                        raw
 
-                            tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
-                        | _ ->
-                            match root.TryGetProperty "result" with
-                            | true, res -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc
+                                tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
+                            | (false, _), (true, res) -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc
                             | _ ->
-                                tcs.TrySetException(Exception "mcp response has neither result nor error")
+                                tcs.TrySetException(
+                                    InvalidDataException "mcp response must contain exactly one of result or error"
+                                )
                                 |> ignore
-                    | _ -> () // unknown id — ignore
-                | _ -> () // a notification, or a server→client request: we advertise no client capabilities, so we never expect one — ignore
-            with _ ->
-                ()
+                        | _ -> () // unknown id — ignore
+                    | false, _ -> () // outside the client's integer id space — necessarily unknown
+                | true, _ -> () // another id type cannot identify one of this client's integer requests
+                | false, _ -> raise (InvalidDataException "mcp response must contain an id")
 
         let reader =
             task {
+                let mutable reason: exn = Exception "mcp transport closed"
+
                 try
                     let mutable go = true
 
@@ -280,11 +311,11 @@ module Mcp =
                         match line with
                         | None -> go <- false
                         | Some l -> dispatch l
-                with _ ->
-                    ()
+                with error ->
+                    reason <- error
 
-                Volatile.Write(&closed, true)
-                failAllPending ()
+                Volatile.Write(&closeReason, reason)
+                failAllPending reason
             }
 
         reader |> ignore // hot background loop; tied to the transport's lifetime (dispose closes the transport →
@@ -317,9 +348,11 @@ module Mcp =
                 // re-check AFTER inserting: if the reader closed the transport in the window between our check and
                 // the insert, fail this call now (failAllPending may have already passed our id) rather than awaiting
                 // a response that will never come.
-                if Volatile.Read(&closed) then
+                let stopped = Volatile.Read(&closeReason)
+
+                if not (isNull stopped) then
                     pending.TryRemove id |> ignore
-                    tcs.TrySetException(Exception "mcp transport closed") |> ignore
+                    tcs.TrySetException stopped |> ignore
                 else
                     // Fire the send WITHOUT awaiting its completion: an HTTP transport's send streams the whole
                     // response, which for a server that holds its POST-SSE stream open never returns — but the reader
@@ -342,7 +375,7 @@ module Mcp =
                                 if isNull st.Exception then
                                     Exception "mcp send failed"
                                 else
-                                    st.Exception :> exn
+                                    st.Exception.GetBaseException()
                             )
                             |> ignore),
                         TaskContinuationOptions.OnlyOnFaulted
@@ -371,27 +404,29 @@ module Mcp =
     // MCP tools/call requires an arguments object. Preserve valid input exactly and reject anything else; changing bad
     // input into `{}` would fabricate a different request.
     let private parseArguments (ToolArgs argsJson) : Result<JsonElement, string> =
-        try
-            use document = JsonDocument.Parse argsJson
-
-            if document.RootElement.ValueKind = JsonValueKind.Object then
-                let names = document.RootElement.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-                if names.Length = (names |> Set.ofList |> Set.count) then
-                    Ok(document.RootElement.Clone())
-                else
-                    Error "MCP tool arguments must not contain duplicate fields"
-            else
-                Error "MCP tool arguments must be a JSON object"
-        with
-        | :? JsonException
-        | :? ArgumentNullException -> Error "MCP tool arguments must be a valid JSON object"
+        MachineJson.parseObject "MCP tool arguments" argsJson
 
     // The server is owner-trusted to run, but its bytes are untrusted. Text stays complete and flows through the one
     // Oversized boundary that preserves it in a blob. Binary media has a hard ingest bound; crossing it is Uncertain,
     // never a truncated or fabricated Returned result.
     [<Literal>]
     let private maxImageBytes = 8388608 // 8 MiB per decoded image
+
+    let private decodeImage (label: string) (mediaType: string) (encoded: string) : Result<byte[], string> =
+        if not (Format.isImageMediaType mediaType) then
+            Error(sprintf "%s has unsupported media type: %s" label mediaType)
+        elif encoded.Length > maxImageBytes / 3 * 4 + 8 then
+            Error(sprintf "%s exceeded the 8 MiB ingest bound" label)
+        else
+            try
+                let bytes = Convert.FromBase64String encoded
+
+                if bytes.Length <= maxImageBytes then
+                    Ok bytes
+                else
+                    Error(sprintf "%s exceeded the 8 MiB ingest bound" label)
+            with :? FormatException ->
+                Error(sprintf "%s contained invalid base64" label)
 
     // result.content is an array of content items: {type:"text",text} | {type:"image",data(base64),mimeType} | … . Text
     // becomes Text content; an image becomes native Image content via the BlobStore port. An MCP `isError:true` is the
@@ -434,21 +469,11 @@ module Mcp =
                         | (true, d), (true, mt) when
                             d.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String
                             ->
-                            try
-                                let s = d.GetString()
-
-                                if s.Length > maxImageBytes / 3 * 4 + 8 then
-                                    issues.Add "an image exceeded the 8 MiB ingest bound"
-                                else
-                                    let bytes = Convert.FromBase64String s
-
-                                    if bytes.Length <= maxImageBytes then
-                                        let! ref = blobs.put (mt.GetString()) bytes
-                                        parts.Add(Image ref)
-                                    else
-                                        issues.Add "an image exceeded the 8 MiB ingest bound"
-                            with _ ->
-                                issues.Add "an image item contained invalid base64"
+                            match decodeImage "an image" (mt.GetString()) (d.GetString()) with
+                            | Ok bytes ->
+                                let! ref = blobs.put (mt.GetString()) bytes
+                                parts.Add(Image ref)
+                            | Error issue -> issues.Add issue
                         | _ -> issues.Add "an image item lacked data or mimeType"
                     | kind -> issues.Add("unsupported MCP content type: " + kind)
                 | _ -> issues.Add "an MCP content item had no string type"
@@ -531,23 +556,9 @@ module Mcp =
         | GetPrompt of name: string * arguments: JsonElement option
 
     let private parseRequestObject (label: string) (ToolArgs raw) parse =
-        let raw = if isNull raw then "" else raw.Trim()
-
-        try
-            use document = JsonDocument.Parse raw
-
-            if document.RootElement.ValueKind = JsonValueKind.Object then
-                let names = document.RootElement.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-                if names.Length = (names |> Set.ofList |> Set.count) then
-                    parse document.RootElement
-                else
-                    Error(label + " arguments must not contain duplicate fields")
-            else
-                Error(label + " arguments must be a JSON object")
-        with
-        | :? JsonException
-        | :? ArgumentNullException -> Error(label + " arguments must be a valid JSON object")
+        match MachineJson.parseObject (label + " arguments") raw with
+        | Ok root -> parse root
+        | Error reason -> Error reason
 
     let private parseResourceRequest args =
         parseRequestObject "MCP resource" args (fun root ->
@@ -604,10 +615,11 @@ module Mcp =
                       items |> List.map fmt |> String.concat "\n"
               ) ]
 
-    let private nextCursor (res: JsonElement) =
+    let private nextCursor methodName (res: JsonElement) =
         match res.TryGetProperty "nextCursor" with
-        | true, c when c.ValueKind = JsonValueKind.String && c.GetString() <> "" -> Some(c.GetString())
-        | _ -> None
+        | false, _ -> None
+        | true, cursor when cursor.ValueKind = JsonValueKind.String -> Some(cursor.GetString())
+        | true, _ -> invalidOp (sprintf "mcp %s response nextCursor must be a string" methodName)
 
     [<Literal>]
     let private maxListPages = 256
@@ -637,15 +649,16 @@ module Mcp =
                     match cursor with
                     | None -> emptyObj
                     | Some cur ->
-                        if Set.contains cur seenCursors then
-                            failwithf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError cur)
-
+                        // `cursor` was proven unseen at receive time below before being adopted.
                         seenCursors <- Set.add cur seenCursors
                         box {| cursor = cur |}
 
                 pages <- pages + 1
 
                 let! res = c.call methodName params'
+
+                if res.ValueKind <> JsonValueKind.Object then
+                    invalidOp (sprintf "mcp %s result must be a JSON object" methodName)
 
                 match res.TryGetProperty arrName with
                 | true, arr when arr.ValueKind = JsonValueKind.Array ->
@@ -654,9 +667,10 @@ module Mcp =
                             failwithf "mcp %s pagination exceeded %d items" methodName maxListItems
 
                         items.Add(x.Clone())
-                | _ -> ()
+                | false, _ -> invalidOp (sprintf "mcp %s response is missing array '%s'" methodName arrName)
+                | true, _ -> invalidOp (sprintf "mcp %s response field '%s' must be an array" methodName arrName)
 
-                match nextCursor res with
+                match nextCursor methodName res with
                 | Some cur when Set.contains cur seenCursors ->
                     failwithf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError cur)
                 | Some cur -> cursor <- Some cur
@@ -684,26 +698,11 @@ module Mcp =
                     | (true, b), (true, mt) when
                         b.ValueKind = JsonValueKind.String && mt.ValueKind = JsonValueKind.String
                         ->
-                        try
-                            let s = b.GetString()
-
-                            if s.Length > maxImageBytes / 3 * 4 + 8 then
-                                issues.Add "a binary resource exceeded the 8 MiB ingest bound"
-                            else
-                                let bytes = Convert.FromBase64String s
-
-                                if
-                                    (mt.GetString()).StartsWith("image/", StringComparison.Ordinal)
-                                    && bytes.Length <= maxImageBytes
-                                then
-                                    let! ref = blobs.put (mt.GetString()) bytes
-                                    parts.Add(Image ref)
-                                elif bytes.Length > maxImageBytes then
-                                    issues.Add "a binary resource exceeded the 8 MiB ingest bound"
-                                else
-                                    issues.Add("unsupported binary resource media type: " + mt.GetString())
-                        with _ ->
-                            issues.Add "a binary resource contained invalid base64"
+                        match decodeImage "a binary resource" (mt.GetString()) (b.GetString()) with
+                        | Ok bytes ->
+                            let! ref = blobs.put (mt.GetString()) bytes
+                            parts.Add(Image ref)
+                        | Error issue -> issues.Add issue
                     | _ -> issues.Add "a resource item was neither text nor a typed blob"
 
             if issues.Count > 0 then
@@ -795,17 +794,16 @@ module Mcp =
 
     // Initialize the connection, list the server's tools, and return one registry entry per tool — its name
     // namespaced as "<prefix>.<tool>" (so two servers' tools never collide), each proxying tools/call. The whole
-    // handshake is bounded by `timeout` (so a broken server can't hang startup); on timeout OR any failure the
-    // transport is disposed (which kills the process, ends the reader, and errors the abandoned handshake — which
-    // we observe so it isn't an unobserved exception), and None is returned. The Client is returned (and kept
-    // alive) ONLY on success — so there is no leaked process or orphaned Client.
+    // handshake is bounded by `timeout` (so a broken server can't hang startup). A failed handshake disposes the
+    // transport and preserves the concrete cause for the startup boundary to report; only a successful mount returns
+    // a live Client.
     let mount
         (blobs: BlobStore)
         (prefix: string)
         (timeout: TimeSpan)
         (callTimeout: TimeSpan)
         (t: Transport)
-        : Task<(Entry list * Client) option> =
+        : Task<Entry list * Client> =
         task {
             let c = connect callTimeout t
 
@@ -832,34 +830,65 @@ module Mcp =
 
                     let toolEntries =
                         toolEls
-                        |> List.choose (fun el ->
-                            match el.TryGetProperty "name" with
-                            | true, n when n.ValueKind = JsonValueKind.String && n.GetString() <> "" ->
-                                let toolName = n.GetString()
-
-                                let desc =
-                                    match el.TryGetProperty "description" with
-                                    | true, d when d.ValueKind = JsonValueKind.String -> d.GetString()
-                                    | _ -> toolName
-                                // Pass the server-advertised parameter schema through to the model (the point of MCP's typed
-                                // tools). Dropping it would force the model to guess the args from the description alone.
-                                let schema =
-                                    match el.TryGetProperty "inputSchema" with
-                                    | true, s when s.ValueKind = JsonValueKind.Object -> Some(s.GetRawText())
+                        |> List.map (fun el ->
+                            let advertisedName =
+                                if el.ValueKind = JsonValueKind.Object then
+                                    match el.TryGetProperty "name" with
+                                    | true, name when
+                                        name.ValueKind = JsonValueKind.String
+                                        && not (String.IsNullOrWhiteSpace(name.GetString()))
+                                        ->
+                                        Some(name.GetString())
                                     | _ -> None
+                                else
+                                    None
 
-                                let fullName = prefix + "." + toolName
+                            let declarationKind =
+                                match advertisedName with
+                                | Some name -> sprintf "MCP tool '%s.%s' declaration" prefix name
+                                | None -> sprintf "MCP tool declaration under prefix '%s'" prefix
 
-                                Some(
-                                    fullName,
-                                    effectfulRpc
-                                        (sprintf "mcp/%s/%s/tool/%s:v1" protocolVersion prefix toolName)
-                                        { tool = ToolName fullName
-                                          description = desc
-                                          schema = schema }
-                                        (preflightRpc parseArguments (callHandler blobs c toolName))
-                                )
-                            | _ -> None)
+                            let declaration =
+                                match MachineJson.parseObject declarationKind (el.GetRawText()) with
+                                | Ok value -> value
+                                | Error reason -> invalidOp reason
+
+                            let toolName =
+                                match declaration.TryGetProperty "name" with
+                                | true, n when
+                                    n.ValueKind = JsonValueKind.String
+                                    && not (String.IsNullOrWhiteSpace(n.GetString()))
+                                    ->
+                                    n.GetString()
+                                | _ ->
+                                    invalidOp (
+                                        sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix
+                                    )
+
+                            let fullName = prefix + "." + toolName
+
+                            let desc =
+                                match declaration.TryGetProperty "description" with
+                                | true, d when d.ValueKind = JsonValueKind.String -> d.GetString()
+                                | false, _ -> toolName
+                                | true, _ -> invalidOp (sprintf "MCP tool '%s' description must be a string" fullName)
+
+                            // inputSchema is the model-visible contract, not optional decoration. The complete
+                            // declaration was already checked recursively, so retain its exact schema bytes.
+                            let schema =
+                                match declaration.TryGetProperty "inputSchema" with
+                                | false, _ -> invalidOp (sprintf "MCP tool '%s' is missing inputSchema" fullName)
+                                | true, value when value.ValueKind = JsonValueKind.Object -> Some(value.GetRawText())
+                                | true, _ ->
+                                    invalidOp (sprintf "MCP tool '%s' inputSchema must be a JSON object" fullName)
+
+                            fullName,
+                            effectfulRpc
+                                (sprintf "mcp/%s/%s/tool/%s:v1" protocolVersion prefix toolName)
+                                { tool = ToolName fullName
+                                  description = desc
+                                  schema = schema }
+                                (preflightRpc parseArguments (callHandler blobs c toolName)))
                     // resources / prompts: one dual-mode tool each, added only if the server advertised the MCP capability
                     let resourceEntries =
                         if hasCap "resources" then
@@ -896,12 +925,21 @@ module Mcp =
 
             try
                 let! entries = handshake.WaitAsync timeout
-                return Some(entries, c)
-            with _ ->
-                c.dispose () // kill the process → the reader ends and the abandoned handshake errors on transport close
+                return entries, c
+            with error ->
+                let original = ExceptionDispatchInfo.Capture error
 
-                handshake.ContinueWith(fun (h: Task<Entry list>) -> h.Exception |> ignore)
-                |> ignore // observe the error
+                handshake.ContinueWith(
+                    (fun (h: Task<Entry list>) -> h.Exception |> ignore),
+                    TaskContinuationOptions.OnlyOnFaulted
+                )
+                |> ignore // observe a handshake abandoned by the timeout
 
-                return None
+                try
+                    c.dispose () // kill the process → the reader ends and the abandoned handshake errors on transport close
+                with _ ->
+                    () // cleanup cannot replace the concrete handshake failure reported by the startup boundary
+
+                original.Throw()
+                return Unchecked.defaultof<Entry list * Client>
         }

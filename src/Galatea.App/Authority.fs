@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System.Globalization
-open System.Security.Cryptography
 open System.Text
 open Galatea.Core
 open Galatea.Runtime
@@ -15,10 +14,7 @@ type AuthoritySet =
 module Authority =
 
     let private revision (payload: string) =
-        SHA256.HashData(Encoding.UTF8.GetBytes payload)
-        |> Array.map (fun (value: byte) -> value.ToString "x2")
-        |> String.concat ""
-        |> AuthorityRevision
+        AuthorityRevision(Format.sha256Hex (Encoding.UTF8.GetBytes payload))
 
     let private toolCapabilityPayload capability =
         match capability with
@@ -35,10 +31,27 @@ module Authority =
             | McpStdio(command, args) -> Canonical.fields [ "mcp"; mcp.prefix; "stdio"; command; Canonical.fields args ]
             | McpStreamableHttp url -> Canonical.fields [ "mcp"; mcp.prefix; "streamable-http"; url ]
 
+    let private providerConfigPayload (provider: ProviderConfig) =
+        let number (value: int option) =
+            value
+            |> Option.map (fun present -> present.ToString CultureInfo.InvariantCulture)
+            |> Canonical.optional
+
+        Canonical.fields
+            [ ProviderKind.name provider.kind
+              provider.model
+              Canonical.optional provider.baseUrl
+              Canonical.optional provider.keyEnv
+              number provider.maxTokens
+              Canonical.optional provider.reasoningEffort
+              number provider.contextWindow
+              Canonical.optional provider.authFile ]
+
     let derive
-        (activeProvider: string)
+        (activeProvider: string option)
         (providerConfig: ProviderConfig option)
         (binding: ModelBinding)
+        (skillsDirectory: string option)
         (toolCapabilities: EffectiveToolCapability list)
         : AuthoritySet =
         let (ModelIdentity model) = binding.identity
@@ -46,8 +59,8 @@ module Authority =
         let providerPayload =
             Canonical.fields
                 [ "provider-disclosure"
-                  activeProvider
-                  (providerConfig |> Option.map Json.serialize |> Canonical.optional)
+                  Canonical.optional activeProvider
+                  (providerConfig |> Option.map providerConfigPayload |> Canonical.optional)
                   binding.provider
                   binding.endpoint
                   model
@@ -56,7 +69,12 @@ module Authority =
         let toolPayload =
             toolCapabilities
             |> List.map toolCapabilityPayload
-            |> fun capabilities -> Canonical.fields ("tool-reach" :: capabilities)
+            |> fun capabilities ->
+                Canonical.fields (
+                    "tool-reach"
+                    :: Canonical.fields [ "skills"; Canonical.optional skillsDirectory ]
+                    :: capabilities
+                )
 
         { providerRevision = revision providerPayload
           providerPayload = providerPayload

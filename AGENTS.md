@@ -10,35 +10,18 @@ Read first:
 
 ## Working Contract
 
-Keep the architecture in one place: if a rule needs a full explanation, put it in `ARCHITECTURE.md` and link to it here.
+Architecture lives in one place. Before changing design-sensitive code —
+`decide`/`due`/`assemble`, the store, admission, dispatch, tool effects,
+authority, or recovery — read the numbered invariants in
+[ARCHITECTURE.md](ARCHITECTURE.md#invariants) and preserve them. Do not
+restate invariants here or in other docs: if a change needs a new rule, add it
+to ARCHITECTURE.md and reference its number. Mechanics and tunable limits
+belong to the note under `docs/` that owns the subsystem; implementation
+status belongs to [README.md](README.md#current-status).
 
-Before changing design-sensitive code, preserve these guardrails:
-
-- `decide`, `due`, and `assemble` stay pure and total; `CallTool` stays the only
-  command and model invocation stays cadence.
-- Semantic `Input` / `Reply` / `ToolResolved` history stays distinct from
-  operational attempts, authority, delivery, lifecycle, and provider artifacts
-  inside one transactional instance store.
-- Preserve causal and effect honesty: idempotent input, reply observation
-  frontiers, closed causal projection, ordered serial calls,
-  `Returned | Refused | Uncertain`, independent quiescence barriers, and
-  generation-fenced attempt-before-external-IO recovery without blind replay.
-- One process owns one store. Genesis and semantic history are authoritative;
-  blobs publish durably before SQLite references them, and other files are
-  rebuildable projections.
-- Preserve `FrameFit`, explicit elision, and unhideable exact `recall`. Memory,
-  status, discovery, wake, skill, and spawn remain built-in tools behind
-  `CallTool`, not Core concepts.
-- External tool config grants reach only; provider disclosure/spend is separate
-  owner authority. Effectful adapter activation uses resource generations and
-  leases; catalog revisions publish only at effect-closed boundaries and
-  de-publish before drain. `run` and stdio MCP are owner-trusted process reach
-  until OS confinement exists; Streamable HTTP MCP is an owner-trusted endpoint;
-  path-string `fs_*` tools stay absent. Higher-precedence arrays replace earlier
-  arrays so reach can be revoked.
-- Keep persona, semantic approval, critics, hidden summaries, workflow,
-  supervision, agendas, and mailboxes out of the runtime Core. Full rationale is
-  in [ARCHITECTURE.md](ARCHITECTURE.md).
+Non-goals are also binding: keep persona, semantic approval, critics, hidden
+summaries, workflow, supervision, agendas, and mailboxes out of the runtime
+Core (see ARCHITECTURE.md § Non-Goals).
 
 ## Code Boundaries
 
@@ -94,4 +77,5 @@ Static analysis is the G-Research F# analyzers, run out-of-band by the `fsharp-a
 Provider API keys are read only from environment variables named by `keyEnv`.
 The `openai-chatgpt` provider kind is the non-key auth modality; see
 [Provider Authority](docs/layout-and-config.md#provider-authority). Project-local
-`galatea.config.json` is ignored by this repo and must never contain raw secrets.
+config is never loaded implicitly; if selected explicitly with `--config`, it
+must still contain only secret names, never raw secrets.

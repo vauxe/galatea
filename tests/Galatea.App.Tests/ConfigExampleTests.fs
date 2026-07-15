@@ -25,28 +25,29 @@ let ``the shipped galatea.config.example.json parses as JSONC`` () =
         Expect.isTrue (File.Exists path) "the example config should exist at the repo root"
         let json = File.ReadAllText path
         let cfg = Config.parse json
-        Expect.equal cfg.active "anthropic" "the example's active provider parses (JSONC comments tolerated)"
+        Expect.equal cfg.active (Some "anthropic") "the example's active provider parses (JSONC comments tolerated)"
         Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the example's anthropic provider parses"
 
-        for name in [ "anthropic"; "openai"; "openai-responses" ] do
+        for name, kind in
+            [ "anthropic", AnthropicKind
+              "openai", OpenAiChatKind
+              "openai-responses", OpenAiResponsesKind ] do
             let provider = Map.find name cfg.providers
-            Expect.equal provider.kind name "the example uses explicit provider kind"
+            Expect.equal provider.kind kind "the example uses explicit provider kind"
             Expect.isSome provider.contextWindow "every external provider declares its required contextWindow"
 
             Expect.isTrue
-                (provider.keyEnv.StartsWith "REPLACE_WITH_")
+                (provider.keyEnv
+                 |> Option.exists (fun keyEnv -> keyEnv.StartsWith "REPLACE_WITH_"))
                 "the example uses placeholder key env names until filled in"
 
         Expect.isSome (Map.find "anthropic" cfg.providers).maxTokens "the Anthropic profile declares maxTokens"
         // the subscription kind is keyless (authenticates from the codex session), so it is guarded separately
         Expect.isTrue (cfg.providers.ContainsKey "openai-chatgpt") "the example's ChatGPT-subscription provider parses"
         let sub = Map.find "openai-chatgpt" cfg.providers
-        Expect.equal sub.kind "openai-chatgpt" "the subscription kind is explicit"
+        Expect.equal sub.kind OpenAiChatGptKind "the subscription kind is explicit"
 
-        Expect.equal
-            sub.keyEnv
-            ""
-            "the subscription kind carries no keyEnv (it uses the codex login session, not an API key)"
+        Expect.equal sub.keyEnv None "the subscription kind carries no keyEnv (it uses the codex login session)"
 
         Expect.isSome sub.contextWindow "the example sets the required contextWindow for the subscription kind"
         Expect.isEmpty (Config.parseTools json) "the copyable example layer adds no external tools"

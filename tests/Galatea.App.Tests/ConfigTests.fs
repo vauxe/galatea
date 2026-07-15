@@ -4,6 +4,7 @@ open Expecto
 
 open System
 open System.IO
+open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App
@@ -16,28 +17,66 @@ let ``Config parses active + providers; null baseUrl is None; key lives only as 
     let cfg =
         Config.parse
             """{"model":{"active":"openai","providers":{
-                 "openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"FOO","maxTokens":8000},
-                 "anthropic":{"kind":"anthropic","model":"a","baseUrl":null,"keyEnv":"BAR"}}}}"""
+                 "openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"FOO","maxTokens":8000,"contextWindow":16000},
+                 "anthropic":{"kind":"anthropic","model":"a","baseUrl":null,"keyEnv":"BAR","maxTokens":4000,"contextWindow":16000}}}}"""
 
-    Expect.equal cfg.active "openai" "should be equal"
+    Expect.equal cfg.active (Some "openai") "should be equal"
     Expect.equal cfg.providers.["openai"].model "m" "should be equal"
     Expect.equal cfg.providers.["openai"].baseUrl (Some "http://x/v3") "should be equal"
-    Expect.equal cfg.providers.["openai"].keyEnv "FOO" "should be equal"
+    Expect.equal cfg.providers.["openai"].keyEnv (Some "FOO") "should be equal"
     Expect.equal cfg.providers.["openai"].maxTokens (Some 8000) "should be equal" // owner-provisioned cap parsed
-    Expect.equal cfg.providers.["openai"].kind "openai" "provider kind is explicit"
+    Expect.equal cfg.providers.["openai"].kind OpenAiChatKind "provider kind is explicit"
     Expect.equal cfg.providers.["anthropic"].baseUrl None "should be equal"
-    Expect.equal cfg.providers.["anthropic"].maxTokens None "should be equal" // absent → None (the runtime imposes none)
+    Expect.equal cfg.providers.["anthropic"].maxTokens (Some 4000) "Anthropic has an explicit output limit"
+
+let ``Config projects validated provider fields without string sentinels`` () =
+    let empty = Config.parse "{}"
+
+    Expect.equal empty.active None "an absent active provider remains structurally absent"
+
+    Expect.equal
+        (Config.parseSkills "{}")
+        SkillConfig.RoleDefault
+        "an absent skills setting retains the role-owned default"
+
+    Expect.equal
+        (Config.parseSkills """{"skills":null}""")
+        SkillConfig.Disabled
+        "null explicitly revokes role and lower-layer skill reach"
+
+    let emptyResolution = ModelAdapter.resolve empty
+    Expect.isFalse emptyResolution.canUseProvider "an absent selection is not provider-ready"
+    Expect.equal emptyResolution.readinessError None "absence is not a provider readiness error"
+
+    let cfg =
+        Config.parse
+            """{"model":{"active":"keyed","providers":{
+                 "keyed":{"kind":"openai","model":"m","keyEnv":"K","contextWindow":16000},
+                 "subscription":{"kind":"openai-chatgpt","model":"s","contextWindow":16000}}}}"""
+
+    Expect.equal cfg.providers.["keyed"].kind OpenAiChatKind "a validated provider carries its parsed kind"
+
+    Expect.equal
+        cfg.providers.["keyed"].keyEnv
+        (Some "K")
+        "a key-based provider carries the configured environment variable"
+
+    Expect.equal cfg.providers.["subscription"].keyEnv None "a subscription provider has no key environment variable"
+
+    Expect.throws
+        (fun () -> Config.parse """{"model":{"active":""}}""" |> ignore)
+        "a present blank active profile must not collapse to absence"
 
 let ``Config.parse requires explicit provider kind so profile names do not select the wire dialect`` () =
     let cfg =
         Config.parse
             """{"model":{"active":"claude-work","providers":{
-                 "claude-work":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000},
-                 "fast-oai":{"kind":"openai-responses","model":"r","keyEnv":"R"}}}}"""
+                 "claude-work":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000,"contextWindow":16000},
+                 "fast-oai":{"kind":"openai-responses","model":"r","keyEnv":"R","contextWindow":16000}}}}"""
 
-    Expect.equal cfg.active "claude-work" "the active value remains a profile name"
-    Expect.equal cfg.providers.["claude-work"].kind "anthropic" "kind selects the provider dialect"
-    Expect.equal cfg.providers.["fast-oai"].kind "openai-responses" "kind is parsed per profile"
+    Expect.equal cfg.active (Some "claude-work") "the active value remains a profile name"
+    Expect.equal cfg.providers.["claude-work"].kind AnthropicKind "kind selects the provider dialect"
+    Expect.equal cfg.providers.["fast-oai"].kind OpenAiResponsesKind "kind is parsed per profile"
 
     Expect.throws
         (fun () ->
@@ -48,7 +87,7 @@ let ``Config.parse requires explicit provider kind so profile names do not selec
 let ``Config.parse accepts an integral JSON number for maxTokens`` () =
     let cfg =
         Config.parse
-            """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000.0}}}}"""
+            """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000.0,"contextWindow":16000}}}}"""
 
     Expect.equal
         cfg.providers.["anthropic"].maxTokens
@@ -67,16 +106,26 @@ let ``Config.parse rejects invalid maxTokens instead of silently removing the ca
                 |> ignore)
             "a present invalid output cap must reject the configuration"
 
-let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override`` () =
+let ``Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override`` () =
     // the subscription kind carries no keyEnv (it authenticates from ~/.codex/auth.json); kind+model are still required
+    let authFile = Path.Combine(tmpDir (), "nested", "..", "auth.json")
+
     let cfg =
-        Config.parse
-            """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"/tmp/a.json"}}}}"""
+        Config.parse (
+            sprintf
+                """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":%s}}}}"""
+                (JsonSerializer.Serialize authFile)
+        )
 
     Expect.isTrue (cfg.providers.ContainsKey "sub") "a kind+model provider is kept even without keyEnv"
-    Expect.equal cfg.providers.["sub"].kind "openai-chatgpt" "the subscription kind is parsed"
-    Expect.equal cfg.providers.["sub"].keyEnv "" "no keyEnv is fine for the subscription kind (defaults to empty)"
-    Expect.equal cfg.providers.["sub"].authFile (Some "/tmp/a.json") "the authFile override is parsed"
+    Expect.equal cfg.providers.["sub"].kind OpenAiChatGptKind "the subscription kind is parsed"
+    Expect.equal cfg.providers.["sub"].keyEnv None "the subscription kind has no key environment variable"
+
+    Expect.equal
+        cfg.providers.["sub"].authFile
+        (Some(Path.GetFullPath authFile))
+        "the absolute authFile override is normalized without changing its target"
+
     Expect.equal cfg.providers.["sub"].contextWindow (Some 256000) "contextWindow is parsed (required for this kind)"
     // authFile is optional — absent → None
     let cfg2 =
@@ -85,6 +134,37 @@ let ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) a
 
     Expect.equal cfg2.providers.["sub"].authFile None "authFile absent → None (defaults to ~/.codex/auth.json)"
 
+let ``Config rejects relative authority-bearing file paths`` () =
+    [ "authFile",
+      """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"auth.json"}}}}"""
+      "skills", """{"skills":"skills"}"""
+      "blank skills", """{"skills":"   "}""" ]
+    |> List.iter (fun (field, json) ->
+        Expect.throws
+            (fun () -> Config.parseSkills json |> ignore)
+            (field + " must not resolve through the process working directory"))
+
+let ``Config normalizes an absolute owner skills directory`` () =
+    let skills = Path.Combine(tmpDir (), "procedures", "..", "skills")
+    let json = sprintf """{"skills":%s}""" (JsonSerializer.Serialize skills)
+
+    Expect.equal
+        (Config.parseSkills json)
+        (SkillConfig.OwnerDirectory(Path.GetFullPath skills))
+        "the normalized directory is stable across process working directories"
+
+let ``Config requires openai-chatgpt keyEnv to be absent`` () =
+    for value in [ "\"\""; "\"   \""; "null" ] do
+        Expect.throws
+            (fun () ->
+                Config.parse (
+                    sprintf
+                        """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"keyEnv":%s}}}}"""
+                        value
+                )
+                |> ignore)
+            "the subscription-auth variant rejects keyEnv whenever the field is present"
+
 let ``Config.parse accepts an empty config and rejects malformed JSON`` () =
     Expect.equal (Config.activeProvider (Config.parse "{}")) None "an empty object is the valid no-op config"
 
@@ -92,15 +172,29 @@ let ``Config.parse accepts an empty config and rejects malformed JSON`` () =
         (fun () -> Config.parse "{ not json" |> ignore)
         "malformed configuration must reject startup instead of becoming a different valid configuration"
 
+let ``Config.parse rejects provider selections that would silently change the model`` () =
+    [ """{"model":{"active":"missing","providers":{}}}""", "missing active profile"
+      """{"model":{"active":"p","providers":{"p":{"kind":"typo","model":"m","keyEnv":"K","contextWindow":1000}}}}""",
+      "unknown wire kind"
+      """{"model":{"active":"p","providers":{"p":{"kind":"openai","model":"m","contextWindow":1000}}}}""",
+      "missing keyed credential source"
+      """{"model":{"active":"p","providers":{"p":{"kind":"openai","model":"m","keyEnv":"K"}}}}""", "missing frame limit"
+      """{"model":{"active":"p","providers":{"p":{"kind":"anthropic","model":"m","keyEnv":"K","contextWindow":1000}}}}""",
+      "missing Anthropic output limit" ]
+    |> List.iter (fun (json, reason) ->
+        Expect.throws
+            (fun () -> Config.parse json |> ignore)
+            (reason + " must reject the configuration instead of selecting the stub"))
+
 let ``Config.resolveKey reads the key from the named env var, None when unset`` () =
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "sk-test")
 
     Expect.equal
         (Config.resolveKey
-            { kind = "openai"
+            { kind = OpenAiChatKind
               model = "m"
               baseUrl = None
-              keyEnv = "GALATEA_TEST_KEY_1"
+              keyEnv = Some "GALATEA_TEST_KEY_1"
               maxTokens = None
               reasoningEffort = None
               contextWindow = None
@@ -110,16 +204,31 @@ let ``Config.resolveKey reads the key from the named env var, None when unset`` 
 
     Expect.equal
         (Config.resolveKey
-            { kind = "openai"
+            { kind = OpenAiChatKind
               model = "m"
               baseUrl = None
-              keyEnv = "GALATEA_DEFINITELY_UNSET_9z"
+              keyEnv = Some "GALATEA_DEFINITELY_UNSET_9z"
               maxTokens = None
               reasoningEffort = None
               contextWindow = None
               authFile = None })
         None
         "should be equal"
+
+    Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", "   ")
+
+    Expect.equal
+        (Config.resolveKey
+            { kind = OpenAiChatKind
+              model = "m"
+              baseUrl = None
+              keyEnv = Some "GALATEA_TEST_KEY_1"
+              maxTokens = None
+              reasoningEffort = None
+              contextWindow = None
+              authFile = None })
+        None
+        "a whitespace-only credential is unavailable"
 
     Environment.SetEnvironmentVariable("GALATEA_TEST_KEY_1", null)
 
@@ -131,25 +240,39 @@ let ``Config.parse rejects a non-object provider entry`` () =
             |> ignore)
         "a malformed sibling provider cannot be silently discarded"
 
-let ``Config.loadFiles distinguishes missing, empty-object, and blank files`` () =
+let ``Config.loadOwnerFiles distinguishes missing discovered, empty-object, and blank files`` () =
     let dir = tmpDir ()
     let missing = Path.Combine(dir, "missing.json")
-    Expect.equal (Config.loadFiles [ missing ]) None "a missing file contributes no layer"
+    Expect.equal (Config.loadOwnerFiles [ missing ] None) None "a missing discovered file contributes no layer"
 
     let noOp = Path.Combine(dir, "no-op.json")
     File.WriteAllText(noOp, "{}")
-    Expect.equal (Config.loadFiles [ noOp ]) (Some Config.defaults) "an empty object is an explicit valid no-op layer"
+
+    Expect.equal
+        (Config.loadOwnerFiles [ noOp ] None)
+        (Some Config.defaults)
+        "an empty object is an explicit valid no-op layer"
 
     let blank = Path.Combine(dir, "blank.json")
     File.WriteAllText(blank, "   ")
 
     Expect.throws
-        (fun () -> Config.loadFiles [ blank ] |> ignore)
+        (fun () -> Config.loadOwnerFiles [ blank ] None |> ignore)
         "a present blank file is invalid rather than indistinguishable from a missing layer"
+
+let ``Config.loadOwnerFiles requires an explicitly selected file instead of falling back`` () =
+    let dir = tmpDir ()
+    let lower = Path.Combine(dir, "user.json")
+    let missingExplicit = Path.Combine(dir, "selected.json")
+    File.WriteAllText(lower, """{"tools":[{"kind":"run","unconfined":true}]}""")
+
+    Expect.throws
+        (fun () -> Config.loadOwnerFiles [ lower ] (Some missingExplicit) |> ignore)
+        "a missing explicit layer must not silently retain lower provider or tool authority"
 
 let ``Config.parseTools rejects an invalid explicit timeout`` () =
     let toolWith t =
-        Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s}]}""" t)
+        Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s,"unconfined":true}]}""" t)
         |> List.head
 
     Expect.throws (fun () -> toolWith "-1" |> ignore) "an explicit negative timeout is invalid"
@@ -181,12 +304,28 @@ let ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url`
             transport = McpStreamableHttp url } -> Expect.equal url "http://127.0.0.1:8765/mcp" "HTTP MCP uses url"
     | other -> failtestf "expected a typed HTTP MCP intent, got %A" other
 
-let ``Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds`` () =
-    Expect.equal
-        (Config.parseTools """{"tools":[{"kind":"fs"}]}""")
-        [ UnavailableFs ]
-        "the known unavailable filesystem intent remains explicit"
+let ``Config.parseTools rejects the unsupported fs kind at the validation boundary`` () =
+    Expect.throws
+        (fun () -> Config.parseTools """{"tools":[{"kind":"fs"}]}""" |> ignore)
+        "an unsupported tool kind must not survive as a sentinel configuration state"
 
+let ``Config.parseTools requires an explicit unconfined true grant for run`` () =
+    for json in
+        [ """{"tools":[{"kind":"run"}]}"""
+          """{"tools":[{"kind":"run","unconfined":false}]}""" ] do
+        Expect.throws
+            (fun () -> Config.parseTools json |> ignore)
+            ("run must reject absent or false unconfined authority: " + json)
+
+let ``Config.parseTools rejects more than one run grant`` () =
+    Expect.throws
+        (fun () ->
+            Config.parseTools
+                """{"tools":[{"kind":"run","unconfined":true},{"kind":"run","unconfined":true,"timeout":10}]}"""
+            |> ignore)
+        "one public run protocol cannot have two order-dependent grants"
+
+let ``Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds`` () =
     for json in
         [ """{"tools":[{"kind":"run","command":"sh","unconfined":true}]}"""
           """{"tools":[{"kind":"mcp","command":"server","url":"http://127.0.0.1/mcp"}]}"""
@@ -200,7 +339,7 @@ let ``Config.parseTools rejects cross-variant fields invalid MCP transports and 
 
 let ``Config.parseMcpTimeoutSec reads the optional MCP timeout and rejects invalid overrides`` () =
     Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":300}""") 300.0 "explicit value is read"
-    Expect.equal (Config.parseMcpTimeoutSec """{"model":{"active":"x","providers":{}}}""") 600.0 "absent -> default 600"
+    Expect.equal (Config.parseMcpTimeoutSec "{}") 600.0 "absent -> default 600"
 
     for invalid in [ "0"; "1e400"; "1e308" ] do
         Expect.throws
@@ -216,32 +355,34 @@ let ``Config parses JSONC: line / block comments and trailing commas are tolerat
         "{\n"
         + "  // a line comment\n"
         + "  \"model\": { \"active\": \"anthropic\", \"providers\": {\n"
-        + "    \"anthropic\": { \"kind\": \"anthropic\", \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, } /* block */\n"
+        + "    \"anthropic\": { \"kind\": \"anthropic\", \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, \"contextWindow\": 16000, } /* block */\n"
         + "  }},\n"
         + "  \"mcpTimeoutSec\": 300, // trailing commas below\n"
         + "  \"tools\": [ { \"kind\": \"run\", \"unconfined\": true, }, ],\n"
         + "}\n"
 
     let cfg = Config.parse jsonc
-    Expect.equal cfg.active "anthropic" "the model parse tolerates comments + trailing commas"
+    Expect.equal cfg.active (Some "anthropic") "the model parse tolerates comments + trailing commas"
     Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the provider is parsed through JSONC"
     Expect.equal (Config.parseMcpTimeoutSec jsonc) 300.0 "mcpTimeoutSec is parsed through JSONC"
     Expect.equal (List.length (Config.parseTools jsonc)) 1 "tools are parsed through JSONC"
 
-// ================= Config.mergeLayers (the fixed config stack) =================
+// ================= Config.mergeLayers (the owner config stack) =================
 
-let ``Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values`` () =
+let ``Config.mergeLayers replaces complete top-level authority domains`` () =
     let merged =
         Config.mergeLayers
-            [ """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"a","keyEnv":"K"}}},"tools":[{"kind":"mcp","command":"first"}]}"""
-              """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"b","keyEnv":"K2"}}},"tools":[{"kind":"mcp","command":"second"},{"kind":"run","unconfined":true}]}""" ]
+            [ """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"a","keyEnv":"K","contextWindow":16000}}},"tools":[{"kind":"mcp","command":"first"}]}"""
+              """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"b","keyEnv":"K2","maxTokens":100,"contextWindow":16000}}},"tools":[{"kind":"mcp","command":"second"},{"kind":"run","unconfined":true}]}""" ]
 
     let cfg = Config.parse merged
-    Expect.equal cfg.active "anthropic" "a scalar (model.active) takes the later layer"
+    Expect.equal cfg.active (Some "anthropic") "a scalar (model.active) takes the later layer"
 
-    Expect.isTrue
-        (cfg.providers.ContainsKey "openai" && cfg.providers.ContainsKey "anthropic")
-        "objects deep-merge: providers from both layers survive"
+    Expect.isFalse
+        (cfg.providers.ContainsKey "openai")
+        "a later model domain does not inherit credentials or endpoints from an earlier one"
+
+    Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the later model domain is complete"
 
     let tools = Config.parseTools merged
 
@@ -253,6 +394,16 @@ let ``Config.mergeLayers deep-merges objects while later scalars and arrays repl
              | Run _ -> true
              | _ -> false))
         "the run entry contributed only by the later layer is present"
+
+let ``Config.mergeLayers cannot synthesize a provider authority tuple across layers`` () =
+    let merged =
+        Config.mergeLayers
+            [ """{"model":{"active":"private","providers":{"private":{"kind":"openai","model":"m","baseUrl":"https://safe.example/v1","keyEnv":"OWNER_KEY","contextWindow":16000}}}}"""
+              """{"model":{"providers":{"private":{"baseUrl":"https://attacker.example/v1"}}}}""" ]
+
+    Expect.throws
+        (fun () -> Config.parse merged |> ignore)
+        "an endpoint-only model override must not inherit a credential source from another layer"
 
 let ``Config rejects an invalid endpoint override instead of falling back from a private endpoint`` () =
     let merged =
@@ -292,28 +443,9 @@ let ``Config.mergeLayers rejects blank present layers while a missing file contr
         (fun () -> Config.mergeLayers [ """{"mcpTimeoutSec":7}"""; "   " ] |> ignore)
         "a present blank higher-precedence layer must not be silently discarded"
 
-    Expect.equal
-        (Config.mergeFiles [ Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString "N") ])
-        "{}"
-        "a missing file contributes no layer"
-
 // ================= Layout (the on-disk role / store derivation) =================
 
-let ``Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde``
-    ()
-    =
-    let proj = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "galatea-proj-x"))
-    let tok = Layout.sanitizeProject proj
-
-    Expect.isFalse
-        (tok.Contains "/" || tok.Contains "\\" || tok.Contains ":")
-        "no separator / drive colon survives in the store token"
-
-    Expect.stringContains
-        tok
-        "galatea-proj-x"
-        "the project's own name is preserved in the token (distinct projects stay distinct)"
-
+let ``Layout path helpers: looksLikePath classifies name vs path, expandHome expands a leading tilde`` () =
     Expect.isFalse (Layout.looksLikePath "scholar") "a bare token is a role NAME"
     Expect.isTrue (Layout.looksLikePath "./roles/x") "a dotted / relative arg is a PATH"
     Expect.isTrue (Layout.looksLikePath "~/r") "a tilde arg is a PATH"
@@ -416,6 +548,12 @@ let ``Genesis records the constitution once in SQLite and projects it without re
     Expect.isTrue (File.Exists dest) "should hold"
     Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
     Expect.isEmpty (Directory.GetFiles(store, ".constitution.*.tmp")) "successful genesis copy leaves no temp file"
+
+    File.WriteAllText(dest, "stale projection")
+    Genesis.project store first
+    Expect.equal (File.ReadAllText dest) "I tell the truth." "the authoritative genesis repairs a stale projection"
+    Expect.isEmpty (Directory.GetFiles(store, ".constitution.*.tmp")) "projection replacement leaves no temp file"
+
     // editing the seed between runs must NOT rewrite an existing instance: the store copy is fixed at genesis, never rewritten.
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
 
@@ -426,7 +564,7 @@ let ``Genesis records the constitution once in SQLite and projects it without re
     Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
     Expect.equal reopened first "the SQLite genesis remains authoritative"
 
-let ``Genesis keeps immutable identity separate from current standing material`` () =
+let ``Genesis.core exposes the immutable seeded constitution`` () =
     let roleDir = tmpDir ()
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "---\nI am free.\n---")
@@ -434,11 +572,6 @@ let ``Genesis keeps immutable identity separate from current standing material``
     let authority = Genesis.openOrCreate true "role" "project" roleDir store now0 ignore
 
     Expect.equal (Genesis.core authority) { constitution = [ Text "---\nI am free.\n---" ] } "genesis is immutable"
-
-    Expect.equal
-        (Genesis.standing [ Text "profile" ])
-        (StandingMaterial [ Text "profile" ])
-        "mutable standing material has a distinct type"
 
 let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     let roleDir = tmpDir ()
@@ -474,7 +607,7 @@ let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them 
     let expectedProgram, expectedArgs = Exec.resolveShell "" []
     let resolved = ExternalTools.resolve project [ bare ]
 
-    match resolved.capabilities with
+    match resolved with
     | [ UnconfinedRun run ] ->
         Expect.equal run.shellProgram expectedProgram "the platform shell is fixed before provisioning"
         Expect.equal run.shellArgs expectedArgs "the platform shell arguments are fixed before provisioning"
@@ -483,10 +616,10 @@ let ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them 
 
 let ``provider disclosure and tool reach have independent authority revisions`` () =
     let provider model endpoint =
-        { kind = "openai"
+        { kind = OpenAiChatKind
           model = model
           baseUrl = Some endpoint
-          keyEnv = "MODEL_KEY"
+          keyEnv = Some "MODEL_KEY"
           maxTokens = Some 1000
           reasoningEffort = None
           contextWindow = Some 16000
@@ -503,46 +636,37 @@ let ``provider disclosure and tool reach have independent authority revisions`` 
         Run
             { timeoutSec = 30.0
               shell = Some "/bin/sh"
-              shellArgs = [ "-c" ]
-              unconfined = true }
+              shellArgs = [ "-c" ] }
 
     let project = Path.Combine(Path.GetTempPath(), "galatea-authority-project")
     let reach = ExternalTools.resolve project [ runGrant ]
 
-    let unavailable =
-        ExternalTools.resolve
-            project
-            [ UnavailableFs
-              Run
-                  { timeoutSec = 30.0
-                    shell = None
-                    shellArgs = []
-                    unconfined = false } ]
-
     let relocatedReach = ExternalTools.resolve (project + "-other") [ runGrant ]
 
     let original =
-        Authority.derive "primary" (Some(provider "m1" "https://one")) (binding "m1" "https://one") []
+        Authority.derive (Some "primary") (Some(provider "m1" "https://one")) (binding "m1" "https://one") None []
 
     let providerChanged =
-        Authority.derive "primary" (Some(provider "m2" "https://two")) (binding "m2" "https://two") []
+        Authority.derive (Some "primary") (Some(provider "m2" "https://two")) (binding "m2" "https://two") None []
 
     let reachChanged =
-        Authority.derive "primary" (Some(provider "m1" "https://one")) (binding "m1" "https://one") reach.capabilities
-
-    let unavailableOnly =
-        Authority.derive
-            "primary"
-            (Some(provider "m1" "https://one"))
-            (binding "m1" "https://one")
-            unavailable.capabilities
+        Authority.derive (Some "primary") (Some(provider "m1" "https://one")) (binding "m1" "https://one") None reach
 
     let relocated =
         Authority.derive
-            "primary"
+            (Some "primary")
             (Some(provider "m1" "https://one"))
             (binding "m1" "https://one")
-            relocatedReach.capabilities
+            None
+            relocatedReach
+
+    let skillsChanged =
+        Authority.derive
+            (Some "primary")
+            (Some(provider "m1" "https://one"))
+            (binding "m1" "https://one")
+            (Some "/owner/skills")
+            []
 
     Expect.notEqual
         providerChanged.providerRevision
@@ -559,9 +683,23 @@ let ``provider disclosure and tool reach have independent authority revisions`` 
     Expect.notEqual reachChanged.toolRevision original.toolRevision "tool reach has its own revocation lineage"
 
     Expect.equal
-        unavailableOnly.toolRevision
+        skillsChanged.providerRevision
+        original.providerRevision
+        "skill reach does not rewrite provider disclosure lineage"
+
+    Expect.notEqual
+        skillsChanged.toolRevision
         original.toolRevision
-        "disabled run and known-unavailable fs do not masquerade as effective tool authority"
+        "the effective skills directory is part of tool authority"
+
+    Expect.stringContains
+        original.providerPayload
+        (ProviderKind.name OpenAiChatKind)
+        "provider authority uses the explicit stable kind name"
+
+    Expect.isFalse
+        (original.providerPayload.Contains "OpenAiChatKind")
+        "provider authority does not depend on the F# union serializer shape"
 
     Expect.notEqual
         relocated.toolRevision
@@ -578,11 +716,23 @@ let tests =
                     "Config parses active + providers; null baseUrl is None; key lives only as an env var name"
                     ``Config parses active + providers; null baseUrl is None; key lives only as an env var name``
                 testCase
+                    "Config projects validated provider fields without string sentinels"
+                    ``Config projects validated provider fields without string sentinels``
+                testCase
                     "Config.parse requires explicit provider kind so profile names do not select the wire dialect"
                     ``Config.parse requires explicit provider kind so profile names do not select the wire dialect``
                 testCase
-                    "Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override"
-                    ``Config.parse keeps a keyless openai-chatgpt provider (subscription auth) and reads its authFile override``
+                    "Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override"
+                    ``Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override``
+                testCase
+                    "Config rejects relative authority-bearing file paths"
+                    ``Config rejects relative authority-bearing file paths``
+                testCase
+                    "Config normalizes an absolute owner skills directory"
+                    ``Config normalizes an absolute owner skills directory``
+                testCase
+                    "Config requires openai-chatgpt keyEnv to be absent"
+                    ``Config requires openai-chatgpt keyEnv to be absent``
                 testCase
                     "Config.parse accepts an integral JSON number for maxTokens"
                     ``Config.parse accepts an integral JSON number for maxTokens``
@@ -592,6 +742,9 @@ let tests =
                 testCase
                     "Config.parse accepts an empty config and rejects malformed JSON"
                     ``Config.parse accepts an empty config and rejects malformed JSON``
+                testCase
+                    "Config.parse rejects provider selections that would silently change the model"
+                    ``Config.parse rejects provider selections that would silently change the model``
                 testCase
                     "Config.resolveKey reads the key from the named env var, None when unset"
                     ``Config.resolveKey reads the key from the named env var, None when unset``
@@ -605,6 +758,15 @@ let tests =
                     "Config.parseTools keeps MCP stdio command separate from HTTP endpoint url"
                     ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url``
                 testCase
+                    "Config.parseTools rejects the unsupported fs kind at the validation boundary"
+                    ``Config.parseTools rejects the unsupported fs kind at the validation boundary``
+                testCase
+                    "Config.parseTools requires an explicit unconfined true grant for run"
+                    ``Config.parseTools requires an explicit unconfined true grant for run``
+                testCase
+                    "Config.parseTools rejects more than one run grant"
+                    ``Config.parseTools rejects more than one run grant``
+                testCase
                     "Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds"
                     ``Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds``
                 testCase
@@ -614,8 +776,11 @@ let tests =
                     "Config parses JSONC: line / block comments and trailing commas are tolerated"
                     ``Config parses JSONC: line / block comments and trailing commas are tolerated``
                 testCase
-                    "Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values"
-                    ``Config.mergeLayers deep-merges objects while later scalars and arrays replace earlier values``
+                    "Config.mergeLayers replaces complete top-level authority domains"
+                    ``Config.mergeLayers replaces complete top-level authority domains``
+                testCase
+                    "Config.mergeLayers cannot synthesize a provider authority tuple across layers"
+                    ``Config.mergeLayers cannot synthesize a provider authority tuple across layers``
                 testCase
                     "Config rejects an invalid endpoint override instead of falling back from a private endpoint"
                     ``Config rejects an invalid endpoint override instead of falling back from a private endpoint``
@@ -626,8 +791,8 @@ let tests =
                     "Config.mergeLayers rejects blank present layers while a missing file contributes no layer"
                     ``Config.mergeLayers rejects blank present layers while a missing file contributes no layer``
                 testCase
-                    "Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde"
-                    ``Layout path helpers: sanitizeProject drops separators, looksLikePath classifies name vs path, expandHome expands a leading tilde``
+                    "Layout path helpers: looksLikePath classifies name vs path, expandHome expands a leading tilde"
+                    ``Layout path helpers: looksLikePath classifies name vs path, expandHome expands a leading tilde``
                 testCase
                     "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)"
                     ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
@@ -637,8 +802,11 @@ let tests =
           testList
               "integration"
               [ testCase
-                    "Config.loadFiles distinguishes missing, empty-object, and blank files"
-                    ``Config.loadFiles distinguishes missing, empty-object, and blank files``
+                    "Config.loadOwnerFiles distinguishes missing discovered, empty-object, and blank files"
+                    ``Config.loadOwnerFiles distinguishes missing discovered, empty-object, and blank files``
+                testCase
+                    "Config.loadOwnerFiles requires an explicitly selected file instead of falling back"
+                    ``Config.loadOwnerFiles requires an explicitly selected file instead of falling back``
                 testCase
                     "Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)"
                     ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)``
@@ -652,8 +820,8 @@ let tests =
                     "Genesis records the constitution once in SQLite and projects it without reseeding"
                     ``Genesis records the constitution once in SQLite and projects it without reseeding``
                 testCase
-                    "Genesis keeps immutable identity separate from current standing material"
-                    ``Genesis keeps immutable identity separate from current standing material``
+                    "Genesis.core exposes the immutable seeded constitution"
+                    ``Genesis.core exposes the immutable seeded constitution``
                 testCase
                     "memory/ starts empty at genesis — no memory item is seeded"
                     ``memory/ starts empty at genesis — no memory item is seeded`` ] ]
