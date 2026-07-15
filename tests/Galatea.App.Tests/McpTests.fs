@@ -16,7 +16,7 @@ open Galatea.App.UnitTestSupport
 
 // A minimal in-memory MCP server: handles initialize / tools/list / tools/call (echo + an image tool), so the
 // client can be exercised without spawning a process.
-let private fakeMcpServer () : Mcp.Transport =
+let private fakeMcpServer (toolsListOverride: string option) : Mcp.Transport =
     let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
     let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
 
@@ -65,12 +65,14 @@ let private fakeMcpServer () : Mcp.Transport =
                             """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
                     | "tools/list" ->
-                        if cursor = "tools-2" then
+                        match toolsListOverride with
+                        | Some result -> respond result
+                        | None when cursor = "tools-2" ->
                             respond
-                                """{"tools":[{"name":"huge","description":"oversized text"},{"name":"bigimg","description":"oversized image"},{"name":"thread","description":"returns structuredContent"},{"name":"missing","description":"omits content"},{"name":"badcontent","description":"returns non-array content"},{"name":"structuredonly","description":"returns only structuredContent"}]}"""
-                        else
+                                """{"tools":[{"name":"huge","description":"oversized text","inputSchema":{}},{"name":"bigimg","description":"oversized image","inputSchema":{}},{"name":"notimage","description":"returns an unsupported image media type","inputSchema":{}},{"name":"thread","description":"returns structuredContent","inputSchema":{}},{"name":"missing","description":"omits content","inputSchema":{}},{"name":"badcontent","description":"returns non-array content","inputSchema":{}},{"name":"structuredonly","description":"returns only structuredContent","inputSchema":{}}]}"""
+                        | None ->
                             respond
-                                """{"tools":[{"name":"echo","description":"echoes its args"},{"name":"pic","description":"returns an image"},{"name":"boom","description":"fails"}],"nextCursor":"tools-2"}"""
+                                """{"tools":[{"name":"echo","description":"echoes its args","inputSchema":{}},{"name":"pic","description":"returns an image","inputSchema":{}},{"name":"boom","description":"fails","inputSchema":{}}],"nextCursor":"tools-2"}"""
                     | "tools/call" ->
                         let p = root.GetProperty "params"
                         let name = p.GetProperty("name").GetString()
@@ -100,6 +102,8 @@ let private fakeMcpServer () : Mcp.Transport =
                                     """{"content":[{"type":"image","data":"%s","mimeType":"image/png"}]}"""
                                     (Convert.ToBase64String(Array.zeroCreate (8388608 + 16)))
                             ) // > 8 MiB image cap
+                        elif name = "notimage" then
+                            respond """{"content":[{"type":"image","data":"AQID","mimeType":"image/svg+xml"}]}"""
                         elif name = "thread" then
                             respond
                                 """{"content":[{"type":"text","text":"OK"}],"structuredContent":{"threadId":"T-123","content":"OK"}}""" // a codex-style result: machine-readable id only in structuredContent
@@ -116,7 +120,16 @@ let private fakeMcpServer () : Mcp.Transport =
                             respond """{"resources":[{"uri":"file:///b","name":"B"}]}"""
                         else
                             respond """{"resources":[{"uri":"file:///a","name":"A"}],"nextCursor":"resources-2"}"""
-                    | "resources/read" -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
+                    | "resources/read" ->
+                        let uri = root.GetProperty("params").GetProperty("uri").GetString()
+
+                        match uri with
+                        | "file:///image" ->
+                            respond """{"contents":[{"uri":"file:///image","blob":"AQID","mimeType":"image/png"}]}"""
+                        | "file:///binary" ->
+                            respond
+                                """{"contents":[{"uri":"file:///binary","blob":"AQID","mimeType":"image/svg+xml"}]}"""
+                        | _ -> respond """{"contents":[{"uri":"file:///a","text":"resource body"}]}"""
                     | "prompts/list" ->
                         if cursor = "prompts-2" then
                             respond """{"prompts":[{"name":"bye","description":"a farewell"}]}"""
@@ -152,12 +165,24 @@ let private fakeMcpServer () : Mcp.Transport =
             toClient.Writer.TryComplete() |> ignore }
 
 let private mountFake prefix =
-    match
-        (Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (fakeMcpServer ()))
-            .Result
-    with
-    | Some r -> r
-    | None -> failwith "mount should succeed against the fake server"
+    Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) (fakeMcpServer None)
+    |> _.GetAwaiter().GetResult()
+
+let private mountFakeError prefix toolsListResult =
+    try
+        let _, client =
+            Mcp.mount
+                (blobsIn ())
+                prefix
+                (TimeSpan.FromSeconds 2.0)
+                (TimeSpan.FromSeconds 2.0)
+                (fakeMcpServer (Some toolsListResult))
+            |> _.GetAwaiter().GetResult()
+
+        client.dispose ()
+        None
+    with cause ->
+        Some cause
 
 let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
     let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
@@ -201,7 +226,9 @@ let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
                     | "notifications/initialized" -> ()
                     | "tools/list" ->
                         System.Threading.Interlocked.Increment listCalls |> ignore
-                        respond """{"tools":[{"name":"echo","description":"echoes"}],"nextCursor":"same"}"""
+
+                        respond
+                            """{"tools":[{"name":"echo","description":"echoes","inputSchema":{}}],"nextCursor":"same"}"""
                     | _ -> ()
         }
 
@@ -272,7 +299,7 @@ let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
 
                         respond (
                             sprintf
-                                """{"tools":[{"name":"echo%d","description":"echoes"}],"nextCursor":"page-%d"}"""
+                                """{"tools":[{"name":"echo%d","description":"echoes","inputSchema":{}}],"nextCursor":"page-%d"}"""
                                 n
                                 n
                         )
@@ -396,7 +423,7 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
             return!
                 Oversized.admitOutcome
                     blobs
-                    (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsLength <= 16384)
+                    (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsCharge <= 16384)
                     raw
         }
         |> _.Result
@@ -436,7 +463,8 @@ let ``Mcp tools preserve object arguments and refuse invalid arguments without m
           "\"bare string\""
           "[1,2]"
           "{not valid"
-          "{\"a\":1,\"a\":2}" ] do
+          "{\"a\":1,\"a\":2}"
+          "{\"nested\":{\"a\":1,\"a\":2}}" ] do
         match callTool reg (ToolName "t.echo") (ToolArgs bad) with
         | Refused refusal ->
             Expect.equal refusal.code "invalid_arguments" "invalid arguments are rejected at the adapter boundary"
@@ -444,8 +472,64 @@ let ``Mcp tools preserve object arguments and refuse invalid arguments without m
 
     client.dispose ()
 
-let ``Mcp.mount returns None (no hang) when the server never answers within the timeout`` () =
-    // a transport whose server never responds — mount must time out to None, dispose the transport, and not hang.
+let ``Mcp.mount rejects missing or ambiguous input schemas with the public tool name`` () =
+    for name, toolsListResult, expected in
+        [ "missing",
+          "{\"tools\":[{\"name\":\"missing\",\"description\":\"missing schema\"}]}",
+          "MCP tool 'schema.missing' is missing inputSchema"
+          "nonobject",
+          "{\"tools\":[{\"name\":\"nonobject\",\"inputSchema\":[]}]}",
+          "MCP tool 'schema.nonobject' inputSchema must be a JSON object"
+          "duplicate",
+          "{\"tools\":[{\"name\":\"duplicate\",\"inputSchema\":{\"properties\":{\"value\":{\"type\":\"string\",\"type\":\"number\"}}}}]}",
+          "MCP tool 'schema.duplicate' declaration contains duplicate member 'type'"
+          "outer-duplicate",
+          "{\"tools\":[{\"name\":\"outer-duplicate\",\"inputSchema\":[],\"inputSchema\":{}}]}",
+          "MCP tool 'schema.outer-duplicate' declaration contains duplicate member 'inputSchema'" ] do
+        let error = mountFakeError "schema" toolsListResult
+
+        match error with
+        | Some cause -> Expect.equal cause.Message expected "the exact schema boundary failure remains diagnostic"
+        | None -> failtestf "MCP tool schema.%s must not publish without one unambiguous object schema" name
+
+let ``Mcp.mount rejects malformed tools list containers`` () =
+    for toolsListResult, expected in
+        [ "[]", "mcp tools/list result must be a JSON object"
+          "{}", "mcp tools/list response is missing array 'tools'"
+          "{\"tools\":{}}", "mcp tools/list response field 'tools' must be an array" ] do
+        let error = mountFakeError "discovery" toolsListResult
+
+        match error with
+        | Some cause -> Expect.equal cause.Message expected "malformed discovery cannot become an empty catalog"
+        | None -> failtestf "malformed tools/list result must fail: %s" toolsListResult
+
+let ``Mcp.mount rejects a non-string pagination cursor`` () =
+    let error = mountFakeError "discovery" "{\"tools\":[],\"nextCursor\":42}"
+
+    match error with
+    | Some cause ->
+        Expect.equal
+            cause.Message
+            "mcp tools/list response nextCursor must be a string"
+            "an invalid cursor cannot silently end discovery"
+    | None -> failtest "a present non-string nextCursor must fail discovery"
+
+let ``Mcp.mount rejects a present non-string tool description`` () =
+    let error =
+        mountFakeError "discovery" "{\"tools\":[{\"name\":\"bad-description\",\"description\":42,\"inputSchema\":{}}]}"
+
+    match error with
+    | Some cause ->
+        Expect.equal
+            cause.Message
+            "MCP tool 'discovery.bad-description' description must be a string"
+            "a present malformed description cannot be replaced with the tool name"
+    | None -> failtest "a present non-string tool description must fail discovery"
+
+let ``Mcp.mount preserves a timeout when the server never answers`` () =
+    // A transport whose server never responds must time out with its concrete cause, dispose, and never hang.
+    let disposed = ref false
+
     let silent: Mcp.Transport =
         { send = fun _ -> Task.FromResult()
           receive =
@@ -454,41 +538,70 @@ let ``Mcp.mount returns None (no hang) when the server never answers within the 
                     do! Task.Delay 60000
                     return None
                 } // never delivers a line in time
-          dispose = fun () -> () }
+          dispose = fun () -> disposed.Value <- true }
 
-    let r =
-        (Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent).Result
+    let error =
+        try
+            Mcp.mount (blobsIn ()) "x" (TimeSpan.FromMilliseconds 200.0) (TimeSpan.FromSeconds 10.0) silent
+            |> _.GetAwaiter().GetResult()
+            |> ignore
 
-    Expect.isTrue (Option.isNone r) "a silent server must time out to None, never hang or mount"
+            None
+        with cause ->
+            Some cause
+
+    match error with
+    | Some(:? TimeoutException) -> ()
+    | other -> failtestf "a silent server must preserve its timeout cause, got %A" other
+
+    Expect.isTrue disposed.Value "a failed handshake releases its transport"
 
 let ``Mcp.mount refuses repeated pagination cursors without spinning until timeout`` () =
     let listCalls = ref 0
 
-    let r =
-        (Mcp.mount
-            (blobsIn ())
-            "x"
-            (TimeSpan.FromSeconds 5.0)
-            (TimeSpan.FromSeconds 5.0)
-            (cursorLoopMcpServer listCalls))
-            .Result
+    let error =
+        try
+            Mcp.mount
+                (blobsIn ())
+                "x"
+                (TimeSpan.FromSeconds 5.0)
+                (TimeSpan.FromSeconds 5.0)
+                (cursorLoopMcpServer listCalls)
+            |> _.GetAwaiter().GetResult()
+            |> ignore
 
-    Expect.isTrue (Option.isNone r) "a cursor cycle is a malformed list response, not a partial mount"
+            None
+        with cause ->
+            Some cause
+
+    match error with
+    | Some cause -> Expect.stringContains cause.Message "repeated cursor" "the malformed response remains diagnostic"
+    | None -> failtest "a cursor cycle cannot produce a partial mount"
+
     Expect.isLessThanOrEqual listCalls.Value 2 "the client should detect the repeated cursor instead of spinning"
 
 let ``Mcp.mount refuses too many pagination pages without waiting for timeout`` () =
     let listCalls = ref 0
 
-    let r =
-        (Mcp.mount
-            (blobsIn ())
-            "x"
-            (TimeSpan.FromSeconds 5.0)
-            (TimeSpan.FromSeconds 5.0)
-            (endlessCursorMcpServer listCalls))
-            .Result
+    let error =
+        try
+            Mcp.mount
+                (blobsIn ())
+                "x"
+                (TimeSpan.FromSeconds 5.0)
+                (TimeSpan.FromSeconds 5.0)
+                (endlessCursorMcpServer listCalls)
+            |> _.GetAwaiter().GetResult()
+            |> ignore
 
-    Expect.isTrue (Option.isNone r) "an endless list is malformed, not an unbounded mount"
+            None
+        with cause ->
+            Some cause
+
+    match error with
+    | Some cause -> Expect.stringContains cause.Message "pagination exceeded" "the local bound remains diagnostic"
+    | None -> failtest "an endless list cannot produce a partial mount"
+
     Expect.isLessThan listCalls.Value 10000 "the client should enforce its own page limit"
 
 let ``MCP call fails fast (does not hang) once the transport is closed`` () =
@@ -506,6 +619,149 @@ let ``MCP call fails fast (does not hang) once the transport is closed`` () =
             true
 
     Expect.isTrue failed "a call after the transport closed must fail, never hang"
+
+let ``MCP client surfaces malformed responses and reader failures with their original cause`` () =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let malformedTransport: Mcp.Transport =
+        { send =
+            fun request ->
+                use document = JsonDocument.Parse request
+                let id = document.RootElement.GetProperty("id").GetInt32()
+
+                incoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":" id)
+                |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+    let malformedClient =
+        Mcp.connect (TimeSpan.FromMilliseconds 200.0) malformedTransport
+
+    let malformedError =
+        try
+            malformedClient.call "test" (box {| |}) |> _.GetAwaiter().GetResult() |> ignore
+            None
+        with error ->
+            Some error
+
+    malformedClient.dispose ()
+
+    match malformedError with
+    | Some(:? JsonException) -> ()
+    | other -> failtestf "a malformed pending response must surface its parser failure promptly, got %A" other
+
+    let wrongVersionIncoming =
+        System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let wrongVersionTransport: Mcp.Transport =
+        { send =
+            fun request ->
+                use document = JsonDocument.Parse request
+                let id = document.RootElement.GetProperty("id").GetInt32()
+
+                wrongVersionIncoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"1.0\",\"id\":%d,\"result\":{}}" id)
+                |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! line = wrongVersionIncoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose = fun () -> wrongVersionIncoming.Writer.TryComplete() |> ignore }
+
+    let wrongVersionClient =
+        Mcp.connect (TimeSpan.FromMilliseconds 200.0) wrongVersionTransport
+
+    let wrongVersionError =
+        try
+            wrongVersionClient.call "test" (box {| |})
+            |> _.GetAwaiter().GetResult()
+            |> ignore
+
+            None
+        with error ->
+            Some error
+
+    wrongVersionClient.dispose ()
+
+    match wrongVersionError with
+    | Some(:? InvalidDataException as error) ->
+        Expect.stringContains error.Message "jsonrpc" "the protocol-version violation remains explicit"
+    | other -> failtestf "a response from another JSON-RPC version must fail promptly, got %A" other
+
+    let sent =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let readerFailure = InvalidDataException "reader failed at the transport boundary"
+
+    let failingTransport: Mcp.Transport =
+        { send =
+            fun _ ->
+                sent.TrySetResult() |> ignore
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    do! sent.Task
+                    return raise readerFailure
+                }
+          dispose = fun () -> () }
+
+    let failingClient = Mcp.connect (TimeSpan.FromSeconds 1.0) failingTransport
+
+    let receivedFailure =
+        try
+            failingClient.call "test" (box {| |}) |> _.GetAwaiter().GetResult() |> ignore
+            None
+        with error ->
+            Some error
+
+    failingClient.dispose ()
+
+    match receivedFailure with
+    | Some error -> Expect.isTrue (obj.ReferenceEquals(error, readerFailure)) "the pending call keeps the reader cause"
+    | None -> failtest "a reader failure must fail its pending call"
+
+let ``MCP client ignores notifications and unknown ids while completing the matching call`` () =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send =
+            fun request ->
+                use document = JsonDocument.Parse request
+                let id = document.RootElement.GetProperty("id").GetInt32()
+
+                incoming.Writer.TryWrite "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}"
+                |> ignore
+
+                incoming.Writer.TryWrite "{\"jsonrpc\":\"2.0\",\"id\":2147483648,\"result\":{}}"
+                |> ignore
+
+                incoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"ok\":true}}" id)
+                |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromSeconds 1.0) transport
+    let result = client.call "test" (box {| |}) |> _.GetAwaiter().GetResult()
+    client.dispose ()
+    Expect.isTrue (result.GetProperty("ok").GetBoolean()) "only the matching response completes the call"
 
 let ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
@@ -539,6 +795,28 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
         match callTool reg (ToolName name) (ToolArgs args) with
         | Refused _ -> ()
         | outcome -> failtestf "%s must refuse malformed arguments, got %A" name outcome
+
+    client.dispose ()
+
+let ``MCP tool and resource image ingestion share the supported media set`` () =
+    let entries, client = mountFake "test"
+    let registry = ToolRegistry.create (Map.ofList entries)
+
+    let call name args =
+        callTool registry (ToolName name) (ToolArgs args)
+
+    for name, args in [ "test.pic", "{}"; "test.resource", "{\"uri\":\"file:///image\"}" ] do
+        match call name args with
+        | Returned { content = [ Image image ] } ->
+            Expect.equal image.mediaType "image/png" "both MCP image paths accept image media"
+        | outcome -> failtestf "%s should return a native image, got %A" name outcome
+
+    for name, args in [ "test.notimage", "{}"; "test.resource", "{\"uri\":\"file:///binary\"}" ] do
+        match call name args with
+        | Uncertain uncertainty ->
+            Expect.equal uncertainty.stage ResponseReceived "the unsupported media arrived from the MCP server"
+            Expect.stringContains uncertainty.detail "media type" "the rejection names the media-type mismatch"
+        | outcome -> failtestf "%s must reject an unsupported image media type, got %A" name outcome
 
     client.dispose ()
 
@@ -600,7 +878,7 @@ let private withHttpMcp (onToolCall: Net.HttpListenerResponse -> int -> unit) (b
                     | "tools/list", Some id ->
                         writeJson (
                             sprintf
-                                """{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"ping","description":"pong"}]}}"""
+                                """{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"ping","description":"pong","inputSchema":{}}]}}"""
                                 id
                         )
                     | "tools/call", Some id -> onToolCall resp id
@@ -636,26 +914,24 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
             sseResult resp id "pong-via-http"
             resp.OutputStream.Close())
         (fun url ->
-            match
-                (Mcp.mount
+            let entries, client =
+                Mcp.mount
                     (blobsIn ())
                     "h"
                     (TimeSpan.FromSeconds 10.0)
                     (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url))
-                    .Result
-            with
-            | Some(entries, client) ->
-                let reg = ToolRegistry.create (Map.ofList entries)
+                    (Mcp.httpTransport url)
+                |> _.GetAwaiter().GetResult()
 
-                Expect.contains (reg.catalog.tools |> List.map (fun s -> s.tool)) (ToolName "h.ping") "should contain" // listed over HTTP
+            let reg = ToolRegistry.create (Map.ofList entries)
 
-                match callTool reg (ToolName "h.ping") (ToolArgs "{}") with
-                | Returned p -> Expect.stringContains (Format.partsText p.content) "pong-via-http" "should contain" // the SSE-carried result reached the model
-                | Refused e -> failwith (refusalText e)
+            Expect.contains (reg.catalog.tools |> List.map (fun s -> s.tool)) (ToolName "h.ping") "should contain" // listed over HTTP
 
-                client.dispose ()
-            | None -> failwith "http mount should succeed")
+            match callTool reg (ToolName "h.ping") (ToolArgs "{}") with
+            | Returned p -> Expect.stringContains (Format.partsText p.content) "pong-via-http" "should contain" // the SSE-carried result reached the model
+            | Refused e -> failwith (refusalText e)
+
+            client.dispose ())
 
 let ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)`` () =
     withHttpMcp
@@ -664,30 +940,28 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             sseResult resp id "held-open-ok"
             resp.OutputStream.Flush()) // deliberately NOT closed — the stream stays open
         (fun url ->
-            match
-                (Mcp.mount
+            let entries, client =
+                Mcp.mount
                     (blobsIn ())
                     "h"
                     (TimeSpan.FromSeconds 10.0)
                     (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url))
-                    .Result
-            with
-            | Some(entries, client) ->
-                let reg = ToolRegistry.create (Map.ofList entries)
+                    (Mcp.httpTransport url)
+                |> _.GetAwaiter().GetResult()
 
-                let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+            let reg = ToolRegistry.create (Map.ofList entries)
 
-                Expect.isTrue
-                    (call.Wait(TimeSpan.FromSeconds 8.0))
-                    "the call must return on the SSE result, not block until the stream closes"
+            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
 
-                match call.Result with
-                | Returned p -> Expect.stringContains (Format.partsText p.content) "held-open-ok" "should contain"
-                | Refused e -> failwith (refusalText e)
+            Expect.isTrue
+                (call.Wait(TimeSpan.FromSeconds 8.0))
+                "the call must return on the SSE result, not block until the stream closes"
 
-                client.dispose () // cancels the still-open read — no leaked connection
-            | None -> failwith "http mount should succeed")
+            match call.Result with
+            | Returned p -> Expect.stringContains (Format.partsText p.content) "held-open-ok" "should contain"
+            | Refused e -> failwith (refusalText e)
+
+            client.dispose ()) // cancels the still-open read — no leaked connection
 
 let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall`` () =
     withHttpMcp
@@ -698,34 +972,63 @@ let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall
             resp.OutputStream.Write(bytes, 0, bytes.Length)
             resp.OutputStream.Close())
         (fun url ->
-            match
-                (Mcp.mount
+            let entries, client =
+                Mcp.mount
                     (blobsIn ())
                     "h"
                     (TimeSpan.FromSeconds 10.0)
                     (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url))
-                    .Result
-            with
-            | Some(entries, client) ->
-                let reg = ToolRegistry.create (Map.ofList entries)
+                    (Mcp.httpTransport url)
+                |> _.GetAwaiter().GetResult()
 
-                let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+            let reg = ToolRegistry.create (Map.ofList entries)
 
-                let settled =
-                    try
-                        call.Wait(TimeSpan.FromSeconds 8.0)
-                    with _ ->
-                        true // Wait throws on exception → settled
+            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
 
-                Expect.isTrue settled "a non-2xx must settle the call within bound, never stall"
+            let settled =
+                try
+                    call.Wait(TimeSpan.FromSeconds 8.0)
+                with _ ->
+                    true // Wait throws on exception → settled
 
-                Expect.isTrue
-                    call.IsFaulted
-                    "...and it must FAULT (an honest transport error), never fabricate a success"
+            Expect.isTrue settled "a non-2xx must settle the call within bound, never stall"
 
-                client.dispose ()
-            | None -> failwith "http mount should succeed")
+            Expect.isTrue call.IsFaulted "...and it must FAULT (an honest transport error), never fabricate a success"
+
+            client.dispose ())
+
+let ``Mcp.httpTransport rejects an empty successful call response promptly`` () =
+    withHttpMcp
+        (fun resp _ ->
+            resp.StatusCode <- 200
+            resp.ContentType <- "application/json"
+            resp.OutputStream.Close())
+        (fun url ->
+            let entries, client =
+                Mcp.mount
+                    (blobsIn ())
+                    "h"
+                    (TimeSpan.FromSeconds 10.0)
+                    (TimeSpan.FromSeconds 10.0)
+                    (Mcp.httpTransport url)
+                |> _.GetAwaiter().GetResult()
+
+            let reg = ToolRegistry.create (Map.ofList entries)
+            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+
+            let settled =
+                try
+                    call.Wait(TimeSpan.FromSeconds 2.0)
+                with _ ->
+                    true
+
+            Expect.isTrue settled "an empty 2xx response must fail before the call timeout"
+            Expect.isTrue call.IsFaulted "an empty response cannot stand for a successful JSON-RPC result"
+
+            let cause = call.Exception.GetBaseException()
+            Expect.isTrue (cause :? InvalidDataException) "the malformed response keeps its boundary error"
+            Expect.stringContains cause.Message "no JSON-RPC message" "the failure identifies the missing response"
+            client.dispose ())
 
 let ``Mcp.stdioTransport serializes concurrent transport callers without torn framing`` () =
     // The semantic loop dispatches calls serially, but transport lifecycle and owner-side callers can still overlap.
@@ -739,43 +1042,6 @@ let ``Mcp.stdioTransport serializes concurrent transport callers without torn fr
         Task.WaitAll sends // must complete without an InvalidOperationException ("stream in use")
     finally
         t.dispose ()
-
-// ================= find_tool (the inward catalog search) =================
-
-let ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty`` () =
-    let mem = FileMemory.create (tmpDir ()) clock
-
-    let h: ToolRegistry.Handler =
-        fun _ -> Task.FromResult(ToolOutcome.returned [ Text "x" ])
-
-    let externalTools =
-        Map.ofList
-            [ "files.read",
-              immediateEntry
-                  { tool = ToolName "files.read"
-                    description = "read a file from the server"
-                    schema = None }
-                  h
-              "weather.now",
-              immediateEntry
-                  { tool = ToolName "weather.now"
-                    description = "the current weather"
-                    schema = None }
-                  h ]
-
-    let tools = BuiltinTools.registry mem clock None None externalTools
-    Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.findToolRef "should contain" // always present
-
-    let find q =
-        match callTool tools BuiltinTools.findToolRef (ToolArgs q) with
-        | Returned p -> Format.partsText p.content
-        | Refused e -> failwith (refusalText e)
-
-    Expect.stringContains (find "{\"query\":\"weather\"}") "weather.now" "should contain" // by name
-    Expect.stringContains (find "{\"query\":\"WEATHER\"}") "weather.now" "should contain" // case-insensitive substring (the documented behavior)
-    Expect.stringContains (find "{\"query\":\"file\"}") "files.read" "should contain" // by description
-    Expect.isFalse ((find "{\"query\":\"file\"}").Contains "weather") "should not contain" // only the match
-    Expect.stringContains (find "{\"query\":\"zzzznope\"}") "no tool matches" "should contain" // honest-empty
 
 let ``mounted tools stay in the frame catalog and remain callable`` () =
     let h (tag: string) : ToolRegistry.Handler =
@@ -811,7 +1077,7 @@ let ``mounted tools stay in the frame catalog and remain callable`` () =
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
 let private outcomeWithin limit outcome =
-    outcome |> ToolOutcome.project |> Assemble.partsLength <= limit
+    outcome |> ToolOutcome.project |> Assemble.partsCharge <= limit
 
 let private blobHashFrom (text: string) =
     let marker = "blob "
@@ -853,7 +1119,7 @@ let ``Oversized admission preserves structured content behind one fixed-size com
     let original = [ Text(String.replicate 20000 "a"); Image image; Text "tail" ]
 
     let projected =
-        Oversized.admitParts blobs (fun parts -> Assemble.partsLength parts <= 1000) original
+        Oversized.admitParts blobs (fun parts -> Assemble.partsCharge parts <= 1000) original
         |> _.Result
         |> Option.defaultWith (fun () -> failwith "the handle-only projection must fit")
 
@@ -967,7 +1233,7 @@ let ``Oversized admission preserves outcome variants while fitting refusal and u
             (Oversized.admitOutcome blobs (outcomeWithin 4096) outcome).Result
             |> Option.defaultWith (fun () -> failwith "the minimal outcome projection must fit")
 
-        Expect.equal (bounded |> ToolOutcome.project |> Assemble.partsLength <= 32768) true "projection is bounded"
+        Expect.equal (bounded |> ToolOutcome.project |> Assemble.partsCharge <= 32768) true "projection is bounded"
 
         match outcome, bounded with
         | Refused _, Refused refusal -> Expect.stringContains refusal.detail "blob" "case is preserved"
@@ -980,7 +1246,7 @@ let ``the reserved tool outcome covers the one-handle minimum for any returned p
     let blobs = blobsIn ()
 
     let reservation =
-        Oversized.reservedOutcome |> ToolOutcome.project |> Assemble.partsLength
+        Oversized.reservedOutcome |> ToolOutcome.project |> Assemble.partsCharge
 
     let original =
         ToolOutcome.returned [ for index in 1..1000 -> Text(sprintf "%d:%s" index (String.replicate 100 "x")) ]
@@ -988,14 +1254,14 @@ let ``the reserved tool outcome covers the one-handle minimum for any returned p
     let admitted =
         Oversized.admitOutcome
             blobs
-            (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsLength <= reservation)
+            (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsCharge <= reservation)
             original
         |> _.Result
 
     match admitted with
     | Some outcome ->
         Expect.isLessThanOrEqual
-            (outcome |> ToolOutcome.project |> Assemble.partsLength)
+            (outcome |> ToolOutcome.project |> Assemble.partsCharge)
             reservation
             "reply reservation is at least the actual minimum terminal outcome"
     | None -> failwith "the canonical reservation must cover every one-handle result projection"
@@ -1046,19 +1312,40 @@ let tests =
                     "Mcp tools preserve object arguments and refuse invalid arguments without mutation"
                     ``Mcp tools preserve object arguments and refuse invalid arguments without mutation``
                 testCase
+                    "Mcp.mount rejects missing or ambiguous input schemas with the public tool name"
+                    ``Mcp.mount rejects missing or ambiguous input schemas with the public tool name``
+                testCase
+                    "Mcp.mount rejects malformed tools list containers"
+                    ``Mcp.mount rejects malformed tools list containers``
+                testCase
+                    "Mcp.mount rejects a non-string pagination cursor"
+                    ``Mcp.mount rejects a non-string pagination cursor``
+                testCase
+                    "Mcp.mount rejects a present non-string tool description"
+                    ``Mcp.mount rejects a present non-string tool description``
+                testCase
                     "MCP call fails fast (does not hang) once the transport is closed"
                     ``MCP call fails fast (does not hang) once the transport is closed``
                 testCase
+                    "MCP client surfaces malformed responses and reader failures with their original cause"
+                    ``MCP client surfaces malformed responses and reader failures with their original cause``
+                testCase
+                    "MCP client ignores notifications and unknown ids while completing the matching call"
+                    ``MCP client ignores notifications and unknown ids while completing the matching call``
+                testCase
                     "MCP mounts resources and prompts as dual-mode tools when the server advertises them"
-                    ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` ]
+                    ``MCP mounts resources and prompts as dual-mode tools when the server advertises them``
+                testCase
+                    "MCP tool and resource image ingestion share the supported media set"
+                    ``MCP tool and resource image ingestion share the supported media set`` ]
           testList
               "integration"
               [ testCase
                     "Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)"
                     ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)``
                 testCase
-                    "Mcp.mount returns None (no hang) when the server never answers within the timeout"
-                    ``Mcp.mount returns None (no hang) when the server never answers within the timeout``
+                    "Mcp.mount preserves a timeout when the server never answers"
+                    ``Mcp.mount preserves a timeout when the server never answers``
                 testCase
                     "Mcp.mount refuses repeated pagination cursors without spinning until timeout"
                     ``Mcp.mount refuses repeated pagination cursors without spinning until timeout``
@@ -1074,12 +1361,12 @@ let tests =
                 testCase
                     "Mcp.httpTransport fails a call on a non-2xx response, never a silent stall"
                     ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall``
+                testCase
+                    "Mcp.httpTransport rejects an empty successful call response promptly"
+                    ``Mcp.httpTransport rejects an empty successful call response promptly``
                 unixCase
                     "Mcp.stdioTransport serializes concurrent transport callers without torn framing"
                     ``Mcp.stdioTransport serializes concurrent transport callers without torn framing``
-                testCase
-                    "find_tool searches the external tool catalog by keyword — exact substring, honest-empty"
-                    ``find_tool searches the external tool catalog by keyword — exact substring, honest-empty``
                 testCase
                     "mounted tools stay in the frame catalog and remain callable"
                     ``mounted tools stay in the frame catalog and remain callable``

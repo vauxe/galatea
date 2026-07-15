@@ -2,8 +2,8 @@
 
 Status: proof plan; `Managed v1` support is `Unsupported`.
 
-This document refines the portable
-[sandbox contract](../../../../docs/sandbox.md) for macOS. It records the
+This document refines the [backend research vocabulary](../README.md)
+under the boundary rules of [docs/sandbox.md](../../../../docs/sandbox.md) for macOS. It records the
 platform-specific candidates and the evidence required to report enforcement.
 
 ## Decision

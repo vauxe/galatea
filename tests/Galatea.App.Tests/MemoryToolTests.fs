@@ -15,15 +15,20 @@ open Galatea.App.UnitTestSupport
 // (BuiltinTools.memoryAndWakeTools). Successful handlers return normalized semantic receipts; the tests project or
 // rebuild those receipts separately from invocation.
 
-let ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
-    ()
-    =
+let private standingMemory (memory: CuratedMemory) =
+    memory.readAll().Result |> FileMemory.pinnedParts
+
+let ``the remember tool rejects unknown fields, appends plain memory, and rejects empty content`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
-    // even a remember that tries to smuggle a "scope":"constitution" tag yields a plain memory Set — MemoryEdit
-    // has no constructor that targets the seeded constitution.
-    memoryTool mem "remember" """{"scope":"constitution","content":"ada likes cats"}"""
-    |> ignore
+
+    match memoryTool mem "remember" """{"scope":"constitution","content":"ada likes cats"}""" with
+    | Refused e -> Expect.stringContains (ToolOutcome.refusalText e) "field" "unknown fields are refused"
+    | outcome -> failtestf "unknown memory fields must be refused, got %A" outcome
+
+    Expect.isEmpty (mem.readAll ()).Result "an ambiguous remember writes nothing"
+
+    memoryTool mem "remember" """{"content":"ada likes cats"}""" |> ignore
 
     let all = (mem.readAll ()).Result
     Expect.equal (List.length all) 1 "should be equal"
@@ -36,6 +41,14 @@ let ``the remember tool appends a plain memory item (it can never author the con
 
     Expect.equal (List.length (mem.readAll ()).Result) 1 "the empty-content remember wrote nothing"
 
+let ``remember without an id uses the full content digest`` () =
+    let mem = FileMemory.create (tmpDir ()) clock
+
+    memoryTool mem "remember" """{"content":"content-addressed memory"}""" |> ignore
+
+    let (MemoryId id) = (mem.readAll ()).Result |> List.exactlyOne |> _.id
+    Expect.isTrue (Format.isSha256Hex id) "a content address is the complete SHA-256 digest"
+
 let ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
@@ -43,9 +56,9 @@ let ``remember with the reserved profile id pins the standing self-entry; empty 
     memoryTool mem "remember" """{"id":"profile","pin":true,"content":"I am Galatea, becoming who I choose."}"""
     |> ignore
 
-    Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
+    Expect.equal (standingMemory mem) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
     memoryTool mem "remember" """{"content":""}""" |> ignore // a no-op (the entry is untouched)
-    Expect.equal (FileMemory.readPinned dir) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
+    Expect.equal (standingMemory mem) [ Text "I am Galatea, becoming who I choose." ] "should be equal"
 
 let ``profile is the reserved standing self-entry — remember cannot write it unpinned`` () =
     let dir = tmpDir ()
@@ -54,15 +67,12 @@ let ``profile is the reserved standing self-entry — remember cannot write it u
     memoryTool mem "remember" """{"id":"profile","content":"profile without an explicit pin"}"""
     |> ignore
 
-    Expect.equal (FileMemory.readPinned dir) [ Text "profile without an explicit pin" ] "profile is pinned by its id"
+    Expect.equal (standingMemory mem) [ Text "profile without an explicit pin" ] "profile is pinned by its id"
 
     memoryTool mem "remember" """{"id":"profile","pin":false,"content":"profile still pinned"}"""
     |> ignore
 
-    Expect.equal
-        (FileMemory.readPinned dir)
-        [ Text "profile still pinned" ]
-        "pin=false cannot unpin the reserved profile"
+    Expect.equal (standingMemory mem) [ Text "profile still pinned" ] "pin=false cannot unpin the reserved profile"
 
 let ``remember and retire reject ids with path syntax — memory ids are map keys, not paths`` () =
     let dir = tmpDir ()
@@ -114,11 +124,6 @@ let ``remember tool schema exposes id and pin because they are part of the publi
     Expect.stringContains raw "\"id\"" "id must be typed in the tool schema"
     Expect.stringContains raw "\"pin\"" "pin must be typed in the tool schema"
     Expect.stringContains raw FileMemory.idPattern "the advertised pattern must be the runtime memory id pattern"
-
-    Expect.stringContains
-        raw
-        FileMemory.idInvalidCharPattern
-        "the schema must reject any character outside the runtime id alphabet"
 
     Expect.stringContains raw "\"minLength\":1" "the advertised min length must be the runtime memory id lower bound"
 
@@ -220,6 +225,30 @@ let ``the wake tool returns durable intent without mutating the wake projection 
     Expect.isTrue (FileWake.reconcile dir scheduled) "startup rebuilds a projection lost after semantic commit"
     Expect.equal (Store.readWakes dir) [ instant ] "the committed receipt is the scheduling authority"
 
+    let unrelatedDefinition = ToolDefinition.create (ToolName "status") "status" None
+
+    let unrelated =
+        [ { sequence = SemanticSeq 1L
+            timestamp = 1000L
+            event = Reply [ ReplyPart.ToolCall(unrelatedDefinition.contract, ToolArgs "{}") ] }
+          { sequence = SemanticSeq 2L
+            timestamp = 1000L
+            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
+
+    Expect.isEmpty (FileWake.current unrelated) "a wake receipt cannot grant scheduling authority to another tool call"
+
+    let differentArgs =
+        [ { sequence = SemanticSeq 1L
+            timestamp = 1000L
+            event = Reply [ ReplyPart.ToolCall(definition.contract, ToolArgs "{\"seconds\":120}") ] }
+          { sequence = SemanticSeq 2L
+            timestamp = 1000L
+            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome) } ]
+
+    Expect.isEmpty
+        (FileWake.current differentArgs)
+        "a wake receipt cannot replace the delay expressed by the recorded tool arguments"
+
     let due = WakeInput.create instant
 
     let consumed =
@@ -231,10 +260,87 @@ let ``the wake tool returns durable intent without mutating the wake projection 
     Expect.isTrue (FileWake.reconcile dir consumed) "a committed due input removes the projected wake"
     Expect.isEmpty (Store.readWakes dir) "consumption is derivable from semantic history"
 
-    for invalid in [ "-5"; "1e18" ] do
+    for equivalentInteger in [ "60.0"; "6e1" ] do
+        match memoryTool mem "wake" (sprintf """{"seconds":%s}""" equivalentInteger) with
+        | Returned _ -> ()
+        | other -> failwithf "schema-equivalent integer %s was rejected as %A" equivalentInteger other
+
+    for invalid in [ "-5"; "0.5"; "9223372036854776"; "1e18" ] do
         match memoryTool mem "wake" (sprintf """{"seconds":%s}""" invalid) with
-        | Refused _ -> ()
+        | Refused refusal -> Expect.equal refusal.code "invalid_args" "static range errors belong to argument parsing"
         | other -> failwithf "invalid wake arguments must be refused, got %A" other
+
+    let wakeSchema, _ = (BuiltinTools.memoryAndWakeTools mem clock).["wake"]
+
+    Expect.stringContains
+        (wakeSchema.schema |> Option.defaultValue "")
+        "\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775"
+        "the advertised range matches the parser's safe millisecond conversion"
+
+    for invalid in
+        [ null
+          ""
+          "null"
+          "[]"
+          "{bad"
+          "{}"
+          """{"seconds":"60"}"""
+          """{"extra":60}"""
+          """{"seconds":60,"seconds":30}""" ] do
+        match memoryTool mem "wake" invalid with
+        | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid wake input is explicit"
+        | outcome -> failwithf "invalid wake args %A unexpectedly produced %A" invalid outcome
+
+let ``a consumed wake instant cannot be rearmed`` () =
+    let instant = Instant 61_000L
+    let due = WakeInput.create instant
+    let definition = ToolDefinition.create (ToolName "wake") "wake" None
+    let initialArgs = ToolArgs "{\"seconds\":60}"
+    let rearmArgs = ToolArgs "{\"seconds\":0}"
+
+    let outcome args =
+        ToolOutcome.returnedWithReceipt (FileWake.receipt args instant) [ Text "armed" ]
+
+    let records =
+        [ { sequence = SemanticSeq 1L
+            timestamp = 1_000L
+            event = Reply [ ReplyPart.ToolCall(definition.contract, initialArgs) ] }
+          { sequence = SemanticSeq 2L
+            timestamp = 1_000L
+            event = ToolResolved(ToolCallId(SemanticSeq 1L, 0), outcome initialArgs) }
+          { sequence = SemanticSeq 3L
+            timestamp = 61_000L
+            event = Input(due.principal, due.content) }
+          { sequence = SemanticSeq 4L
+            timestamp = 61_000L
+            event = Reply [ ReplyPart.ToolCall(definition.contract, rearmArgs) ] }
+          { sequence = SemanticSeq 5L
+            timestamp = 61_000L
+            event = ToolResolved(ToolCallId(SemanticSeq 4L, 0), outcome rearmArgs) } ]
+
+    Expect.isEmpty
+        (FileWake.current records)
+        "a consumed absolute instant remains consumed even when a later wake call resolves to it"
+
+    let dir = tmpDir ()
+    Store.init dir
+
+    let state =
+        Decide.decide State.initial (Input(due.principal, due.content))
+        |> Option.defaultWith (fun () -> failtest "the canonical wake input should be admissible")
+
+    Store.commitInput dir 61_000L due due.content state |> ignore
+
+    FileWake.projectResolved
+        dir
+        61_000L
+        { id = ToolCallId(SemanticSeq 4L, 0)
+          contract = definition.contract
+          args = rearmArgs }
+        (outcome rearmArgs)
+    |> _.Wait()
+
+    Expect.isEmpty (Store.readWakes dir) "incremental projection cannot arm an already-consumed instant"
 
 
 let tests =
@@ -243,8 +349,11 @@ let tests =
         [ testList
               "unit"
               [ testCase
-                    "the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing"
-                    ``the remember tool appends a plain memory item (it can never author the constitution); empty content writes nothing``
+                    "the remember tool rejects unknown fields, appends plain memory, and rejects empty content"
+                    ``the remember tool rejects unknown fields, appends plain memory, and rejects empty content``
+                testCase
+                    "remember without an id uses the full content digest"
+                    ``remember without an id uses the full content digest``
                 testCase
                     "remember with the reserved profile id pins the standing self-entry; empty content writes nothing"
                     ``remember with the reserved profile id pins the standing self-entry; empty content writes nothing``
@@ -271,4 +380,5 @@ let tests =
                     ``memory tools report success from the edit itself, without rereading memory``
                 testCase
                     "the wake tool returns durable intent without mutating the wake projection before semantic commit"
-                    ``the wake tool returns durable intent without mutating the wake projection before semantic commit`` ] ]
+                    ``the wake tool returns durable intent without mutating the wake projection before semantic commit``
+                testCase "a consumed wake instant cannot be rearmed" ``a consumed wake instant cannot be rearmed`` ] ]

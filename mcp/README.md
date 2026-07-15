@@ -11,12 +11,12 @@ endpoint is owner-trusted and outside Galatea's process-confinement boundary. In
 both cases, discovery and tool results are untrusted input. Mount only servers,
 commands, and endpoints you trust.
 
-The design contract opens a durable resource generation before startup or
-discovery. Successful discovery yields a ready lease; bindings publish at an
-effect-closed catalog boundary and de-publish before drain. An open or uncertain
-generation reconciles without blind restart. The current build's startup mount
-does not yet implement that durable lifecycle; the gap is listed under
-[README Current Status](../README.md#current-status).
+When no durable tool effect awaits reconciliation, the current build mounts
+configured servers synchronously at startup and publishes only successful
+discovery results in the startup catalog. Otherwise it skips MCP activation and
+catalog publication so startup reach cannot overtake the unresolved effect.
+Durable dynamic activation, hot publication, drain, and crash reconciliation
+remain deferred; see [README Current Status](../README.md#current-status).
 
 ## Protocol
 

@@ -79,6 +79,15 @@ module ProcessSessions =
     [<Literal>]
     let private maxRetainedCompletions = 128
 
+    [<Literal>]
+    let private maxWaitMs = 30000
+
+    [<Literal>]
+    let private defaultRunWaitMs = 10000
+
+    [<Literal>]
+    let private defaultSessionWaitMs = 1000
+
     type RunArgs =
         { command: string
           cwd: string
@@ -110,6 +119,27 @@ module ProcessSessions =
     let private stdinClosed id =
         { code = "stdin_closed"
           detail = sprintf "stdin for process session %s is closed" id }
+
+    // Trim `buffer` from the front to at most maxBufferedChars without splitting a surrogate pair; returns the number
+    // of chars removed (0 when within budget).
+    let private trimToBudget (buffer: StringBuilder) : int =
+        if buffer.Length <= maxBufferedChars then
+            0
+        else
+            let overflow = buffer.Length - maxBufferedChars
+
+            let removed =
+                if
+                    overflow < buffer.Length
+                    && Char.IsHighSurrogate buffer.[overflow - 1]
+                    && Char.IsLowSurrogate buffer.[overflow]
+                then
+                    overflow + 1
+                else
+                    overflow
+
+            buffer.Remove(0, removed) |> ignore
+            removed
 
     type private CommandSession(id: string, proc: Process, writeTimeout: TimeSpan, onCompleted: Snapshot -> unit) =
         let gate = obj ()
@@ -143,22 +173,7 @@ module ProcessSessions =
                 lock gate (fun () ->
                     let wasEmpty = buffer.Length = 0
                     buffer.Append text |> ignore
-
-                    if buffer.Length > maxBufferedChars then
-                        let overflow = buffer.Length - maxBufferedChars
-
-                        let removed =
-                            if
-                                overflow < buffer.Length
-                                && Char.IsHighSurrogate buffer.[overflow - 1]
-                                && Char.IsLowSurrogate buffer.[overflow]
-                            then
-                                overflow + 1
-                            else
-                                overflow
-
-                        buffer.Remove(0, removed) |> ignore
-                        droppedChars <- droppedChars + int64 removed
+                    droppedChars <- droppedChars + int64 (trimToBudget buffer)
 
                     if wasEmpty then
                         notifyLocked ())
@@ -466,22 +481,7 @@ module ProcessSessions =
         let combined = StringBuilder(earlier.output.Length + terminal.output.Length)
         combined.Append earlier.output |> ignore
         combined.Append terminal.output |> ignore
-        let mutable additionallyDropped = 0
-
-        if combined.Length > maxBufferedChars then
-            let overflow = combined.Length - maxBufferedChars
-
-            additionallyDropped <-
-                if
-                    overflow < combined.Length
-                    && Char.IsHighSurrogate combined.[overflow - 1]
-                    && Char.IsLowSurrogate combined.[overflow]
-                then
-                    overflow + 1
-                else
-                    overflow
-
-            combined.Remove(0, additionallyDropped) |> ignore
+        let additionallyDropped = trimToBudget combined
 
         { terminal with
             output = combined.ToString()
@@ -764,25 +764,13 @@ module ProcessSessions =
         | Close of string
 
     let private parseObject invalid (ToolArgs raw) =
-        try
-            use document = JsonDocument.Parse(if isNull raw then "" else raw)
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                Error invalid
-            else
-                let mutable values = Map.empty
-                let mutable duplicate = false
-
-                for property in root.EnumerateObject() do
-                    if Map.containsKey property.Name values then
-                        duplicate <- true
-                    else
-                        values <- Map.add property.Name (property.Value.Clone()) values
-
-                if duplicate then Error invalid else Ok values
-        with :? JsonException ->
-            Error invalid
+        match MachineJson.parseObject "process tool arguments" raw with
+        | Error _ -> Error invalid
+        | Ok root ->
+            root.EnumerateObject()
+            |> Seq.map (fun property -> property.Name, property.Value)
+            |> Map.ofSeq
+            |> Ok
 
     let private containsOnly (allowed: Set<string>) (values: Map<string, JsonElement>) =
         values |> Map.forall (fun name _ -> Set.contains name allowed)
@@ -803,7 +791,7 @@ module ProcessSessions =
         | None -> Ok defaultValue
         | Some value when value.ValueKind = JsonValueKind.Number ->
             match value.TryGetInt32() with
-            | true, waitMs when waitMs >= 0 && waitMs <= 30000 -> Ok waitMs
+            | true, waitMs when waitMs >= 0 && waitMs <= maxWaitMs -> Ok waitMs
             | _ -> Error()
         | Some _ -> Error()
 
@@ -815,11 +803,14 @@ module ProcessSessions =
         | Some _ -> Error()
 
     let private parseRun (baseDirectory: string) args : Result<RunArgs, string> =
-        let invalid = "expected exactly {command, cwd?, waitMs?}; waitMs must be 0..30000"
+        let invalid =
+            sprintf "expected exactly {command, cwd?, waitMs?}; waitMs must be 0..%d" maxWaitMs
 
         match parseObject invalid args with
         | Ok values when containsOnly (set [ "command"; "cwd"; "waitMs" ]) values ->
-            match requiredString "command" values, optionalString "cwd" values, optionalWait 10000 values with
+            match
+                requiredString "command" values, optionalString "cwd" values, optionalWait defaultRunWaitMs values
+            with
             | Ok command, Ok cwd, Ok waitMs ->
                 try
                     let requested = Option.defaultValue "" cwd
@@ -853,7 +844,7 @@ module ProcessSessions =
                     requiredString "session" values,
                     optionalString "input" values,
                     optionalBool "eof" values,
-                    optionalWait 1000 values
+                    optionalWait defaultSessionWaitMs values
                 with
                 | Ok session, Ok input, Ok eof, Ok waitMs ->
                     Ok(
@@ -922,7 +913,9 @@ module ProcessSessions =
 
         let runHandler (request: RunArgs) =
             task {
-                let configuredWait = int (min 30000. (max 0. writeTimeout.TotalMilliseconds))
+                let configuredWait =
+                    int (min (float maxWaitMs) (max 0. writeTimeout.TotalMilliseconds))
+
                 let waitMs = min request.waitMs configuredWait
 
                 let! result = host.StartAsync(program, argv @ [ request.command ], request.cwd, waitMs, writeTimeout)
@@ -963,15 +956,39 @@ module ProcessSessions =
                                       evidence = None }
             }
 
+        let runDescription =
+            sprintf
+                "Run one shell command through redirected pipes (UNCONFINED). cwd defaults to the selected project and relative cwd values resolve against it. Waits up to waitMs (default %d) for completion, capped by owner configuration; otherwise returns a process-local session for run_session. stdin remains open while a session exists. Output is bounded to the newest %d unread characters and truncation is explicit. Do not daemonize: only processes that remain observable through the command can be cleaned up."
+                defaultRunWaitMs
+                maxBufferedChars
+
+        let runSchema =
+            sprintf
+                """{"type":"object","properties":{"command":{"type":"string","pattern":"\\S","description":"one non-blank shell command"},"cwd":{"type":"string","description":"working directory; defaults to the selected project and relative values resolve against it"},"waitMs":{"type":"integer","minimum":0,"maximum":%d,"description":"maximum time to wait for completion before yielding a session; default %d"}},"required":["command"],"additionalProperties":false}"""
+                maxWaitMs
+                defaultRunWaitMs
+
+        let sessionDescription =
+            sprintf
+                "Operate on a process-local pipe session. action=io writes exact input (no newline is added), optionally closes stdin with eof=true, and pulls unread output; omit input to wait or poll for waitMs (default %d). action=close stops and releases the command. Natural completion immediately releases live process resources; up to %d recent bounded final observations remain for one-shot consumption, with the oldest discarded on overflow. Non-empty input after completion is refused without consuming that observation. This is not a terminal: control characters are ordinary input and cross-stream order is not guaranteed."
+                defaultSessionWaitMs
+                maxRetainedCompletions
+
+        let sessionSchema =
+            sprintf
+                """{"oneOf":[{"type":"object","properties":{"action":{"const":"io"},"session":{"type":"string","pattern":"\\S"},"input":{"type":"string","description":"exact text to write; no newline is added"},"eof":{"type":"boolean","description":"close stdin after optional input"},"waitMs":{"type":"integer","minimum":0,"maximum":%d,"description":"maximum wait when no output is ready; default %d"}},"required":["action","session"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"close"},"session":{"type":"string","pattern":"\\S"}},"required":["action","session"],"additionalProperties":false}]}"""
+                maxWaitMs
+                defaultSessionWaitMs
+
         [ entry
               runToolName
-              "Run one shell command through redirected pipes (UNCONFINED). cwd defaults to the selected project and relative cwd values resolve against it. Waits up to waitMs (default 10000) for completion, capped by owner configuration; otherwise returns a process-local session for run_session. stdin remains open while a session exists. Output is bounded to the newest 65536 unread characters and truncation is explicit. Do not daemonize: only processes that remain observable through the command can be cleaned up."
-              """{"type":"object","properties":{"command":{"type":"string","pattern":"\\S","description":"one non-blank shell command"},"cwd":{"type":"string","description":"working directory; defaults to the selected project and relative values resolve against it"},"waitMs":{"type":"integer","minimum":0,"maximum":30000,"description":"maximum time to wait for completion before yielding a session; default 10000"}},"required":["command"],"additionalProperties":false}"""
+              runDescription
+              runSchema
               (preflight (parseRun baseDirectory) runHandler)
               (reconcileRun baseDirectory)
           entry
               sessionToolName
-              "Operate on a process-local pipe session. action=io writes exact input (no newline is added), optionally closes stdin with eof=true, and pulls unread output; omit input to wait or poll for waitMs (default 1000). action=close stops and releases the command. Natural completion immediately releases live process resources; up to 128 recent bounded final observations remain for one-shot consumption, with the oldest discarded on overflow. Non-empty input after completion is refused without consuming that observation. This is not a terminal: control characters are ordinary input and cross-stream order is not guaranteed."
-              """{"oneOf":[{"type":"object","properties":{"action":{"const":"io"},"session":{"type":"string","pattern":"\\S"},"input":{"type":"string","description":"exact text to write; no newline is added"},"eof":{"type":"boolean","description":"close stdin after optional input"},"waitMs":{"type":"integer","minimum":0,"maximum":30000,"description":"maximum wait when no output is ready; default 1000"}},"required":["action","session"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"close"},"session":{"type":"string","pattern":"\\S"}},"required":["action","session"],"additionalProperties":false}]}"""
+              sessionDescription
+              sessionSchema
               (preflight parseSession sessionHandler)
               (reconcileSession host) ]

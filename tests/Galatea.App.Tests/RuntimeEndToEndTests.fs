@@ -20,7 +20,7 @@ let private response text calls artifact =
          @ (calls |> List.map ModelToolCall))
         artifact
 
-let private modelBinding () =
+let private modelBinding =
     { identity = ModelIdentity "scripted"
       provider = "scripted"
       endpoint = "local"
@@ -32,10 +32,8 @@ let private genesis createdAt =
       projectIdentity = "e2e-project"
       constitutionSource = "e2e"
       constitution = "be exact"
-      constitutionDigest = Digest "e2e-constitution"
       profileSource = None
       profile = None
-      profileDigest = None
       createdAt = createdAt }
 
 let private createEnv
@@ -56,10 +54,9 @@ let private createEnv
             fun sequence text ->
                 delivered.Enqueue(sequence, text)
                 Task.FromResult()
-          stream = ignore
           notify = fun _ -> Task.FromResult() }
       clock = clock
-      budget = fun () -> { chars = 16000 }
+      budget = fun () -> { codeUnits = 16000 }
       genesis = { constitution = [ Text "be exact" ] }
       standing = fun () -> StandingMaterial []
       providerAuthorityRevision = authority
@@ -104,9 +101,8 @@ let ``whole wired runtime executes an inward tool then delivers the following re
               memory = memory
               spawnModel = model
               clock = clock
-              budget = fun () -> { chars = 16000 }
+              budget = fun () -> { codeUnits = 16000 }
               genesis = { constitution = [] }
-              standingForPinned = StandingMaterial
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
               providerAuthorityRevision = authority
@@ -114,7 +110,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
               toolAuthorityRevision = authority
               toolAuthorityPayload = "e2e-authority"
               externalTools = Map.empty
-              skillsDir = ""
+              skillsDir = None
               status = None
               recall = None }
 
@@ -124,23 +120,20 @@ let ``whole wired runtime executes an inward tool then delivers the following re
     let env =
         { createEnv dir model tools delivered with
             outcomeProjection =
-                { previewStanding = FileMemory.previewResolvedStanding memory StandingMaterial
+                { previewStanding = FileMemory.previewResolvedStanding memory
                   apply =
-                    fun committedAt attempt outcome ->
+                    fun committedAt call outcome ->
                         task {
                             let terminal = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.last
                             let beforeProjection = memory.readAll().Result
 
-                            committedBoundary.Value <-
-                                Some(committedAt, attempt.callId, outcome, terminal, beforeProjection)
+                            committedBoundary.Value <- Some(committedAt, outcome, terminal, beforeProjection)
 
-                            do! FileMemory.projectResolved memory committedAt attempt outcome
+                            do! FileMemory.projectResolved memory committedAt call outcome
                         } } }
 
     Loop.drive
         env
-        State.initial
-        (SemanticSeq 0L)
         [ { inputId = InputId "console:1"
             principal = Principal "tester"
             content = [ Text "remember this" ] } ]
@@ -150,9 +143,14 @@ let ``whole wired runtime executes an inward tool then delivers the following re
     Expect.equal calls.Value 2 "the model continues after the tool result and then rests"
 
     match committedBoundary.Value with
-    | Some(committedAt, callId, outcome, terminal, beforeProjection) ->
+    | Some(committedAt, outcome, terminal, beforeProjection) ->
         Expect.equal terminal.timestamp committedAt "the projection uses the exact terminal commit timestamp"
-        Expect.equal terminal.event (ToolResolved(callId, outcome)) "ToolResolved is readable before projection begins"
+
+        Expect.equal
+            terminal.event
+            (ToolResolved(ToolCallId(SemanticSeq 2L, 0), outcome))
+            "ToolResolved is readable before projection begins"
+
         Expect.isEmpty beforeProjection "live memory has not advanced before semantic commit"
     | None -> failwith "the committed-effect projection hook was not observed"
 
@@ -176,8 +174,8 @@ let ``whole wired runtime executes an inward tool then delivers the following re
 
     Expect.equal
         (restarted.readAll().Result
-         |> List.map (fun item -> item.content, item.createdAt))
-        (memory.readAll().Result |> List.map (fun item -> item.content, item.createdAt))
+         |> List.map (fun item -> item.content, item.committedAt))
+        (memory.readAll().Result |> List.map (fun item -> item.content, item.committedAt))
         "a fresh live view rebuilds from genesis and semantic events alone"
 
 let ``input arriving during a model attempt waits until the observed reply commits`` () =
@@ -209,7 +207,7 @@ let ``input arriving during a model attempt waits until the observed reply commi
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
     let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
-    let running = Loop.run env inbox.Reader State.initial (SemanticSeq 0L)
+    let running = Loop.run env inbox.Reader
 
     inbox.Writer.TryWrite
         { inputId = InputId "source:1"
@@ -258,14 +256,16 @@ let ``an oversized model reply is committed only as a lossless view that fits th
     let live =
         Loop.drive
             env
-            State.initial
-            (SemanticSeq 0L)
             [ { inputId = InputId "large:1"
                 principal = Principal "tester"
                 content = [ Text "answer fully" ] } ]
         |> _.Result
 
-    Expect.isFalse live.modelPaused "the loop admits a recoverable view instead of pausing on a guessed threshold"
+    Expect.equal
+        live.block
+        OperationalBlock.Ready
+        "the loop admits a recoverable view instead of pausing on a guessed threshold"
+
     let projected = delivered |> Seq.exactlyOne |> snd
     Expect.stringContains projected "exact content" "the delivered semantic reply is explicit about projection"
     let marker = "blob "
@@ -313,17 +313,16 @@ let ``an identical oversized input retry is deduplicated by its raw payload befo
           principal = Principal "tester"
           content = [ Text(String.replicate 50000 "x") ] }
 
-    let first = Loop.drive env State.initial (SemanticSeq 0L) [ input ] |> _.Result
+    let first = Loop.drive env [ input ] |> _.Result
     let before = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length
 
-    let second =
-        Loop.drive env first.semanticState first.watermark [ input ] |> _.Result
+    let second = Loop.drive env [ input ] |> _.Result
 
     let after = Store.readSemanticAfter dir (SemanticSeq 0L) |> List.length
 
     Expect.equal after before "the duplicate adds no differently projected semantic event"
     Expect.equal calls.Value 1 "the duplicate does not create another model cadence"
-    Expect.equal second.watermark first.watermark "the duplicate does not move the semantic frontier"
+    Expect.equal second.semanticState.head first.semanticState.head "the duplicate does not move the semantic frontier"
 
 let ``a many-part tool result crosses the full loop through one bounded lossless handle`` () =
     let dir = tmpDir ()
@@ -366,8 +365,6 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
     let live =
         Loop.drive
             env
-            State.initial
-            (SemanticSeq 0L)
             [ { inputId = InputId "many:1"
                 principal = Principal "tester"
                 content = [ Text "call it" ] } ]
@@ -411,7 +408,7 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
     | Fit _ -> ()
     | Overflow overflow -> failwithf "the committed frontier must remain schedulable: %A" overflow
 
-    Expect.isFalse live.modelPaused "the loop did not need a guessed step or message limit"
+    Expect.equal live.block OperationalBlock.Ready "the loop did not need a guessed step or message limit"
 
 let tests =
     testList

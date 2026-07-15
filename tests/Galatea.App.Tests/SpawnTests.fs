@@ -18,7 +18,7 @@ let private response text calls artifact =
          @ (calls |> List.map ModelToolCall))
         artifact
 
-let private binding () =
+let private binding =
     { identity = ModelIdentity "spawn-test-model"
       provider = "test"
       endpoint = "local"
@@ -68,21 +68,26 @@ let private recursingModel: ModelClient =
 
             Task.FromResult result }
 
-// Build the spawn runtime children receive, containing only spawn beyond their own inward built-ins.
+// Build the spawn runtime children receive, containing only spawn beyond their own inward built-ins. The child's
+// surface itself comes from the one Wiring assembly, exactly as production wiring passes it.
 let private spawnWith (model: ModelClient) : ToolRuntime =
+    let blobs = blobsIn ()
+    let budget = fun () -> { codeUnits = 8000 }
+
     let rec spawnEntry () =
         Spawn.entry
             { model = model
-              blobs = blobsIn ()
+              blobs = blobs
               clock = clock
-              budget = fun () -> { chars = 8000 }
+              budget = budget
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
               providerAuthorityRevision = providerAuthority
               providerAuthorityPayload = "spawn-test-provider-authority"
               toolAuthorityRevision = toolAuthority
               toolAuthorityPayload = "spawn-test-tool-authority"
-              childEntries = fun () -> Map.ofList [ "spawn", spawnEntry () ] }
+              childTools =
+                Wiring.childTools blobs clock budget toolAuthority (fun () -> Map.ofList [ "spawn", spawnEntry () ]) }
 
     ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry () ])
 
@@ -101,6 +106,10 @@ let ``joined spawn runs a child to rest on the brief and returns its expressed r
     match callTool tools (ToolName "spawn") (ToolArgs "{\"task\":\"summarize\",\"context\":1}") with
     | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid context is not silently removed"
     | Returned _ -> failwith "spawn must refuse a malformed context before creating a child"
+
+    match callTool tools (ToolName "spawn") (ToolArgs "{\"task\":\"summarize\",\"background\":true}") with
+    | Refused refusal -> Expect.equal refusal.code "invalid_args" "unknown fields follow the closed schema"
+    | Returned _ -> failwith "spawn must refuse fields outside its joined contract"
 
 let ``spawn passes the context handed to it into the child's brief`` () =
     let tools = spawnWith echoModel
@@ -156,16 +165,6 @@ let ``spawn recursion is depth-bounded — the depth guard refuses past the limi
     | Refused refusal ->
         Expect.stringContains (refusalText refusal) "too deep" "the top spawn itself was refused at the depth limit"
 
-let ``spawn refuses background work because only joined children have an honest lifetime`` () =
-    match
-        callTool
-            (spawnWith echoModel)
-            (ToolName "spawn")
-            (ToolArgs "{\"task\": \"background-marker-xyz\", \"background\": true}")
-    with
-    | Refused refusal -> Expect.stringContains (refusalText refusal) "background" "the removed mode is explicit"
-    | Returned _ -> failwith "spawn must not promise a result beyond the joined child lifetime"
-
 let tests =
     testList
         "Galatea.App.SpawnTests"
@@ -182,7 +181,4 @@ let tests =
                     ``spawned child furnishes its own pinned memory on the next model call``
                 testCase
                     "spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs"
-                    ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs``
-                testCase
-                    "spawn refuses background work because only joined children have an honest lifetime"
-                    ``spawn refuses background work because only joined children have an honest lifetime`` ] ]
+                    ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs`` ] ]

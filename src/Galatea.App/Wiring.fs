@@ -4,12 +4,8 @@ open System
 open Galatea.Core
 open Galatea.Runtime
 
-// The ONE assembly of the tool surface — Program and the test harness both call this, so the wiring can't drift
-// between them. Given the owner's provisioned external tools (+ any mounted MCP, already merged by the caller), it
-// layers `spawn` and `skill` on and puts the inward built-ins (recall / status / find_tool) on top. The loop applies
-// the one outcome bound after invocation/reconciliation. Caller-supplied boundaries — ui, model, status / recall
-// readers, the LoopEnv record itself — stay with each caller (and its fields are compiler-checked, so they can't
-// silently drift the way the assembly logic below could).
+// Shared tool-surface assembly for Program, tests, and spawned children. Callers supply external entries and inward
+// readers; this module layers built-ins, binds authority, and checks the standing frame against the live catalog.
 module Wiring =
 
     type ToolDependencies =
@@ -19,7 +15,6 @@ module Wiring =
           clock: Clock
           budget: unit -> FrameBudget
           genesis: Genesis
-          standingForPinned: ContentPart list -> StandingMaterial
           modelTimeout: TimeSpan
           reconcileTimeout: TimeSpan
           providerAuthorityRevision: AuthorityRevision
@@ -27,16 +22,44 @@ module Wiring =
           toolAuthorityRevision: AuthorityRevision
           toolAuthorityPayload: string
           externalTools: Map<string, ToolRegistry.Entry> // provisioned run (+ mcp), merged by the caller
-          skillsDir: string // "" = no skill tool
+          skillsDir: string option
           status: (unit -> ToolOutcome) option // the live-situation reader (the status built-in)
-          recall: (BuiltinTools.RecallFilter -> Threading.Tasks.Task<ToolOutcome>) option }
+          recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option }
 
-    let buildTools (t: ToolDependencies) : ToolRuntime =
+    // Guard memory against the live catalog before activating the complete tool surface.
+    let private assemble
+        (blobs: BlobStore)
+        (clock: Clock)
+        (budget: unit -> FrameBudget)
+        (authority: AuthorityRevision)
+        (status: (unit -> ToolOutcome) option)
+        (recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option)
+        (entries: Map<string, ToolRegistry.Entry>)
+        (genesis: Genesis)
+        (memory: CuratedMemory)
+        : ToolRuntime =
         let catalog = ref None
 
-        let memory =
-            FrameFit.guardMemory t.blobs t.budget t.genesis t.standingForPinned (fun () -> catalog.Value) t.memory
+        let guardedMemory =
+            FrameFit.guardMemory blobs budget genesis (fun () -> catalog.Value) memory
 
+        let tools =
+            BuiltinTools.handlers guardedMemory clock status recall entries
+            |> ToolRegistry.createWithAuthority authority
+
+        catalog.Value <- Some tools.catalog
+
+        let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
+        FrameFit.require (budget ()) genesis (StandingMaterial pinned) tools.catalog
+        tools
+
+    // The tool surface a spawned child receives: the same assembly over per-child entries, without live status /
+    // recall readers (a scratch child has no live shell state to read).
+    let childTools blobs clock budget authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
+        fun (genesis: Genesis) (memory: CuratedMemory) ->
+            assemble blobs clock budget authority None None (entries ()) genesis memory
+
+    let buildTools (t: ToolDependencies) : ToolRuntime =
         let withSkill =
             Map.add
                 "skill"
@@ -58,19 +81,9 @@ module Wiring =
                   providerAuthorityPayload = t.providerAuthorityPayload
                   toolAuthorityRevision = t.toolAuthorityRevision
                   toolAuthorityPayload = t.toolAuthorityPayload
-                  childEntries = fun () -> Map.add "spawn" (spawnEntry ()) withSkill }
+                  childTools =
+                    childTools t.blobs t.clock t.budget t.toolAuthorityRevision (fun () ->
+                        Map.add "spawn" (spawnEntry ()) withSkill) }
 
         let withSpawn = Map.add "spawn" (spawnEntry ()) withSkill
-
-        let tools =
-            BuiltinTools.handlers memory t.clock t.status t.recall withSpawn
-            |> ToolRegistry.createWithAuthority t.toolAuthorityRevision
-
-        let currentCatalog = tools.catalog
-        catalog.Value <- Some currentCatalog
-
-        let currentPinned =
-            t.memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-
-        FrameFit.require (t.budget ()) t.genesis (t.standingForPinned currentPinned) currentCatalog
-        tools
+        assemble t.blobs t.clock t.budget t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory

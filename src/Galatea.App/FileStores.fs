@@ -30,10 +30,67 @@ module internal AtomicFile =
     let create source target = move false source target
     let replace source target = move true source target
 
-// Wall-clock time — stamps memory createdAt and due wake times.
+    // Publish a small text file atomically: write a dot-prefixed unique temp beside the target (directory created if
+    // needed), flush it to disk, then promote it over the target — which stays intact until the new content is durable.
+    // A failed publication best-effort-removes the temp; cleanup failure never masks the write/flush/publication error.
+    let writeUtf8Replacing (path: string) (text: string) =
+        let directory = Path.GetDirectoryName path
+
+        if String.IsNullOrEmpty directory then
+            invalidArg "path" "an atomic write target must have a directory"
+
+        Directory.CreateDirectory directory |> ignore
+
+        let temp =
+            Path.Combine(directory, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
+
+        try
+            let writeTemp () =
+                use stream =
+                    new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                let bytes = Text.Encoding.UTF8.GetBytes text
+                stream.Write(bytes, 0, bytes.Length)
+                stream.Flush true
+
+            writeTemp ()
+            replace temp path
+        with _ ->
+            if File.Exists temp then
+                try
+                    File.Delete temp
+                with _ ->
+                    ()
+
+            reraise ()
+
+// Wall-clock time stamps memory commits and due wake times.
 module SystemClock =
     let create () : Clock =
         { now = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) }
+
+// A derived projection may interpret a receipt only together with the exact semantic call that its ToolResolved event
+// closes. The call map is transient fold state, not another authority.
+module private SemanticProjection =
+
+    let fold folder initial (records: SemanticRecord list) =
+        let _, projected =
+            ((Map.empty, initial), records)
+            ||> List.fold (fun (pending, projected) record ->
+                match record.event with
+                | Reply parts ->
+                    let pending' =
+                        (pending, ReplyPart.calls record.sequence parts)
+                        ||> List.fold (fun calls call -> Map.add call.id call calls)
+
+                    pending', folder projected record None
+                | ToolResolved(id, outcome) ->
+                    match Map.tryFind id pending with
+                    | Some call -> Map.remove id pending, folder projected record (Some(call, outcome))
+                    | None -> pending, folder projected record None
+                | Input _ -> pending, folder projected record None)
+
+        projected
 
 // Content-addressed blob store for input media. The address covers media type and bytes together, so a BlobRef is
 // a verifiable typed capability rather than an untrusted label attached to raw bytes.
@@ -95,7 +152,7 @@ module FileBlobStore =
         let bytes = encoded.[contentOffset..]
         mediaType, bytes
 
-    let private hashOf (encoded: byte[]) = Format.hex encoded
+    let private hashOf (encoded: byte[]) = Format.sha256Hex encoded
 
     let private sameBytes (path: string) (bytes: byte[]) =
         if not (File.Exists path) then
@@ -116,17 +173,12 @@ module FileBlobStore =
                         let wanted = min buffer.Length (bytes.Length - offset)
                         let read = fs.Read(buffer, 0, wanted)
 
-                        if read <> wanted then
+                        if
+                            read <> wanted
+                            || not (buffer.AsSpan(0, read).SequenceEqual(bytes.AsSpan(offset, read)))
+                        then
                             same <- false
                         else
-                            let mutable i = 0
-
-                            while same && i < read do
-                                if buffer.[i] <> bytes.[offset + i] then
-                                    same <- false
-
-                                i <- i + 1
-
                             offset <- offset + read
 
                     same && offset = bytes.Length
@@ -193,7 +245,7 @@ module FileBlobStore =
 
         let find hash =
             task {
-                if not (Format.isBlobHash hash) then
+                if not (Format.isSha256Hex hash) then
                     return None
                 else
                     let path = Path.Combine(blobs, hash)
@@ -255,7 +307,6 @@ module FileMemory =
 
     let idMaxLength = 80
     let idPattern = sprintf "^[A-Za-z0-9_-]{1,%d}$" idMaxLength
-    let idInvalidCharPattern = "[^A-Za-z0-9_-]"
     let private validIdMessage = "memory id must match " + idPattern
 
     let private validIdChar c =
@@ -301,16 +352,35 @@ module FileMemory =
             | Image b -> Some b
             | _ -> None)
 
+    let private canonicalContent =
+        function
+        | Text text -> Canonical.fields [ "text"; text ]
+        | Image blob ->
+            Canonical.fields
+                [ "image"
+                  blob.hash
+                  blob.mediaType
+                  blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
+        | Referenced reference ->
+            Canonical.fields
+                [ "referenced"
+                  reference.preview
+                  reference.blob.hash
+                  reference.blob.mediaType
+                  reference.blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
+
     // Serialize an item to markdown: a scalar frontmatter block (+ optional images:) + the text as the body.
-    let toMarkdown (it: MemoryItem) : string =
-        let (MemoryId id) = it.id
-        let (Instant c) = it.createdAt
-        let images = imagesOf it.content
+    let toMarkdown (item: MemoryItem) : string =
+        let (MemoryId id) = item.id
+        let (Instant committedAt) = item.committedAt
+        let images = imagesOf item.content
 
         String.concat
             "\n"
-            ([ "---"; "id: " + id; "createdAt: " + c.ToString CultureInfo.InvariantCulture ]
-             @ (if it.pinned then [ "pinned: true" ] else [])
+            ([ "---"
+               "id: " + id
+               "committedAt: " + committedAt.ToString CultureInfo.InvariantCulture ]
+             @ (if item.pinned then [ "pinned: true" ] else [])
              @ (if List.isEmpty images then
                     []
                 else
@@ -318,7 +388,7 @@ module FileMemory =
                       + (images
                          |> List.map (fun b -> sprintf "%s %s %d" b.hash b.mediaType b.byteLength)
                          |> String.concat ", ") ])
-             @ [ "---"; bodyOf it.content ])
+             @ [ "---"; bodyOf item.content ])
 
     // Parse a markdown item back. Frontmatter is between the first two --- fences; the body (which may itself
     // contain ---) is everything after the closing fence, so content is never mangled.
@@ -369,20 +439,22 @@ module FileMemory =
 
         { id = id
           content = (if body = "" then [] else [ Text body ]) @ images
-          createdAt = Instant(parseLong (get "createdAt"))
+          committedAt = Instant(parseLong (get "committedAt"))
           pinned = id = profileId || get "pinned" = "true" }
 
-    // A content-addressed id: identical content → identical id, so an at-least-once redrive of the same Remember is
-    // an idempotent no-op (the ledger still keeps every occurrence). 16 hex = 64 bits, ample at the expected scale.
+    // Identical content has one stable address, so at-least-once redrive is idempotent without weakening identity.
     let private idOf (content: ContentPart list) : MemoryId =
-        let material =
-            bodyOf content
-            + "\n"
-            + (imagesOf content
-               |> List.map (fun b -> sprintf "%s %s %d" b.hash b.mediaType b.byteLength)
-               |> String.concat ",")
+        let material = content |> List.map canonicalContent |> Canonical.fields
 
-        MemoryId((Format.hex (Text.Encoding.UTF8.GetBytes material)).Substring(0, 16))
+        MemoryId(Format.sha256Hex (Text.Encoding.UTF8.GetBytes material))
+
+    let private validateAddress id content =
+        let (MemoryId value) = id
+
+        if Format.isSha256Hex value && id <> idOf content then
+            Error "a SHA-256 memory id is an immutable content address"
+        else
+            Ok()
 
     let private fileOf (dir: string) id =
         Path.Combine(memDir dir, requireId id + ".md")
@@ -393,99 +465,143 @@ module FileMemory =
         with _ ->
             None
 
-    let private writeDurable (path: string) (text: string) =
-        let directory = Path.GetDirectoryName path
+    let private parseObject
+        (tool: string)
+        (allowed: Set<string>)
+        (parseFields: Map<string, Text.Json.JsonElement> -> Result<MemoryEdit, string>)
+        (raw: string)
+        : Result<MemoryEdit, string> =
+        match MachineJson.parseObject "memory edit arguments" raw with
+        | Error reason -> Error reason
+        | Ok root ->
+            let mutable fields = Map.empty
+            let mutable invalid = None
 
-        if String.IsNullOrEmpty directory then
-            invalidArg "path" "a memory path must have a directory"
+            for property in root.EnumerateObject() do
+                if invalid.IsNone then
+                    if not (Set.contains property.Name allowed) then
+                        invalid <- Some(sprintf "%s does not accept field '%s'" tool property.Name)
+                    else
+                        fields <- Map.add property.Name property.Value fields
 
-        Directory.CreateDirectory directory |> ignore
+            match invalid with
+            | Some reason -> Error reason
+            | None -> parseFields fields
 
-        let temp =
-            Path.Combine(directory, "." + Path.GetFileName path + "." + Guid.NewGuid().ToString "N" + ".tmp")
+    let private requiredString
+        (tool: string)
+        (name: string)
+        (fields: Map<string, Text.Json.JsonElement>)
+        : Result<string, string> =
+        match Map.tryFind name fields with
+        | None -> Error(sprintf "%s requires field '%s'" tool name)
+        | Some value when value.ValueKind = Text.Json.JsonValueKind.String -> Ok(value.GetString())
+        | Some _ -> Error(sprintf "%s field '%s' must be a string" tool name)
 
-        try
-            let writeTemp () =
-                use fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-                let bytes = Text.Encoding.UTF8.GetBytes text
-                fs.Write(bytes, 0, bytes.Length)
-                fs.Flush true
+    let private optionalId (fields: Map<string, Text.Json.JsonElement>) : Result<MemoryId option, string> =
+        match Map.tryFind "id" fields with
+        | None -> Ok None
+        | Some value when value.ValueKind = Text.Json.JsonValueKind.String ->
+            parseId (value.GetString()) |> Result.map Some
+        | Some _ -> Error "memory field 'id' must be a string"
 
-            writeTemp ()
-            AtomicFile.replace temp path // the old projection remains intact until the new one is durable
-        with error ->
-            if File.Exists temp then
-                try
-                    File.Delete temp
-                with _ ->
-                    ()
+    let private requiredId (tool: string) (fields: Map<string, Text.Json.JsonElement>) : Result<MemoryId, string> =
+        match optionalId fields with
+        | Ok(Some id) -> Ok id
+        | Ok None -> Error(sprintf "%s requires field 'id'" tool)
+        | Error reason -> Error reason
 
-            raise error
+    let private optionalPin (fields: Map<string, Text.Json.JsonElement>) : Result<bool option, string> =
+        match Map.tryFind "pin" fields with
+        | None -> Ok None
+        | Some value when value.ValueKind = Text.Json.JsonValueKind.True -> Ok(Some true)
+        | Some value when value.ValueKind = Text.Json.JsonValueKind.False -> Ok(Some false)
+        | Some _ -> Error "remember field 'pin' must be a boolean"
 
-    // Strict JSON-object field readers for current memory edits.
-    // Bare strings are not memory-edit schema; they stay a convention for other inward tools that explicitly use it.
-    let private jsonObjectStringOpt (name: string) (raw: string) : string option =
-        try
-            use d = System.Text.Json.JsonDocument.Parse raw
+    let private parseImageHandle (raw: string) : Result<ContentPart, string> =
+        let invalid () =
+            Error "every image must be a '<hash> <image media type> <positive byte length>' handle"
 
-            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
-                None
-            else
-                match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = Text.Json.JsonValueKind.String -> Some(v.GetString())
-                | _ -> None
-        with _ ->
-            None
+        if String.IsNullOrWhiteSpace raw then
+            invalid ()
+        else
+            let text = raw.Trim()
 
-    let private jsonObjectIdOpt (raw: string) : Result<MemoryId option, string> =
-        try
-            use d = System.Text.Json.JsonDocument.Parse raw
+            let unwrapped =
+                if text.StartsWith("[", StringComparison.Ordinal) then
+                    if text.EndsWith("]", StringComparison.Ordinal) && text.Length >= 2 then
+                        Some(text.Substring(1, text.Length - 2).Trim())
+                    else
+                        None
+                elif text.EndsWith("]", StringComparison.Ordinal) then
+                    None
+                else
+                    Some text
 
-            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
-                Ok None
-            else
-                match d.RootElement.TryGetProperty "id" with
-                | false, _ -> Ok None
-                | true, v when v.ValueKind = Text.Json.JsonValueKind.String ->
-                    parseId (v.GetString()) |> Result.map Some
-                | _ -> Error validIdMessage
-        with _ ->
-            Ok None
+            match unwrapped with
+            | None -> invalid ()
+            | Some value ->
+                let parts = value.Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
 
-    let private jsonBoolOpt (name: string) (raw: string) : bool option =
-        try
-            use d = System.Text.Json.JsonDocument.Parse raw
+                let fields =
+                    match parts with
+                    | [| "image"; hash; mediaType; byteLength |] -> Some(hash, mediaType, byteLength)
+                    | [| hash; mediaType; byteLength |] -> Some(hash, mediaType, byteLength)
+                    | _ -> None
 
-            if d.RootElement.ValueKind <> Text.Json.JsonValueKind.Object then
-                None
-            else
-                match d.RootElement.TryGetProperty name with
-                | true, v when v.ValueKind = Text.Json.JsonValueKind.True -> Some true
-                | true, v when v.ValueKind = Text.Json.JsonValueKind.False -> Some false
-                | _ -> None
-        with _ ->
-            None
+                match fields with
+                | Some(hash, mediaType, rawLength) when Format.isSha256Hex hash && Format.isImageMediaType mediaType ->
+                    match Int64.TryParse(rawLength, NumberStyles.None, CultureInfo.InvariantCulture) with
+                    | true, byteLength when byteLength > 0L ->
+                        Ok(
+                            Image
+                                { hash = hash
+                                  mediaType = mediaType
+                                  byteLength = byteLength }
+                        )
+                    | _ -> invalid ()
+                | _ -> invalid ()
 
-    // Parse a current memory-edit tool call into its normalized edit. Only the live handler interprets model-authored
-    // arguments; committed outcomes and replay consume the normalized receipt below.
-    let parseEditOf (tool: string) (rawArgs: string) : Result<MemoryEdit, string> option =
-        match tool with
-        | "remember" ->
-            match jsonObjectStringOpt "content" rawArgs with
-            | None
-            | Some "" -> None
-            | Some c ->
-                match jsonObjectIdOpt rawArgs with
-                | Error reason -> Some(Error reason)
-                | Ok(Some id) ->
-                    Some(Ok(Upsert(Some id, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
-                | Ok None -> Some(Ok(Upsert(None, Text c :: Format.imagesField rawArgs, jsonBoolOpt "pin" rawArgs)))
-        | "retire" ->
-            match jsonObjectIdOpt rawArgs with
-            | Ok(Some id) -> Some(Ok(Retire id))
-            | Ok None -> None
-            | Error reason -> Some(Error reason)
-        | _ -> None
+    let private optionalImages (fields: Map<string, Text.Json.JsonElement>) : Result<ContentPart list, string> =
+        match Map.tryFind "images" fields with
+        | None -> Ok []
+        | Some value when value.ValueKind = Text.Json.JsonValueKind.Array ->
+            ((Ok [], value.EnumerateArray())
+             ||> Seq.fold (fun parsed element ->
+                 match parsed with
+                 | Error _ -> parsed
+                 | Ok images when element.ValueKind = Text.Json.JsonValueKind.String ->
+                     parseImageHandle (element.GetString())
+                     |> Result.map (fun image -> image :: images)
+                 | Ok _ -> Error "remember field 'images' must contain only image handle strings"))
+            |> Result.map List.rev
+        | Some _ -> Error "remember field 'images' must be an array"
+
+    let private parseRememberFields (fields: Map<string, Text.Json.JsonElement>) : Result<MemoryEdit, string> =
+        match
+            requiredString "remember" "content" fields, optionalId fields, optionalPin fields, optionalImages fields
+        with
+        | Ok content, Ok id, Ok pin, Ok images when not (String.IsNullOrWhiteSpace content) ->
+            Ok(Upsert(id, Text content :: images, pin))
+        | Ok _, Ok _, Ok _, Ok _ -> Error "remember field 'content' must not be blank"
+        | Error reason, _, _, _
+        | _, Error reason, _, _
+        | _, _, Error reason, _
+        | _, _, _, Error reason -> Error reason
+
+    let private parseRetireFields (fields: Map<string, Text.Json.JsonElement>) : Result<MemoryEdit, string> =
+        requiredId "retire" fields |> Result.map Retire
+
+    let private rememberFields = set [ "content"; "id"; "pin"; "images" ]
+    let private retireFields = set [ "id" ]
+
+    // One parser defines both execution and replay. Replay accepts a receipt only when it equals the normalized edit
+    // expressed by the recorded arguments.
+    let parseRemember (rawArgs: string) : Result<MemoryEdit, string> =
+        parseObject "remember" rememberFields parseRememberFields rawArgs
+
+    let parseRetire (rawArgs: string) : Result<MemoryEdit, string> =
+        parseObject "retire" retireFields parseRetireFields rawArgs
 
     let private parseCanonicalFields (raw: string) : string list option =
         let rec loop offset fields =
@@ -511,26 +627,9 @@ module FileMemory =
 
         if isNull raw then None else loop 0 []
 
-    let private canonicalContent =
-        function
-        | Text text -> Canonical.fields [ "text"; text ]
-        | Image blob ->
-            Canonical.fields
-                [ "image"
-                  blob.hash
-                  blob.mediaType
-                  blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
-        | Referenced reference ->
-            Canonical.fields
-                [ "referenced"
-                  reference.preview
-                  reference.blob.hash
-                  reference.blob.mediaType
-                  reference.blob.byteLength.ToString(CultureInfo.InvariantCulture) ]
-
     let private parseBlob (hash: string) (mediaType: string) (byteLength: string) =
         match Int64.TryParse(byteLength, NumberStyles.None, CultureInfo.InvariantCulture) with
-        | true, length when Format.isBlobHash hash && length > 0L ->
+        | true, length when Format.isSha256Hex hash && length > 0L ->
             Some
                 { hash = hash
                   mediaType = mediaType
@@ -594,13 +693,13 @@ module FileMemory =
 
     let memoryReceipt (edit: MemoryEdit) : ToolReceipt =
         let normalized = canonicalEdit edit
-        let digest = normalized |> Text.Encoding.UTF8.GetBytes |> Format.hex
+        let digest = normalized |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex
         ToolReceipt(Canonical.fields [ "galatea.memory"; "1"; digest; normalized ])
 
     let private editOfReceipt (ToolReceipt raw) =
         match parseCanonicalFields raw with
         | Some [ "galatea.memory"; "1"; digest; normalized ] when
-            digest = (normalized |> Text.Encoding.UTF8.GetBytes |> Format.hex)
+            digest = (normalized |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex)
             ->
             parseCanonicalEdit normalized
         | _ -> None
@@ -611,35 +710,51 @@ module FileMemory =
         | Refused _
         | Uncertain _ -> None
 
-    // Materialize the curated-memory view only from the normalized receipt in a committed semantic outcome. The
-    // ToolResolved event itself binds that receipt to its ToolCallId; current tool names and raw args are never replayed.
-    let projectResolved (memory: CuratedMemory) committedAt (_invocation: ToolInvocation) outcome =
+    let private editOfResolvedCall (call: ToolCall) outcome =
+        let (ToolArgs args) = call.args
+
+        let calledEdit =
+            match call.contract.name with
+            | ToolName "remember" -> parseRemember args |> Result.toOption
+            | ToolName "retire" -> parseRetire args |> Result.toOption
+            | _ -> None
+
+        match calledEdit, editOfOutcome outcome with
+        | Some expected, Some actual when expected = actual -> Some actual
+        | _ -> None
+
+    // Materialize the curated-memory view only when the committed outcome closes a recorded memory call and its receipt
+    // exactly matches that call's normalized edit.
+    let projectResolved (memory: CuratedMemory) committedAt call outcome =
         task {
-            match editOfOutcome outcome with
-            | Some edit -> do! memory.commit committedAt edit
+            match editOfResolvedCall call outcome with
+            | Some edit -> do! memory.commit (Instant committedAt) edit
             | None -> ()
         }
 
     // The loop previews the exact same normalized receipt before committing the terminal event.
-    let previewResolvedStanding (memory: CuratedMemory) standingForPinned (_invocation: ToolInvocation) outcome =
+    let previewResolvedStanding (memory: CuratedMemory) call outcome =
         task {
-            match editOfOutcome outcome with
+            match editOfResolvedCall call outcome with
             | Some edit ->
                 let! pinned = memory.previewPinned edit
-                return Some(standingForPinned pinned)
+                return Some(StandingMaterial pinned)
             | None -> return None
         }
 
-    type private FoldState =
-        { current: Map<string, MemoryItem>
-          profileEdited: bool }
-
-    let private applyCommit (state: FoldState) (ts: int64) (edit: MemoryEdit) : FoldState =
+    let private applyCommit
+        (current: Map<string, MemoryItem>)
+        (committedAt: Instant)
+        (edit: MemoryEdit)
+        : Map<string, MemoryItem> =
         match edit with
         | Upsert(idOpt, content, pinOpt) ->
             let id = idOpt |> Option.defaultValue (idOf content)
             let (MemoryId key) = id
-            let existing = Map.tryFind key state.current
+
+            validateAddress id content |> Result.defaultWith (invalidArg "edit")
+
+            let existing = Map.tryFind key current
 
             let pin =
                 if id = profileId then
@@ -648,43 +763,36 @@ module FileMemory =
                     pinOpt
                     |> Option.defaultValue (existing |> Option.map (fun e -> e.pinned) |> Option.defaultValue false)
 
-            match idOpt, existing with
-            | None, Some _ -> state // content-addressed duplicate → the first stamp stands (idempotent redrive)
-            | _, Some e when e.content = content && e.pinned = pin -> state // identical upsert → no re-stamp
+            match existing with
+            | Some item when item.content = content && item.pinned = pin -> current
+            | Some item when Format.isSha256Hex key && item.content <> content ->
+                invalidOp "distinct memory content cannot share one SHA-256 address"
             | _ ->
-                { state with
-                    current =
-                        Map.add
-                            key
-                            { id = id
-                              content = content
-                              createdAt = Instant ts
-                              pinned = pin }
-                            state.current
-                    profileEdited = state.profileEdited || id = profileId }
-        | Retire id ->
-            let (MemoryId key) = id
-
-            { state with
-                current = Map.remove key state.current
-                profileEdited = state.profileEdited || id = profileId }
+                Map.add
+                    key
+                    { id = id
+                      content = content
+                      committedAt = committedAt
+                      pinned = pin }
+                    current
+        | Retire(MemoryId key) -> Map.remove key current
 
     let private sortedCurrent (current: Map<string, MemoryItem>) : MemoryItem list =
         current
         |> Map.toList
         |> List.map snd
         |> List.sortBy (fun i ->
-            let (Instant c) = i.createdAt in
+            let (Instant committedAt) = i.committedAt in
             let (MemoryId id) = i.id in
-            c, id)
+            committedAt, id)
 
     let pinnedParts (memoryItems: MemoryItem list) : ContentPart list =
         memoryItems
         |> List.filter _.pinned
         |> List.sortBy (fun item ->
-            let (Instant created) = item.createdAt
+            let (Instant committedAt) = item.committedAt
             let (MemoryId id) = item.id
-            created, id)
+            committedAt, id)
         |> List.mapi (fun index item ->
             let header =
                 if item.id = profileId then
@@ -696,33 +804,28 @@ module FileMemory =
             (if index = 0 then [] else [ Text "\n" ]) @ header @ item.content)
         |> List.concat
 
-    let private foldEditState
-        (initialProfile: MemoryItem option)
-        (records: SemanticRecord list)
-        : MemoryItem list * bool =
+    let private foldCurrent (initialProfile: MemoryItem option) (records: SemanticRecord list) : MemoryItem list =
         let initial =
-            { current =
-                initialProfile
-                |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
-                |> Option.defaultValue Map.empty
-              profileEdited = false }
+            initialProfile
+            |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
+            |> Option.defaultValue Map.empty
 
-        let final =
-            (initial, records)
-            ||> List.fold (fun state record ->
-                match record.event with
-                | ToolResolved(_, outcome) ->
-                    match editOfOutcome outcome with
-                    | Some edit -> applyCommit state record.timestamp edit
-                    | None -> state
-                | _ -> state)
-
-        sortedCurrent final.current, final.profileEdited
+        records
+        |> SemanticProjection.fold
+            (fun current record resolved ->
+                match resolved with
+                | Some(call, outcome) ->
+                    match editOfResolvedCall call outcome with
+                    | Some edit -> applyCommit current (Instant record.timestamp) edit
+                    | None -> current
+                | None -> current)
+            initial
+        |> sortedCurrent
 
     // Replay the ledger's successful memory edits into the expected current memory set. A ToolCall is only intent; the commit is
     // the matching ToolResolved(Returned ...), stamped by the ledger's commit time. A content-addressed Upsert remains
     // idempotent-first; an id-carrying Upsert updates in place; Retire removes. Failed/refused calls never become current memory.
-    let foldEdits (records: SemanticRecord list) : MemoryItem list = foldEditState None records |> fst
+    let foldEdits (records: SemanticRecord list) : MemoryItem list = foldCurrent None records
 
     let current (genesis: GenesisRecord) (records: SemanticRecord list) : MemoryItem list =
         let initialProfile =
@@ -730,10 +833,10 @@ module FileMemory =
             |> Option.map (fun profile ->
                 { id = profileId
                   content = [ Text profile ]
-                  createdAt = genesis.createdAt
+                  committedAt = genesis.createdAt
                   pinned = true })
 
-        foldEditState initialProfile records |> fst
+        foldCurrent initialProfile records
 
     let private quarantineMemoryFile (dir: string) (path: string) : string =
         let qdir = Path.Combine(memDir dir, "unreconciled")
@@ -754,19 +857,23 @@ module FileMemory =
         File.Move(path, target 0)
         name
 
+    type Reconciliation =
+        { current: MemoryItem list
+          repaired: string list
+          unreconciled: string list }
+
     // Reconcile the memory/ projection against genesis plus the ledger-derived current set. Missing, corrupt, drifted,
     // or extra files are repaired/quarantined; they never decide the live view.
-    // Returns
-    // (repaired ids, unreconciled filenames): unreconciled = a memory/*.md file that is not current,
+    // unreconciled = a memory/*.md file that is not current,
     // preserved under memory/unreconciled/ — the caller surfaces it loudly, never letting it remain silently current.
     // The caller runs this unconditionally at boot; it only WRITES on a discrepancy, so a clean boot repairs nothing.
     // It replays from genesis each boot — bounding that read with a memory snapshot/watermark is a future refinement.
-    let reconcile (dir: string) (genesis: GenesisRecord) (records: SemanticRecord list) : string list * string list =
+    let reconcile (dir: string) (genesis: GenesisRecord) (records: SemanticRecord list) : Reconciliation =
         let expectedHeads = current genesis records
 
         let expectedFiles =
             expectedHeads
-            |> List.map (fun it -> Path.GetFileName(fileOf dir it.id))
+            |> List.map (fun item -> Path.GetFileName(fileOf dir item.id))
             |> Set.ofList
 
         let agreesWith (expected: MemoryItem) (path: string) =
@@ -774,17 +881,17 @@ module FileMemory =
             | Some current ->
                 current.id = expected.id
                 && current.content = expected.content
-                && current.createdAt = expected.createdAt
+                && current.committedAt = expected.committedAt
                 && current.pinned = expected.pinned
             | None -> false
 
         let repaired =
-            [ for it in expectedHeads do
-                  let path = fileOf dir it.id
+            [ for item in expectedHeads do
+                  let path = fileOf dir item.id
 
-                  if not (agreesWith it path) then
-                      writeDurable path (toMarkdown it)
-                      yield let (MemoryId id) = it.id in id ]
+                  if not (agreesWith item path) then
+                      AtomicFile.writeUtf8Replacing path (toMarkdown item)
+                      yield let (MemoryId id) = item.id in id ]
 
         let unreconciled =
             let d = memDir dir
@@ -802,34 +909,9 @@ module FileMemory =
                         Some(quarantineMemoryFile dir f))
                 |> List.ofArray
 
-        repaired, unreconciled
-
-    // Projection diagnostic used by persistence tests and operators. Runtime furnishing uses CuratedMemory.readAll over the
-    // ledger-derived live view. A corrupt projected profile surfaces a marker rather than fabricated emptiness.
-    let readPinned (dir: string) : ContentPart list =
-        let d = memDir dir
-
-        if not (Directory.Exists d) then
-            []
-        else
-            Directory.GetFiles(d, "*.md")
-            |> Array.choose (fun f ->
-                try
-                    let it = ofMarkdown (File.ReadAllText f)
-                    if it.pinned then Some it else None
-                with _ ->
-                    if Path.GetFileName f = "profile.md" then
-                        Some
-                            { id = profileId
-                              content =
-                                [ Text
-                                      "[profile file unreadable — possible corruption; recall scope:history to recover its edits]" ]
-                              createdAt = Instant 0L
-                              pinned = true }
-                    else
-                        None)
-            |> Array.toList
-            |> pinnedParts
+        { current = expectedHeads
+          repaired = repaired
+          unreconciled = unreconciled }
 
     let createCurrent (dir: string) (clock: Clock) (initial: MemoryItem list) : CuratedMemory =
         Directory.CreateDirectory(memDir dir) |> ignore
@@ -848,6 +930,7 @@ module FileMemory =
                         match edit with
                         | Upsert(Some(MemoryId id), _, _)
                         | Retire(MemoryId id) when not (validIdText id) -> Error validIdMessage
+                        | Upsert(Some id, content, _) -> validateAddress id content
                         | _ -> Ok()
                 }
           commit =
@@ -863,11 +946,7 @@ module FileMemory =
                                     Some id
                                 | Upsert(None, content, _) -> Some(idOf content)
 
-                            let state =
-                                { current = current
-                                  profileEdited = false }
-
-                            let next = (applyCommit state committedAt edit).current
+                            let next = applyCommit current committedAt edit
 
                             if next <> current then
                                 // The semantic terminal event is already authoritative when this derived commit runs.
@@ -878,7 +957,8 @@ module FileMemory =
                                 match edit, id with
                                 | Upsert _, Some memoryId ->
                                     let (MemoryId key) = memoryId
-                                    writeDurable (fileOf dir memoryId) (toMarkdown next.[key])
+                                    // the old projection remains intact until the new one is durable
+                                    AtomicFile.writeUtf8Replacing (fileOf dir memoryId) (toMarkdown next.[key])
                                 | Retire memoryId, _ -> File.Delete(fileOf dir memoryId)
                                 | _ -> invalidOp "memory edit did not resolve an id"
 
@@ -888,42 +968,50 @@ module FileMemory =
           previewPinned =
             fun edit ->
                 lock gate (fun () ->
-                    let state =
-                        { current = current
-                          profileEdited = false }
-
-                    let (Instant timestamp) = clock.now ()
-
-                    (applyCommit state timestamp edit).current
+                    applyCommit current (clock.now ()) edit
                     |> sortedCurrent
                     |> pinnedParts
                     |> Task.FromResult) }
 
     let create (dir: string) (clock: Clock) : CuratedMemory = createCurrent dir clock []
 
-// The wakes table is a rebuildable projection. A successful wake call carries only a versioned, opaque semantic
-// receipt; the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
+// The wakes table is a rebuildable projection. A resolved wake receipt binds the exact recorded arguments and absolute
+// instant; the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
 module FileWake =
 
     [<Literal>]
-    let private receiptPrefix = "galatea.wake/v1:"
+    let private receiptPrefix = "galatea.wake/v2:"
 
-    let receipt (Instant milliseconds) : ToolReceipt =
-        ToolReceipt(receiptPrefix + milliseconds.ToString(CultureInfo.InvariantCulture))
+    let private argsDigest (ToolArgs raw) =
+        raw |> Text.Encoding.UTF8.GetBytes |> Format.sha256Hex
+
+    let receipt args (Instant milliseconds) : ToolReceipt =
+        ToolReceipt(
+            receiptPrefix
+            + argsDigest args
+            + ":"
+            + milliseconds.ToString(CultureInfo.InvariantCulture)
+        )
 
     let private instantOfReceipt (ToolReceipt raw) =
         if isNull raw || not (raw.StartsWith(receiptPrefix, StringComparison.Ordinal)) then
             None
         else
-            match
-                Int64.TryParse(
-                    raw.Substring(receiptPrefix.Length),
-                    NumberStyles.AllowLeadingSign,
-                    CultureInfo.InvariantCulture
-                )
-            with
-            | true, milliseconds -> Some(Instant milliseconds)
-            | _ -> None
+            let payload = raw.Substring(receiptPrefix.Length)
+            let separator = payload.IndexOf(':')
+
+            if separator <> 64 then
+                None
+            else
+                match
+                    Int64.TryParse(
+                        payload.Substring(separator + 1),
+                        NumberStyles.AllowLeadingSign,
+                        CultureInfo.InvariantCulture
+                    )
+                with
+                | true, milliseconds -> Some(payload.Substring(0, separator), Instant milliseconds)
+                | _ -> None
 
     let private instantOfOutcome =
         function
@@ -931,24 +1019,38 @@ module FileWake =
         | Refused _
         | Uncertain _ -> None
 
-    let current (records: SemanticRecord list) : Instant list =
-        ((Set.empty, records)
-         ||> List.fold (fun armed record ->
-             match record.event with
-             | ToolResolved(_, outcome) ->
-                 match instantOfOutcome outcome with
-                 | Some instant -> Set.add instant armed
-                 | None -> armed
-             | event ->
-                 match WakeInput.tryInstant event with
-                 | Some instant -> Set.remove instant armed
-                 | None -> armed))
-        |> Set.toList
+    let private instantOfResolvedCall (call: ToolCall) outcome =
+        match call.contract.name, instantOfOutcome outcome with
+        | ToolName "wake", Some(digest, instant) when digest = argsDigest call.args -> Some instant
+        | _ -> None
 
-    let projectResolved (dir: string) (_committedAt: int64) (_invocation: ToolInvocation) outcome =
+    let current (records: SemanticRecord list) : Instant list =
+        let armed, _ =
+            records
+            |> SemanticProjection.fold
+                (fun (armed, consumed) record resolved ->
+                    match resolved with
+                    | Some(call, outcome) ->
+                        match instantOfResolvedCall call outcome with
+                        | Some instant when not (Set.contains instant consumed) -> Set.add instant armed, consumed
+                        | Some _
+                        | None -> armed, consumed
+                    | None ->
+                        match WakeInput.tryInstant record.event with
+                        | Some instant -> Set.remove instant armed, Set.add instant consumed
+                        | None -> armed, consumed)
+                (Set.empty, Set.empty)
+
+        Set.toList armed
+
+    let projectResolved (dir: string) (_committedAt: int64) call outcome =
         task {
-            match instantOfOutcome outcome with
-            | Some instant -> Store.armWake dir instant
+            match instantOfResolvedCall call outcome with
+            | Some instant ->
+                match Store.checkInput dir (WakeInput.create instant) with
+                | Some(ExistingDuplicate _) -> ()
+                | Some ExistingConflict -> invalidOp "a scheduled wake instant has conflicting input identity"
+                | None -> Store.armWake dir instant
             | None -> ()
         }
 

@@ -115,7 +115,6 @@ module OpenAiChat =
         |> Json.serialize
 
     let openAiStreamReply
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -151,13 +150,7 @@ module OpenAiChat =
                             |> Option.map (fun pd -> intProp pd "cached_tokens")
                             |> Option.defaultValue 0
 
-                        reportUsage (
-                            sprintf
-                                "in=%d out=%d%s"
-                                (intProp u "prompt_tokens")
-                                (intProp u "completion_tokens")
-                                (if cached > 0 then sprintf " cache_read=%d" cached else "")
-                        )
+                        reportUsage (formatUsage (intProp u "prompt_tokens") (intProp u "completion_tokens") cached 0)
                     | _ -> ()
 
                     match arrProp d.RootElement "choices" with
@@ -178,15 +171,11 @@ module OpenAiChat =
                         | Some delta ->
                             match strProp delta "content" "" with
                             | "" -> ()
-                            | c ->
-                                text.Append c |> ignore
-                                stream c
+                            | c -> text.Append c |> ignore
 
                             match strProp delta "refusal" "" with
                             | "" -> ()
-                            | r ->
-                                text.Append r |> ignore
-                                stream r
+                            | r -> text.Append r |> ignore
 
                             for tc in arrProp delta "tool_calls" do
                                 let idx =
@@ -224,14 +213,13 @@ module OpenAiChat =
             | None when finishReasonToolCalls && toolCalls.Count = 0 ->
                 return failwith "openai stream ended with tool_calls finish_reason but no tool call"
             | None ->
+                // the incomplete-tool_call guard above already proved every accumulated name and args non-empty
                 let requests =
                     [ for kv in toolCalls do
                           let n, a = kv.Value in
 
-                          if n.Length > 0 then
-                              yield
-                                  { tool = ToolName(n.ToString())
-                                    args = ToolArgs(a.ToString()) } ]
+                          { tool = ToolName(n.ToString())
+                            args = ToolArgs(a.ToString()) } ]
 
                 return
                     ModelResponse.ofParts
@@ -247,17 +235,16 @@ module OpenAiChat =
     let create
         (model: string)
         (baseUrl: string)
-        (key: unit -> string)
+        (key: string)
         (blobs: BlobStore)
         (maxTokens: int option)
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         : ModelClient =
-        { binding = fun () -> modelBinding "openai-chat" model baseUrl (key ())
+        { binding = modelBinding "openai-chat" model baseUrl key
           respond =
             fun prompt ct ->
                 task {
-                    do! validatePromptBlobs blobs prompt
+                    do! validateFrameBlobs blobs prompt
                     let! msgs = openAiMessages blobs prompt.recent
 
                     let body =
@@ -265,10 +252,9 @@ module OpenAiChat =
 
                     return!
                         openAiStreamReply
-                            stream
                             reportUsage
                             (baseUrl.TrimEnd '/' + "/chat/completions")
-                            [ "Authorization", "Bearer " + key () ]
+                            [ "Authorization", "Bearer " + key ]
                             body
                             ct
                 } }

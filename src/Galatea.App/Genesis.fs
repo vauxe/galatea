@@ -2,19 +2,12 @@ namespace Galatea.App
 
 open System
 open System.IO
-open System.Text
 open Galatea.Core
 open Galatea.Runtime
 
 // SQLite owns genesis. Files beside it are rebuildable projections for people and built-in tools; they never decide
 // which seed belongs to an existing store.
 module Genesis =
-
-    let private digest (text: string) =
-        Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes text)
-        |> Array.map (fun b -> b.ToString "x2")
-        |> String.concat ""
-        |> Digest
 
     let private readRequired (path: string) =
         if not (File.Exists path) then
@@ -43,10 +36,8 @@ module Genesis =
           projectIdentity = projectIdentity
           constitutionSource = Path.GetFullPath constitutionPath
           constitution = constitution
-          constitutionDigest = digest constitution
           profileSource = profile |> Option.map (fun _ -> Path.GetFullPath profilePath)
           profile = profile
-          profileDigest = profile |> Option.map digest
           createdAt = createdAt }
 
     // A derived store must match the complete identities encoded by its path. An explicit store is owner-selected:
@@ -80,26 +71,11 @@ module Genesis =
     let core (record: GenesisRecord) : Genesis =
         { constitution = [ Text record.constitution ] }
 
-    let standing (pinned: ContentPart list) = StandingMaterial pinned
-
     let private writeProjection (dir: string) (name: string) (text: string) =
         let path = Path.Combine(dir, name)
-
+        // skip-if-identical: an unchanged projection is not rewritten (and never churns a temp file)
         if not (File.Exists path) || File.ReadAllText path <> text then
-            let tmp = Path.Combine(dir, "." + name + "." + Guid.NewGuid().ToString "N" + ".tmp")
-
-            try
-                use stream =
-                    new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                let bytes = Encoding.UTF8.GetBytes text
-                stream.Write(bytes, 0, bytes.Length)
-                stream.Flush true
-                stream.Dispose()
-                File.Move(tmp, path, true)
-            finally
-                if File.Exists tmp then
-                    File.Delete tmp
+            AtomicFile.writeUtf8Replacing path text
 
     let project (dir: string) (record: GenesisRecord) =
         writeProjection dir "constitution.md" record.constitution

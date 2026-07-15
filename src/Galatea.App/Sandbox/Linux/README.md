@@ -1,9 +1,9 @@
 # Linux Sandbox Backend
 
-Status: implementation contract for `Managed v1`; not implemented.
+Status: implementation plan for `Managed v1`; not implemented.
 
-This document refines the portable
-[sandbox contract](../../../../docs/sandbox.md) for Linux. It defines only Linux
+This document refines the [backend research vocabulary](../README.md)
+under the boundary rules of [docs/sandbox.md](../../../../docs/sandbox.md) for Linux. It defines only Linux
 mechanisms, prerequisites, launch ordering, refusal conditions, and proof tests.
 
 ## Decision
@@ -61,10 +61,11 @@ stores.
 
 ## Atomic Launch
 
-The Instance Runtime opens the matching resource or tool-effect attempt
-generation before invoking helper setup. Recovery of an open generation may
-inspect journaled cgroup/helper identity, but must never cross the launch barrier
-a second time.
+Before a model-authored process launch, the Instance Runtime opens the durable
+tool-effect attempt identified by its `AttemptKey`. Recovery may inspect
+journaled cgroup/helper identity for that exact attempt, but must never cross the
+launch barrier a second time. Startup and dynamic adapter resource identity is a
+separate deferred design and is not specified by this helper contract.
 
 `OpenBoundary` derives the private temp root and session cgroup identity from the
 durable `AttemptKey` and journals any additional evidence. `StartProcess` then:
