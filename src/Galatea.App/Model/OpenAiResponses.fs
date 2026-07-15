@@ -200,6 +200,7 @@ module OpenAiResponses =
           termination = ModelTermination.Complete }
 
     let responsesStreamReply
+        (maxResponseBytes: int)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -332,7 +333,17 @@ module OpenAiResponses =
                         )
                 | _ -> ()
 
-            do! readSse url headers body compress onData ct
+            do!
+                readSse
+                    maxResponseBytes
+                    url
+                    headers
+                    body
+                    compress
+                    (fun payload ->
+                        onData payload
+                        termination.IsNone && failure.IsNone)
+                    ct
 
             match failure with
             | Some why -> return failwithf "responses stream failed: %s" why
@@ -369,6 +380,7 @@ module OpenAiResponses =
         (dialect: string)
         (model: string)
         (baseUrl: string)
+        (maxResponseBytes: int)
         (authHeaders: unit -> (string * string) list)
         (bindingKey: string)
         (promptCacheKey: string option)
@@ -405,7 +417,7 @@ module OpenAiResponses =
                     // authHeaders () performs any needed pre-dispatch refresh. This send is deliberately single-shot:
                     // credential rejection belongs to this model attempt and cannot authorize another model dispatch.
                     let send () =
-                        responsesStreamReply reportUsage url (authHeaders ()) body compress ct
+                        responsesStreamReply maxResponseBytes reportUsage url (authHeaders ()) body compress ct
 
                     let! reply =
                         task {
@@ -423,6 +435,7 @@ module OpenAiResponses =
         (model: string)
         (baseUrl: string)
         (key: string)
+        (maxResponseBytes: int)
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
@@ -432,6 +445,7 @@ module OpenAiResponses =
             "openai-responses"
             model
             baseUrl
+            maxResponseBytes
             (fun () -> [ "Authorization", "Bearer " + key ])
             key
             None
@@ -450,6 +464,7 @@ module OpenAiResponses =
         (dialect: string)
         (model: string)
         (baseUrl: string)
+        (maxResponseBytes: int)
         (authHeaders: unit -> (string * string) list)
         (bindingKey: string)
         (promptCacheKey: string)
@@ -463,6 +478,7 @@ module OpenAiResponses =
             dialect
             model
             baseUrl
+            maxResponseBytes
             authHeaders
             bindingKey
             (Some promptCacheKey)

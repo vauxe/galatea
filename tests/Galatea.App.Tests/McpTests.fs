@@ -62,7 +62,7 @@ let private fakeMcpServer (toolsListOverride: string option) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
                     | "tools/list" ->
                         match toolsListOverride with
@@ -222,7 +222,7 @@ let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"loop","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"loop","version":"1"}}"""
                     | "notifications/initialized" -> ()
                     | "tools/list" ->
                         System.Threading.Interlocked.Increment listCalls |> ignore
@@ -292,7 +292,7 @@ let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"endless","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"endless","version":"1"}}"""
                     | "notifications/initialized" -> ()
                     | "tools/list" ->
                         let n = System.Threading.Interlocked.Increment listCalls
@@ -869,7 +869,7 @@ let private withHttpMcp (onToolCall: Net.HttpListenerResponse -> int -> unit) (b
                     | "initialize", Some id ->
                         writeJson (
                             sprintf
-                                """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"h","version":"1"}}}"""
+                                """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"h","version":"1"}}}"""
                                 id
                         )
                     | "notifications/initialized", _ ->
@@ -908,19 +908,14 @@ let private sseResult (resp: Net.HttpListenerResponse) (id: int) (text: string) 
     resp.ContentType <- "text/event-stream"
     resp.OutputStream.Write(bytes, 0, bytes.Length)
 
-let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call`` () =
+let ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call`` () =
     withHttpMcp
         (fun resp id ->
             sseResult resp id "pong-via-http"
             resp.OutputStream.Close())
         (fun url ->
             let entries, client =
-                Mcp.mount
-                    (blobsIn ())
-                    "h"
-                    (TimeSpan.FromSeconds 10.0)
-                    (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url)
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 4096 url
                 |> _.GetAwaiter().GetResult()
 
             let reg = ToolRegistry.create (Map.ofList entries)
@@ -933,20 +928,30 @@ let ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxi
 
             client.dispose ())
 
-let ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)`` () =
+let ``Mcp.mountHttp closes a held-open SSE response after the matching result`` () =
+    use disconnected = new Threading.ManualResetEventSlim(false)
+
     withHttpMcp
         (fun resp id ->
             resp.SendChunked <- true
             sseResult resp id "held-open-ok"
-            resp.OutputStream.Flush()) // deliberately NOT closed — the stream stays open
+            resp.OutputStream.Flush()
+
+            Task.Run(fun () ->
+                try
+                    // Fill the kernel send buffer so the peer's close becomes observable promptly. Tiny heartbeats can
+                    // remain locally buffered for seconds after the client has already disposed the response stream.
+                    let heartbeat = Array.create (64 * 1024) (byte 'x')
+
+                    while true do
+                        resp.OutputStream.Write(heartbeat, 0, heartbeat.Length)
+                        resp.OutputStream.Flush()
+                with _ ->
+                    disconnected.Set())
+            |> ignore) // the server deliberately keeps writing until the request-scoped client closes the response
         (fun url ->
             let entries, client =
-                Mcp.mount
-                    (blobsIn ())
-                    "h"
-                    (TimeSpan.FromSeconds 10.0)
-                    (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url)
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 4096 url
                 |> _.GetAwaiter().GetResult()
 
             let reg = ToolRegistry.create (Map.ofList entries)
@@ -961,9 +966,13 @@ let ``Mcp.httpTransport returns on the SSE result even when the server holds the
             | Returned p -> Expect.stringContains (Format.partsText p.content) "held-open-ok" "should contain"
             | Refused e -> failwith (refusalText e)
 
-            client.dispose ()) // cancels the still-open read — no leaked connection
+            Expect.isTrue
+                (disconnected.Wait(TimeSpan.FromSeconds 2.0))
+                "the POST response must close when its matching result arrives, before the mounted client is disposed"
 
-let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall`` () =
+            client.dispose ())
+
+let ``Mcp.mountHttp fails a call on a non-2xx response, never a silent stall`` () =
     withHttpMcp
         (fun resp _ ->
             resp.StatusCode <- 500
@@ -973,12 +982,7 @@ let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall
             resp.OutputStream.Close())
         (fun url ->
             let entries, client =
-                Mcp.mount
-                    (blobsIn ())
-                    "h"
-                    (TimeSpan.FromSeconds 10.0)
-                    (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url)
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 4096 url
                 |> _.GetAwaiter().GetResult()
 
             let reg = ToolRegistry.create (Map.ofList entries)
@@ -997,7 +1001,7 @@ let ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall
 
             client.dispose ())
 
-let ``Mcp.httpTransport rejects an empty successful call response promptly`` () =
+let ``Mcp.mountHttp rejects an empty successful call response promptly`` () =
     withHttpMcp
         (fun resp _ ->
             resp.StatusCode <- 200
@@ -1005,12 +1009,7 @@ let ``Mcp.httpTransport rejects an empty successful call response promptly`` () 
             resp.OutputStream.Close())
         (fun url ->
             let entries, client =
-                Mcp.mount
-                    (blobsIn ())
-                    "h"
-                    (TimeSpan.FromSeconds 10.0)
-                    (TimeSpan.FromSeconds 10.0)
-                    (Mcp.httpTransport url)
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 4096 url
                 |> _.GetAwaiter().GetResult()
 
             let reg = ToolRegistry.create (Map.ofList entries)
@@ -1030,16 +1029,82 @@ let ``Mcp.httpTransport rejects an empty successful call response promptly`` () 
             Expect.stringContains cause.Message "no JSON-RPC message" "the failure identifies the missing response"
             client.dispose ())
 
+let ``Mcp.mountHttp rejects an oversized error body without truncating it into a protocol value`` () =
+    withHttpMcp
+        (fun resp _ ->
+            resp.StatusCode <- 500
+            let bytes = Array.create 512 (byte 'x')
+            resp.ContentType <- "text/plain"
+            resp.ContentLength64 <- int64 bytes.Length
+            resp.OutputStream.Write(bytes, 0, bytes.Length)
+            resp.OutputStream.Close())
+        (fun url ->
+            let entries, client =
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 128 url
+                |> _.GetAwaiter().GetResult()
+
+            let call =
+                invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h.ping") (ToolArgs "{}")
+
+            Expect.throws
+                (fun () -> call.GetAwaiter().GetResult() |> ignore)
+                "an oversized transport error must fail at the byte boundary"
+
+            Expect.isTrue
+                (call.Exception.GetBaseException() :? InvalidDataException)
+                "the byte-boundary cause remains visible"
+
+            client.dispose ())
+
+let ``Mcp.mountHttp does not forward a POST across redirects`` () =
+    let requests = ref 0
+
+    withHttpMcp
+        (fun resp _ ->
+            Threading.Interlocked.Increment requests |> ignore
+            resp.StatusCode <- 307
+            resp.RedirectLocation <- "/mcp"
+            resp.OutputStream.Close())
+        (fun url ->
+            let entries, client =
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 4096 url
+                |> _.GetAwaiter().GetResult()
+
+            Expect.throws
+                (fun () ->
+                    invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h.ping") (ToolArgs "{}")
+                    |> _.GetAwaiter().GetResult()
+                    |> ignore)
+                "redirects are outside the exact endpoint authority grant"
+
+            Expect.equal requests.Value 1 "the request body is never replayed to the redirect target"
+            client.dispose ())
+
 let ``Mcp.stdioTransport serializes concurrent transport callers without torn framing`` () =
     // The semantic loop dispatches calls serially, but transport lifecycle and owner-side callers can still overlap.
     // StandardInput is not thread-safe, so the transport owns serialization at its actual boundary.
-    let t = Mcp.stdioTransport "cat" []
+    let t = Mcp.stdioTransport 4096 "cat" []
 
     try
         let sends =
             [| for i in 1..64 -> t.send (sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d}" i) :> Task |]
 
         Task.WaitAll sends // must complete without an InvalidOperationException ("stream in use")
+    finally
+        t.dispose ()
+
+let ``Mcp.stdioTransport rejects an oversized inbound message without truncating it`` () =
+    let t = Mcp.stdioTransport 32 "sh" [ "-c"; "printf '%080d\\n' 0" ]
+
+    try
+        let error =
+            try
+                t.receive () |> _.GetAwaiter().GetResult() |> ignore
+                failwith "expected the oversized message to fail"
+            with :? InvalidDataException as error ->
+                error
+
+        Expect.stringContains error.Message "32 bytes" "the configured message boundary remains visible"
     finally
         t.dispose ()
 
@@ -1353,20 +1418,29 @@ let tests =
                     "Mcp.mount refuses too many pagination pages without waiting for timeout"
                     ``Mcp.mount refuses too many pagination pages without waiting for timeout``
                 testCase
-                    "Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call"
-                    ``Mcp.httpTransport mounts over HTTP (JSON handshake + SSE result) and proxies a call``
+                    "Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call"
+                    ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call``
                 testCase
-                    "Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)"
-                    ``Mcp.httpTransport returns on the SSE result even when the server holds the stream open (no hang)``
+                    "Mcp.mountHttp closes a held-open SSE response after the matching result"
+                    ``Mcp.mountHttp closes a held-open SSE response after the matching result``
                 testCase
-                    "Mcp.httpTransport fails a call on a non-2xx response, never a silent stall"
-                    ``Mcp.httpTransport fails a call on a non-2xx response, never a silent stall``
+                    "Mcp.mountHttp fails a call on a non-2xx response, never a silent stall"
+                    ``Mcp.mountHttp fails a call on a non-2xx response, never a silent stall``
                 testCase
-                    "Mcp.httpTransport rejects an empty successful call response promptly"
-                    ``Mcp.httpTransport rejects an empty successful call response promptly``
+                    "Mcp.mountHttp rejects an empty successful call response promptly"
+                    ``Mcp.mountHttp rejects an empty successful call response promptly``
+                testCase
+                    "Mcp.mountHttp rejects an oversized error body without truncating it into a protocol value"
+                    ``Mcp.mountHttp rejects an oversized error body without truncating it into a protocol value``
+                testCase
+                    "Mcp.mountHttp does not forward a POST across redirects"
+                    ``Mcp.mountHttp does not forward a POST across redirects``
                 unixCase
                     "Mcp.stdioTransport serializes concurrent transport callers without torn framing"
                     ``Mcp.stdioTransport serializes concurrent transport callers without torn framing``
+                unixCase
+                    "Mcp.stdioTransport rejects an oversized inbound message without truncating it"
+                    ``Mcp.stdioTransport rejects an oversized inbound message without truncating it``
                 testCase
                     "mounted tools stay in the frame catalog and remain callable"
                     ``mounted tools stay in the frame catalog and remain callable``

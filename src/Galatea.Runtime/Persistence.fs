@@ -12,7 +12,6 @@ module Persistence =
 
     type internal RecoveryPlan =
         { state: State
-          history: SemanticRecord list
           block: RecoveredBlock
           pendingDeliveries: PendingDelivery list }
 
@@ -22,7 +21,6 @@ module Persistence =
     [<Sealed>]
     type ValidatedRecovery private (storeIdentity: System.Guid, plan: RecoveryPlan) =
         member _.state = plan.state
-        member _.history = plan.history
         member _.block = plan.block
 
         member internal _.StoreIdentity = storeIdentity
@@ -42,131 +40,68 @@ module Persistence =
     let private nextSequence (SemanticSeq value) =
         SemanticSeq(Store.nextSequenceValue value)
 
-    let private validateModelAttempts
-        (state: State)
-        (dueFrontiers: SemanticSeq list)
-        (history: SemanticRecord list)
-        (blockingEffect: EffectAttempt option)
-        (attempts: ModelAttempt list)
-        : bool * string option =
-        let rec advanceFrontiers (target: SemanticSeq) (frontiers: SemanticSeq list) : SemanticSeq list =
-            match frontiers with
-            | frontier :: rest when frontier < target -> advanceFrontiers target rest
-            | _ -> frontiers
+    let private semanticCursor dir =
+        let mutable watermark = SemanticSeq 0L
+        let mutable buffered: SemanticRecord list = []
 
-        let rec advanceHistory (target: SemanticSeq) (records: SemanticRecord list) : SemanticRecord list =
-            match records with
-            | record :: rest when record.sequence <= target -> advanceHistory target rest
-            | _ -> records
-
-        let rec validateAttempts
-            (previousBasedOn: SemanticSeq option)
-            (remainingDue: SemanticSeq list)
-            (remainingHistory: SemanticRecord list)
-            (remainingAttempts: ModelAttempt list)
-            : unit =
-            match remainingAttempts with
-            | [] -> ()
-            | attempt :: rest ->
-                match previousBasedOn with
-                | Some previous when attempt.basedOn <= previous ->
-                    invalidOp "model attempts are not strictly ordered by semantic frontier"
-                | _ -> ()
-
-                let dueAtAttempt = advanceFrontiers attempt.basedOn remainingDue
-
-                match dueAtAttempt with
-                | frontier :: _ when frontier = attempt.basedOn -> ()
-                | _ -> invalidOp (sprintf "model attempt %s does not reference a due semantic frontier" attempt.id)
-
-                let historyAfterAttempt = advanceHistory attempt.basedOn remainingHistory
-
-                match attempt.progress with
-                | ModelAttemptProgress.Accepted replySequence ->
-                    let expectedReply = nextSequence attempt.basedOn
-
-                    if replySequence <> expectedReply then
-                        invalidOp (
-                            sprintf "accepted model attempt %s does not bind the next semantic sequence" attempt.id
-                        )
-
-                    match historyAfterAttempt with
-                    | { sequence = sequence; event = Reply _ } :: _ when sequence = expectedReply -> ()
-                    | _ -> invalidOp (sprintf "accepted model attempt %s does not bind a semantic reply" attempt.id)
-                | ModelAttemptProgress.Open when attempt.basedOn = state.head -> ()
-                | ModelAttemptProgress.Open ->
-                    invalidOp (sprintf "open model attempt %s is not at the current semantic frontier" attempt.id)
-                | ModelAttemptProgress.Failed _
-                | ModelAttemptProgress.Interrupted _ ->
-                    if attempt.basedOn <> state.head then
-                        let expectedContinuation = nextSequence attempt.basedOn
-
-                        match historyAfterAttempt with
-                        | { sequence = sequence; event = Input _ } :: _ when sequence = expectedContinuation -> ()
-                        | _ ->
-                            invalidOp (
-                                sprintf
-                                    "model attempt %s was bypassed without an explicit input continuation"
-                                    attempt.id
-                            )
-
-                validateAttempts (Some attempt.basedOn) dueAtAttempt historyAfterAttempt rest
-
-        validateAttempts None dueFrontiers history attempts
-
-        let rec validateReplies
-            (precedingFrontier: SemanticSeq)
-            (remainingAttempts: ModelAttempt list)
-            (records: SemanticRecord list)
-            : unit =
-            match records with
-            | [] -> ()
+        let rec next () =
+            match buffered with
             | record :: rest ->
-                let attemptsAtOrAfter =
-                    let rec advance (candidates: ModelAttempt list) : ModelAttempt list =
-                        match candidates with
-                        | attempt :: tail when attempt.basedOn < precedingFrontier -> advance tail
-                        | _ -> candidates
+                buffered <- rest
+                watermark <- record.sequence
+                Some record
+            | [] ->
+                buffered <- Store.readSemanticPageAfter dir watermark 256
 
-                    advance remainingAttempts
+                match buffered with
+                | [] -> None
+                | _ -> next ()
 
-                match record.event with
-                | Reply _ ->
-                    match attemptsAtOrAfter with
-                    | { basedOn = basedOn
-                        progress = ModelAttemptProgress.Accepted replySequence } :: _ when
-                        basedOn = precedingFrontier && replySequence = record.sequence
-                        ->
-                        ()
-                    | _ -> invalidOp (sprintf "semantic reply %A has no unique accepted model attempt" record.sequence)
-                | _ -> ()
+        next
 
-                validateReplies record.sequence attemptsAtOrAfter rest
+    let private modelAttemptCursor dir =
+        let mutable after: SemanticSeq option = None
+        let mutable buffered: ModelAttempt list = []
 
-        validateReplies State.initial.head attempts history
+        let rec next () =
+            match buffered with
+            | attempt :: rest ->
+                buffered <- rest
+                after <- Some attempt.basedOn
+                Some attempt
+            | [] ->
+                buffered <- Store.readModelAttemptsPageAfter dir after 256
 
-        let currentAttempt =
-            attempts |> List.tryFind (fun attempt -> attempt.basedOn = state.head)
+                match buffered with
+                | [] -> None
+                | _ -> next ()
 
-        let paused =
-            match currentAttempt with
-            | Some { progress = ModelAttemptProgress.Open }
-            | Some { progress = ModelAttemptProgress.Failed _ }
-            | Some { progress = ModelAttemptProgress.Interrupted _ } -> true
-            | Some attempt -> invalidOp (sprintf "model attempt %s cannot remain at the current frontier" attempt.id)
-            | None -> false
+        next
 
-        if paused && blockingEffect.IsSome then
-            invalidOp "a paused model attempt cannot coexist with a blocking tool effect"
+    let private validateFrontier (state: State) (attempt: ModelAttempt option) (record: SemanticRecord option) =
+        attempt
+        |> Option.iter (fun value ->
+            if not (Decide.due state) then
+                invalidOp (sprintf "model attempt %s does not reference a due semantic frontier" value.id))
 
-        let openAttemptId =
-            currentAttempt
-            |> Option.bind (fun attempt ->
-                match attempt.progress with
-                | ModelAttemptProgress.Open -> Some attempt.id
-                | _ -> None)
-
-        paused, openAttemptId
+        match attempt, record with
+        | Some { progress = ModelAttemptProgress.Accepted replySequence }, Some { sequence = sequence; event = Reply _ } when
+            replySequence = sequence && sequence = nextSequence state.head
+            ->
+            ()
+        | Some { progress = ModelAttemptProgress.Accepted _ } as accepted, _ ->
+            invalidOp (sprintf "accepted model attempt %s does not bind the next semantic reply" accepted.Value.id)
+        | Some { progress = ModelAttemptProgress.Open } as openAttempt, Some _ ->
+            invalidOp (sprintf "open model attempt %s was bypassed by semantic history" openAttempt.Value.id)
+        | Some { progress = ModelAttemptProgress.Failed _ }, Some { event = Input _ }
+        | Some { progress = ModelAttemptProgress.Interrupted _ }, Some { event = Input _ } -> ()
+        | Some { progress = ModelAttemptProgress.Open }, None
+        | Some { progress = ModelAttemptProgress.Failed _ }, None
+        | Some { progress = ModelAttemptProgress.Interrupted _ }, None -> ()
+        | Some attempt, Some _ ->
+            invalidOp (sprintf "model attempt %s was bypassed without an explicit input continuation" attempt.id)
+        | None, Some { event = Reply _ } -> invalidOp "semantic reply has no unique accepted model attempt"
+        | None, _ -> ()
 
     let private validateBlockingEffects state (attempts: EffectAttempt list) =
         match attempts with
@@ -189,17 +124,26 @@ module Persistence =
     // mistaken for projection drift.
     let recover dir =
         let facts = Store.readRecoveryFacts dir
+        let nextSemantic = semanticCursor dir
+        let nextAttempt = modelAttemptCursor dir
         let mutable current = State.initial
+        let mutable pendingRecord = nextSemantic ()
+        let mutable pendingAttempt = nextAttempt ()
 
-        let mutable dueFrontiersNewestFirst =
-            if Decide.due State.initial then
-                [ State.initial.head ]
-            else
-                []
+        let takeAttempt frontier =
+            match pendingAttempt with
+            | Some attempt when attempt.basedOn < frontier ->
+                invalidOp (sprintf "model attempt %s references an obsolete semantic frontier" attempt.id)
+            | Some attempt when attempt.basedOn = frontier ->
+                pendingAttempt <- nextAttempt ()
+                Some attempt
+            | _ -> None
 
-        let history = facts.history
+        while pendingRecord.IsSome do
+            let record = pendingRecord.Value
+            let attempt = takeAttempt current.head
+            validateFrontier current attempt (Some record)
 
-        for record in history do
             let state' =
                 Decide.decide current record.event
                 |> Option.defaultWith (fun () ->
@@ -209,16 +153,28 @@ module Persistence =
                 failwithf "semantic event sequence %A does not match folded head %A" record.sequence state'.head
 
             current <- state'
+            pendingRecord <- nextSemantic ()
 
-            if Decide.due state' then
-                dueFrontiersNewestFirst <- state'.head :: dueFrontiersNewestFirst
+        let currentAttempt = takeAttempt current.head
+        validateFrontier current currentAttempt None
+
+        match pendingAttempt with
+        | Some attempt -> invalidOp (sprintf "model attempt %s does not reference a semantic frontier" attempt.id)
+        | None -> ()
+
+        let modelPaused, openAttemptId =
+            match currentAttempt with
+            | Some { progress = ModelAttemptProgress.Open
+                     id = id } -> true, Some id
+            | Some { progress = ModelAttemptProgress.Failed _ }
+            | Some { progress = ModelAttemptProgress.Interrupted _ } -> true, None
+            | Some attempt -> invalidOp (sprintf "model attempt %s cannot remain at the current frontier" attempt.id)
+            | None -> false, None
 
         let blockingEffect = validateBlockingEffects current facts.blockingEffects
 
-        let dueFrontiers = List.rev dueFrontiersNewestFirst
-
-        let modelPaused, openAttemptId =
-            validateModelAttempts current dueFrontiers history blockingEffect facts.modelAttempts
+        if modelPaused && blockingEffect.IsSome then
+            invalidOp "a paused model attempt cannot coexist with a blocking tool effect"
 
         let repairSnapshot = facts.snapshot <> Some current
 
@@ -235,7 +191,6 @@ module Persistence =
         ValidatedRecovery.Create(
             facts.storeIdentity,
             { state = current
-              history = history
               block = block
               pendingDeliveries = facts.pendingDeliveries }
         )

@@ -261,17 +261,18 @@ module CodexAuth =
                 PermanentFailure(sprintf "the token endpoint rejected the refresh with HTTP %d" status)
 
     // Network failures and rejected redirects are transient; authHttp never forwards the refresh token through a redirect.
-    let refresh (refreshToken: string) : Task<RefreshOutcome> =
+    let refresh (maxResponseBytes: int) (refreshToken: string) : Task<RefreshOutcome> =
         task {
             try
                 use req = new HttpRequestMessage(HttpMethod.Post, tokenUrl)
                 req.Content <- new StringContent(refreshBody refreshToken, Encoding.UTF8, "application/json")
                 use cts = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 20.0)
-                use! resp = authHttp.SendAsync(req, cts.Token)
-                let! txt = resp.Content.ReadAsStringAsync()
+                use! resp = authHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                let! txt = HttpBody.readUtf8 maxResponseBytes resp.Content cts.Token
                 return classifyRefreshResponse (int resp.StatusCode) txt refreshToken
-            with _ ->
-                return TransientFailure "network error contacting the token endpoint"
+            with
+            | :? InvalidDataException as error -> return TransientFailure error.Message
+            | _ -> return TransientFailure "network error contacting the token endpoint"
         }
 
     // Persist refreshed tokens back into auth.json, PRESERVING every other field codex wrote (auth_mode, OPENAI_API_KEY,
@@ -544,5 +545,5 @@ module CodexAuth =
                   sessionId = sessionId
                   onUnauthorized = refreshNow }
 
-    let createSource (path: string) (originator: string) : Source option =
-        createSourceWith refresh path originator
+    let createSource (maxResponseBytes: int) (path: string) (originator: string) : Source option =
+        createSourceWith (refresh maxResponseBytes) path originator

@@ -10,7 +10,6 @@ open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
 open System.Threading
-open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -35,7 +34,10 @@ module Mcp =
 
     // stdio transport over a spawned process: its stdin/stdout carry newline-delimited JSON-RPC. stderr is the
     // server's own diagnostics; we don't read it (drain it so the pipe can't fill and block the child).
-    let stdioTransport (command: string) (args: string list) : Transport =
+    let stdioTransport (maxMessageBytes: int) (command: string) (args: string list) : Transport =
+        if maxMessageBytes <= 0 then
+            invalidArg (nameof maxMessageBytes) "MCP stdio messages require a positive byte limit."
+
         let psi =
             ProcessStartInfo(
                 command,
@@ -50,7 +52,24 @@ module Mcp =
 
         let proc = new Process(StartInfo = psi)
         proc.Start() |> ignore
-        proc.BeginErrorReadLine() // drain stderr (discarded) so a chatty server can't deadlock on a full pipe
+
+        // Drain diagnostics as bytes. Line-oriented APIs accumulate an unterminated line without a bound.
+        let _stderrDrain =
+            task {
+                try
+                    do! proc.StandardError.BaseStream.CopyToAsync Stream.Null
+                with _ ->
+                    ()
+            }
+
+        let strictUtf8 = UTF8Encoding(false, true)
+
+        let receive =
+            BoundedIO.utf8LineReader maxMessageBytes "mcp stdio message" proc.StandardOutput.BaseStream
+
+        let oversized () =
+            InvalidDataException(sprintf "mcp stdio message exceeds the configured %d bytes" maxMessageBytes)
+
         // Calls may overlap, and a timed-out call can leave its deliberately unawaited send in flight. StandardInput is a
         // non-thread-safe StreamWriter, so serialize writes to preserve line framing.
         let sendGate = new SemaphoreSlim(1, 1)
@@ -58,6 +77,12 @@ module Mcp =
         { send =
             fun line ->
                 task {
+                    try
+                        if strictUtf8.GetByteCount line > maxMessageBytes then
+                            raise (oversized ())
+                    with :? EncoderFallbackException as error ->
+                        raise (InvalidDataException("mcp stdio message is not valid UTF-8", error))
+
                     do! sendGate.WaitAsync()
 
                     try
@@ -66,12 +91,7 @@ module Mcp =
                     finally
                         sendGate.Release() |> ignore
                 }
-          receive =
-            fun () ->
-                task {
-                    let! line = proc.StandardOutput.ReadLineAsync()
-                    return if isNull line then None else Some line
-                }
+          receive = receive
           dispose =
             fun () ->
                 try
@@ -87,145 +107,6 @@ module Mcp =
 
                 sendGate.Dispose() }
 
-    // HTTP transport (MCP Streamable HTTP): POST each JSON-RPC message to `url`; the response is either a single
-    // application/json message or a text/event-stream (SSE) carrying one or more messages — both are fed into an
-    // internal queue that `receive` drains, so it fits the same line-oriented Transport with no change to `connect`.
-    // The owner configures the URL and trusts it (like a spawned stdio command), and it is often localhost, so no
-    // SSRF allowlist is applied here. A standalone server→client GET-SSE stream is not opened — request/response
-    // covers initialize / tools / resources / prompts; add it when a server needs unsolicited pushes.
-    let httpTransport (url: string) : Transport =
-        // SocketsHttpHandler with a bounded PooledConnectionLifetime so a long-lived mount re-resolves DNS (a
-        // process-lifetime HttpClient otherwise pins its connection to a stale IP across a gateway failover).
-        let http =
-            new HttpClient(new SocketsHttpHandler(PooledConnectionLifetime = TimeSpan.FromMinutes 2.0))
-
-        let incoming = Channel.CreateUnbounded<string>()
-        let cts = new CancellationTokenSource() // dispose cancels in-flight POST/reads, so a held-open SSE stream can't strand a connection
-        let mutable sessionId: string option = None // MCP sessions: echo the server-assigned Mcp-Session-Id back
-        // POST one message; feed each response message into `incoming` AS IT ARRIVES (the reader resolves the call by
-        // id — `connect` does not await this, so a server that holds the SSE stream open never stalls the call).
-        let pump (line: string) : Task<unit> =
-            task {
-                use outgoing = JsonDocument.Parse line
-
-                if outgoing.RootElement.ValueKind <> JsonValueKind.Object then
-                    raise (InvalidDataException "mcp HTTP request must be a JSON object")
-
-                let expectsResponse = outgoing.RootElement.TryGetProperty("id") |> fst
-                use req = new HttpRequestMessage(HttpMethod.Post, url)
-                req.Content <- new StringContent(line, Encoding.UTF8, "application/json")
-
-                req.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream")
-                |> ignore
-
-                req.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
-                |> ignore // the spec requires this header on HTTP requests
-
-                if sessionId.IsSome then
-                    req.Headers.TryAddWithoutValidation("Mcp-Session-Id", sessionId.Value) |> ignore
-
-                let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
-                let mutable sidVals: IEnumerable<string> = null
-
-                if resp.Headers.TryGetValues("Mcp-Session-Id", &sidVals) then
-                    sessionId <- Some(Seq.head sidVals)
-
-                if not resp.IsSuccessStatusCode then
-                    // a non-2xx is an honest transport failure → fail the call (connect fails its tcs), never a silent stall
-                    let! body = resp.Content.ReadAsStringAsync cts.Token
-
-                    return
-                        raise (
-                            Exception(
-                                sprintf
-                                    "mcp HTTP %d: %s"
-                                    (int resp.StatusCode)
-                                    (if body.Length > 200 then body.Substring(0, 200) else body)
-                            )
-                        )
-                else
-                    let ct =
-                        match resp.Content.Headers.ContentType with
-                        | null -> ""
-                        | c -> c.MediaType
-
-                    if ct = "text/event-stream" then
-                        // SSE: a message is the `data:` lines of one event, joined by '\n' (one optional leading space
-                        // stripped per the spec); a blank line ends the event → enqueue the JSON-RPC message it carried.
-                        use! stream = resp.Content.ReadAsStreamAsync cts.Token
-                        use reader = new StreamReader(stream)
-                        let sb = StringBuilder()
-                        let mutable receivedMessage = false
-
-                        let dispatch () =
-                            if sb.Length > 0 then
-                                incoming.Writer.TryWrite(sb.ToString().TrimEnd '\n') |> ignore
-                                sb.Clear() |> ignore
-                                receivedMessage <- true
-
-                        let mutable go = true
-
-                        while go do
-                            let! ln = reader.ReadLineAsync cts.Token
-
-                            if isNull ln then
-                                go <- false
-                            elif ln = "" then
-                                dispatch ()
-                            elif ln.StartsWith("data:", StringComparison.Ordinal) then
-                                let v = ln.Substring 5
-
-                                sb
-                                    .Append(
-                                        if v.StartsWith(" ", StringComparison.Ordinal) then
-                                            v.Substring 1
-                                        else
-                                            v
-                                    )
-                                    .Append
-                                    '\n'
-                                |> ignore
-                            else
-                                () // ignore event: / id: / retry: / comments
-
-                        dispatch () // a stream that ends without a final blank line still delivers its message
-
-                        if expectsResponse && not receivedMessage then
-                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
-                    else
-                        let! body = resp.Content.ReadAsStringAsync cts.Token
-
-                        if not (String.IsNullOrWhiteSpace body) then
-                            incoming.Writer.TryWrite body |> ignore
-                        elif expectsResponse then
-                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
-            }
-
-        { send = fun line -> pump line
-          receive =
-            fun () ->
-                task {
-                    let! ok = incoming.Reader.WaitToReadAsync().AsTask()
-
-                    if not ok then
-                        return None
-                    else
-                        let! l = incoming.Reader.ReadAsync().AsTask()
-                        return Some l
-                }
-          dispose =
-            fun () ->
-                try
-                    cts.Cancel()
-                with _ ->
-                    ()
-
-                incoming.Writer.TryComplete() |> ignore
-
-                try
-                    http.Dispose()
-                with _ ->
-                    () }
 
     // A connected client: one reader loop matches each response to its pending request by id, so calls are safely
     // concurrent over the single pipe. `call` awaits a result; `notify` fires a no-id notification.
@@ -354,10 +235,8 @@ module Mcp =
                     pending.TryRemove id |> ignore
                     tcs.TrySetException stopped |> ignore
                 else
-                    // Fire the send WITHOUT awaiting its completion: an HTTP transport's send streams the whole
-                    // response, which for a server that holds its POST-SSE stream open never returns — but the reader
-                    // resolves us by id as soon as the response arrives, so we must await the tcs, not the send. A
-                    // send error (POST error / closed pipe) fails this pending call honestly instead of stalling it.
+                    // The stdio write and response are independent: await the response waiter while a send failure is
+                    // wired back to the same call. This preserves correlation without serializing independent calls.
                     let sendTask =
                         t.send (
                             JsonSerializer.Serialize
@@ -398,6 +277,243 @@ module Mcp =
         { call = call
           notify = notify
           dispose = t.dispose }
+
+    // Streamable HTTP is request/response, not a long-lived duplex byte pipe. Each call owns exactly one POST and
+    // disposes its response as soon as the matching JSON-RPC id arrives, even when the server keeps an SSE body open.
+    let private connectHttp (callTimeout: TimeSpan) (maxResponseBytes: int) (url: string) : Client =
+        if callTimeout <= TimeSpan.Zero then
+            invalidArg (nameof callTimeout) "MCP call timeout must be positive"
+
+        if maxResponseBytes <= 0 then
+            invalidArg (nameof maxResponseBytes) "MCP response limit must be positive"
+
+        match Uri.TryCreate(url, UriKind.Absolute) with
+        | true, uri when
+            (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+            && not (String.IsNullOrWhiteSpace uri.Host)
+            ->
+            ()
+        | _ -> invalidArg (nameof url) "MCP URL must be an absolute http or https URI"
+
+        let http =
+            new HttpClient(
+                new SocketsHttpHandler(
+                    PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
+                    ConnectTimeout = TimeSpan.FromSeconds 10.0,
+                    AllowAutoRedirect = false,
+                    AutomaticDecompression = Net.DecompressionMethods.All
+                ),
+                Timeout = Timeout.InfiniteTimeSpan
+            )
+
+        let lifetime = new CancellationTokenSource()
+        let gate = new SemaphoreSlim(1, 1) // one ordered MCP session; session-id assignment cannot race
+        let mutable nextId = 0
+        let mutable sessionId: string option = None
+        let mutable disposed = 0
+
+        let resultFor expectedId (message: string) : JsonElement option =
+            try
+                use doc = JsonDocument.Parse message
+                let root = doc.RootElement
+
+                if root.ValueKind <> JsonValueKind.Object then
+                    raise (InvalidDataException "mcp message must be a JSON object")
+
+                match root.TryGetProperty "jsonrpc" with
+                | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
+                | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
+
+                match root.TryGetProperty "method" with
+                | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
+                    if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
+                        raise (InvalidDataException "mcp request or notification cannot contain result or error")
+
+                    None // unrelated server request/notification; this client advertises no receiving capabilities
+                | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
+                | false, _ ->
+                    match root.TryGetProperty "id" with
+                    | true, idElement when idElement.ValueKind = JsonValueKind.Number ->
+                        match idElement.TryGetInt32() with
+                        | true, id when id <> expectedId -> None
+                        | true, _ ->
+                            match root.TryGetProperty "error", root.TryGetProperty "result" with
+                            | (true, error), (false, _) -> raise (Exception("mcp error: " + error.GetRawText()))
+                            | (false, _), (true, result) -> Some(result.Clone())
+                            | _ ->
+                                raise (InvalidDataException "mcp response must contain exactly one of result or error")
+                        | false, _ -> None
+                    | true, _ -> None
+                    | false, _ -> raise (InvalidDataException "mcp response must contain an id")
+            with :? JsonException as error ->
+                raise (InvalidDataException("mcp response is not valid JSON", error))
+
+        let acceptSession (response: HttpResponseMessage) =
+            let mutable values: IEnumerable<string> = null
+
+            if response.Headers.TryGetValues("Mcp-Session-Id", &values) then
+                let ids = List.ofSeq values
+
+                match ids with
+                | [ id ] when
+                    not (String.IsNullOrWhiteSpace id)
+                    && (id |> Seq.forall (fun c -> c >= '\u0021' && c <= '\u007e'))
+                    ->
+                    match sessionId with
+                    | None -> sessionId <- Some id
+                    | Some current when current = id -> ()
+                    | Some _ -> raise (InvalidDataException "mcp server changed its session id")
+                | _ -> raise (InvalidDataException "mcp session id must be one visible-ASCII header value")
+
+        let sendRequest (expectedId: int option) (message: string) (ct: CancellationToken) =
+            task {
+                if Volatile.Read(&disposed) <> 0 then
+                    raise (ObjectDisposedException "MCP HTTP client")
+
+                use request = new HttpRequestMessage(HttpMethod.Post, url)
+                request.Content <- new StringContent(message, Encoding.UTF8, "application/json")
+
+                request.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream")
+                |> ignore
+
+                request.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
+                |> ignore
+
+                match sessionId with
+                | Some id -> request.Headers.TryAddWithoutValidation("Mcp-Session-Id", id) |> ignore
+                | None -> ()
+
+                use! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                acceptSession response
+
+                if not response.IsSuccessStatusCode then
+                    let! body = HttpBody.readUtf8 maxResponseBytes response.Content ct
+
+                    raise (
+                        Exception(
+                            sprintf
+                                "mcp HTTP %d: %s"
+                                (int response.StatusCode)
+                                (if body.Length > 300 then body.Substring(0, 300) else body)
+                        )
+                    )
+
+                match expectedId with
+                | None -> return None // notifications have no response message; disposal ends any body
+                | Some id ->
+                    let mediaType =
+                        match response.Content.Headers.ContentType with
+                        | null -> ""
+                        | contentType -> contentType.MediaType
+
+                    if String.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) then
+                        let! body = HttpBody.readUtf8 maxResponseBytes response.Content ct
+
+                        if String.IsNullOrWhiteSpace body then
+                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
+
+                        match resultFor id body with
+                        | Some result -> return Some result
+                        | None ->
+                            return
+                                raise (InvalidDataException "mcp HTTP response contained no matching JSON-RPC response")
+                    elif String.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase) then
+                        let mutable result: JsonElement option = None
+
+                        do!
+                            HttpBody.readSse
+                                maxResponseBytes
+                                response.Content
+                                (fun data ->
+                                    match resultFor id data with
+                                    | Some value ->
+                                        result <- Some value
+                                        false
+                                    | None -> true)
+                                ct
+
+                        match result with
+                        | Some value -> return Some value
+                        | None -> return raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
+                    else
+                        return
+                            raise (
+                                InvalidDataException(
+                                    sprintf "mcp HTTP response has unsupported content type '%s'" mediaType
+                                )
+                            )
+            }
+
+        let execute (method: string) (expectedId: int option) (message: string) : Task<JsonElement option> =
+            task {
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
+                deadline.CancelAfter callTimeout
+                let mutable acquired = false
+
+                try
+                    do! gate.WaitAsync deadline.Token
+                    acquired <- true
+                    let! result = sendRequest expectedId message deadline.Token
+                    gate.Release() |> ignore
+                    acquired <- false
+                    return result
+                with error ->
+                    if acquired then
+                        gate.Release() |> ignore
+
+                    match error with
+                    | :? OperationCanceledException when lifetime.IsCancellationRequested ->
+                        return raise (ObjectDisposedException "MCP HTTP client")
+                    | :? OperationCanceledException ->
+                        return
+                            raise (
+                                TimeoutException(
+                                    sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
+                                )
+                            )
+                    | _ ->
+                        let original = ExceptionDispatchInfo.Capture error
+                        original.Throw()
+                        return Unchecked.defaultof<JsonElement option>
+            }
+
+        let call method params' =
+            task {
+                let id = Interlocked.Increment(&nextId)
+
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           id = id
+                           method = method
+                           ``params`` = params' |}
+
+                match! execute method (Some id) message with
+                | Some result -> return result
+                | None -> return raise (InvalidDataException "mcp call produced no response")
+            }
+
+        let notify method params' =
+            task {
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           method = method
+                           ``params`` = params' |}
+
+                let! _ = execute method None message
+                return ()
+            }
+
+        let dispose () =
+            if Interlocked.Exchange(&disposed, 1) = 0 then
+                lifetime.Cancel()
+                http.Dispose()
+                lifetime.Dispose()
+
+        { call = call
+          notify = notify
+          dispose = dispose }
 
     // ---- mapping an MCP tools/call result to an honest, multimodal ToolOutcome ----
 
@@ -797,16 +913,13 @@ module Mcp =
     // handshake is bounded by `timeout` (so a broken server can't hang startup). A failed handshake disposes the
     // transport and preserves the concrete cause for the startup boundary to report; only a successful mount returns
     // a live Client.
-    let mount
+    let private mountClient
         (blobs: BlobStore)
         (prefix: string)
         (timeout: TimeSpan)
-        (callTimeout: TimeSpan)
-        (t: Transport)
+        (c: Client)
         : Task<Entry list * Client> =
         task {
-            let c = connect callTimeout t
-
             let handshake: Task<Entry list> =
                 task {
                     let! initRes =
@@ -815,6 +928,14 @@ module Mcp =
                             {| protocolVersion = protocolVersion
                                capabilities = emptyObj
                                clientInfo = {| name = "galatea"; version = "1" |} |}
+
+                    match initRes.TryGetProperty "protocolVersion" with
+                    | true, version when
+                        version.ValueKind = JsonValueKind.String
+                        && version.GetString() = protocolVersion
+                        ->
+                        ()
+                    | _ -> invalidOp (sprintf "mcp server did not negotiate protocol version %s" protocolVersion)
 
                     do! c.notify "notifications/initialized" emptyObj
                     // which optional capabilities the server advertises (resources / prompts)
@@ -943,3 +1064,22 @@ module Mcp =
                 original.Throw()
                 return Unchecked.defaultof<Entry list * Client>
         }
+
+    let mount
+        (blobs: BlobStore)
+        (prefix: string)
+        (timeout: TimeSpan)
+        (callTimeout: TimeSpan)
+        (transport: Transport)
+        : Task<Entry list * Client> =
+        mountClient blobs prefix timeout (connect callTimeout transport)
+
+    let mountHttp
+        (blobs: BlobStore)
+        (prefix: string)
+        (timeout: TimeSpan)
+        (callTimeout: TimeSpan)
+        (maxResponseBytes: int)
+        (url: string)
+        : Task<Entry list * Client> =
+        mountClient blobs prefix timeout (connectHttp callTimeout maxResponseBytes url)

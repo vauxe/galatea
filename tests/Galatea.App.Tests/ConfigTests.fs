@@ -337,17 +337,46 @@ let ``Config.parseTools rejects cross-variant fields invalid MCP transports and 
             (fun () -> Config.parseTools json |> ignore)
             ("the tool variant must reject an impossible configuration: " + json)
 
-let ``Config.parseMcpTimeoutSec reads the optional MCP timeout and rejects invalid overrides`` () =
-    Expect.equal (Config.parseMcpTimeoutSec """{"mcpTimeoutSec":300}""") 300.0 "explicit value is read"
-    Expect.equal (Config.parseMcpTimeoutSec "{}") 600.0 "absent -> default 600"
+    for url in [ "relative/mcp"; "ftp://example.com/mcp"; "//example.com/mcp" ] do
+        Expect.throws
+            (fun () ->
+                Config.parseTools (sprintf """{"tools":[{"kind":"mcp","url":%s}]}""" (Json.serialize url))
+                |> ignore)
+            ("an HTTP MCP endpoint must be an absolute http(s) URI: " + url)
+
+let ``Config.parseLimits reads one finite resource envelope and rejects invalid shapes`` () =
+    let limits =
+        Config.parseLimits
+            """{"limits":{"modelTimeoutSec":120,"mcpTimeoutSec":300,"maxResponseBytes":1048576,"maxIngressBytes":524288,"maxCadenceSteps":12,"ingressCapacity":4}}"""
+
+    Expect.equal limits.modelTimeoutSec 120.0 "the model deadline is explicit"
+    Expect.equal limits.mcpTimeoutSec 300.0 "the MCP deadline is explicit"
+    Expect.equal limits.maxResponseBytes 1_048_576 "the response message bound is explicit"
+    Expect.equal limits.maxIngressBytes 524_288 "the per-input byte bound is explicit"
+    Expect.equal limits.maxCadenceSteps 12 "the activation step bound is explicit"
+    Expect.equal limits.ingressCapacity 4 "the ingress queue bound is explicit"
+    Expect.equal (Config.parseLimits "{}") Config.defaults.limits "absence selects the complete safe default envelope"
 
     for invalid in [ "0"; "1e400"; "1e308" ] do
         Expect.throws
-            (fun () -> Config.parseMcpTimeoutSec (sprintf """{"mcpTimeoutSec":%s}""" invalid) |> ignore)
+            (fun () ->
+                Config.parseLimits (sprintf """{"limits":{"mcpTimeoutSec":%s}}""" invalid)
+                |> ignore)
             "an explicit invalid timeout must not silently become a different duration"
 
+    for invalid in
+        [ """{"limits":{"maxResponseBytes":0}}"""
+          """{"limits":{"maxIngressBytes":0}}"""
+          """{"limits":{"maxCadenceSteps":0}}"""
+          """{"limits":{"ingressCapacity":0}}"""
+          """{"limits":{"unknown":1}}"""
+          """{"unknown":1}""" ] do
+        Expect.throws
+            (fun () -> Config.parseLimits invalid |> ignore)
+            "non-positive values and fields outside the current limits contract are invalid"
+
     Expect.throws
-        (fun () -> Config.parseMcpTimeoutSec "not json" |> ignore)
+        (fun () -> Config.parseLimits "not json" |> ignore)
         "malformed configuration is rejected before any field projection"
 
 let ``Config parses JSONC: line / block comments and trailing commas are tolerated`` () =
@@ -357,14 +386,14 @@ let ``Config parses JSONC: line / block comments and trailing commas are tolerat
         + "  \"model\": { \"active\": \"anthropic\", \"providers\": {\n"
         + "    \"anthropic\": { \"kind\": \"anthropic\", \"model\": \"m\", \"keyEnv\": \"K\", \"maxTokens\": 100, \"contextWindow\": 16000, } /* block */\n"
         + "  }},\n"
-        + "  \"mcpTimeoutSec\": 300, // trailing commas below\n"
+        + "  \"limits\": { \"mcpTimeoutSec\": 300, }, // trailing commas below\n"
         + "  \"tools\": [ { \"kind\": \"run\", \"unconfined\": true, }, ],\n"
         + "}\n"
 
     let cfg = Config.parse jsonc
     Expect.equal cfg.active (Some "anthropic") "the model parse tolerates comments + trailing commas"
     Expect.isTrue (cfg.providers.ContainsKey "anthropic") "the provider is parsed through JSONC"
-    Expect.equal (Config.parseMcpTimeoutSec jsonc) 300.0 "mcpTimeoutSec is parsed through JSONC"
+    Expect.equal (Config.parseLimits jsonc).mcpTimeoutSec 300.0 "limits are parsed through JSONC"
     Expect.equal (List.length (Config.parseTools jsonc)) 1 "tools are parsed through JSONC"
 
 // ================= Config.mergeLayers (the owner config stack) =================
@@ -440,7 +469,7 @@ let ``Config.mergeLayers rejects blank present layers while a missing file contr
     Expect.equal (Config.mergeLayers []) "{}" "an empty stack merges to the empty object (-> the parsers' defaults)"
 
     Expect.throws
-        (fun () -> Config.mergeLayers [ """{"mcpTimeoutSec":7}"""; "   " ] |> ignore)
+        (fun () -> Config.mergeLayers [ """{"limits":{"mcpTimeoutSec":7}}"""; "   " ] |> ignore)
         "a present blank higher-precedence layer must not be silently discarded"
 
 // ================= Layout (the on-disk role / store derivation) =================
@@ -770,8 +799,8 @@ let tests =
                     "Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds"
                     ``Config.parseTools rejects cross-variant fields invalid MCP transports and unknown kinds``
                 testCase
-                    "Config.parseMcpTimeoutSec reads the optional MCP timeout and rejects invalid overrides"
-                    ``Config.parseMcpTimeoutSec reads the optional MCP timeout and rejects invalid overrides``
+                    "Config.parseLimits reads one finite resource envelope and rejects invalid shapes"
+                    ``Config.parseLimits reads one finite resource envelope and rejects invalid shapes``
                 testCase
                     "Config parses JSONC: line / block comments and trailing commas are tolerated"
                     ``Config parses JSONC: line / block comments and trailing commas are tolerated``

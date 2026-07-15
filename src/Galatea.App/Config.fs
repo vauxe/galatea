@@ -44,6 +44,14 @@ type ModelConfig =
     { active: string option
       providers: Map<string, ProviderConfig> }
 
+type LimitsConfig =
+    { modelTimeoutSec: float
+      mcpTimeoutSec: float
+      maxResponseBytes: int
+      maxIngressBytes: int
+      maxCadenceSteps: int
+      ingressCapacity: int }
+
 // Owner configuration describes granted adapter reach. Impossible states are excluded at the parse boundary: run-only
 // fields cannot leak into MCP, every run has explicitly accepted unconfined execution, and an MCP entry has exactly one
 // transport.
@@ -92,7 +100,7 @@ type OwnerConfig =
     { model: ModelConfig
       tools: ToolAccessConfig list
       skills: SkillConfig
-      mcpTimeoutSec: float }
+      limits: LimitsConfig }
 
 module Config =
 
@@ -100,7 +108,13 @@ module Config =
         { model = { active = None; providers = Map.empty }
           tools = []
           skills = SkillConfig.RoleDefault
-          mcpTimeoutSec = 600.0 }
+          limits =
+            { modelTimeoutSec = 600.0
+              mcpTimeoutSec = 600.0
+              maxResponseBytes = 16 * 1024 * 1024
+              maxIngressBytes = 16 * 1024 * 1024
+              maxCadenceSteps = 128
+              ingressCapacity = 64 } }
 
     // The owner-edited config is JSONC: tolerate // and /* */ comments and trailing commas (the .NET / VS Code norm —
     // appsettings.json, tsconfig.json, devcontainer.json). This leniency is ONLY for the human-authored config; machine
@@ -369,7 +383,15 @@ module Config =
                                   if present "args" then
                                       invalid (path + ".args") "a field used only by an MCP command transport"
 
-                                  McpStreamableHttp(requiredString path "url" tool)
+                                  let url = requiredString path "url" tool
+
+                                  match Uri.TryCreate(url, UriKind.Absolute) with
+                                  | true, uri when
+                                      (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+                                      && not (String.IsNullOrWhiteSpace uri.Host)
+                                      ->
+                                      McpStreamableHttp url
+                                  | _ -> invalid (path + ".url") "an absolute http or https URI"
                               | true, true -> invalid path "exactly one MCP transport: command or url"
                               | false, false -> invalid path "exactly one MCP transport: command or url"
 
@@ -380,6 +402,37 @@ module Config =
             |> requireUnambiguousTools
         | _ -> invalid "tools" "an array"
 
+    let private parseLimitsFrom (root: JsonElement) =
+        match root.TryGetProperty "limits" with
+        | false, _ -> defaults.limits
+        | true, limits when limits.ValueKind = JsonValueKind.Object ->
+            requireKnownFields
+                "limits"
+                (set
+                    [ "modelTimeoutSec"
+                      "mcpTimeoutSec"
+                      "maxResponseBytes"
+                      "maxIngressBytes"
+                      "maxCadenceSteps"
+                      "ingressCapacity" ])
+                limits
+
+            let seconds (name: string) fallback =
+                match limits.TryGetProperty name with
+                | false, _ -> fallback
+                | true, value -> boundedPositiveSeconds ("limits." + name) value
+
+            let positiveInt (name: string) fallback =
+                optionalPositiveInt "limits" name limits |> Option.defaultValue fallback
+
+            { modelTimeoutSec = seconds "modelTimeoutSec" defaults.limits.modelTimeoutSec
+              mcpTimeoutSec = seconds "mcpTimeoutSec" defaults.limits.mcpTimeoutSec
+              maxResponseBytes = positiveInt "maxResponseBytes" defaults.limits.maxResponseBytes
+              maxIngressBytes = positiveInt "maxIngressBytes" defaults.limits.maxIngressBytes
+              maxCadenceSteps = positiveInt "maxCadenceSteps" defaults.limits.maxCadenceSteps
+              ingressCapacity = positiveInt "ingressCapacity" defaults.limits.ingressCapacity }
+        | _ -> invalid "limits" "an object"
+
     let private parseOwner (json: string) : OwnerConfig =
         use document = parseConfig json
         let root = document.RootElement
@@ -387,7 +440,7 @@ module Config =
         if root.ValueKind <> JsonValueKind.Object then
             invalid "$" "an object"
 
-        requireKnownFields "$" (set [ "model"; "tools"; "skills"; "mcpTimeoutSec" ]) root
+        requireKnownFields "$" (set [ "model"; "tools"; "skills"; "limits" ]) root
 
         let skills =
             match root.TryGetProperty "skills" with
@@ -399,15 +452,10 @@ module Config =
                 |> SkillConfig.OwnerDirectory
             | _ -> invalid "$.skills" "an absolute directory path or null"
 
-        let mcpTimeoutSec =
-            match root.TryGetProperty "mcpTimeoutSec" with
-            | false, _ -> defaults.mcpTimeoutSec
-            | true, value -> boundedPositiveSeconds "mcpTimeoutSec" value
-
         { model = parseModel root
           tools = parseToolsFrom root
           skills = skills
-          mcpTimeoutSec = mcpTimeoutSec }
+          limits = parseLimitsFrom root }
 
     // ---- the layered owner-config stack: later top-level domains replace earlier ones. Each domain is a complete
     // authority value, so layers cannot synthesize a provider endpoint/credential tuple that no layer granted. Missing
@@ -495,7 +543,7 @@ module Config =
     let parse (json: string) : ModelConfig = (parseOwner json).model
     let parseTools (json: string) : ToolAccessConfig list = (parseOwner json).tools
     let parseSkills (json: string) : SkillConfig = (parseOwner json).skills
-    let parseMcpTimeoutSec (json: string) : float = (parseOwner json).mcpTimeoutSec
+    let parseLimits (json: string) : LimitsConfig = (parseOwner json).limits
 
     // The active provider entry (None if `active` names no configured provider).
     let activeProvider (cfg: ModelConfig) : ProviderConfig option =

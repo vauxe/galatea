@@ -23,7 +23,7 @@ module ModelCommon =
                 AllowAutoRedirect = false,
                 AutomaticDecompression = Net.DecompressionMethods.All
             ),
-            Timeout = TimeSpan.FromSeconds 30.0
+            Timeout = Threading.Timeout.InfiniteTimeSpan
         )
 
     let wireId (ToolCallId(SemanticSeq sequence, index)) = sprintf "call_%d_%d" sequence index
@@ -288,8 +288,6 @@ module ModelCommon =
         | Some j -> objectJson "tool schema" j
         | None -> anyObj
 
-    let private streamIdle = TimeSpan.FromSeconds 120.0
-
     let private isContextOverflow (code: int) (body: string) : bool =
         (code = 400 || code = 413)
         && let b = body.ToLowerInvariant() in
@@ -365,6 +363,7 @@ module ModelCommon =
             None
 
     let private sendOnce
+        (maxResponseBytes: int)
         (url: string)
         (headers: (string * string) list)
         (body: string)
@@ -397,7 +396,7 @@ module ModelCommon =
                 if resp.IsSuccessStatusCode then
                     return resp
                 else
-                    let! body = resp.Content.ReadAsStringAsync()
+                    let! body = HttpBody.readUtf8 maxResponseBytes resp.Content ct
                     let code = int resp.StatusCode
                     resp.Dispose()
 
@@ -408,7 +407,7 @@ module ModelCommon =
                         elif body.Length > 300 then body.Substring(0, 300)
                         else body
 
-                    if isContextOverflow code message then
+                    if isContextOverflow code body then
                         return raise (InvalidOperationException("context window exceeded: " + message))
                     elif code = 401 then
                         return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" message))
@@ -421,32 +420,18 @@ module ModelCommon =
         }
 
     let readSse
+        (maxResponseBytes: int)
         (url: string)
         (headers: (string * string) list)
         (body: string)
         (compress: bool)
-        (onData: string -> unit)
+        (onData: string -> bool)
         (ct: Threading.CancellationToken)
         : Task<unit> =
         task {
-            use! resp = sendOnce url (("Accept", "text/event-stream") :: headers) body compress ct
-            use! stream = resp.Content.ReadAsStreamAsync ct
-            use reader = new IO.StreamReader(stream)
-            use idle = System.Threading.CancellationTokenSource.CreateLinkedTokenSource ct
-            let mutable go = true
+            use! resp = sendOnce maxResponseBytes url (("Accept", "text/event-stream") :: headers) body compress ct
 
-            while go do
-                idle.CancelAfter streamIdle
-                let! line = reader.ReadLineAsync idle.Token
-
-                match line with
-                | null -> go <- false
-                | l when l.StartsWith("data:", StringComparison.Ordinal) ->
-                    let payload = l.Substring(5).Trim()
-
-                    if payload <> "" then
-                        onData payload
-                | _ -> ()
+            do! HttpBody.readSse maxResponseBytes resp.Content onData ct
         }
 
     let renderSystem (frame: ModelFrame) : string =

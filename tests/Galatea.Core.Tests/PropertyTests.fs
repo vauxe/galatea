@@ -30,6 +30,18 @@ let private candidateHistories oldText newText =
       [ fitResult 2L 1 newText ]
       [ fitInput "go"; Reply [ fitCall "work" ]; fitResult 2L 0 oldText ], [ fitReply newText ] ]
 
+let private emptyCatalog =
+    { revision = CatalogRevision "empty"
+      tools = [] }
+
+let private emptyGenesis = { constitution = [] }
+let private emptyStanding = StandingMaterial []
+
+let private prepare budget genesis standing catalog events =
+    events
+    |> Assemble.HistoryWindow.ofEvents budget
+    |> Assemble.prepareWindow genesis standing catalog
+
 let tests =
     testList
         "Galatea.Core.PropertyTests"
@@ -59,16 +71,67 @@ let tests =
                     fsConfig
                     "every fitted prompt respects its complete budget"
                     (fun (PositiveInt codeUnits) (events: Event list) ->
-                        let catalog =
-                            { revision = CatalogRevision "empty"
-                              tools = [] }
-
-                        let genesis = { constitution = [] }
-                        let standing = StandingMaterial []
-
-                        match Assemble.assemble { codeUnits = codeUnits } genesis standing catalog events with
+                        match
+                            Assemble.assemble { codeUnits = codeUnits } emptyGenesis emptyStanding emptyCatalog events
+                        with
                         | Fit prompt -> Assemble.frameCharge prompt <= int64 codeUnits
                         | Overflow _ -> true)
+
+                testPropertyWithConfig
+                    fsConfig
+                    "bounded history assembly is identical to full-history assembly"
+                    (fun (NonNegativeInt budgetSeed) (events: Event list) ->
+                        let budget = { codeUnits = budgetSeed % 6000 }
+
+                        let window = Assemble.HistoryWindow.ofEvents budget events
+
+                        Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog window = Assemble.assemble
+                            budget
+                            emptyGenesis
+                            emptyStanding
+                            emptyCatalog
+                            events)
+
+                testPropertyWithConfig
+                    fsConfig
+                    "incremental bounded history is identical to one-pass construction"
+                    (fun (NonNegativeInt budgetSeed) (events: Event list) ->
+                        let budget = { codeUnits = budgetSeed % 6000 }
+
+                        let incremental =
+                            (Assemble.HistoryWindow.empty budget, events)
+                            ||> List.fold (fun window event -> Assemble.HistoryWindow.append event window)
+
+                        let onePass = Assemble.HistoryWindow.ofEvents budget events
+
+                        let incrementalFrame =
+                            Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog incremental
+
+                        let onePassFrame =
+                            Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog onePass
+
+                        incrementalFrame = onePassFrame)
+
+                testCase "bounded history discards a prefix that can never re-enter a frame" (fun () ->
+                    let budget = { codeUnits = 1000 }
+
+                    let events =
+                        List.init 10_000 (fun index -> fitInput (sprintf "%05d-%s" index (String.replicate 1000 "x")))
+
+                    let window = Assemble.HistoryWindow.ofEvents budget events
+
+                    Expect.equal
+                        (Assemble.HistoryWindow.retainedEventCount window)
+                        1
+                        "only the newest oversized indivisible group remains"
+
+                    match Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog window with
+                    | Fit _ -> failtest "the newest oversized group must still report its honest overflow"
+                    | Overflow overflow ->
+                        Expect.isGreaterThan
+                            overflow.requiredCodeUnits
+                            overflow.budgetCodeUnits
+                            "discarding the unreachable prefix cannot hide the newest-group overflow")
 
                 testPropertyWithConfig
                     fsConfig
@@ -78,24 +141,21 @@ let tests =
                         let oldText = String.replicate (oldSizeSeed % 1000) "o"
                         let newText = String.replicate (newSizeSeed % 1000) "n"
 
-                        let catalog =
-                            { revision = CatalogRevision "empty"
-                              tools = [] }
-
                         let genesis = { constitution = [ Text "constitution" ] }
                         let standing = StandingMaterial [ Text "pinned" ]
 
                         candidateHistories oldText newText
                         |> List.forall (fun (history, extra) ->
                             let actual =
-                                match Assemble.prepare budget genesis standing catalog history with
+                                match prepare budget genesis standing emptyCatalog history with
                                 | Error _ -> false
                                 | Ok projection ->
                                     let prepared = Assemble.prepareFit budget projection
                                     Assemble.fits prepared extra
 
                             let expected =
-                                Assemble.draft budget genesis standing catalog (history @ extra) |> Result.isOk
+                                Assemble.draft budget genesis standing emptyCatalog (history @ extra)
+                                |> Result.isOk
 
                             actual = expected))
 
@@ -107,18 +167,12 @@ let tests =
                         let splitIndex = splitSeed % (events.Length + 1)
                         let history, extra = List.splitAt splitIndex events
 
-                        let catalog =
-                            { revision = CatalogRevision "empty"
-                              tools = [] }
-
-                        let genesis = { constitution = [] }
-                        let standing = StandingMaterial []
-
                         let actual =
-                            match Assemble.prepare budget genesis standing catalog history with
+                            match prepare budget emptyGenesis emptyStanding emptyCatalog history with
                             | Error _ -> false
                             | Ok projection ->
                                 let prepared = Assemble.prepareFit budget projection
                                 Assemble.fits prepared extra
 
-                        actual = (Assemble.draft budget genesis standing catalog events |> Result.isOk)) ] ]
+                        actual = (Assemble.draft budget emptyGenesis emptyStanding emptyCatalog events
+                                  |> Result.isOk)) ] ]

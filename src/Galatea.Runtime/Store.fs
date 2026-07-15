@@ -41,10 +41,12 @@ module Store =
     type internal RecoveryFacts =
         { storeIdentity: Guid
           snapshot: State option
-          history: SemanticRecord list
-          modelAttempts: ModelAttempt list
           blockingEffects: EffectAttempt list
           pendingDeliveries: PendingDelivery list }
+
+    type SemanticHistoryRecord =
+        { record: SemanticRecord
+          tool: ToolName option }
 
     let statePath (dir: string) = Path.Combine(dir, "state.sqlite")
 
@@ -276,6 +278,12 @@ module Store =
         if not (obj.Equals(version, "1")) then
             failwithf "state.sqlite schema_version %O is unsupported" version
 
+        let semanticColumns = columnNames connection "semantic_events"
+        let expectedSemanticColumns = set [ "seq"; "ts"; "event_json" ]
+
+        if semanticColumns <> expectedSemanticColumns then
+            failwith "state.sqlite uses an unsupported development semantic-event schema; choose a new store"
+
         let snapshotColumns = columnNames connection "snapshots"
         let expectedSnapshotColumns = set [ "id"; "watermark"; "phase_json" ]
 
@@ -386,6 +394,7 @@ module Store =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- "INSERT INTO semantic_events(seq, ts, event_json) VALUES (@seq, @ts, @event);"
+
         parameter command "@seq" sequence
         parameter command "@ts" timestamp
         parameter command "@event" (Json.serialize event)
@@ -429,20 +438,28 @@ module Store =
         else
             None
 
-    let private readSemanticAfterInTransaction
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        (watermark: SemanticSeq)
-        : SemanticRecord list =
+    let readSnapshot (dir: string) : State option =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let snapshot = readSnapshotInTransaction connection transaction
+        transaction.Commit()
+        snapshot
+
+    let readSemanticPageAfter (dir: string) (watermark: SemanticSeq) (limit: int) : SemanticRecord list =
+        if limit < 1 || limit > 256 then
+            invalidArg (nameof limit) "semantic history page size must be between 1 and 256"
+
         let (SemanticSeq requested) = watermark
 
         if requested < 0L then
-            invalidArg "watermark" "a semantic watermark cannot be negative"
+            invalidArg (nameof watermark) "a semantic watermark cannot be negative"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
 
         use validate = connection.CreateCommand()
         validate.Transaction <- transaction
         validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
-
         use summary = validate.ExecuteReader()
         summary.Read() |> ignore
         let count = summary.GetInt64 0
@@ -455,8 +472,12 @@ module Store =
 
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "SELECT seq, ts, event_json FROM semantic_events WHERE seq > @watermark ORDER BY seq;"
-        parameter command "@watermark" (sequenceValue watermark)
+
+        command.CommandText <-
+            "SELECT seq, ts, event_json FROM semantic_events WHERE seq > @watermark ORDER BY seq LIMIT @limit;"
+
+        parameter command "@watermark" requested
+        parameter command "@limit" limit
         use reader = command.ExecuteReader()
         let records = ResizeArray<SemanticRecord>()
 
@@ -466,21 +487,125 @@ module Store =
                   timestamp = reader.GetInt64 1
                   event = Json.deserialize<Event> (reader.GetString 2) }
 
+        transaction.Commit()
         List.ofSeq records
 
-    let readSnapshot (dir: string) : State option =
+    let foldSemantic (dir: string) (folder: 'state -> SemanticRecord -> 'state) (initial: 'state) : 'state =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        let snapshot = readSnapshotInTransaction connection transaction
-        transaction.Commit()
-        snapshot
+        use validate = connection.CreateCommand()
+        validate.Transaction <- transaction
+        validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
+        use summary = validate.ExecuteReader()
+        summary.Read() |> ignore
+        let count = summary.GetInt64 0
+        let minimum = summary.GetInt64 1
+        let maximum = summary.GetInt64 2
+        summary.Close()
 
-    let readSemanticAfter (dir: string) (watermark: SemanticSeq) : SemanticRecord list =
+        if count > 0L && (minimum <> 1L || maximum <> count) then
+            failwith "semantic history is not a gapless sequence from genesis"
+
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT seq, ts, event_json FROM semantic_events ORDER BY seq;"
+        use reader = command.ExecuteReader()
+        let mutable state = initial
+
+        while reader.Read() do
+            state <-
+                folder
+                    state
+                    { sequence = SemanticSeq(reader.GetInt64 0)
+                      timestamp = reader.GetInt64 1
+                      event = Json.deserialize<Event> (reader.GetString 2) }
+
+        transaction.Commit()
+        state
+
+    let private attributeHistoryPage
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (records: SemanticRecord list)
+        =
+        let replySequences =
+            records
+            |> List.choose (fun record ->
+                match record.event with
+                | ToolResolved(ToolCallId(replySequence, _), _) -> Some replySequence
+                | Input _
+                | Reply _ -> None)
+            |> Set.ofList
+
+        let toolByCall =
+            (Map.empty, replySequences)
+            ||> Set.fold (fun known replySequence ->
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+                command.CommandText <- "SELECT event_json FROM semantic_events WHERE seq=@seq;"
+                parameter command "@seq" (sequenceValue replySequence)
+
+                match command.ExecuteScalar() with
+                | :? string as eventJson ->
+                    match Json.deserialize<Event> eventJson with
+                    | Reply parts ->
+                        (known, ReplyPart.calls replySequence parts)
+                        ||> List.fold (fun calls call -> Map.add call.id call.contract.name calls)
+                    | _ -> failwithf "tool result references non-reply semantic event %A" replySequence
+                | _ -> failwithf "tool result references missing semantic reply %A" replySequence)
+
+        records
+        |> List.map (fun record ->
+            let tool =
+                match record.event with
+                | ToolResolved(callId, _) ->
+                    toolByCall
+                    |> Map.tryFind callId
+                    |> Option.defaultWith (fun () -> failwithf "tool result %A has no recorded call" callId)
+                    |> Some
+                | Input _
+                | Reply _ -> None
+
+            { record = record; tool = tool })
+
+    let readSemanticBefore (dir: string) (before: SemanticSeq option) (limit: int) : SemanticHistoryRecord list =
+        if limit < 1 || limit > 256 then
+            invalidArg (nameof limit) "semantic history page size must be between 1 and 256"
+
+        before
+        |> Option.iter (fun (SemanticSeq sequence) ->
+            if sequence < 1L then
+                invalidArg (nameof before) "semantic history cursor must be positive")
+
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        let records = readSemanticAfterInTransaction connection transaction watermark
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            match before with
+            | Some sequence ->
+                parameter command "@before" (sequenceValue sequence)
+                "SELECT seq, ts, event_json FROM semantic_events WHERE seq < @before ORDER BY seq DESC LIMIT @limit;"
+            | None -> "SELECT seq, ts, event_json FROM semantic_events ORDER BY seq DESC LIMIT @limit;"
+
+        parameter command "@limit" limit
+        use reader = command.ExecuteReader()
+        let records = ResizeArray<SemanticRecord>()
+
+        while reader.Read() do
+            records.Add
+                { sequence = SemanticSeq(reader.GetInt64 0)
+                  timestamp = reader.GetInt64 1
+                  event = Json.deserialize<Event> (reader.GetString 2) }
+
+        reader.Close()
+
+        let attributed =
+            records |> List.ofSeq |> attributeHistoryPage connection transaction
+
         transaction.Commit()
-        records
+        attributed
 
     let private inputIdentityAndDigest (input: AuthenticatedInput) =
         match AuthenticatedInput.validate input with
@@ -659,24 +784,6 @@ module Store =
             error
             replySequence
             (reader.GetString 5)
-
-    let private readModelAttemptsInTransaction
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        : ModelAttempt list =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-
-        command.CommandText <-
-            "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts ORDER BY based_on;"
-
-        use reader = command.ExecuteReader()
-        let attempts = ResizeArray<ModelAttempt>()
-
-        while reader.Read() do
-            attempts.Add(readModelAttemptRow reader)
-
-        List.ofSeq attempts
 
     let private blockingEffectCount (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use command = connection.CreateCommand()
@@ -1335,26 +1442,45 @@ module Store =
     let private validateModelAttempts (facts: ModelActivationFacts) (attempts: ModelAttempt list) =
         attempts |> List.iter (validateModelActivation facts)
 
-    // One transaction-local activation snapshot validates the complete ledger; per-attempt validation performs no IO.
-    let private readValidatedModelAttemptsInTransaction
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        =
-        let attempts = readModelAttemptsInTransaction connection transaction
+    // One transaction-local activation snapshot validates the page; per-attempt validation performs no IO.
+    let readModelAttemptsPageAfter (dir: string) (after: SemanticSeq option) (limit: int) : ModelAttempt list =
+        if limit < 1 || limit > 256 then
+            invalidArg (nameof limit) "model-attempt page size must be between 1 and 256"
 
-        if not (List.isEmpty attempts) then
-            let facts = readModelActivationFactsInTransaction connection transaction
-            validateModelAttempts facts attempts
+        after
+        |> Option.iter (fun (SemanticSeq sequence) ->
+            if sequence < 0L then
+                invalidArg (nameof after) "model-attempt cursor cannot be negative")
 
-        attempts
-
-    let readModelAttempts (dir: string) : ModelAttempt list =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        let attempts = readValidatedModelAttemptsInTransaction connection transaction
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            match after with
+            | Some frontier ->
+                parameter command "@after" (sequenceValue frontier)
+                "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts WHERE based_on > @after ORDER BY based_on LIMIT @limit;"
+            | None ->
+                "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts ORDER BY based_on LIMIT @limit;"
+
+        parameter command "@limit" limit
+        use reader = command.ExecuteReader()
+        let attempts = ResizeArray<ModelAttempt>()
+
+        while reader.Read() do
+            attempts.Add(readModelAttemptRow reader)
+
+        reader.Close()
+        let page = List.ofSeq attempts
+
+        if not (List.isEmpty page) then
+            let facts = readModelActivationFactsInTransaction connection transaction
+            validateModelAttempts facts page
 
         transaction.Commit()
-        attempts
+        page
 
     let tryReadEffectAttempt (dir: string) (callId: ToolCallId) : EffectAttempt option =
         use connection = openConnection dir
@@ -1693,6 +1819,25 @@ module Store =
           artifactDigest = stored.artifactDigest
           artifact = stored.artifact }
 
+    let private readProviderArtifactRow (reader: SqliteDataReader) =
+        if
+            reader.IsDBNull 1
+            || reader.IsDBNull 2
+            || reader.IsDBNull 3
+            || reader.IsDBNull 5
+            || reader.IsDBNull 6
+        then
+            failwith "provider artifact has no model attempt"
+
+        parseProviderArtifact
+            (reader.GetString 1)
+            (reader.GetInt64 2)
+            (reader.GetString 3)
+            (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
+            (SemanticSeq(reader.GetInt64 5))
+            (reader.GetString 6)
+            (reader.GetString 0)
+
     let tryReadProviderArtifact (dir: string) (replySeq: SemanticSeq) : ProviderArtifact option =
         use connection = openConnection dir
         use command = connection.CreateCommand()
@@ -1705,25 +1850,8 @@ module Store =
 
         if not (reader.Read()) then
             None
-        elif
-            reader.IsDBNull 1
-            || reader.IsDBNull 2
-            || reader.IsDBNull 3
-            || reader.IsDBNull 5
-            || reader.IsDBNull 6
-        then
-            failwithf "provider artifact at reply %d has no model attempt" (sequenceValue replySeq)
         else
-            Some(
-                parseProviderArtifact
-                    (reader.GetString 1)
-                    (reader.GetInt64 2)
-                    (reader.GetString 3)
-                    (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
-                    (SemanticSeq(reader.GetInt64 5))
-                    (reader.GetString 6)
-                    (reader.GetString 0)
-            )
+            Some(readProviderArtifactRow reader)
 
     let private readProviderArtifactsFromOption (dir: string) (first: SemanticSeq option) : ProviderArtifact list =
         use connection = openConnection dir
@@ -1741,25 +1869,7 @@ module Store =
         let artifacts = ResizeArray<ProviderArtifact>()
 
         while reader.Read() do
-            if
-                reader.IsDBNull 1
-                || reader.IsDBNull 2
-                || reader.IsDBNull 3
-                || reader.IsDBNull 5
-                || reader.IsDBNull 6
-            then
-                failwith "provider artifact has no model attempt"
-
-            artifacts.Add(
-                parseProviderArtifact
-                    (reader.GetString 1)
-                    (reader.GetInt64 2)
-                    (reader.GetString 3)
-                    (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
-                    (SemanticSeq(reader.GetInt64 5))
-                    (reader.GetString 6)
-                    (reader.GetString 0)
-            )
+            artifacts.Add(readProviderArtifactRow reader)
 
         List.ofSeq artifacts
 
@@ -1768,6 +1878,35 @@ module Store =
 
     let readProviderArtifactsFrom (dir: string) (first: SemanticSeq) : ProviderArtifact list =
         readProviderArtifactsFromOption dir (Some first)
+
+    let readProviderArtifactsBefore (dir: string) (before: SemanticSeq option) (limit: int) =
+        if limit < 1 || limit > 256 then
+            invalidArg (nameof limit) "provider artifact page size must be between 1 and 256"
+
+        before
+        |> Option.iter (fun (SemanticSeq sequence) ->
+            if sequence < 1L then
+                invalidArg (nameof before) "provider artifact cursor must be positive")
+
+        use connection = openConnection dir
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            match before with
+            | Some sequence ->
+                parameter command "@before" (sequenceValue sequence)
+                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq < @before ORDER BY p.reply_seq DESC LIMIT @limit;"
+            | None ->
+                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq DESC LIMIT @limit;"
+
+        parameter command "@limit" limit
+        use reader = command.ExecuteReader()
+        let artifacts = ResizeArray<ProviderArtifact>()
+
+        while reader.Read() do
+            artifacts.Add(readProviderArtifactRow reader)
+
+        List.ofSeq artifacts
 
     let private pendingDeliveriesInTransaction
         (connection: SqliteConnection)
@@ -1824,17 +1963,13 @@ module Store =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         let storeIdentity = readStoreIdentityInTransaction connection transaction
-        let history = readSemanticAfterInTransaction connection transaction (SemanticSeq 0L)
         let snapshot = readSnapshotInTransaction connection transaction
-        let modelAttempts = readValidatedModelAttemptsInTransaction connection transaction
         let blockingEffects = readBlockingEffectAttemptsInTransaction connection transaction
         let pending = pendingDeliveriesInTransaction connection transaction
         transaction.Commit()
 
         { storeIdentity = storeIdentity
           snapshot = snapshot
-          history = history
-          modelAttempts = modelAttempts
           blockingEffects = blockingEffects
           pendingDeliveries = pending }
 

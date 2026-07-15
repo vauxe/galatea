@@ -87,7 +87,7 @@ let ``ToolRegistry keeps public catalog identity separate from operational activ
         changed.catalog.revision
         "authority changes do not alter the model-visible catalog"
 
-    Expect.notEqual first.activation changed.activation "authority changes the operational activation receipt"
+    Expect.notEqual first.activation changed.activation "authority changes the operational activation identity"
 
     Expect.equal
         (ToolRegistry.bindings first)
@@ -335,6 +335,27 @@ let private records events =
           timestamp = timestamp
           event = event })
 
+let private historyRows (records: SemanticRecord list) =
+    let tools =
+        records
+        |> List.collect (fun record ->
+            match record.event with
+            | Reply parts ->
+                ReplyPart.calls record.sequence parts
+                |> List.map (fun call -> call.id, call.contract.name)
+            | _ -> [])
+        |> Map.ofList
+
+    records
+    |> List.rev
+    |> List.map (fun record ->
+        ({ record = record
+           tool =
+             match record.event with
+             | ToolResolved(callId, _) -> Map.tryFind callId tools
+             | _ -> None }
+        : Store.SemanticHistoryRecord))
+
 let private histEvents =
     records
         [ 100L, Input(Principal "kai", [ Text "is it raining?" ])
@@ -352,7 +373,7 @@ let private histAll: BuiltinTools.HistoryRecall =
       beforeSeq = None }
 
 let private hist (f: BuiltinTools.HistoryRecall) =
-    match BuiltinTools.renderHistory histEvents f with
+    match BuiltinTools.renderHistory (historyRows histEvents) f with
     | Returned parts -> Format.partsText parts.content
     | Refused e -> failwith ("renderHistory must not refuse: " + refusalText e)
 
@@ -433,7 +454,7 @@ let ``renderHistory: since/until bound the window (inclusive); honest-empty`` ()
     Expect.isFalse (mid.Contains "is it raining?") "should not contain"
     Expect.stringContains (hist { histAll with query = Some "zzzznope" }) "(no matching history)" "should contain"
 
-    match BuiltinTools.renderHistory [] histAll with
+    match BuiltinTools.renderHistory (historyRows []) histAll with
     | Returned parts -> Expect.stringContains (Format.partsText parts.content) "(no history yet)" "should contain"
     | Refused e -> failwith (refusalText e)
 
@@ -446,7 +467,7 @@ let ``renderHistory: a refused tool result renders honestly (noted channel); an 
             [ 100L, Reply [ historyCall "fetch" "{}" ]
               200L, ToolResolved(ToolCallId(SemanticSeq 1L, 0), ToolOutcome.refused "timeout" "no answer — timeout") ]
 
-    match BuiltinTools.renderHistory events histAll with
+    match BuiltinTools.renderHistory (historyRows events) histAll with
     | Returned p ->
         let t = Format.partsText p.content
         Expect.stringContains t "refused — timeout — no answer — timeout" "a structured refusal renders honestly"
@@ -459,21 +480,23 @@ let ``renderHistory keeps empty semantic events visible and paginates them by se
         records
             [ 100L, Input(Principal "ada", [])
               200L, Reply []
-              300L, ToolResolved(ToolCallId(SemanticSeq 2L, 0), ToolOutcome.returned []) ]
+              300L, Reply [ historyCall "empty" "{}" ]
+              400L, ToolResolved(ToolCallId(SemanticSeq 3L, 0), ToolOutcome.returned []) ]
 
     let render filter =
-        match BuiltinTools.renderHistory events filter with
+        match BuiltinTools.renderHistory (historyRows events) filter with
         | Returned parts -> Format.partsText parts.content
         | outcome -> failwithf "unexpected history outcome: %A" outcome
 
     let first = render { histAll with limit = Some 2 }
-    Expect.stringContains first "seq=3" "the empty result remains addressable"
+    Expect.stringContains first "seq=4" "the empty result remains addressable"
     Expect.stringContains first "(empty result)" "the empty result is explicit"
-    Expect.stringContains first "seq=2" "the empty reply remains addressable"
-    Expect.stringContains first "(empty reply)" "the empty reply is explicit"
-    Expect.stringContains first "nextBeforeSeq: 2" "the cursor follows semantic sequence"
+    Expect.stringContains first "seq=3" "the call that produced the result remains addressable"
+    Expect.stringContains first "nextBeforeSeq: 3" "the cursor follows semantic sequence"
 
-    let second = render { histAll with beforeSeq = Some 2L }
+    let second = render { histAll with beforeSeq = Some 3L }
+    Expect.stringContains second "seq=2" "the next page includes the empty reply"
+    Expect.stringContains second "(empty reply)" "the empty reply is explicit"
     Expect.stringContains second "seq=1" "the next page includes the empty input"
     Expect.stringContains second "(empty input)" "the empty input is explicit"
 
@@ -489,7 +512,7 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
               400L, ToolResolved(ToolCallId(SemanticSeq 3L, 0), ToolOutcome.returned [ Text "retired." ]) ]
 
     let render f =
-        match BuiltinTools.renderHistory events f with
+        match BuiltinTools.renderHistory (historyRows events) f with
         | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
@@ -511,6 +534,34 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
         (render { histAll with query = Some "Pixel" })
         "my cat is named Pixel"
         "query reaches the edit content"
+
+let ``recallHistory scans rare matches through fixed-size store pages`` () =
+    let rows =
+        [ for index in 1L .. 130L ->
+              index, Input(Principal "tester", [ Text(if index = 1L then "needle" else sprintf "ordinary-%d" index) ]) ]
+        |> records
+        |> historyRows
+
+    let reads = ResizeArray<int>()
+
+    let readPage (before: SemanticSeq option) (limit: int) =
+        reads.Add limit
+
+        rows
+        |> List.filter (fun row -> before |> Option.forall (fun cursor -> row.record.sequence < cursor))
+        |> List.truncate limit
+
+    let filter =
+        { histAll with
+            query = Some "needle"
+            limit = Some 1 }
+
+    match BuiltinTools.recallHistory readPage filter with
+    | Returned returned ->
+        Expect.stringContains (Format.partsText returned.content) "needle" "the exact old match is found"
+        Expect.isTrue (reads.Count >= 3) "the query crossed more than one store page"
+        Expect.isTrue (reads |> Seq.forall (fun size -> size <= 64)) "no read asks the store for an unbounded page"
+    | outcome -> failwithf "unexpected history recall outcome: %A" outcome
 
 let ``recall scope:history routes to the wired reader; absent refuses; no scope means memories`` () =
     let mem: CuratedMemory =
@@ -739,7 +790,19 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
           beforeSeq = None
           replySeq = None }
 
-    match BuiltinTools.renderArtifacts [ artifact 2L "first"; artifact 4L "second" ] filter with
+    let artifacts = [ artifact 4L "second"; artifact 2L "first" ]
+
+    let readPage before limit =
+        artifacts
+        |> List.filter (fun artifact ->
+            let (SemanticSeq sequence) = artifact.replySeq
+            before |> Option.forall (fun (SemanticSeq cursor) -> sequence < cursor))
+        |> List.truncate limit
+
+    let readExact sequence =
+        artifacts |> List.tryFind (fun artifact -> artifact.replySeq = sequence)
+
+    match BuiltinTools.recallArtifacts readPage readExact filter with
     | Refused refusal -> failwith (refusalText refusal)
     | Returned parts ->
         let text = Format.partsText parts.content
@@ -991,6 +1054,9 @@ let tests =
                 testCase
                     "renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)"
                     ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)``
+                testCase
+                    "recallHistory scans rare matches through fixed-size store pages"
+                    ``recallHistory scans rare matches through fixed-size store pages``
                 testCase
                     "recall scope:history routes to the wired reader; absent refuses; no scope means memories"
                     ``recall scope:history routes to the wired reader; absent refuses; no scope means memories``

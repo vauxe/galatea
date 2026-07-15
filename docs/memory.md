@@ -33,14 +33,12 @@ SQLite genesis and semantic history determine the current memory set. Files unde
 `memory/` are repaired human-readable projections only; deleting, corrupting, or
 editing one cannot change the live frame or recall view. A correction goes
 through a journaled tool call; the old value remains reachable through history.
-The call records intent. The current set advances only when `ToolResolved`
-closes that recorded memory call and its `Returned` result contains a validated
-receipt equal to the normalized edit expressed by the recorded arguments, using
-the terminal event's commit timestamp. The event already binds the call id; the
-receipt does not duplicate it. The live map and files are derived after that
-semantic commit and are rebuilt from the same fold on restart. This receipt is
-an App memory contract; it does not add another Core outcome variant or treat
-arbitrary adapter completion as domain success.
+The call records the complete edit intent. The current set advances only when a
+`Returned` `ToolResolved` closes that exact recorded memory call. The App parses
+the recorded arguments with the same function used for execution and applies
+the resulting edit at the terminal semantic record's commit time. No second
+result type duplicates the call lineage. The live map and files advance
+after semantic commit and rebuild from the same fold on restart.
 
 ## Tools
 
@@ -76,6 +74,9 @@ not fixed-snapshot cursors:
 | provider artifact | descending reply sequence; exact `replySeq` or exclusive `beforeSeq` |
 
 Concurrent changes can move later pages. Fixed-snapshot cursors remain deferred.
+History and provider-artifact recall scan the store in fixed-size pages and keep
+only enough matching rows to produce the requested page plus its continuation;
+filters never require materializing the complete ledger.
 
 Queries provide:
 
@@ -126,11 +127,13 @@ the tool and backend. Guard G6 in ARCHITECTURE.md binds any future index.
 
 Closed-group elision and lossless blob projection are invariants I9–I10 in
 [ARCHITECTURE.md](../ARCHITECTURE.md#invariants). Locally that means: the
-runtime trims only projected closed semantic groups, never semantic history; a
-trimmed view records the exact omitted prefix in semantic-sequence
-coordinates; and there is no fixed per-message threshold — every input, model
-response, and tool result is tested as an actual Core-frame candidate before
-commit.
+runtime retains only the newest complete-group suffix that can still contribute
+to a frame and never trims durable semantic history; a trimmed view records the
+exact omitted prefix in semantic-sequence coordinates. Recovery validates
+history and model-attempt lineage in bounded pages, while projection rebuilds
+use a streaming store fold. There is no fixed semantic-content threshold — every
+input, model response, and tool result is tested as an actual Core-frame
+candidate before commit.
 
 ## Furnishing
 
@@ -164,10 +167,11 @@ preserving that closed-group invariant. If even a handle-only candidate cannot
 fit, the operation stops without committing fabricated semantic history. The
 working context is not separately furnished; recent messages carry it.
 
-For a returned memory edit with a valid receipt, the terminal result is also
-admitted against the prospective pinned frame and the complete current candidate
-group. The live map advances only after that exact `ToolResolved` commits; a
-fixed standing-frame reserve is not used as a substitute for this check.
+For a returned memory edit, the normalized edit derived from the recorded call
+is admitted against the prospective pinned frame and the complete current
+candidate group. The live map advances only after that exact `ToolResolved`
+commits; a fixed standing-frame reserve is not used as a substitute for this
+check.
 
 Blob address binding and read verification follow invariant I10.
 

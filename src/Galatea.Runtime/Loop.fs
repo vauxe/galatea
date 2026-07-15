@@ -12,13 +12,14 @@ type LoopEnv =
       tools: ToolRuntime
       output: OutputSink
       clock: Clock
-      budget: unit -> FrameBudget
+      budget: FrameBudget
       genesis: Genesis
       standing: unit -> StandingMaterial
       providerAuthorityRevision: AuthorityRevision
       toolAuthorityRevision: AuthorityRevision
       modelTimeout: TimeSpan
       reconcileTimeout: TimeSpan
+      maxCadenceSteps: int
       admitContent: (ContentPart list -> bool) -> ContentPart list -> Task<ContentPart list option>
       admitResponse: (ModelResponse -> bool) -> ModelResponse -> Task<ModelResponse option>
       admitOutcome: (ToolOutcome -> bool) -> ToolOutcome -> Task<ToolOutcome option>
@@ -29,7 +30,7 @@ type LoopEnv =
 
 type LoopState =
     { semanticState: State
-      semanticHistoryNewestFirst: Event list
+      history: Assemble.HistoryWindow
       block: OperationalBlock }
 
 module Loop =
@@ -45,6 +46,7 @@ module Loop =
             match live.block, live.semanticState.phase with
             | OperationalBlock.ModelPaused, _ -> RuntimeCadence.ModelPaused
             | OperationalBlock.EffectBlocked callId, _ -> RuntimeCadence.EffectBlocked callId
+            | OperationalBlock.CadenceLimited limit, _ -> RuntimeCadence.CadenceLimited limit
             | OperationalBlock.Ready, Rest -> RuntimeCadence.AtRest
             | OperationalBlock.Ready, ModelDue -> RuntimeCadence.ModelActive
             | OperationalBlock.Ready, ToolsDue(_, remaining) -> RuntimeCadence.ToolsActive(remaining.Length + 1)
@@ -59,7 +61,7 @@ module Loop =
     let private advanceSemantic event semanticState live =
         { live with
             semanticState = semanticState
-            semanticHistoryNewestFirst = event :: live.semanticHistoryNewestFirst }
+            history = Assemble.HistoryWindow.append event live.history }
 
     let private requireDecision message state event =
         Decide.decide state event
@@ -110,10 +112,9 @@ module Loop =
                 None)
         |> Map.ofList
 
-    let private prepareFrame env live budget standing =
+    let private prepareFrame env live standing =
         let catalog = env.tools.catalog
-        let events = List.rev live.semanticHistoryNewestFirst
-        Assemble.prepare budget env.genesis standing catalog events
+        Assemble.prepareWindow env.genesis standing catalog live.history
 
     let private assemble env binding budget projection =
         let catalog = env.tools.catalog
@@ -128,13 +129,13 @@ module Loop =
         let probe = Assemble.prepareFit budget projection
         fun extra -> Assemble.fits probe extra
 
-    let private fitCandidatesWith env live budget standing =
-        match prepareFrame env live budget standing with
-        | Ok projection -> fitCandidatesFrom budget projection
+    let private fitCandidatesWith env live standing =
+        match prepareFrame env live standing with
+        | Ok projection -> fitCandidatesFrom env.budget projection
         | Error _ -> fun _ -> false
 
     let private fitCandidates env live =
-        fitCandidatesWith env live (env.budget ()) (env.standing ())
+        fitCandidatesWith env live (env.standing ())
 
     let private validateResponse frame response =
         let offered =
@@ -197,11 +198,11 @@ module Loop =
     let private callModel (env: LoopEnv) (live: LoopState) =
         task {
             let binding = env.model.binding
-            let budget = env.budget ()
+            let budget = env.budget
             let standing = env.standing ()
 
             let prepared =
-                match prepareFrame env live budget standing with
+                match prepareFrame env live standing with
                 | Error overflow -> Error overflow
                 | Ok projection ->
                     match assemble env binding budget projection with
@@ -324,7 +325,7 @@ module Loop =
 
     let private admitOutcomeWith env live callId standing outcome =
         task {
-            let fitsCandidate = fitCandidatesWith env live (env.budget ()) standing
+            let fitsCandidate = fitCandidatesWith env live standing
 
             match!
                 env.admitOutcome
@@ -668,24 +669,38 @@ module Loop =
                     | Some binding -> return! invoke env live call binding
         }
 
-    let rec private drain env live =
-        task {
-            let head = sequenceValue live.semanticState.head
+    let private drain env live =
+        let rec advance steps live =
+            task {
+                let head = sequenceValue live.semanticState.head
 
-            if head < 0L || (head = Int64.MaxValue && live.semanticState.phase <> Rest) then
-                return raise (InvalidOperationException "semantic sequence space is exhausted or corrupt")
-            elif live.block <> OperationalBlock.Ready then
-                return report env live
-            else
-                match live.semanticState.phase with
-                | ToolsDue _ ->
-                    let! next = executeNext env (report env live)
-                    return! drain env next
-                | ModelDue ->
-                    let! next = callModel env (report env live)
-                    return! drain env next
-                | Rest -> return report env live
-        }
+                if head < 0L || (head = Int64.MaxValue && live.semanticState.phase <> Rest) then
+                    return raise (InvalidOperationException "semantic sequence space is exhausted or corrupt")
+                elif live.block <> OperationalBlock.Ready then
+                    return report env live
+                else
+                    match live.semanticState.phase with
+                    | Rest -> return report env live
+                    | _ when steps >= env.maxCadenceSteps ->
+                        do! env.output.notify (CadenceLimitReached env.maxCadenceSteps)
+
+                        return
+                            report
+                                env
+                                { live with
+                                    block = OperationalBlock.CadenceLimited env.maxCadenceSteps }
+                    | ToolsDue _ ->
+                        let! next = executeNext env (report env live)
+                        return! advance (steps + 1) next
+                    | ModelDue ->
+                        let! next = callModel env (report env live)
+                        return! advance (steps + 1) next
+            }
+
+        if env.maxCadenceSteps <= 0 then
+            invalidArg "env.maxCadenceSteps" "cadence limit must be positive"
+
+        advance 0 live
 
     let private acceptInput env live (input: AuthenticatedInput) =
         match AuthenticatedInput.validate input with
@@ -750,13 +765,17 @@ module Loop =
 
     let private resume env (recovered: Persistence.RecoveryPlan) =
         task {
-            let semanticHistoryNewestFirst = recovered.history |> List.map _.event |> List.rev
+            let history =
+                Store.foldSemantic
+                    env.storeDir
+                    (fun window record -> Assemble.HistoryWindow.append record.event window)
+                    (Assemble.HistoryWindow.empty env.budget)
 
             do! deliver env recovered.pendingDeliveries
 
             let live =
                 { semanticState = recovered.state
-                  semanticHistoryNewestFirst = semanticHistoryNewestFirst
+                  history = history
                   block = OperationalBlock.Ready }
 
             match recovered.block with
@@ -781,6 +800,8 @@ module Loop =
                 match live.block with
                 | OperationalBlock.EffectBlocked _ ->
                     invalidOp "drive cannot consume input while a tool effect remains blocked"
+                | OperationalBlock.CadenceLimited _ ->
+                    invalidOp "drive cannot consume another input after its cadence limit is reached"
                 | OperationalBlock.Ready
                 | OperationalBlock.ModelPaused -> ()
 
@@ -853,7 +874,8 @@ module Loop =
                 live <- drained
 
                 match live.block with
-                | OperationalBlock.EffectBlocked _ -> running <- false
+                | OperationalBlock.EffectBlocked _
+                | OperationalBlock.CadenceLimited _ -> running <- false
                 | OperationalBlock.Ready
                 | OperationalBlock.ModelPaused ->
                     match! dueWake env live with

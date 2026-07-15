@@ -96,9 +96,9 @@ Existing layers merge in this order; later layers override earlier ones:
 --config <file>
 ```
 
-Each top-level domain is a complete authority value. If a later layer contains
-`model`, `tools`, `skills`, or `mcpTimeoutSec`, that value replaces the earlier
-domain; nested objects never merge across layers. Thus a provider endpoint cannot
+Each top-level domain is a complete value. If a later layer contains `model`,
+`tools`, `skills`, or `limits`, that value replaces the earlier domain; nested
+objects never merge across layers. Thus a provider endpoint cannot
 inherit a credential source from another layer. `model: {}` and `tools: []`
 explicitly revoke those domains. Extending an earlier domain requires repeating
 the complete value the later layer still authorizes. There is no project-config
@@ -177,6 +177,10 @@ startup instead of being silently ignored.
   When a server advertises resources or prompts, their synthesized tools
   publish exact schemas: `{}` is the list operation, while read/get requires
   its typed object. Malformed input is refused before an MCP request is sent.
+  An HTTP URL must be an absolute `http` or `https` endpoint. Galatea sends each
+  request only to that exact URL and does not follow redirects; DNS, address
+  selection, and TLS validation remain the platform's. Stdio and HTTP use the
+  same call deadline and complete-message byte boundary described below.
 - Exact `recall` does not go through external tool access. Other built-in tools
   remain model-authored tool calls but are not external reach; see
   [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
@@ -248,12 +252,32 @@ ARCHITECTURE.md.
 
 ## Resource Envelope
 
-External configuration grants authority; it is not a quota system. The loop
-does mechanically admit variable content against the actual candidate frame,
-preserving projected content in blobs. Provider spend, store growth, live
-children, adapter processes, and wakes otherwise have no default quota. A
-scheduled wake stores its absolute millisecond instant; the loop waits in
-cancelable slices of at most one day and rereads the clock and durable schedule
-between slices, so platform timer limits do not narrow the accepted instant
-range. A deployment may add mechanical resource policy outside Semantic Core.
-Galatea has no default semantic step cap or runtime approver.
+`limits` is one complete mechanical-safety domain. A later config layer replaces
+it as a whole; omitted fields inside the selected domain use the defaults below.
+Every value must be positive.
+
+| field | default | meaning |
+|---|---:|---|
+| `modelTimeoutSec` | 600 | Wall-clock deadline for one provider call, including its response body. |
+| `mcpTimeoutSec` | 600 | Wall-clock deadline for one MCP protocol call; startup mounting also has a 30-second total handshake deadline. |
+| `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response or MCP HTTP/stdio protocol message. |
+| `maxIngressBytes` | 16,777,216 | Maximum complete UTF-8 console line or `@image` file. |
+| `maxCadenceSteps` | 128 | Maximum due model/tool actions completed by one loop activation. |
+| `ingressCapacity` | 64 | Accepted console inputs that may wait for the single semantic writer. |
+
+HTTP bodies are counted while streaming and declared oversized lengths fail
+before reading. Stdio MCP counts strict UTF-8 message bytes without the newline
+delimiter. Invalid UTF-8 and overflow fail the complete operation; neither is
+turned into a truncated protocol value. The ingress writer waits when its queue
+is full; oversized or malformed console/file input is rejected before enqueue.
+Reaching the cadence limit preserves due semantic work, emits an
+operational notice, and stops the interactive run as not-at-rest rather than
+inventing completion.
+
+These controls implement I14; they do not approve semantic choices or impose a
+total quota. Provider spend, store growth, live children, adapter-process count,
+and wake count remain unmetered. A scheduled wake stores its absolute
+millisecond instant; the loop waits in cancelable slices of at most one day and
+rereads the clock and durable schedule between slices, so platform timer limits
+do not narrow the accepted instant range. A deployment may add broader resource
+policy outside Semantic Core; Galatea has no runtime approver.

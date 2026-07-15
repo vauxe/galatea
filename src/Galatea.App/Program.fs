@@ -3,7 +3,6 @@ module Galatea.App.Program
 open System
 open System.Globalization
 open System.IO
-open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -198,7 +197,7 @@ let main argv =
     let clock = SystemClock.create ()
     let output = ConsoleUi.create ()
     let lastUsage = ref "" // Display-only provider usage from the last model call.
-    let mcpTimeoutSec = ownerConfig.mcpTimeoutSec
+    let limits = ownerConfig.limits
 
     // Resolve only owner-provided configuration before committing genesis. Provider IO starts only inside a recorded
     // model attempt; startup never performs an unrecorded metadata request.
@@ -230,7 +229,7 @@ let main argv =
         | Some target -> int (min (int64 target * 3L) (int64 Int32.MaxValue))
         | None -> 24000
 
-    let budget: unit -> FrameBudget = fun () -> { codeUnits = effectiveCodeUnits }
+    let budget: FrameBudget = { codeUnits = effectiveCodeUnits }
 
     log (sprintf "role — %s (%s); project %s" roleName roleDir project)
 
@@ -259,7 +258,7 @@ let main argv =
                     |> Option.defaultValue []
 
                 FrameFit.require
-                    (budget ())
+                    budget
                     (Genesis.core candidate)
                     (StandingMaterial initialPinned)
                     (ToolCatalog.create []))
@@ -274,7 +273,6 @@ let main argv =
 
     let startupRecovery = Persistence.recover storeDir
     let startupWatermark = startupRecovery.state.head
-    let semanticHistory = startupRecovery.history
 
     let blockingEffectAtStartup =
         match startupRecovery.block with
@@ -287,11 +285,10 @@ let main argv =
 
     // Semantic history plus genesis is authoritative. Repair derived projections before provider/tool activation so a
     // crash after semantic commit cannot lose a memory edit or scheduled wake.
-    if FileWake.reconcile storeDir semanticHistory then
+    if FileWake.reconcileStore storeDir then
         log "wakes — rebuilt the scheduled-wake projection from semantic history"
 
-    let memoryReconciliation =
-        FileMemory.reconcile storeDir genesisRecord semanticHistory
+    let memoryReconciliation = FileMemory.reconcileStore storeDir genesisRecord
 
     if not (List.isEmpty memoryReconciliation.repaired) then
         log (
@@ -329,6 +326,7 @@ let main argv =
             log ("model — " + providerLabel ())
 
             ModelAdapter.fromResolvedConfig
+                limits.maxResponseBytes
                 blobs
                 (fun u ->
                     lastUsage.Value <- u
@@ -381,17 +379,11 @@ let main argv =
     for w in toolWarnings do
         log w
 
-    // Shell tunables for the runtime loop. modelCallHardCap is
-    // the OPTIONAL hard wall-clock cap on a single model call — none by default (ARCHITECTURE: no ceiling; the loop
-    // may continue until the model rests). The always-on never-freezes backstop is the adapter's stream-idle timeout (a stalled SSE
-    // stream errors), which never cuts a long-but-active model call; a deployment that wants a hard cap for cost/latency sets a
-    // finite value here. The MCP per-call deadline is SEPARATE and generous (mcpCallTimeout), because a mounted tool may be
-    // a sub-agent (claude / codex) that legitimately runs for minutes.
-    let modelCallHardCap = Threading.Timeout.InfiniteTimeSpan
-    let mcpCallTimeout = TimeSpan.FromSeconds mcpTimeoutSec
+    let modelCallHardCap = TimeSpan.FromSeconds limits.modelTimeoutSec
+    let mcpCallTimeout = TimeSpan.FromSeconds limits.mcpTimeoutSec
     // Reconciliation queries are bounded independently of live invocation. Adapters own their execution deadlines; the
     // loop never fabricates quiescence by timing out an invocation task.
-    let reconcileTimeout = TimeSpan.FromSeconds(mcpTimeoutSec + 60.0)
+    let reconcileTimeout = TimeSpan.FromSeconds(limits.mcpTimeoutSec + 60.0)
 
     // Mount any MCP servers (blocking at startup: start + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -422,14 +414,25 @@ let main argv =
             | McpStreamableHttp url -> url, true
 
         try
-            let transport =
+            let mounted =
                 match grant.transport with
-                | McpStdio(command, args) -> Mcp.stdioTransport command args
-                | McpStreamableHttp url -> Mcp.httpTransport url
+                | McpStdio(command, args) ->
+                    Mcp.mount
+                        blobs
+                        grant.prefix
+                        (TimeSpan.FromSeconds 30.0)
+                        mcpCallTimeout
+                        (Mcp.stdioTransport limits.maxResponseBytes command args)
+                | McpStreamableHttp url ->
+                    Mcp.mountHttp
+                        blobs
+                        grant.prefix
+                        (TimeSpan.FromSeconds 30.0)
+                        mcpCallTimeout
+                        limits.maxResponseBytes
+                        url
 
-            let entries, client =
-                Mcp.mount blobs grant.prefix (TimeSpan.FromSeconds 30.0) mcpCallTimeout transport
-                |> _.GetAwaiter().GetResult()
+            let entries, client = mounted.GetAwaiter().GetResult()
 
             mcpClients.Add client
 
@@ -511,6 +514,7 @@ let main argv =
             | RuntimeCadence.ModelPaused -> "model paused"
             | RuntimeCadence.EffectBlocked(ToolCallId(SemanticSeq reply, index)) ->
                 sprintf "effect %d:%d blocked" reply index
+            | RuntimeCadence.CadenceLimited limit -> sprintf "cadence limited (%d actions)" limit
 
         let wakes =
             try
@@ -551,9 +555,14 @@ let main argv =
     let recallStored (request: BuiltinTools.StoredRecallRequest) : Threading.Tasks.Task<ToolOutcome> =
         match request with
         | BuiltinTools.StoredRecallRequest.History filter ->
-            Task.FromResult(BuiltinTools.renderHistory (Store.readSemanticAfter storeDir (SemanticSeq 0L)) filter)
+            Task.FromResult(BuiltinTools.recallHistory (Store.readSemanticBefore storeDir) filter)
         | BuiltinTools.StoredRecallRequest.Artifacts filter ->
-            Task.FromResult(BuiltinTools.renderArtifacts (Store.readProviderArtifacts storeDir) filter)
+            Task.FromResult(
+                BuiltinTools.recallArtifacts
+                    (Store.readProviderArtifactsBefore storeDir)
+                    (Store.tryReadProviderArtifact storeDir)
+                    filter
+            )
         | BuiltinTools.StoredRecallRequest.Blob filter -> BuiltinTools.readBlob blobs filter
 
     // The full tool surface. The loop admits every result against its actual candidate frame; tools do not guess a size.
@@ -566,6 +575,7 @@ let main argv =
               budget = budget
               genesis = coreGenesis
               modelTimeout = modelCallHardCap
+              maxCadenceSteps = limits.maxCadenceSteps
               reconcileTimeout = reconcileTimeout
               providerAuthorityRevision = authorities.providerRevision
               providerAuthorityPayload = authorities.providerPayload
@@ -612,6 +622,7 @@ let main argv =
           toolAuthorityRevision = authorities.toolRevision
           modelTimeout = modelCallHardCap
           reconcileTimeout = reconcileTimeout
+          maxCadenceSteps = limits.maxCadenceSteps
           admitContent = Oversized.admitParts blobs
           admitResponse = Oversized.admitResponse blobs
           admitOutcome = Oversized.admitOutcome blobs
@@ -625,10 +636,14 @@ let main argv =
             let (SemanticSeq watermarkValue) = startupWatermark
             log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." storeDir watermarkValue)
 
-            // stdin → inbox on a DEDICATED background thread with SYNCHRONOUS reads. Console.In.ReadLineAsync buffers
-            // until EOF (an interactive line wouldn't be seen until Ctrl-D); blocking Console.ReadLine returns per line.
-            // The channel is unbounded (TryWrite always succeeds), and the loop stays the single writer of State.
-            let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
+            // stdin → inbox on a dedicated background thread, isolating an indefinitely blocked synchronous console read.
+            // The reader thread waits when the finite ingress queue is full. The loop remains the single State writer,
+            // and accepted console input is never silently dropped.
+            let inbox = ConsoleUi.createInbox limits.ingressCapacity
+            use stdin = Console.OpenStandardInput()
+
+            let readInput =
+                BoundedIO.utf8LineReader limits.maxIngressBytes "console input" stdin
 
             let ingress id principal content =
                 { inputId = InputId id
@@ -649,12 +664,17 @@ let main argv =
                     let mutable go = true
 
                     while go do
-                        match classifyInput (Console.ReadLine()) with
+                        let line = readInput().GetAwaiter().GetResult()
+
+                        match line |> Option.map classifyInput |> Option.defaultValue Eof with
                         | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
                         | Blank -> ()
                         | Say l ->
-                            inbox.Writer.TryWrite(ingress ("console:" + Guid.NewGuid().ToString "N") who [ Text l ])
-                            |> ignore
+                            inbox.Writer
+                                .WriteAsync(ingress ("console:" + Guid.NewGuid().ToString "N") who [ Text l ])
+                                .AsTask()
+                                .GetAwaiter()
+                                .GetResult()
                         | ImageCmd(path, caption) ->
                             if not (File.Exists path) then
                                 log ("no such image file: " + path)
@@ -665,13 +685,15 @@ let main argv =
                                     // guard the read/put per-line so a bad image (TOCTOU, unreadable, I/O error) skips THIS
                                     // line, never escalating to the outer catch that closes the inbox (= EOF, ends the session).
                                     try
-                                        let blob = (blobs.put mt (File.ReadAllBytes path)).GetAwaiter().GetResult() // durable before the event
+                                        let bytes = BoundedIO.readFile limits.maxIngressBytes "image input" path
+                                        let blob = (blobs.put mt bytes).GetAwaiter().GetResult() // durable before the event
                                         let parts = Image blob :: if caption = "" then [] else [ Text caption ]
 
-                                        inbox.Writer.TryWrite(
-                                            ingress ("console:" + Guid.NewGuid().ToString "N") who parts
-                                        )
-                                        |> ignore
+                                        inbox.Writer
+                                            .WriteAsync(ingress ("console:" + Guid.NewGuid().ToString "N") who parts)
+                                            .AsTask()
+                                            .GetAwaiter()
+                                            .GetResult()
                                     with ex ->
                                         log ("could not read image " + path + ": " + ex.Message)
                 with ex ->
@@ -692,6 +714,9 @@ let main argv =
                 return 2
             | OperationalBlock.ModelPaused, _ ->
                 log "paused — a model step is still due; not at rest."
+                return 2
+            | OperationalBlock.CadenceLimited limit, _ ->
+                log (sprintf "limited — %d cadence actions completed; semantic work is still due." limit)
                 return 2
             | OperationalBlock.Ready, Rest ->
                 log "at rest." // EOF closed the inbox (via the read thread), which ended the loop
