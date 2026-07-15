@@ -43,7 +43,10 @@ let private testContract (name: ToolName) =
     |> fun definition -> definition.contract
 
 let private presentedCall (id, name, args) =
-    MessagePart.ToolCall(id, testContract name, args)
+    MessagePart.ToolCall
+        { id = id
+          contract = testContract name
+          args = args }
 
 let private presentedResult (id, _name, outcome) = MessagePart.ToolResult(id, outcome)
 
@@ -57,7 +60,7 @@ let private userMessage who text : Message =
       artifact = None }
 
 let ``renderSystem renders the framed system verbatim`` () =
-    let p: Prompt =
+    let p: ModelFrame =
         { system = [ Text "My constitution — the given I woke into:\nI am free.\n\n" ]
           elision = None
           recent = []
@@ -77,7 +80,7 @@ let ``renderSystem renders the framed system verbatim`` () =
             system = [ Referenced { blob = missing; preview = "preview" } ] }
 
     Expect.throws
-        (fun () -> ModelCommon.validatePromptBlobs (blobsTmp ()) referenced |> _.Result)
+        (fun () -> ModelCommon.validateFrameBlobs (blobsTmp ()) referenced |> _.Result)
         "provider admission must stop when an exact-content handle is not recallable"
 
 let ``openAiMessages lays out native multi-message and pairs a ToolCall to its ToolResult by the shell's ToolCallId``
@@ -218,13 +221,58 @@ let ``a tool's advertised parameter schema is rendered on the wire (Some), else 
         Expect.stringContains body "\"properties\"" "schema properties present"
         Expect.stringContains body "additionalProperties" "the None tool falls back to accept-any"
 
+let ``provider rendering rejects malformed tool arguments and schemas before request construction`` () =
+    let recentWith args =
+        [ { source = None
+            role = Agent
+            content = [ presentedCall (testCallId (0, 7), ToolName "lookup", ToolArgs args) ]
+            artifact = None }
+          { source = None
+            role = Tool
+            content = [ presentedResult (testCallId (0, 7), ToolName "lookup", ToolOutcome.returned [ Text "done" ]) ]
+            artifact = None } ]
+
+    for args in [ "{not json"; "[]"; "{\"id\":1,\"id\":2}" ] do
+        for render in
+            [ fun () ->
+                  ModelAdapter.anthropicMessages (blobsTmp ()) "m" (recentWith args)
+                  |> _.GetAwaiter().GetResult()
+                  |> ignore
+              fun () ->
+                  ModelAdapter.openAiMessages (blobsTmp ()) (recentWith args)
+                  |> _.GetAwaiter().GetResult()
+                  |> ignore
+              fun () ->
+                  ModelAdapter.responsesInput (blobsTmp ()) "m" (recentWith args)
+                  |> _.GetAwaiter().GetResult()
+                  |> ignore ] do
+            Expect.throws render "every provider must reject ambiguous or malformed tool arguments before request IO"
+
+    for schema in
+        [ "{not json"
+          "[]"
+          "{\"type\":\"object\",\"type\":\"array\"}"
+          "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"type\":\"number\"}}}" ] do
+        let catalog =
+            ToolCatalog.create
+                [ { tool = ToolName "lookup"
+                    description = "look up an item"
+                    schema = Some schema } ]
+
+        for render in
+            [ fun () -> ModelAdapter.anthropicTools catalog |> ignore
+              fun () -> ModelAdapter.openAiTools catalog |> ignore
+              fun () -> ModelAdapter.responsesTools catalog |> ignore ] do
+            Expect.throws
+                render
+                "a present malformed schema must stop request construction instead of widening the tool contract"
+
 let ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)``
     ()
     =
     let toolAccess: ToolAccessConfig list =
         [ Run
               { timeoutSec = 10.0
-                unconfined = true
                 shell = None
                 shellArgs = [] } ]
 
@@ -242,8 +290,8 @@ let ``every built-in tool advertises a well-formed JSON Schema that reaches the 
         BuiltinTools.registry mem clock (Some(fun () -> ToolOutcome.returned [ Text "ok" ])) None externalTools
 
     let catalog = ToolCatalog.create (tools.catalog.tools @ [ Skills.schema ])
-    // every advertised schema must be VALID JSON: a typo would be silently swallowed by schemaObj's anyObj fallback,
-    // dropping the typed args with no build or parse error to flag it.
+    // Every advertised schema must be valid object JSON. Provider rendering also rejects violations, but this loop
+    // identifies the faulty built-in contract directly instead of waiting for request construction.
     for s in catalog.tools do
         match s.schema with
         | Some j ->
@@ -679,17 +727,21 @@ let ``the remember tool keeps an input image via its handle (multimodal authorin
     memoryTool mem "remember" (sprintf """{"content":"the red bicycle","images":["%s image/png 3"]}""" hash)
     |> ignore
 
-    memoryTool mem "remember" """{"content":"not an image","images":["deadbeef image/png 3","../secret image/png 3"]}"""
-    |> ignore
+    match
+        memoryTool
+            mem
+            "remember"
+            """{"content":"not an image","images":["deadbeef image/png 3","../secret image/png 3"]}"""
+    with
+    | Refused refusal ->
+        Expect.stringContains (ToolOutcome.refusalText refusal) "image" "one invalid handle refuses the complete edit"
+    | outcome -> failtestf "invalid image handles must not produce a partial memory, got %A" outcome
 
     let items = (mem.readAll ()).Result
 
     let item =
         items
         |> List.find (fun i -> Format.partsText i.content |> fun text -> text.Contains "red bicycle")
-
-    let invalid =
-        items |> List.find (fun i -> Format.partsText i.content = "not an image")
 
     Expect.equal
         item.content
@@ -700,10 +752,7 @@ let ``the remember tool keeps an input image via its handle (multimodal authorin
                 byteLength = 3L } ]
         "a valid content-addressed handle is kept"
 
-    Expect.equal
-        invalid.content
-        [ Text "not an image" ]
-        "invalid image handles are ignored rather than becoming blob refs"
+    Expect.equal (List.length items) 1 "the refused mixed image list writes no text-only remainder"
 
 let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways — never both`` () =
     let keysOf url =
@@ -718,7 +767,7 @@ let ``anthropicAuth uses x-api-key for the official API and Bearer for gateways 
     Expect.contains official "anthropic-version" "should contain"
 
 let ``stub model echoes honestly and never pretends to be a provider`` () =
-    let p: Prompt =
+    let p: ModelFrame =
         { system = []
           elision = None
           recent = [ userMessage "ada" "hello" ]
@@ -732,50 +781,27 @@ let ``stub model echoes honestly and never pretends to be a provider`` () =
     Expect.isEmpty (responseCalls r) "should be empty"
     Expect.equal r.artifact None "should be equal"
 
-let ``fromConfig falls back to the stub when the active provider has no key`` () =
+let ``fromConfig rejects an active provider whose credential is unavailable`` () =
     let dir = tmpDir ()
     let blobs = FileBlobStore.create dir
 
     let cfg =
         Config.parse
-            """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77"}}}}"""
+            """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77","contextWindow":16000}}}}"""
 
-    let model = ModelAdapter.fromConfig blobs ignore ignore cfg
+    Expect.throws
+        (fun () -> modelFromConfig blobs ignore cfg |> ignore)
+        "an explicit provider selection cannot silently become the stub"
 
-    let p: Prompt =
-        { system = []
-          elision = None
-          recent = [ userMessage "x" "hi" ]
-          catalog = ToolCatalog.create []
-          basedOn = SemanticSeq 0L
-          frameDigest = Digest "test-frame" }
-
-    Expect.stringContains
-        (responseText ((model.respond p Threading.CancellationToken.None).Result))
-        "stub"
-        "should contain"
-
-let ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)`` () =
+let ``Config rejects Anthropic without maxTokens`` () =
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
-    let blobs = FileBlobStore.create (tmpDir ())
-    // anthropic active, key present, but no maxTokens → the API-required value is absent → stub, exactly like a missing key
-    let cfg =
-        Config.parse
-            """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","baseUrl":"http://127.0.0.1:1","keyEnv":"GALATEA_ANTHRO_KEY_1"}}}}"""
 
-    let p: Prompt =
-        { system = []
-          elision = None
-          recent = [ userMessage "x" "hi" ]
-          catalog = ToolCatalog.create []
-          basedOn = SemanticSeq 0L
-          frameDigest = Digest "test-frame" }
-
-    Expect.stringContains
-        (responseText
-            ((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p Threading.CancellationToken.None).Result)
-        "stub"
-        "anthropic without maxTokens → stub"
+    Expect.throws
+        (fun () ->
+            Config.parse
+                """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","baseUrl":"http://127.0.0.1:1","keyEnv":"GALATEA_ANTHRO_KEY_1","contextWindow":16000}}}}"""
+            |> ignore)
+        "the API-required output limit is a configuration invariant"
 
     Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
 
@@ -1163,9 +1189,8 @@ let ``openai-chatgpt surfaces a 401 after one model HTTP dispatch`` () =
                 None
                 None
                 ignore
-                ignore
 
-        let prompt: Prompt =
+        let prompt: ModelFrame =
             { system = []
               elision = None
               recent = [ userMessage "ada" "hello" ]
@@ -1302,7 +1327,7 @@ let ``CodexAuth.createSource builds subscription headers and binds reasoning to 
             (Map.containsKey "OpenAI-Beta" hs)
             "OpenAI-Beta is NOT sent on the HTTP path (the backend does not require it)"
     | None -> failwith "expected a source from a valid ChatGPT session"
-    // no ChatGPT session → no source (the provider then falls to the stub)
+    // no ChatGPT session → no source (an explicit selection will be rejected)
     Expect.isNone
         (CodexAuth.createSource (Path.Combine(dir, "absent.json")) "galatea")
         "a missing auth.json yields no source"
@@ -1506,22 +1531,58 @@ let ``CodexAuth.createSource does not adopt a fresher on-disk token from a diffe
         Expect.equal calls.Value 1 "different-account disk token is not adopted"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
-let ``resolve: an openai-chatgpt session without a contextWindow falls to the stub without provider IO`` () =
+let ``CodexAuth refuses a refresh response for a different account before building headers`` () =
+    let dir = tmpDir ()
+    let path = Path.Combine(dir, "auth.json")
+    let stale = fakeJwt (nearUnix ()) "acct_A"
+
+    File.WriteAllText(
+        path,
+        sprintf """{"tokens":{"access_token":"%s","refresh_token":"rt-A","account_id":"acct_A"}}""" stale
+    )
+
+    let calls = ref 0
+    let other = fakeJwt (farUnix ()) "acct_B"
+
+    let fakeRefresh (_: string) =
+        System.Threading.Interlocked.Increment calls |> ignore
+        Task.FromResult(CodexAuth.Refreshed(mkTokens other "rt-B" "acct_B"))
+
+    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
+    | Some src ->
+        let error =
+            try
+                src.headers () |> ignore
+                None
+            with ModelCommon.ProviderUnauthorized detail ->
+                Some detail
+
+        Expect.isSome error "a refresh may not rotate the immutable credential principal"
+        Expect.stringContains error.Value "different account" "the authentication failure names the causal mismatch"
+        Expect.equal src.bindingKey "acct_A" "the source remains bound to its initial principal"
+
+        Expect.throws
+            (fun () -> src.headers () |> ignore)
+            "the rejected refresh token remains fenced until same-account credentials appear"
+
+        Expect.equal calls.Value 1 "the mismatched refresh token is not retried"
+    | None -> failwith "expected a source from a valid ChatGPT session"
+
+let ``Config rejects openai-chatgpt without a contextWindow`` () =
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
     File.WriteAllText(path, authJson (fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_ABC"))
     // A present session and recognized kind do not make an unbounded provider usable. Resolution is local and requires
     // the owner-provisioned limit; startup never probes the provider outside a model attempt.
-    let cfg =
-        Config.parse (
-            sprintf
-                """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","authFile":%s}}}}"""
-                (JsonSerializer.Serialize path)
-        )
-
-    let r = ModelAdapter.resolve cfg
-    Expect.isTrue r.keyed "the session is present (keyed via auth.json)"
-    Expect.isFalse r.canUseProvider "but with no contextWindow the provider is not usable → the stub"
+    Expect.throws
+        (fun () ->
+            Config.parse (
+                sprintf
+                    """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","authFile":%s}}}}"""
+                    (JsonSerializer.Serialize path)
+            )
+            |> ignore)
+        "an active provider must have a finite owner-provisioned frame limit"
 
 let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)`` () =
     // a 3-part token whose middle segment base64-decodes to VALID JSON that isn't an object — TryGetProperty would throw on
@@ -1733,7 +1794,7 @@ let ``CodexAuth.parse rejects an account-less session (an empty account id could
         (CodexAuth.parse (File.ReadAllText path))
         "no resolvable account id → not a usable session (would send an empty chatgpt-account-id)"
 
-    Expect.isFalse (CodexAuth.available path) "→ available is false, so the provider honestly falls to the stub"
+    Expect.isFalse (CodexAuth.available path) "an invalid session is unavailable to provider resolution"
 
 let ``CodexAuth.createSourceWith refreshes with the IN-MEMORY token, adopts + persists it, never the on-disk (revoked) token``
     ()
@@ -1951,17 +2012,34 @@ let ``CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME
     finally
         Environment.SetEnvironmentVariable("CODEX_HOME", prev)
 
-let ``resolve: the loosened parse keeps a keyed kind missing keyEnv but marks it unusable (no crash on empty keyEnv)``
-    ()
-    =
-    let cfg =
-        Config.parse
-            """{"model":{"active":"o","providers":{"o":{"kind":"openai","model":"m","contextWindow":200000}}}}"""
+let ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots`` () =
+    let prev = Environment.GetEnvironmentVariable "CODEX_HOME"
+    let root = Path.Combine(tmpDir (), "nested", "..", "codex-home")
 
-    Expect.isTrue (cfg.providers.ContainsKey "o") "kind+model is kept even without keyEnv (keyEnv defaults to empty)"
-    let r = ModelAdapter.resolve cfg
-    Expect.isFalse r.keyed "an empty keyEnv resolves no key → not keyed"
-    Expect.isFalse r.canUseProvider "→ not usable (falls to the stub), and resolve does not throw on the empty keyEnv"
+    try
+        Environment.SetEnvironmentVariable("CODEX_HOME", root)
+
+        Expect.equal
+            (CodexAuth.defaultAuthPath ())
+            (Path.Combine(Path.GetFullPath root, "auth.json"))
+            "an absolute environment override is normalized"
+
+        for relative in [ "codex-home"; "."; "   " ] do
+            Environment.SetEnvironmentVariable("CODEX_HOME", relative)
+
+            Expect.throws
+                (fun () -> CodexAuth.defaultAuthPath () |> ignore)
+                "a non-empty CODEX_HOME must never select credentials through the process working directory"
+    finally
+        Environment.SetEnvironmentVariable("CODEX_HOME", prev)
+
+let ``Config rejects a keyed provider without keyEnv`` () =
+    Expect.throws
+        (fun () ->
+            Config.parse
+                """{"model":{"active":"o","providers":{"o":{"kind":"openai","model":"m","contextWindow":200000}}}}"""
+            |> ignore)
+        "a keyed provider cannot cross the typed boundary without a credential source"
 
 let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)`` () =
     let dir = tmpDir ()
@@ -2055,7 +2133,7 @@ let ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), 
 
 let ``the openai-chatgpt kind targets the ChatGPT Codex backend by default`` () =
     Expect.equal
-        (ModelAdapter.defaultBaseUrl "openai-chatgpt")
+        (ModelAdapter.defaultBaseUrl OpenAiChatGptKind)
         "https://chatgpt.com/backend-api/codex"
         "the subscription kind hits the ChatGPT Codex backend, not api.openai.com"
 
@@ -2076,16 +2154,20 @@ let ``resolve marks openai-chatgpt usable when a codex session and contextWindow
     let r = ModelAdapter.resolve cfg
     Expect.isTrue r.canUseProvider "a present codex session + contextWindow → the provider is usable (not the stub)"
     Expect.equal r.activeKindName (Some "openai-chatgpt") "the active kind is recognized at resolve time"
-    // and without the session (authFile points nowhere) it is NOT usable → the stub, honestly
+    // A missing session remains an explicit readiness error for Program/fromConfig.
+    let absent = Path.Combine(tmpDir (), "absent", "auth.json")
+
     let cfgNo =
-        Config.parse
-            """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":"/nonexistent/auth.json"}}}}"""
+        Config.parse (
+            sprintf
+                """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":%s}}}}"""
+                (JsonSerializer.Serialize absent)
+        )
 
-    Expect.isFalse (ModelAdapter.resolve cfgNo).canUseProvider "no codex session → not usable (falls to the stub)"
+    Expect.isFalse (ModelAdapter.resolve cfgNo).canUseProvider "no codex session makes the selection unavailable"
 
-let ``fromConfig: openai-chatgpt with no codex session falls to the stub (never fabricates a subscription)`` () =
+let ``fromConfig rejects openai-chatgpt with no codex session`` () =
     let blobs = FileBlobStore.create (tmpDir ())
-    // authFile points at a path that does not exist → no session → stub, exactly like a missing key
     let absent = Path.Combine(tmpDir (), "nope.json")
 
     let cfg =
@@ -2095,19 +2177,25 @@ let ``fromConfig: openai-chatgpt with no codex session falls to the stub (never 
                 (JsonSerializer.Serialize absent)
         )
 
-    let p: Prompt =
-        { system = []
-          elision = None
-          recent = [ userMessage "x" "hi" ]
-          catalog = ToolCatalog.create []
-          basedOn = SemanticSeq 0L
-          frameDigest = Digest "test-frame" }
+    Expect.throws
+        (fun () -> modelFromConfig blobs ignore cfg |> ignore)
+        "an explicit subscription selection cannot silently become the stub"
 
-    Expect.stringContains
-        (responseText
-            ((ModelAdapter.fromConfig blobs ignore ignore cfg).respond p Threading.CancellationToken.None).Result)
-        "stub"
-        "no codex session → stub"
+let ``fromConfig constructs keyless openai-chatgpt from the codex session`` () =
+    let blobs = FileBlobStore.create (tmpDir ())
+    let path = Path.Combine(tmpDir (), "auth.json")
+    File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_from_file"))
+
+    let cfg =
+        Config.parse (
+            sprintf
+                """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":%s}}}}"""
+                (JsonSerializer.Serialize path)
+        )
+
+    let model = modelFromConfig blobs ignore cfg
+    Expect.equal model.binding.provider "openai-chatgpt" "the keyless subscription provider is constructed"
+    Expect.equal model.binding.identity (ModelIdentity "gpt-5.5") "the selected model is bound"
 
 let tests =
     testList
@@ -2148,6 +2236,9 @@ let tests =
                     "CodexAuth.createSource does not adopt a fresher on-disk token from a different account"
                     ``CodexAuth.createSource does not adopt a fresher on-disk token from a different account``
                 testCase
+                    "CodexAuth refuses a refresh response for a different account before building headers"
+                    ``CodexAuth refuses a refresh response for a different account before building headers``
+                testCase
                     "CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)"
                     ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)``
                 testCase
@@ -2181,8 +2272,11 @@ let tests =
                     "CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty"
                     ``CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty``
                 testCase
-                    "resolve: the loosened parse keeps a keyed kind missing keyEnv but marks it unusable (no crash on empty keyEnv)"
-                    ``resolve: the loosened parse keeps a keyed kind missing keyEnv but marks it unusable (no crash on empty keyEnv)``
+                    "CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots"
+                    ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots``
+                testCase
+                    "Config rejects a keyed provider without keyEnv"
+                    ``Config rejects a keyed provider without keyEnv``
                 testCase
                     "CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)"
                     ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)``
@@ -2213,6 +2307,9 @@ let tests =
                 testCase
                     "a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects"
                     ``a tool's advertised parameter schema is rendered on the wire (Some), else accept-any (None) — all three dialects``
+                testCase
+                    "provider rendering rejects malformed tool arguments and schemas before request construction"
+                    ``provider rendering rejects malformed tool arguments and schemas before request construction``
                 testCase
                     "every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)"
                     ``every built-in tool advertises a well-formed JSON Schema that reaches the wire (no silent accept-any fallback)``
@@ -2294,17 +2391,18 @@ let tests =
           testList
               "integration"
               [ testCase
-                    "fromConfig falls back to the stub when the active provider has no key"
-                    ``fromConfig falls back to the stub when the active provider has no key``
+                    "fromConfig rejects an active provider whose credential is unavailable"
+                    ``fromConfig rejects an active provider whose credential is unavailable``
+                testCase "Config rejects Anthropic without maxTokens" ``Config rejects Anthropic without maxTokens``
                 testCase
-                    "fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)"
-                    ``fromConfig: Anthropic without maxTokens falls to the stub (the API requires it; the runtime never guesses)``
+                    "fromConfig rejects openai-chatgpt with no codex session"
+                    ``fromConfig rejects openai-chatgpt with no codex session``
                 testCase
-                    "fromConfig: openai-chatgpt with no codex session falls to the stub (never fabricates a subscription)"
-                    ``fromConfig: openai-chatgpt with no codex session falls to the stub (never fabricates a subscription)``
+                    "fromConfig constructs keyless openai-chatgpt from the codex session"
+                    ``fromConfig constructs keyless openai-chatgpt from the codex session``
                 testCase
                     "resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)"
                     ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
                 testCase
-                    "resolve: an openai-chatgpt session without a contextWindow falls to the stub without provider IO"
-                    ``resolve: an openai-chatgpt session without a contextWindow falls to the stub without provider IO`` ] ]
+                    "Config rejects openai-chatgpt without a contextWindow"
+                    ``Config rejects openai-chatgpt without a contextWindow`` ] ]

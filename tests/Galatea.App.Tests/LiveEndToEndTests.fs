@@ -38,10 +38,9 @@ let ``LIVE opt-in provider returns an accepted response shape`` () =
 
     let cfg = File.ReadAllText configPath |> Config.parse
     let resolved = ModelAdapter.resolve cfg
-    Expect.isTrue resolved.canUseProvider (resolved.stubReason |> Option.defaultValue "provider is unavailable")
+    Expect.isTrue resolved.canUseProvider (resolved.readinessError |> Option.defaultValue "provider is unavailable")
 
-    let model =
-        ModelAdapter.fromConfig (FileBlobStore.create (tmpDir ())) ignore ignore cfg
+    let model = modelFromConfig (FileBlobStore.create (tmpDir ())) ignore cfg
 
     let prompt =
         { system = [ Text "Reply briefly and truthfully." ]

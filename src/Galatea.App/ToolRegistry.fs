@@ -1,6 +1,5 @@
 namespace Galatea.App
 
-open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
 open Galatea.Core
@@ -19,10 +18,7 @@ module ToolRegistry =
         let material =
             Canonical.fields [ "tool-implementation"; mode; implementationId; contractDigest ]
 
-        SHA256.HashData(Encoding.UTF8.GetBytes material)
-        |> Array.map (fun value -> value.ToString "x2")
-        |> String.concat ""
-        |> Digest
+        Digest(Format.sha256Hex (Encoding.UTF8.GetBytes material))
 
     let immediate implementationId definition handler =
         { definition = definition
@@ -42,6 +38,16 @@ module ToolRegistry =
                   reconcile = reconcile } }
 
     let createWithAuthority (authorityRevision: AuthorityRevision) (entries: Map<string, Entry>) : ToolRuntime =
+        for KeyValue(_, entry) in entries do
+            match entry.definition.schema with
+            | None -> ()
+            | Some schema ->
+                let (ToolName name) = entry.definition.tool
+
+                match MachineJson.parseObject (sprintf "tool schema for '%s'" name) schema with
+                | Ok _ -> ()
+                | Error reason -> invalidArg "entries" reason
+
         let publicCatalog =
             entries
             |> Map.toList
@@ -70,11 +76,7 @@ module ToolRegistry =
         let activation =
             { catalogRevision = publicCatalog.revision
               authorityRevision = authorityRevision
-              bindingSetDigest =
-                SHA256.HashData(Encoding.UTF8.GetBytes activationMaterial)
-                |> Array.map (fun value -> value.ToString "x2")
-                |> String.concat ""
-                |> Digest }
+              bindingSetDigest = Digest(Format.sha256Hex (Encoding.UTF8.GetBytes activationMaterial)) }
 
         { catalog = publicCatalog
           activation = activation

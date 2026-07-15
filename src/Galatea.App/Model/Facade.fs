@@ -37,10 +37,8 @@ module ModelAdapter =
 
     let activeKindName = ModelRegistry.activeKindName
     let providerLabel = ModelRegistry.providerLabel
-    let isRecognized = ModelRegistry.isRecognized
     let defaultBaseUrl = ModelRegistry.defaultBaseUrl
     let resolve = ModelRegistry.resolve
-    let internal fromResolvedConfig = ModelRegistry.fromResolvedConfig
-    let fromConfig = ModelRegistry.fromConfig
+    let fromResolvedConfig = ModelRegistry.fromResolvedConfig
     let authorize = ModelRegistry.authorize
     let stub = ModelRegistry.stub

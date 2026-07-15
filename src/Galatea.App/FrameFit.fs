@@ -6,41 +6,41 @@ open Galatea.Runtime
 
 module FrameFit =
 
-    let private progressFrontiers =
-        let impossibleOldContent =
-            Image
-                { hash = String.replicate 64 "f"
-                  mediaType = "image/png"
-                  byteLength = Int64.MaxValue }
+    let private maximumSequence = SemanticSeq Int64.MaxValue
 
-        let old = Input(Principal "substrate", [ impossibleOldContent ])
+    let private maximumCut =
+        Some
+            { first = SemanticSeq 1L
+              last = SemanticSeq(Int64.MaxValue - 1L) }
 
-        [ [ old; Input(Principal "substrate", [ Oversized.reservedContent ]) ]
-          [ old; Reply [ ReplyPart.Content Oversized.reservedContent ] ] ]
+    // Input and reply are independently meaningful frontiers. Charge their bounded worst cases directly: maximal
+    // source/elision coordinates, the maximal semantic principal, and the canonical minimal lossless content handle.
+    // This is a uniform future reserve, not an estimate derived from one short synthetic history.
+    let requiredCodeUnits (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
+        let prompt event =
+            { system = Assemble.frameSystem genesis standing
+              elision = maximumCut
+              recent = [ Assemble.projectEventAt maximumSequence event ]
+              catalog = catalog
+              basedOn = maximumSequence
+              frameDigest = Digest "" }
 
-    // Input and reply are independently meaningful frontiers. Derive the smallest budget for each from Assemble,
-    // then reserve the larger value so neither kind of semantic progress can be hidden by prefix elision.
-    let requiredChars (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
-        let rec minimum events budget =
-            match Assemble.assemble { chars = budget } genesis standing catalog events with
-            | Fit _ -> budget
-            | Overflow overflow when overflow.requiredChars > budget && overflow.requiredChars < Int32.MaxValue ->
-                minimum events overflow.requiredChars
-            | Overflow _ -> Int32.MaxValue
-
-        progressFrontiers |> List.map (fun events -> minimum events 0) |> List.max
+        [ Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ])
+          Reply [ ReplyPart.Content Oversized.reservedContent ] ]
+        |> List.map (prompt >> Assemble.frameCharge)
+        |> List.max
 
     let check (budget: FrameBudget) (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
-        let required = requiredChars genesis standing catalog
+        let required = requiredCodeUnits genesis standing catalog
 
-        if max 0 budget.chars >= required then
+        if int64 (max 0 budget.codeUnits) >= required then
             Ok()
         else
             Error(
                 sprintf
-                    "standing frame plus each minimum semantic progress frontier requires %d chars, but the budget is %d"
+                    "standing frame plus the bounded semantic progress reserve requires %d UTF-16-based charge units; the budget provides %d"
                     required
-                    budget.chars
+                    budget.codeUnits
             )
 
     let require budget genesis standing catalog =
@@ -52,7 +52,6 @@ module FrameFit =
         (blobs: BlobStore)
         (budget: unit -> FrameBudget)
         (genesis: Genesis)
-        (standingForPinned: ContentPart list -> StandingMaterial)
         (catalog: unit -> ToolCatalogView option)
         (memory: CuratedMemory)
         : CuratedMemory =
@@ -90,7 +89,7 @@ module FrameFit =
 
                                 match catalog () with
                                 | Some current ->
-                                    match check (budget ()) genesis (standingForPinned pinned) current with
+                                    match check (budget ()) genesis (StandingMaterial pinned) current with
                                     | Ok() -> return Ok()
                                     | Error reason -> return Error reason
                                 | None -> return Error "tool catalog is not ready for FrameFit admission"

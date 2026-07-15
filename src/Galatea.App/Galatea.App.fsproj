@@ -6,9 +6,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="Format.fs" />
+    <Compile Include="Ports.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="Authority.fs" />
-    <Compile Include="Format.fs" />
+    <Compile Include="Memory.fs" />
     <Compile Include="FileStores.fs" />
     <Compile Include="ToolRegistry.fs" />
     <Compile Include="Oversized.fs" />

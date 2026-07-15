@@ -13,19 +13,59 @@ module Store =
         { artifactDigest: Digest
           artifact: string }
 
+    type private StoredModelAttempt =
+        { frameDigest: Digest
+          model: ModelIdentity
+          provider: string
+          endpoint: string
+          credentialPrincipal: string
+          authorityRevision: AuthorityRevision
+          catalogRevision: CatalogRevision
+          toolAuthorityRevision: AuthorityRevision
+          bindingSetDigest: Digest
+          budgetCodeUnits: int }
+
+    type private StoredEffectAttempt =
+        { contract: ToolContractRef
+          args: ToolArgs
+          implementationDigest: Digest
+          authorityRevision: AuthorityRevision
+          catalogRevision: CatalogRevision
+          bindingSetDigest: Digest }
+
+    type private ModelActivationFacts =
+        { authorityRevisions: Collections.Generic.HashSet<AuthorityRevision>
+          catalogRevisions: Collections.Generic.HashSet<CatalogRevision>
+          bindingSets: Collections.Generic.HashSet<Digest * CatalogRevision * AuthorityRevision> }
+
+    type internal RecoveryFacts =
+        { storeIdentity: Guid
+          snapshot: State option
+          history: SemanticRecord list
+          modelAttempts: ModelAttempt list
+          blockingEffects: EffectAttempt list
+          pendingDeliveries: PendingDelivery list }
+
     let statePath (dir: string) = Path.Combine(dir, "state.sqlite")
 
     let private sequenceValue (SemanticSeq sequence) = sequence
+
+    let internal nextSequenceValue current =
+        if current < 0L || current = Int64.MaxValue then
+            raise (InvalidOperationException "semantic sequence space is exhausted or corrupt")
+
+        current + 1L
+
     let private authorityRevisionValue (AuthorityRevision revision) = revision
     let private catalogRevisionValue (CatalogRevision revision) = revision
     let private digestValue (Digest value) = value
 
     let private callIdText (ToolCallId(SemanticSeq sequence, index)) = sprintf "%d:%d" sequence index
 
-    let private openConnection (dir: string) =
+    let private openConnectionWithMode mode (dir: string) =
         let builder = SqliteConnectionStringBuilder()
         builder.DataSource <- statePath dir
-        builder.Mode <- SqliteOpenMode.ReadWriteCreate
+        builder.Mode <- mode
         builder.Pooling <- false
         let connection = new SqliteConnection(builder.ToString())
         connection.Open()
@@ -34,6 +74,9 @@ module Store =
         command.CommandText <- "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
         command.ExecuteNonQuery() |> ignore
         connection
+
+    let private openConnection dir =
+        openConnectionWithMode SqliteOpenMode.ReadWrite dir
 
     let private parameter (command: SqliteCommand) (name: string) (value: obj) =
         command.Parameters.AddWithValue(name, value) |> ignore
@@ -47,6 +90,24 @@ module Store =
         use command = connection.CreateCommand()
         command.CommandText <- sql
         command.ExecuteScalar()
+
+    let private parseStoreIdentity (value: obj) =
+        match value with
+        | :? string as value ->
+            match Guid.TryParseExact(value, "D") with
+            | true, identity when identity <> Guid.Empty -> identity
+            | _ -> invalidOp "state.sqlite store_id must be a non-empty UUID"
+        | _ -> invalidOp "state.sqlite is missing its store_id"
+
+    let private readStoreIdentity (connection: SqliteConnection) =
+        scalar connection "SELECT value FROM metadata WHERE key='store_id';"
+        |> parseStoreIdentity
+
+    let private readStoreIdentityInTransaction (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT value FROM metadata WHERE key='store_id';"
+        command.ExecuteScalar() |> parseStoreIdentity
 
     let private requiredTables =
         set
@@ -90,7 +151,7 @@ module Store =
             CREATE TABLE snapshots (
                 id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
                 watermark INTEGER NOT NULL CHECK (watermark >= 0),
-                state_json TEXT NOT NULL
+                phase_json TEXT NOT NULL
             );
             CREATE TABLE authority_revisions (
                 revision TEXT NOT NULL PRIMARY KEY,
@@ -114,23 +175,34 @@ module Store =
             );
             CREATE TABLE model_attempts (
                 id TEXT NOT NULL PRIMARY KEY,
+                based_on INTEGER NOT NULL UNIQUE CHECK (based_on >= 0),
                 status TEXT NOT NULL CHECK (status IN ('Open','Accepted','Failed','Interrupted')),
+                error TEXT,
                 reply_seq INTEGER UNIQUE REFERENCES semantic_events(seq),
                 attempt_json TEXT NOT NULL,
-                CHECK ((status = 'Accepted' AND reply_seq IS NOT NULL) OR (status <> 'Accepted' AND reply_seq IS NULL))
+                CHECK (
+                    (status = 'Open' AND error IS NULL AND reply_seq IS NULL)
+                    OR (status = 'Accepted' AND error IS NULL AND reply_seq IS NOT NULL)
+                    OR (status IN ('Failed','Interrupted') AND error IS NOT NULL AND length(trim(error)) > 0 AND reply_seq IS NULL)
+                )
             );
+            CREATE UNIQUE INDEX model_attempts_one_open ON model_attempts((1)) WHERE status='Open';
             CREATE TABLE effect_attempts (
-                call_id TEXT NOT NULL PRIMARY KEY,
+                reply_seq INTEGER NOT NULL REFERENCES semantic_events(seq),
+                call_index INTEGER NOT NULL CHECK (call_index >= 0),
                 status TEXT NOT NULL CHECK (status IN ('Open','Barrier','Closed')),
                 outcome_seq INTEGER UNIQUE REFERENCES semantic_events(seq),
                 attempt_json TEXT NOT NULL,
+                PRIMARY KEY (reply_seq, call_index),
                 CHECK ((status = 'Open' AND outcome_seq IS NULL) OR (status <> 'Open' AND outcome_seq IS NOT NULL))
             );
+            CREATE UNIQUE INDEX effect_attempts_one_blocking ON effect_attempts((1)) WHERE status IN ('Open','Barrier');
             CREATE TABLE deliveries (
                 seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
                 text TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('Pending','Delivered'))
             );
+            CREATE INDEX deliveries_pending ON deliveries(seq) WHERE status='Pending';
             CREATE TABLE provider_artifacts (
                 reply_seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
                 artifact_json TEXT NOT NULL
@@ -145,6 +217,11 @@ module Store =
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
             """
 
+        use identity = connection.CreateCommand()
+        identity.CommandText <- "INSERT INTO metadata(key, value) VALUES ('store_id', @store_id);"
+        parameter identity "@store_id" (Guid.NewGuid().ToString "D")
+        identity.ExecuteNonQuery() |> ignore
+
     let private tableNames (connection: SqliteConnection) =
         use command = connection.CreateCommand()
         command.CommandText <- "SELECT name FROM sqlite_master WHERE type='table';"
@@ -155,6 +232,36 @@ module Store =
             names.Add(reader.GetString 0)
 
         Set.ofSeq names
+
+    let private columnNames (connection: SqliteConnection) table =
+        use command = connection.CreateCommand()
+        command.CommandText <- sprintf "PRAGMA table_info(%s);" table
+        use reader = command.ExecuteReader()
+        let names = ResizeArray<string>()
+
+        while reader.Read() do
+            names.Add(reader.GetString 1)
+
+        Set.ofSeq names
+
+    let private indexDefinitions (connection: SqliteConnection) =
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL;"
+        use reader = command.ExecuteReader()
+        let definitions = ResizeArray<string * string>()
+
+        while reader.Read() do
+            definitions.Add(reader.GetString 0, reader.GetString 1)
+
+        Map.ofSeq definitions
+
+    let private requiredIndexes =
+        Map.ofList
+            [ "model_attempts_one_open",
+              "CREATE UNIQUE INDEX model_attempts_one_open ON model_attempts((1)) WHERE status='Open'"
+              "effect_attempts_one_blocking",
+              "CREATE UNIQUE INDEX effect_attempts_one_blocking ON effect_attempts((1)) WHERE status IN ('Open','Barrier')"
+              "deliveries_pending", "CREATE INDEX deliveries_pending ON deliveries(seq) WHERE status='Pending'" ]
 
     let private validateSchema (connection: SqliteConnection) =
         let present = tableNames connection
@@ -169,33 +276,58 @@ module Store =
         if not (obj.Equals(version, "1")) then
             failwithf "state.sqlite schema_version %O is unsupported" version
 
+        let snapshotColumns = columnNames connection "snapshots"
+        let expectedSnapshotColumns = set [ "id"; "watermark"; "phase_json" ]
+
+        if snapshotColumns <> expectedSnapshotColumns then
+            failwith "state.sqlite uses an unsupported development snapshot schema; choose a new store"
+
+        let identity = readStoreIdentity connection
+        let presentIndexes = indexDefinitions connection
+
+        for KeyValue(name, expected) in requiredIndexes do
+            match Map.tryFind name presentIndexes with
+            | Some actual when String.Equals(actual, expected, StringComparison.Ordinal) -> ()
+            | _ ->
+                failwithf
+                    "state.sqlite uses an unsupported development schema (missing or incompatible index: %s); choose a new store"
+                    name
+
+        identity
+
+    let internal storeIdentity (dir: string) =
+        use connection = openConnectionWithMode SqliteOpenMode.ReadOnly dir
+        validateSchema connection
+
     let init (dir: string) =
         Directory.CreateDirectory dir |> ignore
         let creating = not (File.Exists(statePath dir))
-        use connection = openConnection dir
+
+        let mode =
+            if creating then
+                SqliteOpenMode.ReadWriteCreate
+            else
+                SqliteOpenMode.ReadWrite
+
+        use connection = openConnectionWithMode mode dir
 
         if creating then
             ensureSchema connection
         else
-            validateSchema connection
+            validateSchema connection |> ignore
 
-        for child in [ "memory"; "blobs"; "logs" ] do
+        for child in [ "memory"; "blobs" ] do
             Directory.CreateDirectory(Path.Combine(dir, child)) |> ignore
 
-    let schemaVersion (dir: string) =
-        use connection = openConnection dir
-        validateSchema connection
-
-        scalar connection "SELECT value FROM metadata WHERE key='schema_version';" :?> string
-        |> int
-
-    let acquireLock (dir: string) : IDisposable option =
-        Directory.CreateDirectory dir |> ignore
-
+    let acquireLock (dir: string) : Result<IDisposable, exn> =
         try
-            Some(new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-        with _ ->
-            None
+            Directory.CreateDirectory dir |> ignore
+
+            new FileStream(Path.Combine(dir, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+            :> IDisposable
+            |> Ok
+        with error ->
+            Error error
 
     let private digest (text: string) =
         SHA256.HashData(Encoding.UTF8.GetBytes text)
@@ -215,21 +347,22 @@ module Store =
     let private currentState (connection: SqliteConnection) (transaction: SqliteTransaction) (head: int64) =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id=1;"
+        command.CommandText <- "SELECT watermark, phase_json FROM snapshots WHERE id=1;"
         use reader = command.ExecuteReader()
 
         if reader.Read() then
             let watermark = reader.GetInt64 0
-            let state = Json.deserialize<State> (reader.GetString 1)
+            let phase = Json.deserialize<Phase> (reader.GetString 1)
 
-            if watermark <> head || sequenceValue state.head <> head then
-                failwith "the authoritative snapshot does not match semantic history"
+            if watermark <> head then
+                failwith "the semantic snapshot does not match semantic history"
 
-            state
+            { head = SemanticSeq watermark
+              phase = phase }
         elif head = 0L then
             State.initial
         else
-            failwith "semantic history has no authoritative snapshot"
+            failwith "semantic history has no snapshot"
 
     let private insertSemantic
         (connection: SqliteConnection)
@@ -238,13 +371,13 @@ module Store =
         (event: Event)
         (state: State)
         =
-        let sequence = currentHead connection transaction + 1L
-        let before = currentState connection transaction (sequence - 1L)
+        let head = currentHead connection transaction
+        let sequence = nextSequenceValue head
+        let before = currentState connection transaction head
 
-        let expected, _ = Decide.decide before event
-
-        if expected = before then
-            failwithf "semantic event at sequence %d is not admissible" sequence
+        let expected =
+            Decide.decide before event
+            |> Option.defaultWith (fun () -> failwithf "semantic event at sequence %d is not admissible" sequence)
 
         if expected <> state then
             failwithf "supplied state does not equal the fold at semantic sequence %d" sequence
@@ -271,38 +404,43 @@ module Store =
 
         command.CommandText <-
             """
-            INSERT INTO snapshots(id, watermark, state_json) VALUES (1, @watermark, @state)
-            ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark, state_json=excluded.state_json;
+            INSERT INTO snapshots(id, watermark, phase_json) VALUES (1, @watermark, @phase)
+            ON CONFLICT(id) DO UPDATE SET watermark=excluded.watermark, phase_json=excluded.phase_json;
             """
 
         parameter command "@watermark" (sequenceValue watermark)
-        parameter command "@state" (Json.serialize state)
+        parameter command "@phase" (Json.serialize state.phase)
         command.ExecuteNonQuery() |> ignore
 
-    let readSnapshot (dir: string) : SemanticSnapshot option =
-        use connection = openConnection dir
+    let private readSnapshotInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        : State option =
         use command = connection.CreateCommand()
-        command.CommandText <- "SELECT watermark, state_json FROM snapshots WHERE id=1;"
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT watermark, phase_json FROM snapshots WHERE id=1;"
         use reader = command.ExecuteReader()
 
         if reader.Read() then
             let watermark = SemanticSeq(reader.GetInt64 0)
-            let state = Json.deserialize<State> (reader.GetString 1)
-            requireStateHead (sequenceValue watermark) state
+            let phase = Json.deserialize<Phase> (reader.GetString 1)
 
-            Some { watermark = watermark; state = state }
+            Some { head = watermark; phase = phase }
         else
             None
 
-    let readSemanticAfter (dir: string) (watermark: SemanticSeq) : SemanticRecord list =
-        use connection = openConnection dir
-
+    let private readSemanticAfterInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (watermark: SemanticSeq)
+        : SemanticRecord list =
         let (SemanticSeq requested) = watermark
 
         if requested < 0L then
             invalidArg "watermark" "a semantic watermark cannot be negative"
 
         use validate = connection.CreateCommand()
+        validate.Transaction <- transaction
         validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
 
         use summary = validate.ExecuteReader()
@@ -316,6 +454,7 @@ module Store =
             failwith "semantic history is not a gapless sequence from genesis"
 
         use command = connection.CreateCommand()
+        command.Transaction <- transaction
         command.CommandText <- "SELECT seq, ts, event_json FROM semantic_events WHERE seq > @watermark ORDER BY seq;"
         parameter command "@watermark" (sequenceValue watermark)
         use reader = command.ExecuteReader()
@@ -329,25 +468,235 @@ module Store =
 
         List.ofSeq records
 
-    let writeRecoverySnapshot (dir: string) (watermark: SemanticSeq) (state: State) =
+    let readSnapshot (dir: string) : State option =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        writeSnapshot connection transaction watermark state
+        let snapshot = readSnapshotInTransaction connection transaction
         transaction.Commit()
+        snapshot
+
+    let readSemanticAfter (dir: string) (watermark: SemanticSeq) : SemanticRecord list =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let records = readSemanticAfterInTransaction connection transaction watermark
+        transaction.Commit()
+        records
 
     let private inputIdentityAndDigest (input: AuthenticatedInput) =
+        match AuthenticatedInput.validate input with
+        | Ok() -> ()
+        | Error reason -> invalidArg "input" reason
+
         let (InputId inputId) = input.inputId
         let (Principal principal) = input.principal
         let payloadDigest = digest (Json.serialize input)
         inputId, principal, payloadDigest
 
+    let private effectCoordinates (ToolCallId(SemanticSeq replySequence, index)) = replySequence, index
+
+    let private storedEffectAttempt (attempt: EffectAttempt) : StoredEffectAttempt =
+        { contract = attempt.contract
+          args = attempt.args
+          implementationDigest = attempt.implementationDigest
+          authorityRevision = attempt.authorityRevision
+          catalogRevision = attempt.catalogRevision
+          bindingSetDigest = attempt.bindingSetDigest }
+
+    let private parseEffectAttempt
+        storedReplySequence
+        storedCallIndex
+        storedStatus
+        storedOutcomeSequence
+        outcomeEventJson
+        json
+        =
+        let stored = Json.deserialize<StoredEffectAttempt> json
+        let callId = ToolCallId(SemanticSeq storedReplySequence, storedCallIndex)
+
+        let resolvedOutcome () =
+            match storedOutcomeSequence, outcomeEventJson with
+            | Some sequence, Some eventJson ->
+                match Json.deserialize<Event> eventJson with
+                | ToolResolved(eventCallId, outcome) when eventCallId = callId -> sequence, outcome
+                | _ -> failwithf "effect attempt %s has invalid semantic outcome lineage" (callIdText callId)
+            | _ -> failwithf "effect attempt %s has a missing semantic outcome" (callIdText callId)
+
+        let progress =
+            match storedStatus, storedOutcomeSequence, outcomeEventJson with
+            | "Open", None, None -> EffectAttemptProgress.Open
+            | "Barrier", Some _, Some _ ->
+                let sequence, outcome = resolvedOutcome ()
+
+                match outcome with
+                | Refused _ -> failwithf "refused effect attempt %s cannot remain live" (callIdText callId)
+                | _ -> EffectAttemptProgress.Barrier(sequence, outcome)
+            | "Closed", Some _, Some _ ->
+                let sequence, outcome = resolvedOutcome ()
+                EffectAttemptProgress.Closed(sequence, outcome)
+            | _ -> failwithf "effect attempt %s has inconsistent relational progress" (callIdText callId)
+
+        { callId = callId
+          contract = stored.contract
+          args = stored.args
+          implementationDigest = stored.implementationDigest
+          authorityRevision = stored.authorityRevision
+          catalogRevision = stored.catalogRevision
+          bindingSetDigest = stored.bindingSetDigest
+          progress = progress }
+
+    let private readEffectAttemptRow (reader: SqliteDataReader) =
+        let outcomeSequence =
+            if reader.IsDBNull 3 then
+                None
+            else
+                Some(SemanticSeq(reader.GetInt64 3))
+
+        let outcomeEvent = if reader.IsDBNull 5 then None else Some(reader.GetString 5)
+
+        parseEffectAttempt
+            (reader.GetInt64 0)
+            (reader.GetInt32 1)
+            (reader.GetString 2)
+            outcomeSequence
+            outcomeEvent
+            (reader.GetString 4)
+
+    let private readEffectAttempt (connection: SqliteConnection) (transaction: SqliteTransaction) (callId: ToolCallId) =
+        let replySequence, index = effectCoordinates callId
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT e.reply_seq, e.call_index, e.status, e.outcome_seq, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.reply_seq=@reply_seq AND e.call_index=@call_index;"
+
+        parameter command "@reply_seq" replySequence
+        parameter command "@call_index" index
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            Some(readEffectAttemptRow reader)
+        else
+            None
+
+    let private storedModelAttempt (attempt: ModelAttempt) : StoredModelAttempt =
+        { frameDigest = attempt.frameDigest
+          model = attempt.model
+          provider = attempt.provider
+          endpoint = attempt.endpoint
+          credentialPrincipal = attempt.credentialPrincipal
+          authorityRevision = attempt.authorityRevision
+          catalogRevision = attempt.catalogRevision
+          toolAuthorityRevision = attempt.toolAuthorityRevision
+          bindingSetDigest = attempt.bindingSetDigest
+          budgetCodeUnits = attempt.budgetCodeUnits }
+
+    let private modelProgressColumns progress =
+        match progress with
+        | ModelAttemptProgress.Open -> "Open", None, None
+        | ModelAttemptProgress.Accepted replySequence -> "Accepted", None, Some replySequence
+        | ModelAttemptProgress.Failed error -> "Failed", Some error, None
+        | ModelAttemptProgress.Interrupted error -> "Interrupted", Some error, None
+
+    let private validateModelAttemptShape (attempt: ModelAttempt) =
+        if String.IsNullOrWhiteSpace attempt.id then
+            invalidOp "a model attempt id cannot be blank"
+
+        if sequenceValue attempt.basedOn < 0L then
+            invalidOp (sprintf "model attempt %s has a negative semantic frontier" attempt.id)
+
+        if attempt.budgetCodeUnits <= 0 then
+            invalidOp (sprintf "model attempt %s has a non-positive frame budget" attempt.id)
+
+        match attempt.progress with
+        | ModelAttemptProgress.Failed error
+        | ModelAttemptProgress.Interrupted error when String.IsNullOrWhiteSpace error ->
+            invalidOp (sprintf "model attempt %s has a blank failure reason" attempt.id)
+        | _ -> ()
+
+    let private parseModelAttempt storedId storedBasedOn storedStatus storedError storedReplySequence json =
+        let stored = Json.deserialize<StoredModelAttempt> json
+
+        let progress =
+            match storedStatus, storedError, storedReplySequence with
+            | "Open", None, None -> ModelAttemptProgress.Open
+            | "Accepted", None, Some sequence -> ModelAttemptProgress.Accepted sequence
+            | "Failed", Some error, None when not (String.IsNullOrWhiteSpace error) -> ModelAttemptProgress.Failed error
+            | "Interrupted", Some error, None when not (String.IsNullOrWhiteSpace error) ->
+                ModelAttemptProgress.Interrupted error
+            | _ -> failwithf "model attempt %s has inconsistent relational progress" storedId
+
+        let attempt =
+            { id = storedId
+              basedOn = SemanticSeq storedBasedOn
+              frameDigest = stored.frameDigest
+              model = stored.model
+              provider = stored.provider
+              endpoint = stored.endpoint
+              credentialPrincipal = stored.credentialPrincipal
+              authorityRevision = stored.authorityRevision
+              catalogRevision = stored.catalogRevision
+              toolAuthorityRevision = stored.toolAuthorityRevision
+              bindingSetDigest = stored.bindingSetDigest
+              budgetCodeUnits = stored.budgetCodeUnits
+              progress = progress }
+
+        validateModelAttemptShape attempt
+        attempt
+
+    let private readModelAttemptRow (reader: SqliteDataReader) =
+        let error = if reader.IsDBNull 3 then None else Some(reader.GetString 3)
+
+        let replySequence =
+            if reader.IsDBNull 4 then
+                None
+            else
+                Some(SemanticSeq(reader.GetInt64 4))
+
+        parseModelAttempt
+            (reader.GetString 0)
+            (reader.GetInt64 1)
+            (reader.GetString 2)
+            error
+            replySequence
+            (reader.GetString 5)
+
+    let private readModelAttemptsInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        : ModelAttempt list =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts ORDER BY based_on;"
+
+        use reader = command.ExecuteReader()
+        let attempts = ResizeArray<ModelAttempt>()
+
+        while reader.Read() do
+            attempts.Add(readModelAttemptRow reader)
+
+        List.ofSeq attempts
+
+    let private blockingEffectCount (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT COUNT(*) FROM effect_attempts WHERE status IN ('Open','Barrier');"
+        command.ExecuteScalar() |> Convert.ToInt64
+
+    let private requireNoBlockingEffect (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        if blockingEffectCount connection transaction <> 0L then
+            failwith "semantic work cannot overtake a blocking tool effect"
+
     let private requireInputAdmissionAvailable (connection: SqliteConnection) (transaction: SqliteTransaction) =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "SELECT EXISTS (SELECT 1 FROM model_attempts WHERE status='Open');"
+        command.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
 
         if Convert.ToInt64(command.ExecuteScalar()) <> 0L then
             failwith "semantic input admission is owned by an open model attempt"
+
+        requireNoBlockingEffect connection transaction
 
     let checkInput (dir: string) (input: AuthenticatedInput) : ExistingInput option =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
@@ -380,7 +729,10 @@ module Store =
         (state: State)
         : InputCommit =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
-        let admittedEvent = Input(input.principal, admittedContent)
+
+        let admittedEvent =
+            AuthenticatedInput.admittedEvent input admittedContent
+            |> Result.defaultWith (invalidArg "admittedContent")
 
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
@@ -431,11 +783,18 @@ module Store =
 
             use existing = connection.CreateCommand()
             existing.Transaction <- transaction
-            existing.CommandText <- "SELECT 1 FROM effect_attempts WHERE call_id=@call_id;"
-            parameter existing "@call_id" (callIdText callId)
+            let replySequence, index = effectCoordinates callId
+
+            existing.CommandText <-
+                "SELECT 1 FROM effect_attempts WHERE reply_seq=@reply_seq AND call_index=@call_index;"
+
+            parameter existing "@reply_seq" replySequence
+            parameter existing "@call_index" index
 
             if not (isNull (existing.ExecuteScalar())) then
                 failwith "a tool outcome with an effect attempt must use the effect completion transaction"
+
+            requireNoBlockingEffect connection transaction
 
             let sequence = insertSemantic connection transaction timestamp event state
             writeSnapshot connection transaction sequence state
@@ -443,21 +802,13 @@ module Store =
             sequence
         | _ -> invalidArg "event" "only a tool outcome can commit through the no-effect path"
 
-    let private insertRevision (table: string) (revision: string) (payload: string) (dir: string) =
+    let registerAuthority (dir: string) (authorityRevision: AuthorityRevision) (payload: string) =
+        let revision = authorityRevisionValue authorityRevision
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         use read = connection.CreateCommand()
         read.Transaction <- transaction
-
-        read.CommandText <-
-            sprintf
-                "SELECT %s FROM %s WHERE revision=@revision;"
-                (if table = "authority_revisions" then
-                     "payload_json"
-                 else
-                     "catalog_json")
-                table
-
+        read.CommandText <- "SELECT payload_json FROM authority_revisions WHERE revision=@revision;"
         parameter read "@revision" revision
         let existing = read.ExecuteScalar()
 
@@ -465,13 +816,9 @@ module Store =
             use insert = connection.CreateCommand()
             insert.Transaction <- transaction
 
-            let column =
-                if table = "authority_revisions" then
-                    "payload_json"
-                else
-                    "catalog_json"
+            insert.CommandText <-
+                "INSERT INTO authority_revisions(revision, payload_json) VALUES (@revision, @payload);"
 
-            insert.CommandText <- sprintf "INSERT INTO %s(revision, %s) VALUES (@revision, @payload);" table column
             parameter insert "@revision" revision
             parameter insert "@payload" payload
             insert.ExecuteNonQuery() |> ignore
@@ -479,9 +826,6 @@ module Store =
             failwithf "revision %s was reused with conflicting content" revision
 
         transaction.Commit()
-
-    let registerAuthority (dir: string) (revision: AuthorityRevision) (payload: string) =
-        insertRevision "authority_revisions" (authorityRevisionValue revision) payload dir
 
     let private requireRevision
         (connection: SqliteConnection)
@@ -652,46 +996,11 @@ module Store =
         | null -> None
         | json -> Some(Json.deserialize<GenesisRecord> (unbox<string> json))
 
-    let private modelStatus (status: ModelAttemptStatus) =
-        match status with
-        | ModelOpen -> "Open"
-        | ModelAccepted -> "Accepted"
-        | ModelFailed -> "Failed"
-        | ModelInterrupted -> "Interrupted"
-
-    let private parseModelAttempt storedStatus storedReplySequence json =
-        let attempt = Json.deserialize<ModelAttempt> json
-
-        if modelStatus attempt.status <> storedStatus then
-            failwithf "model attempt %s status column contradicts its record" attempt.id
-
-        if attempt.replySeq <> storedReplySequence then
-            failwithf "model attempt %s reply lineage column contradicts its record" attempt.id
-
-        attempt
-
-    let openModelAttempt (dir: string) (attempt: ModelAttempt) =
-        if attempt.status <> ModelOpen then
-            invalidArg "attempt" "a new model attempt must be Open"
-
-        use connection = openConnection dir
-        use transaction = connection.BeginTransaction()
-        let head = currentHead connection transaction
-        let state = currentState connection transaction head
-
-        if not (Decide.due state) then
-            failwith "a model attempt can open only when the semantic state is due"
-
-        if attempt.basedOn <> SemanticSeq head then
-            failwith "model attempt does not match the current semantic head"
-
-        use openCount = connection.CreateCommand()
-        openCount.Transaction <- transaction
-        openCount.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
-
-        if Convert.ToInt64(openCount.ExecuteScalar()) <> 0L then
-            failwith "the current semantic step already has an open model attempt"
-
+    let private requireModelActivation
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (attempt: ModelAttempt)
+        =
         requireRevision connection transaction "authority_revisions" (authorityRevisionValue attempt.authorityRevision)
 
         requireRevision
@@ -709,11 +1018,52 @@ module Store =
               authorityRevision = attempt.toolAuthorityRevision
               bindingSetDigest = attempt.bindingSetDigest }
 
+    let openModelAttempt (dir: string) (attempt: ModelAttempt) =
+        validateModelAttemptShape attempt
+
+        if attempt.progress <> ModelAttemptProgress.Open then
+            invalidArg "attempt" "a new model attempt must be Open"
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let head = currentHead connection transaction
+        let state = currentState connection transaction head
+
+        if not (Decide.due state) then
+            failwith "a model attempt can open only when the semantic state is due"
+
+        if attempt.basedOn <> SemanticSeq head then
+            failwith "model attempt does not match the current semantic head"
+
+        if blockingEffectCount connection transaction <> 0L then
+            failwith "a model attempt cannot overtake a blocking tool effect"
+
+        use openAttempt = connection.CreateCommand()
+        openAttempt.Transaction <- transaction
+        openAttempt.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
+
+        if Convert.ToInt64(openAttempt.ExecuteScalar()) <> 0L then
+            failwith "the current semantic step already has an open model attempt"
+
+        use sameFrontier = connection.CreateCommand()
+        sameFrontier.Transaction <- transaction
+        sameFrontier.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE based_on=@based_on;"
+        parameter sameFrontier "@based_on" (sequenceValue attempt.basedOn)
+
+        if Convert.ToInt64(sameFrontier.ExecuteScalar()) <> 0L then
+            failwith "the current semantic step already has a physical model attempt"
+
+        requireModelActivation connection transaction attempt
+
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "INSERT INTO model_attempts(id, status, attempt_json) VALUES (@id, 'Open', @attempt);"
+
+        command.CommandText <-
+            "INSERT INTO model_attempts(id, based_on, status, attempt_json) VALUES (@id, @based_on, 'Open', @attempt);"
+
         parameter command "@id" attempt.id
-        parameter command "@attempt" (Json.serialize attempt)
+        parameter command "@based_on" (sequenceValue attempt.basedOn)
+        parameter command "@attempt" (Json.serialize (storedModelAttempt attempt))
         command.ExecuteNonQuery() |> ignore
         transaction.Commit()
 
@@ -724,18 +1074,15 @@ module Store =
         : ModelAttempt option =
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "SELECT status, reply_seq, attempt_json FROM model_attempts WHERE id=@id;"
+
+        command.CommandText <-
+            "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts WHERE id=@id;"
+
         parameter command "@id" id
         use reader = command.ExecuteReader()
 
         if reader.Read() then
-            let replySequence =
-                if reader.IsDBNull 1 then
-                    None
-                else
-                    Some(SemanticSeq(reader.GetInt64 1))
-
-            Some(parseModelAttempt (reader.GetString 0) replySequence (reader.GetString 2))
+            Some(readModelAttemptRow reader)
         else
             None
 
@@ -748,13 +1095,13 @@ module Store =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT status, reply_seq, attempt_json FROM model_attempts WHERE reply_seq=@reply_seq AND status='Accepted';"
+            "SELECT id, based_on, status, error, reply_seq, attempt_json FROM model_attempts WHERE reply_seq=@reply_seq AND status='Accepted';"
 
         parameter command "@reply_seq" (sequenceValue replySequence)
         use reader = command.ExecuteReader()
 
         if reader.Read() then
-            parseModelAttempt (reader.GetString 0) (Some(SemanticSeq(reader.GetInt64 1))) (reader.GetString 2)
+            readModelAttemptRow reader
         else
             failwithf "semantic reply %d has no accepted model attempt" (sequenceValue replySequence)
 
@@ -763,71 +1110,86 @@ module Store =
         (transaction: SqliteTransaction)
         (attempt: ModelAttempt)
         =
+        validateModelAttemptShape attempt
         use command = connection.CreateCommand()
         command.Transaction <- transaction
+        let status, error, replySequence = modelProgressColumns attempt.progress
 
         command.CommandText <-
-            "UPDATE model_attempts SET status=@status, reply_seq=@reply_seq, attempt_json=@attempt WHERE id=@id;"
+            "UPDATE model_attempts SET status=@status, error=@error, reply_seq=@reply_seq WHERE id=@id;"
 
-        parameter command "@status" (modelStatus attempt.status)
+        parameter command "@status" status
+
+        parameter command "@error" (error |> Option.map box |> Option.defaultValue DBNull.Value)
 
         parameter
             command
             "@reply_seq"
-            (attempt.replySeq
+            (replySequence
              |> Option.map (sequenceValue >> box)
              |> Option.defaultValue DBNull.Value)
 
-        parameter command "@attempt" (Json.serialize attempt)
         parameter command "@id" attempt.id
-        command.ExecuteNonQuery() |> ignore
+        let updated = command.ExecuteNonQuery()
+
+        if updated <> 1 then
+            failwithf "model attempt %s transition did not update exactly one row" attempt.id
 
     let failModelAttempt (dir: string) (id: string) (error: string) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
 
         match readModelAttempt connection transaction id with
-        | Some attempt when attempt.status = ModelOpen ->
+        | Some({ progress = ModelAttemptProgress.Open } as attempt) ->
             updateModelAttempt
                 connection
                 transaction
                 { attempt with
-                    status = ModelFailed
-                    error = Some error }
+                    progress = ModelAttemptProgress.Failed error }
         | Some _ -> failwithf "model attempt %s is not open" id
         | None -> failwithf "unknown model attempt %s" id
 
         transaction.Commit()
 
-    let interruptOpenModelAttempts (dir: string) =
+    let applyRecoveryRepairs
+        (dir: string)
+        (expectedIdentity: Guid)
+        (expectedState: State)
+        (openAttemptId: string option)
+        (repairSnapshot: bool)
+        =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- "SELECT attempt_json FROM model_attempts WHERE status='Open';"
-        use reader = command.ExecuteReader()
-        let attempts = ResizeArray<ModelAttempt>()
 
-        while reader.Read() do
-            let attempt = Json.deserialize<ModelAttempt> (reader.GetString 0)
+        let actualIdentity = readStoreIdentityInTransaction connection transaction
 
-            if attempt.status <> ModelOpen then
-                failwithf "model attempt %s status column contradicts its record" attempt.id
+        if actualIdentity <> expectedIdentity then
+            invalidOp (sprintf "recovery facts belong to store '%O', not '%O'" expectedIdentity actualIdentity)
 
-            attempts.Add attempt
+        let actualHead = SemanticSeq(currentHead connection transaction)
 
-        reader.Close()
+        if actualHead <> expectedState.head then
+            invalidOp (
+                sprintf "recovery facts are stale at semantic head %A; current head is %A" expectedState.head actualHead
+            )
 
-        for attempt in attempts do
-            updateModelAttempt
-                connection
-                transaction
-                { attempt with
-                    status = ModelInterrupted
-                    error = Some "process interrupted" }
+        match openAttemptId with
+        | Some id ->
+            match readModelAttempt connection transaction id with
+            | Some({ progress = ModelAttemptProgress.Open } as attempt) when attempt.basedOn = expectedState.head ->
+                updateModelAttempt
+                    connection
+                    transaction
+                    { attempt with
+                        progress = ModelAttemptProgress.Interrupted "process interrupted" }
+            | Some _ -> failwithf "model attempt %s is not the open attempt at the recovered frontier" id
+            | None -> failwithf "unknown model attempt %s" id
+        | None -> ()
+
+        if repairSnapshot then
+            writeSnapshot connection transaction expectedState.head expectedState
 
         transaction.Commit()
-        attempts.Count
 
     let acceptModelReply
         (dir: string)
@@ -844,9 +1206,11 @@ module Store =
 
         let attempt =
             match readModelAttempt connection transaction attemptId with
-            | Some attempt when attempt.status = ModelOpen -> attempt
+            | Some({ progress = ModelAttemptProgress.Open } as attempt) -> attempt
             | Some _ -> failwithf "model attempt %s is not open" attemptId
             | None -> failwithf "unknown model attempt %s" attemptId
+
+        requireNoBlockingEffect connection transaction
 
         use catalogCommand = connection.CreateCommand()
         catalogCommand.Transaction <- transaction
@@ -859,16 +1223,17 @@ module Store =
             | json -> Json.deserialize<ToolCatalogView> (unbox<string> json)
 
         let offeredContracts = catalog.tools |> List.map _.contract |> Set.ofList
-        let head = SemanticSeq(currentHead connection transaction)
+        let headValue = currentHead connection transaction
+        let head = SemanticSeq headValue
 
         if head <> attempt.basedOn then
             failwith "model reply attempt head is no longer current"
 
-        let replySequence = SemanticSeq(sequenceValue head + 1L)
+        let replySequence = SemanticSeq(nextSequenceValue headValue)
 
         ReplyPart.calls replySequence parts
-        |> List.iter (fun (_, contract, _) ->
-            if not (Set.contains contract offeredContracts) then
+        |> List.iter (fun call ->
+            if not (Set.contains call.contract offeredContracts) then
                 failwith "reply called a contract absent from its recorded catalog")
 
         let sequence = insertSemantic connection transaction timestamp event state
@@ -877,8 +1242,7 @@ module Store =
             connection
             transaction
             { attempt with
-                status = ModelAccepted
-                replySeq = Some sequence }
+                progress = ModelAttemptProgress.Accepted sequence }
 
         match artifact with
         | Some value ->
@@ -913,84 +1277,97 @@ module Store =
         transaction.Commit()
         sequence
 
+    let private readModelActivationFactsInTransaction (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        let readRows (sql: string) (add: SqliteDataReader -> unit) =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            command.CommandText <- sql
+            use reader = command.ExecuteReader()
+
+            while reader.Read() do
+                add reader
+
+        let authorityRevisions = Collections.Generic.HashSet<AuthorityRevision>()
+        let catalogRevisions = Collections.Generic.HashSet<CatalogRevision>()
+
+        let bindingSets =
+            Collections.Generic.HashSet<Digest * CatalogRevision * AuthorityRevision>()
+
+        readRows "SELECT revision FROM authority_revisions;" (fun reader ->
+            authorityRevisions.Add(AuthorityRevision(reader.GetString 0)) |> ignore)
+
+        readRows "SELECT revision FROM catalog_revisions;" (fun reader ->
+            catalogRevisions.Add(CatalogRevision(reader.GetString 0)) |> ignore)
+
+        readRows "SELECT revision, catalog_revision, authority_revision FROM binding_sets;" (fun reader ->
+            bindingSets.Add(
+                Digest(reader.GetString 0),
+                CatalogRevision(reader.GetString 1),
+                AuthorityRevision(reader.GetString 2)
+            )
+            |> ignore)
+
+        { authorityRevisions = authorityRevisions
+          catalogRevisions = catalogRevisions
+          bindingSets = bindingSets }
+
+    let private validateModelActivation (facts: ModelActivationFacts) (attempt: ModelAttempt) =
+        if not (facts.authorityRevisions.Contains attempt.authorityRevision) then
+            failwithf "unknown authority_revisions revision %s" (authorityRevisionValue attempt.authorityRevision)
+
+        if not (facts.authorityRevisions.Contains attempt.toolAuthorityRevision) then
+            failwithf "unknown authority_revisions revision %s" (authorityRevisionValue attempt.toolAuthorityRevision)
+
+        if not (facts.catalogRevisions.Contains attempt.catalogRevision) then
+            failwithf "unknown catalog_revisions revision %s" (catalogRevisionValue attempt.catalogRevision)
+
+        if
+            not (
+                facts.bindingSets.Contains(
+                    attempt.bindingSetDigest,
+                    attempt.catalogRevision,
+                    attempt.toolAuthorityRevision
+                )
+            )
+        then
+            failwith "unknown or inconsistent tool binding set"
+
+    let private validateModelAttempts (facts: ModelActivationFacts) (attempts: ModelAttempt list) =
+        attempts |> List.iter (validateModelActivation facts)
+
+    // One transaction-local activation snapshot validates the complete ledger; per-attempt validation performs no IO.
+    let private readValidatedModelAttemptsInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        =
+        let attempts = readModelAttemptsInTransaction connection transaction
+
+        if not (List.isEmpty attempts) then
+            let facts = readModelActivationFactsInTransaction connection transaction
+            validateModelAttempts facts attempts
+
+        attempts
+
     let readModelAttempts (dir: string) : ModelAttempt list =
         use connection = openConnection dir
-        use command = connection.CreateCommand()
-        command.CommandText <- "SELECT status, reply_seq, attempt_json FROM model_attempts ORDER BY rowid;"
-        use reader = command.ExecuteReader()
-        let attempts = ResizeArray<ModelAttempt>()
+        use transaction = connection.BeginTransaction()
+        let attempts = readValidatedModelAttemptsInTransaction connection transaction
 
-        while reader.Read() do
-            let replySequence =
-                if reader.IsDBNull 1 then
-                    None
-                else
-                    Some(SemanticSeq(reader.GetInt64 1))
-
-            attempts.Add(parseModelAttempt (reader.GetString 0) replySequence (reader.GetString 2))
-
-        List.ofSeq attempts
-
-    let private effectStatus (attempt: EffectAttempt) =
-        match attempt.outcome, attempt.quiescence with
-        | None, MayStillRun -> "Open"
-        | Some _, MayStillRun -> "Barrier"
-        | Some _, ProvenStopped -> "Closed"
-        | None, ProvenStopped -> invalidArg "attempt" "an effect cannot close without a semantic outcome"
-
-    let private parseEffectAttempt storedStatus outcomeEventJson json =
-        let persisted = Json.deserialize<EffectAttempt> json
-
-        if persisted.outcome.IsSome then
-            failwithf "effect attempt %s duplicates its semantic outcome" (callIdText persisted.callId)
-
-        let outcome =
-            outcomeEventJson
-            |> Option.map (fun eventJson ->
-                match Json.deserialize<Event> eventJson with
-                | ToolResolved(callId, outcome) when callId = persisted.callId -> outcome
-                | _ -> failwithf "effect attempt %s has invalid semantic outcome lineage" (callIdText persisted.callId))
-
-        let attempt = { persisted with outcome = outcome }
-
-        if effectStatus attempt <> storedStatus then
-            failwithf "effect attempt %s status column contradicts its record" (callIdText attempt.callId)
-
-        attempt
+        transaction.Commit()
+        attempts
 
     let tryReadEffectAttempt (dir: string) (callId: ToolCallId) : EffectAttempt option =
         use connection = openConnection dir
-        use command = connection.CreateCommand()
+        use transaction = connection.BeginTransaction()
+        let attempt = readEffectAttempt connection transaction callId
+        transaction.Commit()
+        attempt
 
-        command.CommandText <-
-            "SELECT e.status, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.call_id=@call_id;"
-
-        parameter command "@call_id" (callIdText callId)
-        use reader = command.ExecuteReader()
-
-        if reader.Read() then
-            let outcomeEvent = if reader.IsDBNull 2 then None else Some(reader.GetString 2)
-            Some(parseEffectAttempt (reader.GetString 0) outcomeEvent (reader.GetString 1))
-        else
-            None
-
-    let private requireEffectLineage
+    let private requireEffectCallLineage
         (connection: SqliteConnection)
         (transaction: SqliteTransaction)
         (attempt: EffectAttempt)
         =
-        let head = currentHead connection transaction
-        let state = currentState connection transaction head
-
-        match state.phase with
-        | ToolsDue(pending, _) when
-            pending.id = attempt.callId
-            && pending.contract = attempt.contract
-            && pending.args = attempt.args
-            ->
-            ()
-        | _ -> failwith "effect attempt does not match the authoritative pending call"
-
         let (ToolCallId(SemanticSeq replySequence, _)) = attempt.callId
         use command = connection.CreateCommand()
         command.Transaction <- transaction
@@ -1016,12 +1393,71 @@ module Store =
 
                 let exactCall =
                     ReplyPart.calls (SemanticSeq replySequence) parts
-                    |> List.exists (fun (id, contract, args) ->
-                        id = attempt.callId && contract = attempt.contract && args = attempt.args)
+                    |> List.exists (fun call ->
+                        call.id = attempt.callId
+                        && call.contract = attempt.contract
+                        && call.args = attempt.args)
 
                 if not exactCall then
                     failwith "effect attempt does not match a call in its semantic reply"
             | _ -> failwith "effect attempt call id does not identify a semantic reply"
+
+    let private boundImplementation
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (bindingSetDigest: Digest)
+        (contract: ToolContractRef)
+        =
+        let (Digest contractDigest) = contract.contractDigest
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT implementation_digest FROM catalog_bindings WHERE binding_revision=@revision AND contract_digest=@contract;"
+
+        parameter command "@revision" (digestValue bindingSetDigest)
+        parameter command "@contract" contractDigest
+
+        match command.ExecuteScalar() with
+        | null -> failwith "binding set has no implementation for an accepted tool contract"
+        | digest -> Digest(unbox<string> digest)
+
+    let private requiredEffectImplementation
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (attempt: EffectAttempt)
+        =
+        requireRevision connection transaction "authority_revisions" (authorityRevisionValue attempt.authorityRevision)
+
+        requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
+
+        requireBindingSet
+            connection
+            transaction
+            { catalogRevision = attempt.catalogRevision
+              authorityRevision = attempt.authorityRevision
+              bindingSetDigest = attempt.bindingSetDigest }
+
+        boundImplementation connection transaction attempt.bindingSetDigest attempt.contract
+
+    let private requireEffectLineage
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        (attempt: EffectAttempt)
+        =
+        let head = currentHead connection transaction
+        let state = currentState connection transaction head
+
+        match state.phase with
+        | ToolsDue(pending, _) when
+            pending.id = attempt.callId
+            && pending.contract = attempt.contract
+            && pending.args = attempt.args
+            ->
+            ()
+        | _ -> failwith "effect attempt does not match the authoritative pending call"
+
+        requireEffectCallLineage connection transaction attempt
 
     let readCallActivation (dir: string) (ToolCallId(SemanticSeq replySequence, _) as callId) =
         use connection = openConnection dir
@@ -1037,7 +1473,7 @@ module Store =
             match Json.deserialize<Event> (unbox<string> json) with
             | Reply parts when
                 ReplyPart.calls (SemanticSeq replySequence) parts
-                |> List.exists (fun (id, _, _) -> id = callId)
+                |> List.exists (fun call -> call.id = callId)
                 ->
                 let attempt =
                     readAcceptedModelAttemptForReply connection transaction (SemanticSeq replySequence)
@@ -1048,96 +1484,96 @@ module Store =
             | _ -> failwith "tool call does not belong to its semantic reply"
 
     let openEffectAttempt (dir: string) (attempt: EffectAttempt) : EffectAttemptOpenResult =
-        if attempt.outcome.IsSome || attempt.quiescence <> MayStillRun then
+        if attempt.progress <> EffectAttemptProgress.Open then
             invalidArg "attempt" "a new effect attempt must have no outcome and no proof of quiescence"
 
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         requireEffectLineage connection transaction attempt
-        use read = connection.CreateCommand()
-        read.Transaction <- transaction
 
-        read.CommandText <-
-            "SELECT e.status, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.call_id=@call_id;"
+        match readEffectAttempt connection transaction attempt.callId with
+        | None ->
+            if blockingEffectCount connection transaction <> 0L then
+                failwith "a tool effect cannot overtake another blocking effect"
 
-        parameter read "@call_id" (callIdText attempt.callId)
-        use reader = read.ExecuteReader()
+            let expected = requiredEffectImplementation connection transaction attempt
 
-        if not (reader.Read()) then
-            reader.Close()
-
-            requireRevision
-                connection
-                transaction
-                "authority_revisions"
-                (authorityRevisionValue attempt.authorityRevision)
-
-            requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
-
-            requireBindingSet
-                connection
-                transaction
-                { catalogRevision = attempt.catalogRevision
-                  authorityRevision = attempt.authorityRevision
-                  bindingSetDigest = attempt.bindingSetDigest }
-
-            let (Digest contractDigest) = attempt.contract.contractDigest
-            use binding = connection.CreateCommand()
-            binding.Transaction <- transaction
-
-            binding.CommandText <-
-                "SELECT implementation_digest FROM catalog_bindings WHERE binding_revision=@revision AND contract_digest=@contract;"
-
-            parameter binding "@revision" (digestValue attempt.bindingSetDigest)
-            parameter binding "@contract" contractDigest
-            let (Digest actualDigest) = attempt.implementationDigest
-
-            match binding.ExecuteScalar() with
-            | null -> failwith "catalog revision has no implementation binding for an accepted tool contract"
-            | expected when unbox<string> expected <> actualDigest ->
+            match expected with
+            | digest when digest <> attempt.implementationDigest ->
                 transaction.Commit()
-                EffectBindingChanged(Digest(unbox<string> expected), attempt.implementationDigest)
+                EffectBindingChanged(digest, attempt.implementationDigest)
             | _ ->
                 use insert = connection.CreateCommand()
                 insert.Transaction <- transaction
 
-                insert.CommandText <-
-                    "INSERT INTO effect_attempts(call_id, status, attempt_json) VALUES (@call_id, 'Open', @attempt);"
+                let replySequence, index = effectCoordinates attempt.callId
 
-                parameter insert "@call_id" (callIdText attempt.callId)
-                parameter insert "@attempt" (Json.serialize attempt)
+                insert.CommandText <-
+                    "INSERT INTO effect_attempts(reply_seq, call_index, status, attempt_json) VALUES (@reply_seq, @call_index, 'Open', @attempt);"
+
+                parameter insert "@reply_seq" replySequence
+                parameter insert "@call_index" index
+                parameter insert "@attempt" (Json.serialize (storedEffectAttempt attempt))
                 insert.ExecuteNonQuery() |> ignore
                 transaction.Commit()
                 EffectAttemptOpened
-        else
-            let outcomeEvent = if reader.IsDBNull 2 then None else Some(reader.GetString 2)
-
-            let existing =
-                parseEffectAttempt (reader.GetString 0) outcomeEvent (reader.GetString 1)
-
-            reader.Close()
-
+        | Some existing ->
             if existing <> attempt then
                 failwith "effect call id was reused with a different attempt record"
+
+            if blockingEffectCount connection transaction <> 1L then
+                failwith "an existing effect attempt cannot coexist with another blocking effect"
 
             transaction.Commit()
             EffectAttemptExists existing
 
+    let private readBlockingEffectAttemptsInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        : EffectAttempt list =
+        // The effect_attempts_one_blocking index guarantees at most one Open|Barrier row.
+        let rows =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+
+            command.CommandText <-
+                "SELECT e.reply_seq, e.call_index, e.status, e.outcome_seq, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.status IN ('Open','Barrier') ORDER BY e.reply_seq, e.call_index;"
+
+            use reader = command.ExecuteReader()
+            let parsed = ResizeArray<EffectAttempt>()
+
+            while reader.Read() do
+                parsed.Add(readEffectAttemptRow reader)
+
+            List.ofSeq parsed
+
+        let head = SemanticSeq(currentHead connection transaction)
+
+        for attempt in rows do
+            match attempt.progress with
+            | EffectAttemptProgress.Barrier(outcomeSequence, _) when outcomeSequence <> head ->
+                failwithf "effect barrier %s was overtaken by later semantic work" (callIdText attempt.callId)
+            | EffectAttemptProgress.Open
+            | EffectAttemptProgress.Barrier _ -> ()
+            | EffectAttemptProgress.Closed _ ->
+                invalidOp (sprintf "closed effect attempt %s was selected as blocking" (callIdText attempt.callId))
+
+            requireEffectCallLineage connection transaction attempt
+
+            let expected = requiredEffectImplementation connection transaction attempt
+
+            if expected <> attempt.implementationDigest then
+                failwithf "effect attempt %s implementation does not match its binding set" (callIdText attempt.callId)
+
+        rows
+
     let readBlockingEffectAttempts (dir: string) : EffectAttempt list =
         use connection = openConnection dir
-        use command = connection.CreateCommand()
+        use transaction = connection.BeginTransaction()
+        let rows = readBlockingEffectAttemptsInTransaction connection transaction
 
-        command.CommandText <-
-            "SELECT e.status, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.status IN ('Open','Barrier') ORDER BY e.rowid;"
-
-        use reader = command.ExecuteReader()
-        let attempts = ResizeArray<EffectAttempt>()
-
-        while reader.Read() do
-            let outcomeEvent = if reader.IsDBNull 2 then None else Some(reader.GetString 2)
-            attempts.Add(parseEffectAttempt (reader.GetString 0) outcomeEvent (reader.GetString 1))
-
-        List.ofSeq attempts
+        transaction.Commit()
+        rows
 
     let completeEffect
         (dir: string)
@@ -1147,54 +1583,48 @@ module Store =
         (quiescence: Quiescence)
         (state: State)
         : SemanticSeq =
-        match outcome, quiescence with
-        | Refused _, MayStillRun -> invalidArg "quiescence" "a refused effect must prove that its invocation stopped"
-        | _ -> ()
-
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        use read = connection.CreateCommand()
-        read.Transaction <- transaction
-
-        read.CommandText <-
-            "SELECT e.status, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.call_id=@call_id;"
-
-        parameter read "@call_id" (callIdText callId)
-        use reader = read.ExecuteReader()
 
         let attempt =
-            if reader.Read() then
-                let outcomeEvent = if reader.IsDBNull 2 then None else Some(reader.GetString 2)
-                parseEffectAttempt (reader.GetString 0) outcomeEvent (reader.GetString 1)
-            else
-                failwithf "unknown effect attempt %s" (callIdText callId)
+            readEffectAttempt connection transaction callId
+            |> Option.defaultWith (fun () -> failwithf "unknown effect attempt %s" (callIdText callId))
 
-        reader.Close()
-
-        if attempt.outcome.IsSome then
+        match attempt.progress with
+        | EffectAttemptProgress.Open -> ()
+        | EffectAttemptProgress.Barrier _
+        | EffectAttemptProgress.Closed _ ->
             failwithf "effect attempt %s already has a semantic outcome" (callIdText callId)
+
+        if blockingEffectCount connection transaction <> 1L then
+            failwithf "effect attempt %s is not the sole blocking effect" (callIdText callId)
 
         let sequence =
             insertSemantic connection transaction timestamp (ToolResolved(callId, outcome)) state
 
-        let observed =
-            { attempt with
-                outcome = Some outcome
-                quiescence = quiescence }
+        let status =
+            match outcome, quiescence with
+            | Refused _, MayStillRun -> invalidOp "a refused effect cannot retain a quiescence barrier"
+            | _, MayStillRun -> "Barrier"
+            | _, ProvenStopped -> "Closed"
 
-        let persisted = { observed with outcome = None }
+        let replySequence, index = effectCoordinates callId
 
         use update = connection.CreateCommand()
         update.Transaction <- transaction
 
         update.CommandText <-
-            "UPDATE effect_attempts SET status=@status, outcome_seq=@outcome_seq, attempt_json=@attempt WHERE call_id=@call_id;"
+            "UPDATE effect_attempts SET status=@status, outcome_seq=@outcome_seq WHERE reply_seq=@reply_seq AND call_index=@call_index;"
 
-        parameter update "@status" (effectStatus observed)
+        parameter update "@status" status
         parameter update "@outcome_seq" (sequenceValue sequence)
-        parameter update "@attempt" (Json.serialize persisted)
-        parameter update "@call_id" (callIdText callId)
-        update.ExecuteNonQuery() |> ignore
+        parameter update "@reply_seq" replySequence
+        parameter update "@call_index" index
+        let updated = update.ExecuteNonQuery()
+
+        if updated <> 1 then
+            failwithf "effect attempt %s completion did not update exactly one row" (callIdText callId)
+
         writeSnapshot connection transaction sequence state
         transaction.Commit()
         sequence
@@ -1202,49 +1632,48 @@ module Store =
     let clearEffectBarrier (dir: string) (callId: ToolCallId) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        use read = connection.CreateCommand()
-        read.Transaction <- transaction
-
-        read.CommandText <-
-            "SELECT e.status, e.attempt_json, s.event_json FROM effect_attempts e LEFT JOIN semantic_events s ON s.seq=e.outcome_seq WHERE e.call_id=@call_id;"
-
-        parameter read "@call_id" (callIdText callId)
-        use reader = read.ExecuteReader()
 
         let attempt =
-            if reader.Read() then
-                let outcomeEvent = if reader.IsDBNull 2 then None else Some(reader.GetString 2)
-                parseEffectAttempt (reader.GetString 0) outcomeEvent (reader.GetString 1)
-            else
-                failwithf "unknown effect attempt %s" (callIdText callId)
+            readEffectAttempt connection transaction callId
+            |> Option.defaultWith (fun () -> failwithf "unknown effect attempt %s" (callIdText callId))
 
-        reader.Close()
-
-        match attempt.outcome, attempt.quiescence with
-        | Some _, MayStillRun ->
-            let closed =
-                { attempt with
-                    quiescence = ProvenStopped }
-
-            let persisted = { closed with outcome = None }
+        match attempt.progress with
+        | EffectAttemptProgress.Barrier _ ->
+            let replySequence, index = effectCoordinates callId
 
             use update = connection.CreateCommand()
             update.Transaction <- transaction
 
             update.CommandText <-
-                "UPDATE effect_attempts SET status='Closed', attempt_json=@attempt WHERE call_id=@call_id;"
+                "UPDATE effect_attempts SET status='Closed' WHERE reply_seq=@reply_seq AND call_index=@call_index;"
 
-            parameter update "@attempt" (Json.serialize persisted)
-            parameter update "@call_id" (callIdText callId)
-            update.ExecuteNonQuery() |> ignore
+            parameter update "@reply_seq" replySequence
+            parameter update "@call_index" index
+            let updated = update.ExecuteNonQuery()
+
+            if updated <> 1 then
+                failwithf "effect attempt %s closure did not update exactly one row" (callIdText callId)
+
             transaction.Commit()
-        | Some _, ProvenStopped -> transaction.Commit()
-        | None, _ -> failwithf "effect attempt %s has no semantic outcome to close" (callIdText callId)
+        | EffectAttemptProgress.Closed _ -> transaction.Commit()
+        | EffectAttemptProgress.Open ->
+            failwithf "effect attempt %s has no semantic outcome to close" (callIdText callId)
 
-    let private parseProviderArtifact storedStatus storedReplySequence attemptJson artifactJson =
-        let attempt = parseModelAttempt storedStatus (Some storedReplySequence) attemptJson
+    let private parseProviderArtifact
+        storedId
+        storedBasedOn
+        storedStatus
+        storedError
+        storedReplySequence
+        attemptJson
+        artifactJson
+        =
+        let attempt =
+            parseModelAttempt storedId storedBasedOn storedStatus storedError (Some storedReplySequence) attemptJson
 
-        if attempt.status <> ModelAccepted || attempt.replySeq <> Some storedReplySequence then
+        match attempt.progress with
+        | ModelAttemptProgress.Accepted replySequence when replySequence = storedReplySequence -> ()
+        | _ ->
             failwithf "provider artifact at reply %d has no accepted model lineage" (sequenceValue storedReplySequence)
 
         let stored = Json.deserialize<StoredProviderArtifact> artifactJson
@@ -1269,21 +1698,30 @@ module Store =
         use command = connection.CreateCommand()
 
         command.CommandText <-
-            "SELECT p.artifact_json, m.status, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
+            "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
 
         parameter command "@seq" (sequenceValue replySeq)
         use reader = command.ExecuteReader()
 
         if not (reader.Read()) then
             None
-        elif reader.IsDBNull 1 || reader.IsDBNull 2 || reader.IsDBNull 3 then
+        elif
+            reader.IsDBNull 1
+            || reader.IsDBNull 2
+            || reader.IsDBNull 3
+            || reader.IsDBNull 5
+            || reader.IsDBNull 6
+        then
             failwithf "provider artifact at reply %d has no model attempt" (sequenceValue replySeq)
         else
             Some(
                 parseProviderArtifact
                     (reader.GetString 1)
-                    (SemanticSeq(reader.GetInt64 2))
+                    (reader.GetInt64 2)
                     (reader.GetString 3)
+                    (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
+                    (SemanticSeq(reader.GetInt64 5))
+                    (reader.GetString 6)
                     (reader.GetString 0)
             )
 
@@ -1295,22 +1733,31 @@ module Store =
             match first with
             | Some sequence ->
                 parameter command "@first" (sequenceValue sequence)
-                "SELECT p.artifact_json, m.status, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq;"
+                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq;"
             | None ->
-                "SELECT p.artifact_json, m.status, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq;"
+                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq;"
 
         use reader = command.ExecuteReader()
         let artifacts = ResizeArray<ProviderArtifact>()
 
         while reader.Read() do
-            if reader.IsDBNull 1 || reader.IsDBNull 2 || reader.IsDBNull 3 then
+            if
+                reader.IsDBNull 1
+                || reader.IsDBNull 2
+                || reader.IsDBNull 3
+                || reader.IsDBNull 5
+                || reader.IsDBNull 6
+            then
                 failwith "provider artifact has no model attempt"
 
             artifacts.Add(
                 parseProviderArtifact
                     (reader.GetString 1)
-                    (SemanticSeq(reader.GetInt64 2))
+                    (reader.GetInt64 2)
                     (reader.GetString 3)
+                    (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
+                    (SemanticSeq(reader.GetInt64 5))
+                    (reader.GetString 6)
                     (reader.GetString 0)
             )
 
@@ -1322,28 +1769,87 @@ module Store =
     let readProviderArtifactsFrom (dir: string) (first: SemanticSeq) : ProviderArtifact list =
         readProviderArtifactsFromOption dir (Some first)
 
-    let pendingDeliveries (dir: string) : PendingDelivery list =
-        use connection = openConnection dir
+    let private pendingDeliveriesInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        : PendingDelivery list =
         use command = connection.CreateCommand()
-        command.CommandText <- "SELECT seq, text FROM deliveries WHERE status='Pending' ORDER BY seq;"
+        command.Transaction <- transaction
+
+        command.CommandText <-
+            "SELECT m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, d.seq, d.text, s.event_json FROM deliveries d LEFT JOIN semantic_events s ON s.seq=d.seq LEFT JOIN model_attempts m ON m.reply_seq=d.seq AND m.status='Accepted' WHERE d.status='Pending' ORDER BY d.seq;"
+
         use reader = command.ExecuteReader()
-        let deliveries = ResizeArray<PendingDelivery>()
+        let rows = ResizeArray<PendingDelivery * string option * ModelAttempt option>()
 
         while reader.Read() do
-            deliveries.Add
-                { sequence = SemanticSeq(reader.GetInt64 0)
-                  text = reader.GetString 1 }
+            rows.Add(
+                { sequence = SemanticSeq(reader.GetInt64 6)
+                  text = reader.GetString 7 },
+                (if reader.IsDBNull 8 then None else Some(reader.GetString 8)),
+                (if reader.IsDBNull 0 then
+                     None
+                 else
+                     Some(readModelAttemptRow reader))
+            )
 
-        List.ofSeq deliveries
+        reader.Close()
+
+        for delivery, eventJson, acceptedAttempt in rows do
+            let expected =
+                match eventJson |> Option.map Json.deserialize<Event> with
+                | Some(Reply parts) when acceptedAttempt.IsSome ->
+                    parts
+                    |> List.choose (function
+                        | ReplyPart.Content value -> Some(ContentPart.render value)
+                        | _ -> None)
+                    |> String.concat ""
+                | Some(Reply _) ->
+                    failwithf "semantic reply %d has no accepted model attempt" (sequenceValue delivery.sequence)
+                | _ -> failwithf "pending delivery at %A does not reference a semantic reply" delivery.sequence
+
+            if expected = "" || delivery.text <> expected then
+                failwithf "pending delivery at %A does not match its semantic reply" delivery.sequence
+
+        rows |> Seq.map (fun (delivery, _, _) -> delivery) |> List.ofSeq
+
+    let pendingDeliveries (dir: string) : PendingDelivery list =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let rows = pendingDeliveriesInTransaction connection transaction
+        transaction.Commit()
+        rows
+
+    let internal readRecoveryFacts (dir: string) : RecoveryFacts =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let storeIdentity = readStoreIdentityInTransaction connection transaction
+        let history = readSemanticAfterInTransaction connection transaction (SemanticSeq 0L)
+        let snapshot = readSnapshotInTransaction connection transaction
+        let modelAttempts = readValidatedModelAttemptsInTransaction connection transaction
+        let blockingEffects = readBlockingEffectAttemptsInTransaction connection transaction
+        let pending = pendingDeliveriesInTransaction connection transaction
+        transaction.Commit()
+
+        { storeIdentity = storeIdentity
+          snapshot = snapshot
+          history = history
+          modelAttempts = modelAttempts
+          blockingEffects = blockingEffects
+          pendingDeliveries = pending }
 
     let markDelivered (dir: string) (sequence: SemanticSeq) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "UPDATE deliveries SET status='Delivered' WHERE seq=@seq;"
+        command.CommandText <- "UPDATE deliveries SET status='Delivered' WHERE seq=@seq AND status='Pending';"
         parameter command "@seq" (sequenceValue sequence)
-        command.ExecuteNonQuery() |> ignore
+        let updated = command.ExecuteNonQuery()
+
+        if updated <> 1 then
+            failwithf "delivery at %A is not pending" sequence
+
         transaction.Commit()
 
     let armWake (dir: string) (Instant milliseconds) =

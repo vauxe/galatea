@@ -20,23 +20,21 @@ let private requireOptIn () =
         skiptest "set GALATEA_E2E_AGENTS=1 with the agent CLI installed and authenticated"
 
 let private callMounted prefix toolName transport args =
-    match
+    let entries, client =
         Mcp.mount (blobsIn ()) prefix (TimeSpan.FromSeconds 30.0) (TimeSpan.FromMinutes 4.0) transport
         |> _.GetAwaiter().GetResult()
-    with
-    | None -> failtestf "%s MCP server did not complete its handshake" prefix
-    | Some(entries, client) ->
-        try
-            let tools = entries |> Map.ofList |> ToolRegistry.create
 
-            match callTool tools (ToolName(prefix + "." + toolName)) (ToolArgs args) with
-            | Returned parts ->
-                let text = Format.partsText parts.content
-                Expect.isFalse (String.IsNullOrWhiteSpace text) "the agent returned content"
-            | Refused refusal -> failtestf "agent refused: %s" (ToolOutcome.refusalText refusal)
-            | Uncertain uncertainty -> failtestf "agent outcome was uncertain: %s" uncertainty.detail
-        finally
-            client.dispose ()
+    try
+        let tools = entries |> Map.ofList |> ToolRegistry.create
+
+        match callTool tools (ToolName(prefix + "." + toolName)) (ToolArgs args) with
+        | Returned parts ->
+            let text = Format.partsText parts.content
+            Expect.isFalse (String.IsNullOrWhiteSpace text) "the agent returned content"
+        | Refused refusal -> failtestf "agent refused: %s" (ToolOutcome.refusalText refusal)
+        | Uncertain uncertainty -> failtestf "agent outcome was uncertain: %s" uncertainty.detail
+    finally
+        client.dispose ()
 
 let ``LIVE opt-in Claude Code MCP answers through the real subprocess boundary`` () =
     requireOptIn ()

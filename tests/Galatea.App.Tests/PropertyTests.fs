@@ -1,8 +1,6 @@
 module Galatea.App.PropertyTests
 
-// Property-based tests for the adapters' boundary helpers. takeRecent is the recency window recall leans on;
-// Oversized admission is idempotent after the caller's actual fit predicate accepts a result. Both have laws
-// that must hold for every input, so they are pinned with generators rather than a few examples.
+// Property-based tests for adapter boundary helpers whose laws must hold for every input.
 
 open Expecto
 open Galatea.TestSupport
@@ -51,28 +49,12 @@ let private textLen =
             | _ -> 0)
     | Refused _ -> 0
 
-let private takeRecent limit xs =
-    match limit with
-    | Some n -> xs |> List.skip (max 0 (List.length xs - max 0 n))
-    | None -> xs
-
 let tests =
     testList
         "Galatea.App.PropertyTests"
         [ testList
               "unit"
               [ testPropertyWithConfig
-                    fsConfig
-                    "takeRecent keeps the most-recent min(n, len) items, oldest-first; None keeps all"
-                    (fun (n: int) (xs: int list) ->
-                        let r = takeRecent (Some n) xs
-                        let kept = min (max 0 n) (List.length xs)
-                        // the right count, and exactly the suffix of that length (most-recent, order preserved)
-                        List.length r = kept
-                        && r = (xs |> List.skip (List.length xs - List.length r))
-                        && takeRecent None xs = xs)
-
-                testPropertyWithConfig
                     fsConfig
                     "Oversized admission satisfies its predicate and is idempotent"
                     (fun (s: string) ->

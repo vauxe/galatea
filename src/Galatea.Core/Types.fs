@@ -14,11 +14,18 @@ type ToolName = ToolName of string
 type ToolArgs = ToolArgs of string
 type ToolCallId = ToolCallId of SemanticSeq * int
 
-type SemanticRange =
+module Principal =
+
+    // This is a semantic identifier, not a display name or an authentication claim. Bounding its UTF-16 code-unit
+    // length makes future Input framing finite without prescribing adapter authentication evidence.
+    let maxLength = 256
+
+    let isValid (Principal value) =
+        not (String.IsNullOrEmpty value) && value.Length <= maxLength
+
+type ElisionCut =
     { first: SemanticSeq
       last: SemanticSeq }
-
-type ElisionCut = { omitted: SemanticRange }
 
 type BlobRef =
     { hash: string
@@ -58,6 +65,11 @@ type ToolContractRef =
     { name: ToolName
       contractDigest: Digest }
 
+type ToolCall =
+    { id: ToolCallId
+      contract: ToolContractRef
+      args: ToolArgs }
+
 module Canonical =
     let fields (values: string list) =
         values
@@ -72,6 +84,13 @@ module Canonical =
         | None -> fields [ "none" ]
         | Some present -> fields [ "some"; present ]
 
+module internal ContentAddress =
+    let digest (text: string) =
+        SHA256.HashData(Encoding.UTF8.GetBytes text)
+        |> Array.map (fun b -> b.ToString "x2")
+        |> String.concat ""
+        |> Digest
+
 type ToolDefinition =
     { tool: ToolName
       description: string
@@ -84,22 +103,11 @@ type ToolDefinition =
             Canonical.fields [ nameText; this.description; Canonical.optional this.schema ]
 
         { name = this.tool
-          contractDigest =
-            SHA256.HashData(Encoding.UTF8.GetBytes material)
-            |> Array.map (fun value -> value.ToString "x2")
-            |> String.concat ""
-            |> Digest }
+          contractDigest = ContentAddress.digest material }
 
 type ToolCatalogView =
     { revision: CatalogRevision
       tools: ToolDefinition list }
-
-module private ContentAddress =
-    let digest (text: string) =
-        SHA256.HashData(Encoding.UTF8.GetBytes text)
-        |> Array.map (fun b -> b.ToString "x2")
-        |> String.concat ""
-        |> Digest
 
 module ToolDefinition =
     let create (name: ToolName) (description: string) (schema: string option) =
@@ -134,18 +142,9 @@ type ReplyPart =
     | Content of ContentPart
     | ToolCall of ToolContractRef * ToolArgs
 
-module ReplyPart =
-    let calls replySequence parts =
-        parts
-        |> List.choose (function
-            | ReplyPart.Content _ -> None
-            | ReplyPart.ToolCall(contract, args) -> Some(contract, args))
-        |> List.mapi (fun index (contract, args) -> ToolCallId(replySequence, index), contract, args)
-
 type ToolRefusal = { code: string; detail: string }
 
 type EffectAttemptStage =
-    | AttemptOpened
     | Dispatched
     | ResponseReceived
     | Cleanup
@@ -189,7 +188,6 @@ module ToolOutcome =
 
     let private stageText =
         function
-        | AttemptOpened -> "attempt_opened"
         | Dispatched -> "dispatched"
         | ResponseReceived -> "response_received"
         | Cleanup -> "cleanup"
@@ -221,8 +219,6 @@ type Event =
     | Reply of ReplyPart list
     | ToolResolved of ToolCallId * ToolOutcome
 
-type Command = CallTool of ToolCallId * ToolContractRef * ToolArgs
-
 type MessageRole =
     | User of Principal
     | Agent
@@ -231,8 +227,32 @@ type MessageRole =
 [<RequireQualifiedAccess>]
 type MessagePart =
     | Content of ContentPart
-    | ToolCall of ToolCallId * ToolContractRef * ToolArgs
+    | ToolCall of ToolCall
     | ToolResult of ToolCallId * ToolOutcome
+
+module ReplyPart =
+    let project replySequence parts =
+        parts
+        |> List.mapFold
+            (fun callIndex part ->
+                match part with
+                | ReplyPart.Content content -> MessagePart.Content content, callIndex
+                | ReplyPart.ToolCall(contract, args) ->
+                    let call: ToolCall =
+                        { id = ToolCallId(replySequence, callIndex)
+                          contract = contract
+                          args = args }
+
+                    MessagePart.ToolCall call, callIndex + 1)
+            0
+        |> fst
+
+    let calls replySequence parts =
+        project replySequence parts
+        |> List.choose (function
+            | MessagePart.ToolCall call -> Some call
+            | MessagePart.Content _
+            | MessagePart.ToolResult _ -> None)
 
 type Message =
     { source: SemanticSeq option
@@ -244,9 +264,9 @@ type Genesis = { constitution: ContentPart list }
 
 type StandingMaterial = StandingMaterial of ContentPart list
 
-type FrameBudget = { chars: int }
+type FrameBudget = { codeUnits: int }
 
-type Prompt =
+type ModelFrame =
     { system: ContentPart list
       elision: ElisionCut option
       recent: Message list
@@ -255,21 +275,17 @@ type Prompt =
       frameDigest: Digest }
 
 type FrameOverflow =
-    { budgetChars: int; requiredChars: int }
+    { budgetCodeUnits: int64
+      requiredCodeUnits: int64 }
 
 type Assembly =
-    | Fit of Prompt
+    | Fit of ModelFrame
     | Overflow of FrameOverflow
-
-type PendingToolCall =
-    { id: ToolCallId
-      contract: ToolContractRef
-      args: ToolArgs }
 
 type Phase =
     | Rest
     | ModelDue
-    | ToolsDue of current: PendingToolCall * remaining: PendingToolCall list
+    | ToolsDue of current: ToolCall * remaining: ToolCall list
 
 type State = { head: SemanticSeq; phase: Phase }
 

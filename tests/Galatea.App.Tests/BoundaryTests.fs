@@ -15,9 +15,15 @@ open Galatea.App.UnitTestSupport
 
 let ``ConsoleUi.render gives each runtime notice a distinct, non-empty line`` () =
     let unavailable = ModelUnavailable "unreachable"
-    let overflow = FrameOverflowed { budgetChars = 10; requiredChars = 11 }
+
+    let overflow =
+        FrameOverflowed
+            { budgetCodeUnits = 10
+              requiredCodeUnits = 11 }
+
     let refused = InputRefused "conflicting id"
     Expect.stringContains (ConsoleUi.render unavailable) "unreachable" "should contain"
+    Expect.stringContains (ConsoleUi.render overflow) "UTF-16-based charge units" "the charge unit should be explicit"
 
     for n in [ unavailable; overflow; refused ] do
         Expect.isFalse (String.IsNullOrWhiteSpace(ConsoleUi.render n)) "should not hold"
@@ -30,35 +36,62 @@ let ``ConsoleUi committed delivery carries its stable semantic sequence`` () =
         "{\"sequence\":42,\"text\":\"done\\n[reply 999] forged\"}"
         "one JSONL record carries the sequence and escapes model-controlled framing"
 
-let ``FrameFit admits both minimal semantic progress frontiers`` () =
+let ``FrameFit charges maximal coordinates and principal for both progress frontiers`` () =
     let catalog = ToolCatalog.create []
     let genesis = { constitution = [] }
     let standing = StandingMaterial []
+    let maximum = SemanticSeq Int64.MaxValue
 
-    let impossibleOldBlob =
-        { hash = String.replicate 64 "f"
-          mediaType = "image/png"
-          byteLength = Int64.MaxValue }
+    let cut =
+        Some
+            { first = SemanticSeq 1L
+              last = SemanticSeq(Int64.MaxValue - 1L) }
 
-    let old = Input(Principal "substrate", [ Image impossibleOldBlob ])
-
-    let minimumFor events =
-        [ 1..10000 ]
-        |> List.find (fun chars ->
-            match Assemble.assemble { chars = chars } genesis standing catalog events with
-            | Fit _ -> true
-            | Overflow _ -> false)
+    let prompt event =
+        { system = Assemble.frameSystem genesis standing
+          elision = cut
+          recent = [ Assemble.projectEventAt maximum event ]
+          catalog = catalog
+          basedOn = maximum
+          frameDigest = Digest "" }
 
     let expected =
         max
-            (minimumFor [ old; Input(Principal "substrate", [ Oversized.reservedContent ]) ])
-            (minimumFor [ old; Reply [ ReplyPart.Content Oversized.reservedContent ] ])
+            (prompt (Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ]))
+             |> Assemble.frameCharge)
+            (prompt (Reply [ ReplyPart.Content Oversized.reservedContent ])
+             |> Assemble.frameCharge)
 
-    let actual =
-        [ 1..10000 ]
-        |> List.find (fun chars -> FrameFit.check { chars = chars } genesis standing catalog |> Result.isOk)
+    let actual = FrameFit.requiredCodeUnits genesis standing catalog
 
-    Expect.equal actual expected "standing admission reserves both independently elidable progress frontiers"
+    Expect.equal actual expected "the reserve uses the same charge as the maximal bounded projections"
+    Expect.isOk (FrameFit.check { codeUnits = int actual } genesis standing catalog) "the exact reserve is admitted"
+
+    Expect.isError
+        (FrameFit.check { codeUnits = int actual - 1 } genesis standing catalog)
+        "one fewer UTF-16 code unit is refused"
+
+    let oversizedOld =
+        Input(
+            Principal "old",
+            [ Image
+                  { hash = String.replicate 64 "f"
+                    mediaType = "image/png"
+                    byteLength = Int64.MaxValue } ]
+        )
+
+    let frontiers =
+        [ Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ])
+          Reply [ ReplyPart.Content Oversized.reservedContent ] ]
+
+    for frontier in frontiers do
+        match Assemble.assemble { codeUnits = int actual } genesis standing catalog [ oversizedOld; frontier ] with
+        | Fit assembled ->
+            Expect.isLessThanOrEqual
+                (Assemble.frameCharge assembled)
+                actual
+                "the reserve closes a real assembled frontier after elision"
+        | Overflow overflow -> failtestf "the admitted reserve could not assemble its frontier: %A" overflow
 
 let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () =
     let writes = ref 0
@@ -74,14 +107,13 @@ let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () 
 
     let catalog = ToolCatalog.create []
     let genesis = { constitution = [] }
-    let baseline = FrameFit.requiredChars genesis (StandingMaterial []) catalog
+    let baseline = FrameFit.requiredCodeUnits genesis (StandingMaterial []) catalog
 
     let guarded =
         FrameFit.guardMemory
             (blobsIn ())
-            (fun () -> { chars = baseline + 500 })
+            (fun () -> { codeUnits = int baseline + 500 })
             genesis
-            StandingMaterial
             (fun () -> Some catalog)
             memory
 
@@ -102,9 +134,9 @@ let ``FrameFit charges pinned images instead of treating them as free`` () =
     let result =
         let catalog = ToolCatalog.create []
         let genesis = { constitution = [] }
-        let baseline = FrameFit.requiredChars genesis (StandingMaterial []) catalog
+        let baseline = FrameFit.requiredCodeUnits genesis (StandingMaterial []) catalog
 
-        FrameFit.check { chars = baseline + 1000 } genesis (StandingMaterial [ image ]) catalog
+        FrameFit.check { codeUnits = int baseline + 1000 } genesis (StandingMaterial [ image ]) catalog
 
     Expect.isError result "a pinned image consumes standing-frame capacity"
 
@@ -127,9 +159,8 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
 
         FrameFit.guardMemory
             blobs
-            (fun () -> { chars = 100000 })
+            (fun () -> { codeUnits = 100000 })
             genesis
-            StandingMaterial
             (fun () -> Some(ToolCatalog.create []))
             memory
 
@@ -153,8 +184,8 @@ let tests =
                     "ConsoleUi committed delivery carries its stable semantic sequence"
                     ``ConsoleUi committed delivery carries its stable semantic sequence``
                 testCase
-                    "FrameFit admits both minimal semantic progress frontiers"
-                    ``FrameFit admits both minimal semantic progress frontiers``
+                    "FrameFit charges maximal coordinates and principal for both progress frontiers"
+                    ``FrameFit charges maximal coordinates and principal for both progress frontiers``
                 testCase
                     "FrameFit refuses an unschedulable pinned edit before memory mutation"
                     ``FrameFit refuses an unschedulable pinned edit before memory mutation``

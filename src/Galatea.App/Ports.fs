@@ -1,6 +1,7 @@
-namespace Galatea.Core
+namespace Galatea.App
 
 open System.Threading.Tasks
+open Galatea.Core
 
 type BlobStore =
     { put: string -> byte[] -> Task<BlobRef>

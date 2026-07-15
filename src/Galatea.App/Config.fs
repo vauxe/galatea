@@ -5,38 +5,52 @@ open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
 
-// One model provider's settings. The key is NEVER stored here — only the name of the env var to read it
-// from at runtime (keyEnv), so no secret lives in any tracked file.
+type ProviderKind =
+    | OpenAiChatKind
+    | OpenAiResponsesKind
+    | AnthropicKind
+    | OpenAiChatGptKind
+
+module ProviderKind =
+
+    let tryParse =
+        function
+        | "openai" -> Some OpenAiChatKind
+        | "openai-responses" -> Some OpenAiResponsesKind
+        | "anthropic" -> Some AnthropicKind
+        | "openai-chatgpt" -> Some OpenAiChatGptKind
+        | _ -> None
+
+    let name =
+        function
+        | OpenAiChatKind -> "openai"
+        | OpenAiResponsesKind -> "openai-responses"
+        | AnthropicKind -> "anthropic"
+        | OpenAiChatGptKind -> "openai-chatgpt"
+
+// Provider wiring and resource limits. keyEnv names an environment variable; configuration never contains the secret.
 type ProviderConfig =
-    { kind: string // Required native wire dialect. Provider entry names are only names; they never select the wire dialect.
+    { kind: ProviderKind
       model: string
-      baseUrl: string option // None = the provider's default endpoint
-      keyEnv: string
-      maxTokens: int option // owner-provisioned output cap. OpenAI omits the field when None; Anthropic requires it.
-      reasoningEffort: string option // OpenAI Responses AND Anthropic: owner-provisioned reasoning effort
-      // ("low"/"medium"/"high"/"xhigh"/"max" — model-dependent). Set → the request enables reasoning at
-      // that effort and captures the model's reasoning (replayed verbatim across a tool-use continuation,
-      // which the API requires). None → reasoning is not requested (the runtime never guesses a model's
-      // support). A resource knob, never a disposition; needs a model that supports the chosen effort.
-      contextWindow: int option // owner-provisioned input-token limit per call. Required for an external provider: startup
-      // performs no unrecorded metadata request and the runtime never guesses a model limit.
-      authFile: string option } // openai-chatgpt kind ONLY: override for the codex auth.json path (default ~/.codex/auth.json,
-// honoring $CODEX_HOME). That file is the owner's `codex login` (Sign in with ChatGPT) session;
-// it is READ, never written by config. Ignored by every keyEnv-based kind.
+      baseUrl: string option
+      keyEnv: string option
+      maxTokens: int option
+      reasoningEffort: string option
+      contextWindow: int option
+      authFile: string option }
 
 // The model configuration: a set of named provider entries, with exactly one `active` at a time.
 type ModelConfig =
-    { active: string
+    { active: string option
       providers: Map<string, ProviderConfig> }
 
-// Owner configuration describes adapter INTENT. Impossible states are excluded at the parse boundary: run-only fields
-// cannot leak into MCP, an MCP entry has exactly one transport, and the one known unavailable kind remains explicit
-// instead of being confused with an unknown spelling.
+// Owner configuration describes granted adapter reach. Impossible states are excluded at the parse boundary: run-only
+// fields cannot leak into MCP, every run has explicitly accepted unconfined execution, and an MCP entry has exactly one
+// transport.
 type RunToolAccess =
     { timeoutSec: float
       shell: string option // None = resolve the platform default before authority/provisioning
-      shellArgs: string list // [] = resolve the platform default before authority/provisioning
-      unconfined: bool } // explicit opt-in; false is a valid intent but produces no effective capability
+      shellArgs: string list } // [] = resolve the platform default before authority/provisioning
 
 type McpTransport =
     | McpStdio of command: string * args: string list
@@ -49,10 +63,9 @@ type McpToolAccess =
 type ToolAccessConfig =
     | Run of RunToolAccess
     | Mcp of McpToolAccess
-    | UnavailableFs
 
 // Only these normalized capabilities may feed authority identity or adapter provisioning. Environment-sensitive run
-// defaults and the selected project's baseline directory are already resolved; disabled/unavailable intents are absent.
+// defaults and the selected project's baseline directory are already resolved; invalid intents were rejected.
 type ResolvedRunTool =
     { timeoutSec: float
       shellProgram: string
@@ -67,24 +80,26 @@ type EffectiveToolCapability =
     | UnconfinedRun of ResolvedRunTool
     | McpCapability of ResolvedMcpTool
 
-type ToolAccessResolution =
-    { capabilities: EffectiveToolCapability list
-      diagnostics: string list }
+[<RequireQualifiedAccess>]
+type SkillConfig =
+    | RoleDefault
+    | Disabled
+    | OwnerDirectory of string
 
 // The complete owner configuration after the layer stack has merged and crossed the validation boundary. Runtime
 // wiring consumes this value instead of re-parsing the same JSON independently for providers, tools, and tunables.
 type OwnerConfig =
     { model: ModelConfig
       tools: ToolAccessConfig list
-      skillsDir: string
+      skills: SkillConfig
       mcpTimeoutSec: float }
 
 module Config =
 
     let defaults: OwnerConfig =
-        { model = { active = ""; providers = Map.empty }
+        { model = { active = None; providers = Map.empty }
           tools = []
-          skillsDir = ""
+          skills = SkillConfig.RoleDefault
           mcpTimeoutSec = 600.0 }
 
     // The owner-edited config is JSONC: tolerate // and /* */ comments and trailing commas (the .NET / VS Code norm —
@@ -113,6 +128,17 @@ module Config =
         match optionalString path name value with
         | Some text when not (String.IsNullOrWhiteSpace text) -> text
         | _ -> invalid (path + "." + name) "a non-empty string"
+
+    let private normalizeAbsolutePath (path: string) (value: string) =
+        if String.IsNullOrWhiteSpace value || not (Path.IsPathFullyQualified value) then
+            invalid path "an absolute path"
+
+        try
+            Path.GetFullPath value
+        with
+        | :? ArgumentException
+        | :? NotSupportedException
+        | :? PathTooLongException -> invalid path "a valid absolute path"
 
     // Absence selects the documented default. A present value must be valid: normalizing an invalid override to None
     // could turn a finite OpenAI output cap into no cap at all.
@@ -144,7 +170,12 @@ module Config =
         | false, _ -> defaults.model
         | true, model when model.ValueKind = JsonValueKind.Object ->
             requireKnownFields "model" (set [ "active"; "providers" ]) model
-            let active = optionalString "model" "active" model |> Option.defaultValue ""
+
+            let active =
+                match optionalString "model" "active" model with
+                | Some value when not (String.IsNullOrWhiteSpace value) -> Some value
+                | Some _ -> invalid "model.active" "a non-empty provider profile name when present"
+                | None -> None
 
             let providers =
                 match model.TryGetProperty "providers" with
@@ -179,21 +210,100 @@ module Config =
                             | true, field when field.ValueKind = JsonValueKind.String -> Some(field.GetString())
                             | _ -> invalid (path + ".baseUrl") "a string or null"
 
+                        let kind =
+                            requiredString path "kind" value
+                            |> ProviderKind.tryParse
+                            |> Option.defaultWith (fun () ->
+                                invalid (path + ".kind") "one of: openai, openai-responses, anthropic, openai-chatgpt")
+
+                        let keyEnv = optionalString path "keyEnv" value
+
+                        let authFile =
+                            optionalString path "authFile" value
+                            |> Option.map (normalizeAbsolutePath (path + ".authFile"))
+
                         provider.Name,
-                        { kind = requiredString path "kind" value
+                        { kind = kind
                           model = requiredString path "model" value
                           baseUrl = baseUrl
-                          keyEnv = optionalString path "keyEnv" value |> Option.defaultValue ""
+                          keyEnv = keyEnv
                           maxTokens = optionalPositiveInt path "maxTokens" value
                           reasoningEffort = optionalString path "reasoningEffort" value
                           contextWindow = optionalPositiveInt path "contextWindow" value
-                          authFile = optionalString path "authFile" value })
+                          authFile = authFile })
                     |> Map.ofSeq
                 | _ -> invalid "model.providers" "an object"
+
+            for KeyValue(name, provider) in providers do
+                let path = "model.providers." + name
+
+                if String.IsNullOrWhiteSpace name then
+                    invalid "model.providers" "non-empty profile names"
+
+                match provider.baseUrl with
+                | Some value when String.IsNullOrWhiteSpace value ->
+                    invalid (path + ".baseUrl") "a non-empty string or null"
+                | _ -> ()
+
+                match provider.reasoningEffort with
+                | Some value when String.IsNullOrWhiteSpace value ->
+                    invalid (path + ".reasoningEffort") "a non-empty string"
+                | _ -> ()
+
+                match provider.authFile with
+                | Some value when String.IsNullOrWhiteSpace value -> invalid (path + ".authFile") "a non-empty string"
+                | _ -> ()
+
+                match provider.contextWindow with
+                | Some value when value >= 1000 -> ()
+                | _ -> invalid (path + ".contextWindow") "an integer of at least 1000"
+
+                match provider.kind with
+                | OpenAiChatKind
+                | OpenAiResponsesKind
+                | AnthropicKind ->
+                    match provider.keyEnv with
+                    | Some value when not (String.IsNullOrWhiteSpace value) -> ()
+                    | _ -> invalid (path + ".keyEnv") "a non-empty environment variable name"
+
+                    if provider.authFile.IsSome then
+                        invalid (path + ".authFile") "absent for a key-based provider"
+                | OpenAiChatGptKind ->
+                    if provider.keyEnv.IsSome then
+                        invalid (path + ".keyEnv") "absent for openai-chatgpt"
+
+                    if provider.maxTokens.IsSome then
+                        invalid (path + ".maxTokens") "absent for openai-chatgpt"
+
+                match provider.kind with
+                | AnthropicKind when provider.maxTokens.IsNone ->
+                    invalid (path + ".maxTokens") "a positive integer for anthropic"
+                | OpenAiChatKind when provider.reasoningEffort.IsSome ->
+                    invalid (path + ".reasoningEffort") "absent for openai"
+                | _ -> ()
+
+            match active, Map.isEmpty providers with
+            | None, true -> ()
+            | None, false -> invalid "model.active" "the name of exactly one configured provider"
+            | Some selected, _ when not (Map.containsKey selected providers) ->
+                invalid "model.active" "the name of a configured provider"
+            | _ -> ()
 
             { active = active
               providers = providers }
         | _ -> invalid "model" "an object"
+
+    let private requireUnambiguousTools tools =
+        let runCount =
+            tools
+            |> List.sumBy (function
+                | Run _ -> 1
+                | Mcp _ -> 0)
+
+        if runCount > 1 then
+            invalid "tools" "at most one run entry"
+
+        tools
 
     let private parseToolsFrom (root: JsonElement) : ToolAccessConfig list =
         match root.TryGetProperty "tools" with
@@ -235,18 +345,14 @@ module Config =
                               | Some value when not (String.IsNullOrWhiteSpace value) -> Some value
                               | Some _ -> invalid (path + ".shell") "a non-empty string when present"
 
-                          let unconfined =
-                              match tool.TryGetProperty "unconfined" with
-                              | false, _ -> false
-                              | true, value when value.ValueKind = JsonValueKind.True -> true
-                              | true, value when value.ValueKind = JsonValueKind.False -> false
-                              | _ -> invalid (path + ".unconfined") "a boolean"
+                          match tool.TryGetProperty "unconfined" with
+                          | true, value when value.ValueKind = JsonValueKind.True -> ()
+                          | _ -> invalid (path + ".unconfined") "true to grant unconfined process execution"
 
                           Run
                               { timeoutSec = timeout
                                 shell = shell
-                                shellArgs = stringList "shellArgs"
-                                unconfined = unconfined }
+                                shellArgs = stringList "shellArgs" }
                       | "mcp" ->
                           requireKnownFields path (set [ "kind"; "command"; "args"; "url"; "prefix" ]) tool
 
@@ -270,10 +376,8 @@ module Config =
                           Mcp
                               { prefix = prefix
                                 transport = transport }
-                      | "fs" ->
-                          requireKnownFields path (set [ "kind" ]) tool
-                          UnavailableFs
-                      | _ -> invalid (path + ".kind") "one of: run, mcp, fs" ]
+                      | _ -> invalid (path + ".kind") "one of: run, mcp" ]
+            |> requireUnambiguousTools
         | _ -> invalid "tools" "an array"
 
     let private parseOwner (json: string) : OwnerConfig =
@@ -285,26 +389,30 @@ module Config =
 
         requireKnownFields "$" (set [ "model"; "tools"; "skills"; "mcpTimeoutSec" ]) root
 
-        let skillsDir = optionalString "$" "skills" root |> Option.defaultValue ""
+        let skills =
+            match root.TryGetProperty "skills" with
+            | false, _ -> SkillConfig.RoleDefault
+            | true, value when value.ValueKind = JsonValueKind.Null -> SkillConfig.Disabled
+            | true, value when value.ValueKind = JsonValueKind.String ->
+                value.GetString()
+                |> normalizeAbsolutePath "$.skills"
+                |> SkillConfig.OwnerDirectory
+            | _ -> invalid "$.skills" "an absolute directory path or null"
 
         let mcpTimeoutSec =
             match root.TryGetProperty "mcpTimeoutSec" with
-            | false, _ -> 600.0
+            | false, _ -> defaults.mcpTimeoutSec
             | true, value -> boundedPositiveSeconds "mcpTimeoutSec" value
 
         { model = parseModel root
           tools = parseToolsFrom root
-          skillsDir = skillsDir
+          skills = skills
           mcpTimeoutSec = mcpTimeoutSec }
 
-    // ---- the layered config stack: merge JSONC layers (later overrides earlier) into one JSON the parser above
-    // consumes. Objects deep-merge; arrays, scalars, and type mismatches take the LATER layer. Missing files contribute
-    // nothing. Any present invalid layer rejects the stack: silently dropping an override could preserve authority that
-    // the owner meant to revoke. The result is plain JSON (comments / trailing commas gone); the merge inspects no
-    // field meaning.
-    let private nodeDocOptions =
-        JsonDocumentOptions(CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)
-
+    // ---- the layered owner-config stack: later top-level domains replace earlier ones. Each domain is a complete
+    // authority value, so layers cannot synthesize a provider endpoint/credential tuple that no layer granted. Missing
+    // discovered files contribute nothing. Any syntactically invalid present layer rejects the stack; the effective
+    // merged value then crosses the typed validation boundary once. The result is plain JSON.
     // a detached copy (DeepClone leaves the source parented in its own layer); null (JSON null) stays null.
     let private clone (n: JsonNode) : JsonNode =
         if isNull n then null else n.DeepClone()
@@ -322,21 +430,12 @@ module Config =
                 realize e
         | _ -> ()
 
-    let rec private mergeInto (target: JsonObject) (source: JsonObject) =
+    let private mergeInto (target: JsonObject) (source: JsonObject) =
         for kv in source do
-            let key = kv.Key
-            let sv = kv.Value
-            let mutable existing: JsonNode = null
+            target[kv.Key] <- clone kv.Value
 
-            if target.TryGetPropertyValue(key, &existing) then
-                match existing, sv with
-                | (:? JsonObject as tObj), (:? JsonObject as sObj) -> mergeInto tObj sObj // recurse: deep-merge objects
-                | _ -> target[key] <- clone sv // scalar / type-mismatch: the later layer wins
-            else
-                target[key] <- clone sv // a key the earlier layers didn't have
-
-    // Merge a stack of present JSONC layer texts (earliest first; later overrides earlier). An empty stack is the empty
-    // config. A present layer, including a blank one, must be a valid JSON object.
+    // Merge a stack of present JSONC layer texts (earliest first; later top-level domains replace earlier ones). An empty
+    // stack is the empty config. A present layer, including a blank one, must be a valid JSON object.
     let mergeLayers (layers: string list) : string =
         let root = JsonObject()
 
@@ -346,7 +445,7 @@ module Config =
                     if String.IsNullOrWhiteSpace layer then
                         raise (JsonException "The configuration layer is blank.")
 
-                    match JsonNode.Parse(layer, documentOptions = nodeDocOptions) with
+                    match JsonNode.Parse(layer, documentOptions = jsoncOptions) with
                     | :? JsonObject as obj ->
                         realize obj
                         obj
@@ -358,8 +457,8 @@ module Config =
 
         root.ToJsonString()
 
-    // Missing files contribute no layer. A file that exists must be readable and valid; otherwise startup fails before
-    // owner authority is derived from the merged configuration.
+    // Discovered user-root files are optional. If one exists it must be readable; JSON syntax is checked while merging
+    // and the final merged value crosses the typed validation boundary exactly once.
     let private readFiles (paths: string list) =
         let readLayer path =
             try
@@ -371,34 +470,44 @@ module Config =
 
         paths |> List.choose readLayer
 
-    let mergeFiles (paths: string list) : string = paths |> readFiles |> mergeLayers
+    let private readRequiredFile (path: string) =
+        if String.IsNullOrWhiteSpace path then
+            raise (FormatException "The explicit configuration path is empty.")
 
-    // The runtime entry point: missing files are represented by None. Otherwise merge first, then cross one validation
-    // boundary into the complete typed owner config. This avoids a separate File.Exists observation in the caller.
-    let loadFiles (paths: string list) : OwnerConfig option =
-        match readFiles paths with
+        try
+            File.ReadAllText path
+        with ex ->
+            raise (FormatException(sprintf "Could not read explicit configuration file '%s'." path, ex))
+
+    // User-root discovery is optional; an explicitly selected file is required. Keeping that provenance here prevents
+    // `--config typo.json` from silently falling back to a lower authority grant.
+    let loadOwnerFiles (optionalPaths: string list) (requiredPath: string option) : OwnerConfig option =
+        let layers =
+            readFiles optionalPaths
+            @ (requiredPath |> Option.map readRequiredFile |> Option.toList)
+
+        match layers with
         | [] -> None
-        | layers -> layers |> mergeLayers |> parseOwner |> Some
+        | present -> present |> mergeLayers |> parseOwner |> Some
 
     // Narrow projections remain for adapter tests and callers that need one part of an already self-contained JSON
     // value. Each uses the same strict parser, so no field has a second defaulting interpretation.
     let parse (json: string) : ModelConfig = (parseOwner json).model
     let parseTools (json: string) : ToolAccessConfig list = (parseOwner json).tools
-    let parseSkillsDir (json: string) : string = (parseOwner json).skillsDir
+    let parseSkills (json: string) : SkillConfig = (parseOwner json).skills
     let parseMcpTimeoutSec (json: string) : float = (parseOwner json).mcpTimeoutSec
 
-    let load (path: string) : ModelConfig =
-        loadFiles [ path ] |> Option.defaultValue defaults |> _.model
-
     // The active provider entry (None if `active` names no configured provider).
-    let activeProvider (cfg: ModelConfig) : ProviderConfig option = Map.tryFind cfg.active cfg.providers
+    let activeProvider (cfg: ModelConfig) : ProviderConfig option =
+        cfg.active |> Option.bind (fun active -> Map.tryFind active cfg.providers)
 
     // Resolve a provider's key from its env var (None if unset/blank) — the only place the secret is read.
     let resolveKey (p: ProviderConfig) : string option =
-        match Environment.GetEnvironmentVariable p.keyEnv with
-        | null -> None
-        | "" -> None
-        | k -> Some k
+        p.keyEnv
+        |> Option.bind (fun keyEnv ->
+            match Environment.GetEnvironmentVariable keyEnv with
+            | value when String.IsNullOrWhiteSpace value -> None
+            | key -> Some key)
 
 // The on-disk layout (docs/layout-and-config.md): a model-agnostic ROLE addressed by name under the XDG config home, and a
 // per-(role, project) STORE under the XDG state home. Pure path derivation (env + cwd in, paths out) — no I/O, so the
@@ -414,8 +523,15 @@ module Layout =
 
     let private dirSep = Path.DirectorySeparatorChar.ToString()
 
+    let private requireAbsolute label (path: string) =
+        if String.IsNullOrWhiteSpace path || not (Path.IsPathFullyQualified path) then
+            raise (FormatException(sprintf "%s must be an absolute path." label))
+
+        Path.GetFullPath path
+
     let private home () =
         Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+        |> requireAbsolute "The user profile directory"
 
     // Expand a leading "~" (the only shell-ism a config value is likely to carry — Environment doesn't do it).
     let expandHome (p: string) : string =
@@ -429,12 +545,13 @@ module Layout =
         else
             p
 
-    // An XDG base: the env var if set, else <home>/<fallback> (the XDG-default relative path).
+    // XDG base variables are absolute paths, not shell expressions. Reject an invalid value instead of resolving it
+    // through the process cwd or silently replacing it with a different authority/store root.
     let private xdgBase (var: string) (fallback: string) =
         match Environment.GetEnvironmentVariable var with
         | null
         | "" -> Path.Combine(home (), fallback)
-        | v -> v
+        | value -> requireAbsolute var value
 
     let configHome () =
         Path.Combine(xdgBase "XDG_CONFIG_HOME" ".config", "galatea")
@@ -460,14 +577,6 @@ module Layout =
         || s.StartsWith("~", StringComparison.Ordinal)
         || s.StartsWith(".", StringComparison.Ordinal)
 
-    // An absolute project path → one safe directory token: separators and the Windows drive colon become '-' (cc's
-    // scheme, e.g. /Users/x/proj → -Users-x-proj). Lossy like cc's: two paths differing ONLY in separator-vs-dash
-    // (/a/b-c vs /a/b/c) collide on one token. That is astronomically unlikely for real project paths, and matches
-    // the reference implementation, so it is accepted rather than hashed.
-    let sanitizeProject (projectDir: string) : string =
-        Path.GetFullPath projectDir
-        |> String.map (fun c -> if c = '/' || c = '\\' || c = ':' then '-' else c)
-
     // Resolve a role argument to (name, dir): a path → (its leaf, the literal dir); a name → (the name,
     // <configHome>/roles/<name>). The NAME is what keys the store, so two projects under the same role share one role
     // but get distinct stores.
@@ -475,9 +584,8 @@ module Layout =
         if looksLikePath roleArg then
             let dir = Path.GetFullPath(expandHome roleArg)
             let leaf = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, '/'))
-            // a degenerate path (e.g. "/") has no leaf — fall back to a sanitized token of the whole dir so the role
-            // name (which keys the store) is never empty
-            (if leaf = "" then sanitizeProject dir else leaf), dir
+            // a degenerate path (e.g. "/") has no leaf — fall back to a fixed token so the role name is never empty
+            (if leaf = "" then "role" else leaf), dir
         else
             roleArg, Path.Combine(rolesDir (), roleArg)
 
@@ -492,10 +600,7 @@ module Layout =
     let projectIdentity (projectDir: string) : string = Path.GetFullPath projectDir
 
     let private digest (identity: string) =
-        Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes identity)
-        |> Array.map (fun b -> b.ToString "x2")
-        |> String.concat ""
-        |> fun value -> value.Substring(0, digestWidth)
+        (Format.sha256Hex (Text.Encoding.UTF8.GetBytes identity)).Substring(0, digestWidth)
 
     let private slug (fallback: string) (value: string) =
         let normalized =

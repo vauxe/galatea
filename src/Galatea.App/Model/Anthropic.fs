@@ -15,7 +15,7 @@ module Anthropic =
         task {
             match o with
             | Refused(refusal: ToolRefusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
-            | Uncertain uncertainty -> return box (ModelCommon.outcomeWireText (Uncertain uncertainty))
+            | Uncertain _ -> return box (ModelCommon.outcomeWireText o)
             | Returned returned when
                 returned.content
                 |> List.exists (function
@@ -24,24 +24,7 @@ module Anthropic =
                 ->
                 let! chunks =
                     returned.content
-                    |> List.map (fun b ->
-                        task {
-                            match b with
-                            | Text x -> return [| box {| ``type`` = "text"; text = x |} |]
-                            | Referenced reference ->
-                                return
-                                    [| box
-                                           {| ``type`` = "text"
-                                              text = ContentRef.render reference |} |]
-                            | Image im ->
-                                let! native = anthropicImg blobs im
-
-                                return
-                                    [| box
-                                           {| ``type`` = "text"
-                                              text = imageMarker im |}
-                                       native |]
-                        })
+                    |> List.map (partContent nativeText (anthropicImg blobs))
                     |> List.toArray
                     |> Task.WhenAll
 
@@ -52,7 +35,7 @@ module Anthropic =
     let anthropicMessages (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
-            let entries = Collections.Generic.List<string * bool * obj[]>()
+            let entries = Collections.Generic.List<string * obj[]>()
 
             for t in prepare recent do
                 match t.role with
@@ -69,19 +52,20 @@ module Anthropic =
 
                             for block in rendered do
                                 blocks.Add block
-                        | MessagePart.ToolCall(id, contract, ToolArgs args) ->
-                            let (ToolName name) = contract.name
+                        | MessagePart.ToolCall call ->
+                            let (ToolName name) = call.contract.name
+                            let (ToolArgs args) = call.args
 
                             blocks.Add(
                                 box
                                     {| ``type`` = "tool_use"
-                                       id = wireId id
+                                       id = wireId call.id
                                        name = name
                                        input = argsObj args |}
                             )
                         | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
 
-                    entries.Add("assistant", false, blocks.ToArray())
+                    entries.Add("assistant", blocks.ToArray())
                 | Tool ->
                     let trs = Collections.Generic.List<obj>()
 
@@ -95,36 +79,28 @@ module Anthropic =
                                    content = content |}
                         )
 
-                    entries.Add("user", true, trs.ToArray())
+                    entries.Add("user", trs.ToArray())
                 | User _ ->
                     let! parts = contentOf t.content |> List.map partOf |> List.toArray |> Task.WhenAll
-                    entries.Add("user", false, Array.concat parts)
+                    entries.Add("user", Array.concat parts)
 
+            // A Tool entry always immediately follows its Agent reply (Core projection), so within a merged
+            // user-role group tool results already lead in natural order.
             let groups =
                 ([], List.ofSeq entries)
-                ||> List.fold (fun acc (role, isTr, content) ->
+                ||> List.fold (fun acc (role, content) ->
                     match acc with
-                    | (pr, items) :: rest when pr = role -> (pr, (isTr, content) :: items) :: rest
-                    | _ -> (role, [ (isTr, content) ]) :: acc)
+                    | (pr, items) :: rest when pr = role -> (pr, content :: items) :: rest
+                    | _ -> (role, [ content ]) :: acc)
                 |> List.rev
                 |> List.map (fun (role, items) -> role, List.rev items)
 
             return
                 groups
                 |> List.map (fun (role, items) ->
-                    let content =
-                        if role = "assistant" then
-                            items |> List.collect (fun (_, c) -> List.ofArray c) |> List.toArray
-                        else
-                            let toolContent =
-                                items |> List.filter fst |> List.collect (fun (_, c) -> List.ofArray c)
-
-                            let otherContent =
-                                items |> List.filter (fst >> not) |> List.collect (fun (_, c) -> List.ofArray c)
-
-                            toolContent @ otherContent |> List.toArray
-
-                    box {| role = role; content = content |})
+                    box
+                        {| role = role
+                           content = Array.concat items |})
         }
 
     let anthropicTools (catalog: ToolCatalogView) : obj[] =
@@ -139,7 +115,6 @@ module Anthropic =
         |> List.toArray
 
     let anthropicStreamReply
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
@@ -154,14 +129,16 @@ module Anthropic =
             let mutable termination = None
             let mutable failure = None
 
+            // kind, tool name, accumulated text/args, thinking signature. The provider's tool_use `id` is deliberately
+            // not kept: wire ids are never taken from the provider.
             let contentBlocks =
-                Collections.Generic.SortedDictionary<int, string * string ref * string ref * StringBuilder * string ref>()
+                Collections.Generic.SortedDictionary<int, string * string * StringBuilder * string ref>()
 
-            let ensure idx kind name id =
+            let ensure idx kind name =
                 match contentBlocks.TryGetValue idx with
                 | true, e -> e
                 | _ ->
-                    let e = kind, ref name, ref id, StringBuilder(), ref "" in
+                    let e = kind, name, StringBuilder(), ref "" in
                     contentBlocks.[idx] <- e
                     e
 
@@ -202,8 +179,7 @@ module Anthropic =
                 | "content_block_start" ->
                     match tryProp root "content_block" with
                     | Some cb ->
-                        let _, _, _, acc, _ =
-                            ensure idx (strProp cb "type" "") (strProp cb "name" "") (strProp cb "id" "")
+                        let _, _, acc, _ = ensure idx (strProp cb "type" "") (strProp cb "name" "")
 
                         if strProp cb "type" "" = "tool_use" && strProp cb "name" "" = "" then
                             failure <- Some "anthropic tool_use block missing name"
@@ -214,27 +190,17 @@ module Anthropic =
                 | "content_block_delta" ->
                     match tryProp root "delta" with
                     | Some delta ->
-                        let current =
-                            match contentBlocks.TryGetValue idx with
-                            | true, e -> Some e
-                            | _ -> None
-
-                        let _, _, _, acc, sg = ensure idx "" "" ""
+                        // A delta without a prior content_block_start ensures an entry with kind "", which fails the
+                        // kind checks below and is skipped by the final projection.
+                        let kind, _, acc, sg = ensure idx "" ""
 
                         match strProp delta "type" "" with
-                        | "text_delta" ->
-                            match current with
-                            | Some(k, _, _, acc, _) when k = "text" ->
-                                let t = strProp delta "text" "" in
-                                acc.Append t |> ignore
-                                stream t
-                            | _ -> failure <- Some "anthropic text delta without text block"
+                        | "text_delta" when kind = "text" -> acc.Append(strProp delta "text" "") |> ignore
+                        | "text_delta" -> failure <- Some "anthropic text delta without text block"
                         | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
-                        | "input_json_delta" ->
-                            match current with
-                            | Some(k, _, _, _, _) when k = "tool_use" ->
-                                acc.Append(strProp delta "partial_json" "") |> ignore
-                            | _ -> failure <- Some "anthropic tool args delta without tool_use block"
+                        | "input_json_delta" when kind = "tool_use" ->
+                            acc.Append(strProp delta "partial_json" "") |> ignore
+                        | "input_json_delta" -> failure <- Some "anthropic tool args delta without tool_use block"
                         | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
                         | _ -> ()
                     | None -> ()
@@ -257,34 +223,24 @@ module Anthropic =
             | None when termination.IsNone -> return failwith "anthropic stream ended without a stop_reason"
             | None ->
                 if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
-                    let cache =
-                        (if cacheRead > 0 then
-                             sprintf " cache_read=%d" cacheRead
-                         else
-                             "")
-                        + if cacheWrite > 0 then
-                              sprintf " cache_write=%d" cacheWrite
-                          else
-                              ""
-
-                    reportUsage (sprintf "in=%d out=%d%s" usageIn usageOut cache)
+                    reportUsage (formatUsage usageIn usageOut cacheRead cacheWrite)
 
                 let parts =
                     [ for kv in contentBlocks do
-                          let k, n, _, acc, _ = kv.Value in
+                          let k, n, acc, _ = kv.Value in
 
                           match k with
                           | "text" when acc.Length > 0 -> yield ModelContent(Text(acc.ToString()))
-                          | "tool_use" when n.Value <> "" ->
+                          | "tool_use" when n <> "" ->
                               yield
                                   ModelToolCall
-                                      { tool = ToolName n.Value
+                                      { tool = ToolName n
                                         args = ToolArgs(let a = acc.ToString() in if a = "" then "{}" else a) }
                           | _ -> () ]
 
                 let thinkingEntries =
                     [ for kv in contentBlocks do
-                          let k, _, _, acc, sg = kv.Value
+                          let k, _, acc, sg = kv.Value
 
                           match k with
                           | "thinking" ->
@@ -405,23 +361,21 @@ module Anthropic =
     let create
         (model: string)
         (baseUrl: string)
-        (key: unit -> string)
+        (key: string)
         (blobs: BlobStore)
         (maxTokens: int)
         (reasoningEffort: string option)
-        (stream: string -> unit)
         (reportUsage: string -> unit)
         : ModelClient =
         let cacheSystem = isOfficialAnthropic baseUrl
+        let artifact = artifactBinding "anthropic" model baseUrl key
 
-        { binding = fun () -> modelBinding "anthropic" model baseUrl (key ())
+        { binding = modelBinding "anthropic" model baseUrl key
           respond =
             fun prompt ct ->
                 task {
-                    do! validatePromptBlobs blobs prompt
-                    let k = key ()
-                    let binding = artifactBinding "anthropic" model baseUrl k
-                    let! msgs = anthropicMessages blobs binding prompt.recent
+                    do! validateFrameBlobs blobs prompt
+                    let! msgs = anthropicMessages blobs artifact prompt.recent
 
                     let body =
                         anthropicBody
@@ -435,12 +389,11 @@ module Anthropic =
 
                     let! reply =
                         anthropicStreamReply
-                            stream
                             reportUsage
                             (baseUrl.TrimEnd '/' + "/v1/messages")
-                            (anthropicAuth baseUrl k)
+                            (anthropicAuth baseUrl key)
                             body
                             ct
 
-                    return envelopeArtifact binding reply
+                    return envelopeArtifact artifact reply
                 } }

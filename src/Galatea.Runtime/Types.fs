@@ -51,17 +51,18 @@ module ModelResponse =
         ofParts (if text = "" then [] else [ ModelContent(Text text) ]) artifact
 
 type ModelClient =
-    { binding: unit -> ModelBinding
-      respond: Prompt -> CancellationToken -> Task<ModelResponse> }
+    { binding: ModelBinding
+      respond: ModelFrame -> CancellationToken -> Task<ModelResponse> }
 
 type Quiescence =
     | ProvenStopped
     | MayStillRun
 
-type ToolInvocation =
-    { callId: ToolCallId
-      contract: ToolContractRef
-      args: ToolArgs }
+[<RequireQualifiedAccess>]
+type EffectAttemptProgress =
+    | Open
+    | Barrier of outcomeSequence: SemanticSeq * outcome: ToolOutcome
+    | Closed of outcomeSequence: SemanticSeq * outcome: ToolOutcome
 
 type EffectAttempt =
     { callId: ToolCallId
@@ -71,8 +72,13 @@ type EffectAttempt =
       authorityRevision: AuthorityRevision
       catalogRevision: CatalogRevision
       bindingSetDigest: Digest
-      outcome: ToolOutcome option
-      quiescence: Quiescence }
+      progress: EffectAttemptProgress }
+
+[<RequireQualifiedAccess>]
+type OperationalBlock =
+    | Ready
+    | ModelPaused
+    | EffectBlocked of ToolCallId
 
 type EffectObservation =
     { outcome: ToolOutcome
@@ -127,13 +133,14 @@ module ToolRuntime =
         | Some binding when ToolBinding.contract binding = contract -> Some binding
         | _ -> None
 
-type ModelAttemptStatus =
-    | ModelOpen
-    | ModelAccepted
-    | ModelFailed
-    | ModelInterrupted
+[<RequireQualifiedAccess>]
+type ModelAttemptProgress =
+    | Open
+    | Accepted of replySequence: SemanticSeq
+    | Failed of error: string
+    | Interrupted of error: string
 
-and ModelAttempt =
+type ModelAttempt =
     { id: string
       basedOn: SemanticSeq
       frameDigest: Digest
@@ -145,16 +152,14 @@ and ModelAttempt =
       catalogRevision: CatalogRevision
       toolAuthorityRevision: AuthorityRevision
       bindingSetDigest: Digest
-      budgetChars: int
-      status: ModelAttemptStatus
-      error: string option
-      replySeq: SemanticSeq option }
+      budgetCodeUnits: int
+      progress: ModelAttemptProgress }
 
 // Projection work derived from a tool outcome. It may preview the next standing frame before ToolResolved commits, then
 // update rebuildable projections after that semantic commit. Ordinary effects use `none`.
 type ToolOutcomeProjection =
-    { previewStanding: ToolInvocation -> ToolOutcome -> Task<StandingMaterial option>
-      apply: int64 -> ToolInvocation -> ToolOutcome -> Task<unit> }
+    { previewStanding: ToolCall -> ToolOutcome -> Task<StandingMaterial option>
+      apply: int64 -> ToolCall -> ToolOutcome -> Task<unit> }
 
 module ToolOutcomeProjection =
     let none: ToolOutcomeProjection =
@@ -181,18 +186,13 @@ type SemanticRecord =
       timestamp: int64
       event: Event }
 
-type SemanticSnapshot =
-    { watermark: SemanticSeq; state: State }
-
 type GenesisRecord =
     { roleIdentity: string
       projectIdentity: string
       constitutionSource: string
       constitution: string
-      constitutionDigest: Digest
       profileSource: string option
       profile: string option
-      profileDigest: Digest option
       createdAt: Instant }
 
 type AuthenticatedInput =
@@ -201,8 +201,8 @@ type AuthenticatedInput =
       content: ContentPart list }
 
 // A scheduled wake becomes ordinary authenticated input when it is due. The absolute instant is repeated in the
-// semantic content because Event.Input intentionally does not retain the operational input id; this makes consumed
-// wakes derivable from semantic history without consulting a second authority.
+// semantic content because Event.Input intentionally does not retain the operational input id. The append boundary
+// reserves `clock` for this canonical id/content pair, so consumption remains derivable from semantic history.
 module WakeInput =
 
     [<Literal>]
@@ -237,6 +237,25 @@ module WakeInput =
             | _ -> None
         | _ -> None
 
+module AuthenticatedInput =
+
+    let validate input =
+        if not (Principal.isValid input.principal) then
+            Error(sprintf "principal length must be 1..%d UTF-16 code units" Principal.maxLength)
+        elif input.principal = Principal "clock" then
+            match WakeInput.tryInstant (Input(input.principal, input.content)) with
+            | Some instant when input = WakeInput.create instant -> Ok()
+            | _ -> Error "the clock principal is reserved for canonical scheduled-wake input"
+        else
+            Ok()
+
+    let admittedEvent input admittedContent =
+        match validate input with
+        | Error reason -> Error reason
+        | Ok() when input.principal = Principal "clock" && admittedContent <> input.content ->
+            Error "a scheduled-wake input cannot change during admission"
+        | Ok() -> Ok(Input(input.principal, admittedContent))
+
 type InputCommit =
     | InputCommitted of SemanticSeq
     | InputDuplicate of SemanticSeq
@@ -255,22 +274,21 @@ type Clock = { now: unit -> Instant }
 
 type OutputSink =
     { deliver: SemanticSeq -> string -> Task<unit>
-      stream: string -> unit
       notify: RuntimeNotice -> Task<unit> }
 
+[<RequireQualifiedAccess>]
+type RuntimeCadence =
+    | AtRest
+    | ModelActive
+    | ToolsActive of pending: int
+    | ModelPaused
+    | EffectBlocked of ToolCallId
+
 type RuntimeStatus =
-    { inFlightCommands: int
-      openToolCalls: int
-      watermark: SemanticSeq
-      idle: bool
-      modelPaused: bool
-      blockedOnEffect: ToolCallId option }
+    { cadence: RuntimeCadence
+      watermark: SemanticSeq }
 
 module RuntimeStatus =
     let empty =
-        { inFlightCommands = 0
-          openToolCalls = 0
-          watermark = SemanticSeq 0L
-          idle = true
-          modelPaused = false
-          blockedOnEffect = None }
+        { cadence = RuntimeCadence.AtRest
+          watermark = SemanticSeq 0L }

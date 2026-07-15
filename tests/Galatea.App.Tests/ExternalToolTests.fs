@@ -23,14 +23,12 @@ let ``ExternalTools.provision exposes no path-string filesystem capability`` () 
     use host = new ProcessSessions.Host()
 
     let toolAccess: ToolAccessConfig list =
-        [ UnavailableFs
-          Run
+        [ Run
               { timeoutSec = 10.0
-                unconfined = true
                 shell = None
                 shellArgs = [] } ]
 
-    let tools, warnings = provision (Directory.GetCurrentDirectory()) host toolAccess
+    let tools, _ = provision (Directory.GetCurrentDirectory()) host toolAccess
     Expect.isTrue (Map.containsKey "run" tools) "the explicit owner-trusted process tool remains available"
 
     for name in [ "fs_read"; "fs_write"; "fs_edit" ] do
@@ -39,7 +37,24 @@ let ``ExternalTools.provision exposes no path-string filesystem capability`` () 
     for gone in [ "fs_list"; "fs_glob"; "fs_grep"; "fetch"; "send"; "run_async"; "run_poll" ] do
         Expect.isFalse (Map.containsKey gone tools) (gone + " must no longer be registered")
 
-    Expect.isTrue (warnings |> List.exists (fun w -> w.Contains "fs")) "removed fs entries are diagnosed"
+let ``ExternalTools.mergeUnique rejects an ambiguous discovered binding`` () =
+    use host = new ProcessSessions.Host()
+
+    let provisioned, _ =
+        provision
+            (Directory.GetCurrentDirectory())
+            host
+            [ Run
+                  { timeoutSec = 10.0
+                    shell = None
+                    shellArgs = [] } ]
+
+    let duplicate = Map.find "run" provisioned
+
+    match ExternalTools.mergeUnique provisioned [ "run", duplicate ] with
+    | Error "run" -> ()
+    | Error name -> failtestf "expected the run collision, got %s" name
+    | Ok _ -> failwith "catalog construction chose one ambiguous binding by order"
 
 let ``run executes through the resolved shell (unconfined — sandbox set aside), sequences, and refuses bad args; provisioning warns it is unconfined``
     ()
@@ -54,7 +69,6 @@ let ``run executes through the resolved shell (unconfined — sandbox set aside)
             host
             [ Run
                   { timeoutSec = 5.0
-                    unconfined = true
                     shell = None
                     shellArgs = [] } ]
 
@@ -63,9 +77,15 @@ let ``run executes through the resolved shell (unconfined — sandbox set aside)
         "the owner must be warned run is unconfined"
 
     let reg = ToolRegistry.create tools
+    File.WriteAllText(Path.Combine(project, "project-marker"), "expected")
+
     // a shell command runs, with sequencing (a && b) in ONE call
     match
-        callTool reg (ToolName "run") (ToolArgs "{\"command\": \"pwd && echo hi && echo warning >&2 && echo bye\"}")
+        callTool
+            reg
+            (ToolName "run")
+            (ToolArgs
+                "{\"command\": \"test -f project-marker && echo project && echo hi && echo warning >&2 && echo bye\"}")
     with
     | Returned parts ->
         use result = JsonDocument.Parse(Format.partsText parts.content)
@@ -73,20 +93,27 @@ let ``run executes through the resolved shell (unconfined — sandbox set aside)
         let output = root.GetProperty("output").GetString()
         Expect.equal (root.GetProperty("session").ValueKind) JsonValueKind.Null "a completed command has no session"
         Expect.equal (root.GetProperty("exitCode").GetInt32()) 0 "the exit code is structured"
-        Expect.stringContains output project "an omitted cwd runs in the selected project"
+        Expect.stringContains output "project" "an omitted cwd runs in the selected project"
         Expect.stringContains output "hi" "should contain"
         Expect.stringContains output "warning" "successful stderr remains observable"
         Expect.stringContains output "bye" "should contain" // the && sequence ran in one round-trip
     | Refused e -> failwith ("run should execute, got Refused: " + refusalText e)
 
-    match callTool reg (ToolName "run") (ToolArgs "{\"command\":\"pwd\",\"cwd\":\"child\"}") with
+    File.WriteAllText(Path.Combine(child, "cwd-marker"), "expected")
+
+    match
+        callTool
+            reg
+            (ToolName "run")
+            (ToolArgs "{\"command\":\"test -f cwd-marker && printf expected\",\"cwd\":\"child\"}")
+    with
     | Returned parts ->
         use result = JsonDocument.Parse(Format.partsText parts.content)
 
         Expect.equal
             (result.RootElement.GetProperty("output").GetString().Trim())
-            child
-            "relative cwd uses the project baseline"
+            "expected"
+            "relative cwd reaches the child selected from the project baseline"
     | other -> failtestf "a relative project cwd must execute, got %A" other
 
     match callTool reg (ToolName "run") (ToolArgs "{\"command\": \"printf denied >&2; exit 7\"}") with
@@ -101,22 +128,6 @@ let ``run executes through the resolved shell (unconfined — sandbox set aside)
     | Refused msg -> Expect.stringContains (refusalText msg) "invalid_args" "should contain"
     | Returned _ -> failwith "run with no command must refuse"
 
-let ``run is NOT registered without the unconfined opt-in`` () =
-    use host = new ProcessSessions.Host()
-
-    let tools, warnings =
-        provision
-            (Directory.GetCurrentDirectory())
-            host
-            [ Run
-                  { timeoutSec = 5.0
-                    unconfined = false
-                    shell = None
-                    shellArgs = [] } ]
-
-    Expect.isEmpty tools "no process tool may register without unconfined: true"
-    Expect.isTrue (warnings |> List.exists (fun w -> w.Contains "skipped")) "the owner must be told run was skipped"
-
 type private ProcessView =
     { session: string option
       output: string
@@ -127,7 +138,6 @@ type private ProcessView =
 let private processGrant =
     Run
         { timeoutSec = 5.0
-          unconfined = true
           shell = Some "/bin/sh"
           shellArgs = [ "-c" ] }
 
@@ -743,8 +753,8 @@ let tests =
                     "ExternalTools.provision exposes no path-string filesystem capability"
                     ``ExternalTools.provision exposes no path-string filesystem capability``
                 testCase
-                    "run is NOT registered without the unconfined opt-in"
-                    ``run is NOT registered without the unconfined opt-in``
+                    "ExternalTools.mergeUnique rejects an ambiguous discovered binding"
+                    ``ExternalTools.mergeUnique rejects an ambiguous discovered binding``
                 testCase
                     "process tools publish one strict adaptive pipe protocol"
                     ``process tools publish one strict adaptive pipe protocol`` ]
