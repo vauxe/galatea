@@ -45,6 +45,26 @@ let private response text calls artifact =
          @ (calls |> List.map ModelToolCall))
         artifact
 
+let private openModelAttemptRecord id basedOn =
+    { id = id
+      basedOn = basedOn
+      frameDigest = Digest "frame"
+      binding = modelBinding
+      toolActivation = toolActivation
+      budgetCodeUnits = 1000
+      progress = ModelAttemptProgress.Open }
+
+let private openEffectAttemptRecord callId (definition: ToolDefinition) args =
+    let (ToolName name) = definition.tool
+
+    { call =
+        { id = callId
+          contract = definition.contract
+          args = args }
+      implementationDigest = Digest("implementation:" + name)
+      activation = toolActivation
+      progress = EffectAttemptProgress.Open }
+
 let private toolsWith (called: ResizeArray<string>) reconcile =
     let bindings =
         catalog.tools
@@ -668,20 +688,7 @@ let ``runRecovered rejects another store before reconciling its open effect`` ()
     let state1 = accepted State.initial (semanticInput sourceInput)
     Store.commitInput source 1000L sourceInput sourceInput.content state1 |> ignore
 
-    let modelAttempt =
-        { id = "source-model"
-          basedOn = state1.head
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let modelAttempt = openModelAttemptRecord "source-model" state1.head
 
     Store.openModelAttempt source modelAttempt
     let definition = contract "first"
@@ -691,16 +698,7 @@ let ``runRecovered rejects another store before reconciling its open effect`` ()
     Store.acceptModelReply source modelAttempt.id 1001L parts state2 None |> ignore
     let callId = ToolCallId(state2.head, 0)
 
-    Store.openEffectAttempt
-        source
-        { callId = callId
-          contract = definition.contract
-          args = args
-          implementationDigest = Digest "implementation:first"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    Store.openEffectAttempt source (openEffectAttemptRecord callId definition args)
     |> ignore
 
     let recovered = Persistence.recover source
@@ -906,20 +904,7 @@ let ``restart pauses an interrupted model step instead of redispatching it`` () 
     let state1 = accepted State.initial (semanticInput inputEvent)
     Store.commitInput dir 1000L inputEvent inputEvent.content state1 |> ignore
 
-    let interrupted =
-        { id = "interrupted-model"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let interrupted = openModelAttemptRecord "interrupted-model" (seq 1L)
 
     Store.openModelAttempt dir interrupted
     let calls = ref 0
@@ -996,20 +981,7 @@ let ``inconclusive effect reconciliation keeps the attempt open and blocks caden
     let state1 = accepted State.initial (semanticInput inputEvent)
     Store.commitInput dir 1000L inputEvent inputEvent.content state1 |> ignore
 
-    let modelAttempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let modelAttempt = openModelAttemptRecord "model-1" (seq 1L)
 
     Store.openModelAttempt dir modelAttempt
     let callId = ToolCallId(seq 2L, 0)
@@ -1020,22 +992,14 @@ let ``inconclusive effect reconciliation keeps the attempt open and blocks caden
     let state2 = accepted state1 reply
     Store.acceptModelReply dir modelAttempt.id 1001L parts state2 None |> ignore
 
-    let attempt =
-        { callId = callId
-          contract = definition.contract
-          args = ToolArgs "{}"
-          implementationDigest = Digest "implementation:first"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    let attempt = openEffectAttemptRecord callId definition (ToolArgs "{}")
 
     Store.registerCatalogBindings dir toolActivation catalog (catalogBindings (fun name -> "implementation:" + name))
     Store.openEffectAttempt dir attempt |> ignore
 
     let tools =
         toolsWith called (fun openAttempt ->
-            reconciled.Add openAttempt.callId
+            reconciled.Add openAttempt.call.id
 
             if invocationStopped.Value then
                 Task.FromResult InvocationStopped
@@ -1116,19 +1080,7 @@ let ``an accepted call is fenced when tool authority changes before external IO`
     Store.commitInput dir 1000L inputEvent inputEvent.content state1 |> ignore
 
     let modelAttempt =
-        { id = "accepted-before-authority-change"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+        openModelAttemptRecord "accepted-before-authority-change" (seq 1L)
 
     Store.openModelAttempt dir modelAttempt
     let callId = ToolCallId(seq 2L, 0)
@@ -1442,20 +1394,7 @@ let ``recovery preflight fails before interrupting attempts or delivering output
     Store.commitInput dir 1000L committedInput committedInput.content state1
     |> ignore
 
-    let attempt =
-        { id = "must-remain-open"
-          basedOn = state1.head
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let attempt = openModelAttemptRecord "must-remain-open" state1.head
 
     Store.openModelAttempt dir attempt
 
@@ -1514,7 +1453,10 @@ let ``delivery failure leaves the accepted reply pending without rewriting its m
 
 let ``loop framing requires the genesis owned by the store`` () =
     let dir = tmpDir ()
-    let model = { binding = modelBinding; respond = fun _ _ -> failwith "genesis mismatch must fail before model IO" }
+
+    let model =
+        { binding = modelBinding
+          respond = fun _ _ -> failwith "genesis mismatch must fail before model IO" }
 
     let boundary =
         { env dir model (immediateToolsWith (ResizeArray())) noOutput with

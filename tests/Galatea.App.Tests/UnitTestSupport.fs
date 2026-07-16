@@ -40,13 +40,12 @@ let invokeTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) =
             task {
                 let! observation =
                     invoke
-                        { callId = ToolCallId(SemanticSeq 0L, 0)
-                          contract = contract
-                          args = args
+                        { call =
+                            { id = ToolCallId(SemanticSeq 0L, 0)
+                              contract = contract
+                              args = args }
                           implementationDigest = binding.implementationDigest
-                          authorityRevision = activation.authorityRevision
-                          catalogRevision = activation.catalogRevision
-                          bindingSetDigest = activation.bindingSetDigest
+                          activation = activation
                           progress = EffectAttemptProgress.Open }
 
                 return EffectObservation.outcome observation

@@ -109,14 +109,9 @@ module Persistence =
         | [ ({ progress = EffectAttemptProgress.Barrier _ } as attempt) ] -> Some attempt
         | [ ({ progress = EffectAttemptProgress.Open } as attempt) ] ->
             match state.phase with
-            | ToolsDue(pending, _) when
-                attempt.callId = pending.id
-                && attempt.contract = pending.contract
-                && attempt.args = pending.args
-                ->
-                Some attempt
-            | _ -> invalidOp (sprintf "open effect attempt %A has no matching pending semantic call" attempt.callId)
-        | [ attempt ] -> invalidOp (sprintf "closed effect attempt %A was returned as blocking" attempt.callId)
+            | ToolsDue(pending, _) when attempt.call = pending -> Some attempt
+            | _ -> invalidOp (sprintf "open effect attempt %A has no matching pending semantic call" attempt.call.id)
+        | [ attempt ] -> invalidOp (sprintf "closed effect attempt %A was returned as blocking" attempt.call.id)
         | blocking -> invalidOp (sprintf "serial runtime found %d open effect attempts" blocking.Length)
 
     // Recovery folds the one authoritative semantic history, proves every operational record that can drive recovery,

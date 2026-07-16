@@ -70,14 +70,15 @@ type EffectAttemptProgress =
     | Barrier of outcomeSequence: SemanticSeq * outcome: ToolOutcome
     | Closed of outcomeSequence: SemanticSeq * outcome: ToolOutcome
 
-type EffectAttempt =
-    { callId: ToolCallId
-      contract: ToolContractRef
-      args: ToolArgs
-      implementationDigest: Digest
+type ToolActivation =
+    { catalogRevision: CatalogRevision
       authorityRevision: AuthorityRevision
-      catalogRevision: CatalogRevision
-      bindingSetDigest: Digest
+      bindingSetDigest: Digest }
+
+type EffectAttempt =
+    { call: ToolCall
+      implementationDigest: Digest
+      activation: ToolActivation
       progress: EffectAttemptProgress }
 
 [<RequireQualifiedAccess>]
@@ -141,11 +142,6 @@ module ToolBinding =
         | Immediate binding -> binding.implementationDigest
         | Effectful binding -> binding.implementationDigest
 
-type ToolActivation =
-    { catalogRevision: CatalogRevision
-      authorityRevision: AuthorityRevision
-      bindingSetDigest: Digest }
-
 type ToolRuntime =
     { catalog: ToolCatalogView
       activation: ToolActivation
@@ -168,14 +164,8 @@ type ModelAttempt =
     { id: string
       basedOn: SemanticSeq
       frameDigest: Digest
-      model: ModelIdentity
-      provider: string
-      endpoint: string
-      credentialPrincipal: string
-      authorityRevision: AuthorityRevision
-      catalogRevision: CatalogRevision
-      toolAuthorityRevision: AuthorityRevision
-      bindingSetDigest: Digest
+      binding: ModelBinding
+      toolActivation: ToolActivation
       budgetCodeUnits: int
       progress: ModelAttemptProgress }
 
@@ -221,7 +211,7 @@ type GenesisRecord =
 
 module GenesisRecord =
 
-    let core record: Genesis =
+    let core record : Genesis =
         { constitution = [ Text record.constitution ] }
 
 type AuthenticatedInput =

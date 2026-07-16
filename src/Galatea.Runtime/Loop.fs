@@ -181,14 +181,8 @@ module Loop =
             { id = Guid.NewGuid().ToString "N"
               basedOn = frame.basedOn
               frameDigest = frame.frameDigest
-              model = binding.identity
-              provider = binding.provider
-              endpoint = binding.endpoint
-              credentialPrincipal = binding.credentialPrincipal
-              authorityRevision = binding.authorityRevision
-              catalogRevision = frame.catalog.revision
-              toolAuthorityRevision = toolActivation.authorityRevision
-              bindingSetDigest = toolActivation.bindingSetDigest
+              binding = binding
+              toolActivation = toolActivation
               budgetCodeUnits = budget.codeUnits
               progress = ModelAttemptProgress.Open }
 
@@ -423,21 +417,18 @@ module Loop =
             | EffectAttemptProgress.Closed _ ->
                 invalidOp "an effect observation cannot replace a committed semantic outcome"
 
-            let pending =
-                { id = attempt.callId
-                  contract = attempt.contract
-                  args = attempt.args }
+            let pending = attempt.call
 
             let! observation = admitEffectObservation env live pending stage observation
             let outcome = EffectObservation.outcome observation
-            let event = ToolResolved(attempt.callId, outcome)
+            let event = ToolResolved(attempt.call.id, outcome)
 
             let state' =
                 requireDecision "recovered tool outcome is no longer admissible" live.semanticState event
 
             let committedAt = timestamp env
 
-            Store.completeEffect env.storeDir committedAt attempt.callId observation state'
+            Store.completeEffect env.storeDir committedAt attempt.call.id observation state'
             |> ignore
 
             do! env.outcomeProjection.apply committedAt pending outcome
@@ -446,21 +437,16 @@ module Loop =
                 { advanceSemantic event state' live with
                     block =
                         if EffectObservation.retainsBarrier observation then
-                            OperationalBlock.EffectBlocked attempt.callId
+                            OperationalBlock.EffectBlocked attempt.call.id
                         else
                             OperationalBlock.Ready }
         }
 
     let private effectfulBinding env (attempt: EffectAttempt) =
-        let recordedActivation =
-            { catalogRevision = attempt.catalogRevision
-              authorityRevision = attempt.authorityRevision
-              bindingSetDigest = attempt.bindingSetDigest }
-
-        if env.tools.activation <> recordedActivation then
+        if env.tools.activation <> attempt.activation then
             Error "the recorded tool activation is no longer active"
         else
-            match ToolRuntime.resolve attempt.contract env.tools with
+            match ToolRuntime.resolve attempt.call.contract env.tools with
             | Some(Effectful binding) when binding.implementationDigest = attempt.implementationDigest -> Ok binding
             | Some(Effectful _) -> Error "the recorded effect implementation is not active"
             | Some(Immediate _) -> Error "the recorded effect is now bound as an immediate tool"
@@ -481,27 +467,27 @@ module Loop =
 
             match reconciliation, attempt.progress with
             | StillUnknown detail, (EffectAttemptProgress.Open | EffectAttemptProgress.Barrier _) ->
-                do! env.output.notify (EffectBlocked(attempt.callId, detail))
+                do! env.output.notify (EffectBlocked(attempt.call.id, detail))
 
                 return
                     { live with
-                        block = OperationalBlock.EffectBlocked attempt.callId }
+                        block = OperationalBlock.EffectBlocked attempt.call.id }
             | OutcomeRecovered observation, EffectAttemptProgress.Open ->
                 return! commitInitialEffectObservation env live attempt Cleanup observation
             | OutcomeRecovered _, EffectAttemptProgress.Barrier _ ->
                 do!
                     env.output.notify (
                         EffectBlocked(
-                            attempt.callId,
+                            attempt.call.id,
                             "a retained quiescence barrier requires stop evidence, not another semantic outcome"
                         )
                     )
 
                 return
                     { live with
-                        block = OperationalBlock.EffectBlocked attempt.callId }
+                        block = OperationalBlock.EffectBlocked attempt.call.id }
             | InvocationStopped, EffectAttemptProgress.Barrier _ ->
-                Store.clearEffectBarrier env.storeDir attempt.callId
+                Store.clearEffectBarrier env.storeDir attempt.call.id
 
                 return
                     { live with
@@ -525,10 +511,7 @@ module Loop =
                 return invalidOp "a closed effect attempt cannot require reconciliation"
         }
 
-    let private attemptMatches (call: ToolCall) (attempt: EffectAttempt) =
-        attempt.callId = call.id
-        && attempt.contract = call.contract
-        && attempt.args = call.args
+    let private attemptMatches (call: ToolCall) (attempt: EffectAttempt) = attempt.call = call
 
     let private invokeImmediate (env: LoopEnv) (live: LoopState) (call: ToolCall) (binding: ImmediateToolBinding) =
         task {
@@ -576,13 +559,9 @@ module Loop =
             | Error refusal -> return! preOpenRefusal env live call.id refusal.code refusal.detail
             | Ok invoke ->
                 let attempt =
-                    { callId = call.id
-                      contract = call.contract
-                      args = call.args
+                    { call = call
                       implementationDigest = binding.implementationDigest
-                      authorityRevision = activation.authorityRevision
-                      catalogRevision = activation.catalogRevision
-                      bindingSetDigest = activation.bindingSetDigest
+                      activation = activation
                       progress = EffectAttemptProgress.Open }
 
                 match Store.openEffectAttempt env.storeDir attempt with
@@ -653,7 +632,7 @@ module Loop =
                             InvalidOperationException(
                                 sprintf
                                     "blocking effect attempt %A does not match its pending semantic call"
-                                    attempt.callId
+                                    attempt.call.id
                             )
                         )
                 | Some _ ->
