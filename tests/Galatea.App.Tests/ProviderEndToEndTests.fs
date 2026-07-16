@@ -90,14 +90,18 @@ let private responsesOutputLimit text =
             (jsonString text)
     )
 
-let private anthropicOutputLimit text =
+let private anthropicTruncated reason text =
     sse """{"type":"message_start","message":{"usage":{"input_tokens":11}}}"""
     + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"""
     + sse (
         sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
     )
     + sse """{"type":"content_block_stop","index":0}"""
-    + sse """{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":7}}"""
+    + sse (
+        sprintf
+            """{"type":"message_delta","delta":{"stop_reason":%s},"usage":{"output_tokens":7}}"""
+            (jsonString reason)
+    )
     + sse """{"type":"message_stop"}"""
 
 let private withCapturedServer
@@ -332,11 +336,21 @@ let ``Responses preserves max-output termination evidence`` () =
         Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
 
 let ``Anthropic preserves max-token termination evidence`` () =
-    withServer [ 200, anthropicOutputLimit "partial anthropic answer" ] (fun baseUrl _ ->
+    withServer [ 200, anthropicTruncated "max_tokens" "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
             Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
+
+let ``Anthropic preserves context-window termination evidence`` () =
+    withServer [ 200, anthropicTruncated "model_context_window_exceeded" "partial anthropic answer" ] (fun baseUrl _ ->
+        let model =
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+
+        Expect.equal
+            (run model).termination
+            ModelTermination.OutputLimit
+            "a context-window cut is a truncated reply, not completion")
 
 let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
     withServer [ 200, chatText (String.replicate 512 "x") ] (fun baseUrl _ ->
@@ -496,6 +510,9 @@ let tests =
                 testCase
                     "Anthropic preserves max-token termination evidence"
                     ``Anthropic preserves max-token termination evidence``
+                testCase
+                    "Anthropic preserves context-window termination evidence"
+                    ``Anthropic preserves context-window termination evidence``
                 testCase
                     "provider SSE fails when the configured HTTP byte budget is crossed"
                     ``provider SSE fails when the configured HTTP byte budget is crossed``
