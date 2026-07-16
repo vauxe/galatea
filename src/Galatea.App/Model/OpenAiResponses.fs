@@ -10,9 +10,19 @@ module OpenAiResponses =
 
     open ModelCommon
 
+    let private responsesContent (blobs: BlobStore) (content: ContentPart list) : Task<obj[]> =
+        task {
+            let! chunks =
+                content
+                |> List.map (partContent nativeInputText (responsesImg blobs))
+                |> List.toArray
+                |> Task.WhenAll
+
+            return Array.concat chunks
+        }
+
     let responsesInput (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
         task {
-            let userPart = partContent nativeInputText (responsesImg blobs)
             let out = System.Collections.Generic.List<obj>()
 
             for t in prepare recent do
@@ -60,20 +70,22 @@ module OpenAiResponses =
                         | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
                 | Tool ->
                     for id, o in resultsOf t.content do
+                        let! output = responsesContent blobs (ToolOutcome.project o)
+
                         out.Add(
                             box
                                 {| ``type`` = "function_call_output"
                                    call_id = wireId id
-                                   output = outcomeWireText o |}
+                                   output = output |}
                         )
                 | User _ ->
-                    let! parts = contentOf t.content |> List.map userPart |> List.toArray |> Task.WhenAll
+                    let! parts = responsesContent blobs (contentOf t.content)
 
                     out.Add(
                         box
                             {| ``type`` = "message"
                                role = "user"
-                               content = Array.concat parts |}
+                               content = parts |}
                     )
 
             return List.ofSeq out
@@ -117,9 +129,7 @@ module OpenAiResponses =
            | Some n -> [ "max_output_tokens", box n ]
            | None -> [])
         @ (match reasoningEffort with
-           | Some effort ->
-               [ "reasoning", box {| effort = effort; summary = "auto" |}
-                 "include", box [| "reasoning.encrypted_content" |] ]
+           | Some effort -> [ "reasoning", box {| effort = effort |} ]
            | None -> [])
         @ (if tools.Length > 0 then
                [ "tools", box tools; "tool_choice", box "auto" ]
@@ -143,16 +153,18 @@ module OpenAiResponses =
         use doc = JsonDocument.Parse txt
         let output = arrProp doc.RootElement "output"
 
-        let requiredCallString field (it: JsonElement) =
+        let requiredString kind field (it: JsonElement) =
             match tryProp it field with
-            | Some v when v.ValueKind = JsonValueKind.String ->
-                let value = v.GetString()
+            | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+            | _ -> failwithf "responses %s missing %s" kind field
 
-                if System.String.IsNullOrWhiteSpace value then
-                    failwithf "responses function_call missing %s" field
-                else
-                    value
-            | _ -> failwithf "responses function_call missing %s" field
+        let requiredCallString field (it: JsonElement) =
+            let value = requiredString "function_call" field it
+
+            if System.String.IsNullOrWhiteSpace value then
+                failwithf "responses function_call missing %s" field
+            else
+                value
 
         let parts =
             [ for item in output do
@@ -160,8 +172,11 @@ module OpenAiResponses =
                   | "message" ->
                       let text =
                           arrProp item "content"
-                          |> List.filter (fun content -> strProp content "type" "" = "output_text")
-                          |> List.map (fun content -> strProp content "text" "")
+                          |> List.map (fun content ->
+                              match strProp content "type" "" with
+                              | "output_text" -> requiredString "output_text" "text" content
+                              | "refusal" -> requiredString "refusal" "refusal" content
+                              | kind -> failwithf "unsupported responses message content type: %s" kind)
                           |> String.concat ""
 
                       if text <> "" then
@@ -171,7 +186,8 @@ module OpenAiResponses =
                           ModelToolCall
                               { tool = ToolName(requiredCallString "name" item)
                                 args = ToolArgs(requiredCallString "arguments" item) }
-                  | _ -> () ]
+                  | "reasoning" -> ()
+                  | kind -> failwithf "unsupported responses output item type: %s" kind ]
 
         let reasoning =
             output
