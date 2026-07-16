@@ -3,9 +3,7 @@
 Status: no managed sandbox backend is implemented. This note records the
 current trust boundary, why weaker mechanisms are rejected, and the evidence
 rules any future backend must satisfy. Interface signatures and platform
-mechanisms are deliberately not specified here until implementation starts;
-that research lives beside the future implementation in
-[src/Galatea.App/Sandbox/](../src/Galatea.App/Sandbox/README.md).
+mechanisms are deliberately not specified until implementation starts.
 
 ## Current Boundary
 
@@ -21,7 +19,7 @@ Until that exists:
   accepted only with the literal `unconfined: true`, so the owner asserts the
   missing boundary rather than inheriting it silently.
 - Unconfined adapters share Galatea's identity and can modify the instance
-  store; strong store integrity begins only at an OS boundary (I12 in
+  store; strong store integrity begins only at an OS boundary (I6 in
   [ARCHITECTURE.md](../ARCHITECTURE.md#invariants)).
 - Streamable HTTP MCP accepts one owner-selected absolute `http` or `https`
   URL, sends every request only to that exact URL, and disables redirects. It
@@ -58,7 +56,7 @@ Until that exists:
 - A future durable spawn child needs its own profile compilation, stdio MCP
   activation, backend session, and protected-store membership; the current
   child is delegation inside the parent's unconfined process
-  (ARCHITECTURE.md § Tool Access).
+  ([Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn)).
 - The generic catalog, attempt, and quiescence rules of
   [ARCHITECTURE.md](../ARCHITECTURE.md#invariants) apply unchanged. The
   process layer adds only evidence mapping: a completed exit (including
@@ -68,7 +66,7 @@ Until that exists:
   stdout/stderr are diagnostic evidence, never a completed result or proof of
   non-execution.
 - Recovery reconciles from durable pre-IO attempt identity and never starts
-  the target again (I12); authority changes create a new profile and
+  the target again (I6); authority changes create a new profile and
   boundary — running processes never gain authority in place.
 - Call timeout, session close, MCP unmount, and App shutdown terminate the
   complete contained process set within a bounded cleanup deadline
