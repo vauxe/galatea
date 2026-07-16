@@ -117,6 +117,54 @@ module Mcp =
 
     let private emptyObj: obj = Dictionary<string, obj>() // serializes to {}
 
+    // One JSON-RPC 2.0 envelope validator shared by both transports.
+    type private RpcMessage =
+        | RpcUnrelated // server request/notification, or a response outside this client's integer id space
+        | RpcResponse of id: int * outcome: Result<JsonElement, exn>
+
+    let private classifyRpcMessage (root: JsonElement) : RpcMessage =
+        if root.ValueKind <> JsonValueKind.Object then
+            raise (InvalidDataException "mcp message must be a JSON object")
+
+        match root.TryGetProperty "jsonrpc" with
+        | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
+        | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
+
+        match root.TryGetProperty "method" with
+        | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
+            if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
+                raise (InvalidDataException "mcp request or notification cannot contain result or error")
+
+            RpcUnrelated // server request/notification — we advertise no client capabilities, so no response is owed
+        | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
+        | false, _ ->
+            match root.TryGetProperty "id" with
+            | true, idElement when idElement.ValueKind = JsonValueKind.Number ->
+                match idElement.TryGetInt32() with
+                | true, id ->
+                    match root.TryGetProperty "error", root.TryGetProperty "result" with
+                    | (true, error), (false, _) ->
+                        // The server is byte-untrusted: bound the error text (the success path caps content/
+                        // structuredContent; this error path must too) so a huge payload can't flood the ledger.
+                        let raw = error.GetRawText()
+
+                        let raw =
+                            if raw.Length > 2000 then
+                                raw.Substring(0, 2000) + "… (truncated)"
+                            else
+                                raw
+
+                        RpcResponse(id, Error(Exception("mcp error: " + raw)))
+                    | (false, _), (true, result) -> RpcResponse(id, Ok(result.Clone())) // Clone: detach from the disposed doc
+                    | _ ->
+                        RpcResponse(
+                            id,
+                            Error(InvalidDataException "mcp response must contain exactly one of result or error")
+                        )
+                | false, _ -> RpcUnrelated // outside the client's integer id space — necessarily unknown
+            | true, _ -> RpcUnrelated // another id type cannot identify one of this client's integer requests
+            | false, _ -> raise (InvalidDataException "mcp response must contain an id")
+
     let connect (callTimeout: TimeSpan) (t: Transport) : Client =
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
@@ -132,52 +180,16 @@ module Mcp =
         // ignored. Malformed transport bytes abort the reader so every affected waiter receives the actual cause.
         let dispatch (line: string) =
             use doc = JsonDocument.Parse line
-            let root = doc.RootElement
 
-            if root.ValueKind <> JsonValueKind.Object then
-                raise (InvalidDataException "mcp message must be a JSON object")
-
-            match root.TryGetProperty "jsonrpc" with
-            | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
-            | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
-
-            match root.TryGetProperty "method" with
-            | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
-                if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
-                    raise (InvalidDataException "mcp request or notification cannot contain result or error")
-
-                () // server request/notification — we advertise no client capabilities, so no response is owed
-            | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
-            | false, _ ->
-                match root.TryGetProperty "id" with
-                | true, idEl when idEl.ValueKind = JsonValueKind.Number ->
-                    match idEl.TryGetInt32() with
-                    | true, id ->
-                        match pending.TryRemove id with
-                        | true, tcs ->
-                            match root.TryGetProperty "error", root.TryGetProperty "result" with
-                            | (true, err), (false, _) ->
-                                // The server is byte-untrusted: bound the error text (the success path caps content/
-                                // structuredContent; this error path must too) so a huge error payload can't flood the ledger.
-                                let raw = err.GetRawText()
-
-                                let raw =
-                                    if raw.Length > 2000 then
-                                        raw.Substring(0, 2000) + "… (truncated)"
-                                    else
-                                        raw
-
-                                tcs.TrySetException(Exception("mcp error: " + raw)) |> ignore
-                            | (false, _), (true, res) -> tcs.TrySetResult(res.Clone()) |> ignore // Clone: detach from the disposed doc
-                            | _ ->
-                                tcs.TrySetException(
-                                    InvalidDataException "mcp response must contain exactly one of result or error"
-                                )
-                                |> ignore
-                        | _ -> () // unknown id — ignore
-                    | false, _ -> () // outside the client's integer id space — necessarily unknown
-                | true, _ -> () // another id type cannot identify one of this client's integer requests
-                | false, _ -> raise (InvalidDataException "mcp response must contain an id")
+            match classifyRpcMessage doc.RootElement with
+            | RpcUnrelated -> ()
+            | RpcResponse(id, outcome) ->
+                match pending.TryRemove id with
+                | true, tcs ->
+                    match outcome with
+                    | Ok result -> tcs.TrySetResult result |> ignore
+                    | Error reason -> tcs.TrySetException reason |> ignore
+                | _ -> () // unknown id — ignore
 
         let reader =
             task {
@@ -315,36 +327,12 @@ module Mcp =
         let resultFor expectedId (message: string) : JsonElement option =
             try
                 use doc = JsonDocument.Parse message
-                let root = doc.RootElement
 
-                if root.ValueKind <> JsonValueKind.Object then
-                    raise (InvalidDataException "mcp message must be a JSON object")
-
-                match root.TryGetProperty "jsonrpc" with
-                | true, version when version.ValueKind = JsonValueKind.String && version.GetString() = "2.0" -> ()
-                | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
-
-                match root.TryGetProperty "method" with
-                | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
-                    if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
-                        raise (InvalidDataException "mcp request or notification cannot contain result or error")
-
-                    None // unrelated server request/notification; this client advertises no receiving capabilities
-                | true, _ -> raise (InvalidDataException "mcp request or notification method must be a string")
-                | false, _ ->
-                    match root.TryGetProperty "id" with
-                    | true, idElement when idElement.ValueKind = JsonValueKind.Number ->
-                        match idElement.TryGetInt32() with
-                        | true, id when id <> expectedId -> None
-                        | true, _ ->
-                            match root.TryGetProperty "error", root.TryGetProperty "result" with
-                            | (true, error), (false, _) -> raise (Exception("mcp error: " + error.GetRawText()))
-                            | (false, _), (true, result) -> Some(result.Clone())
-                            | _ ->
-                                raise (InvalidDataException "mcp response must contain exactly one of result or error")
-                        | false, _ -> None
-                    | true, _ -> None
-                    | false, _ -> raise (InvalidDataException "mcp response must contain an id")
+                match classifyRpcMessage doc.RootElement with
+                | RpcUnrelated -> None
+                | RpcResponse(id, _) when id <> expectedId -> None
+                | RpcResponse(_, Ok result) -> Some result
+                | RpcResponse(_, Error reason) -> raise reason
             with :? JsonException as error ->
                 raise (InvalidDataException("mcp response is not valid JSON", error))
 
@@ -652,7 +640,7 @@ module Mcp =
         match parse args with
         | Error detail ->
             Error
-                { code = "invalid_arguments"
+                { code = "invalid_args"
                   detail = detail }
         | Ok request -> Ok(observeRpcCompletion handler request)
 
@@ -865,7 +853,7 @@ module Mcp =
                       msgs |> List.map line |> String.concat "\n"
               ) ]
 
-    // `<prefix>.resource`: no arg → resources/list; {uri} → resources/read.
+    // `<prefix>_resource`: no arg → resources/list; {uri} → resources/read.
     let private resourceHandler (blobs: BlobStore) (c: Client) request =
         task {
             match request with
@@ -883,7 +871,7 @@ module Mcp =
                 return! contentsToOutcome blobs res
         }
 
-    // `<prefix>.prompt`: no arg → prompts/list; {name [, arguments]} → prompts/get.
+    // `<prefix>_prompt`: no arg → prompts/list; {name [, arguments]} → prompts/get.
     let private promptHandler (c: Client) request =
         task {
             match request with
@@ -907,7 +895,7 @@ module Mcp =
         }
 
     // Initialize the connection, list the server's tools, and return one registry entry per tool — its name
-    // namespaced as "<prefix>.<tool>" (so two servers' tools never collide), each proxying tools/call. The whole
+    // namespaced as "<prefix>_<tool>" (so two servers' tools never collide), each proxying tools/call. The whole
     // handshake is bounded by `timeout` (so a broken server can't hang startup). A failed handshake disposes the
     // transport and preserves the concrete cause for the startup boundary to report; only a successful mount returns
     // a live Client.
@@ -918,6 +906,20 @@ module Mcp =
         (c: Client)
         : Task<Entry list * Client> =
         task {
+            // The composed name is a provider-wire value; a name outside the tool-name contract would fail every
+            // later model attempt, so an unpublishable candidate rejects the mount here instead (I5).
+            let namespaced (toolName: string) =
+                let fullName = prefix + "_" + toolName
+
+                if not (Format.isValidToolName fullName) then
+                    invalidOp (
+                        sprintf
+                            "MCP tool name '%s' cannot be published: model-facing names must match [a-zA-Z0-9_-]{1,64}"
+                            fullName
+                    )
+
+                fullName
+
             let handshake: Task<Entry list> =
                 task {
                     let! initRes =
@@ -964,7 +966,7 @@ module Mcp =
 
                             let declarationKind =
                                 match advertisedName with
-                                | Some name -> sprintf "MCP tool '%s.%s' declaration" prefix name
+                                | Some name -> sprintf "MCP tool '%s_%s' declaration" prefix name
                                 | None -> sprintf "MCP tool declaration under prefix '%s'" prefix
 
                             let declaration =
@@ -984,7 +986,7 @@ module Mcp =
                                         sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix
                                     )
 
-                            let fullName = prefix + "." + toolName
+                            let fullName = namespaced toolName
 
                             let desc =
                                 match declaration.TryGetProperty "description" with
@@ -1011,10 +1013,10 @@ module Mcp =
                     // resources / prompts: one dual-mode tool each, added only if the server advertised the MCP capability
                     let resourceEntries =
                         if hasCap "resources" then
-                            [ (prefix + ".resource",
+                            [ (namespaced "resource",
                                effectfulRpc
                                    (sprintf "mcp/%s/%s/resources:v1" protocolVersion prefix)
-                                   { tool = ToolName(prefix + ".resource")
+                                   { tool = ToolName(namespaced "resource")
                                      description =
                                        "This server's resources. Use {} to list them (uri — name), or provide a uri to read one."
                                      schema =
@@ -1026,10 +1028,10 @@ module Mcp =
 
                     let promptEntries =
                         if hasCap "prompts" then
-                            [ (prefix + ".prompt",
+                            [ (namespaced "prompt",
                                effectfulRpc
                                    (sprintf "mcp/%s/%s/prompts:v1" protocolVersion prefix)
-                                   { tool = ToolName(prefix + ".prompt")
+                                   { tool = ToolName(namespaced "prompt")
                                      description =
                                        "This server's prompts. Use {} to list them (name — description), or provide a name and optional arguments object to get one."
                                      schema =

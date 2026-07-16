@@ -370,11 +370,14 @@ module Config =
                       | "mcp" ->
                           requireKnownFields path (set [ "kind"; "command"; "args"; "url"; "prefix" ]) tool
 
+                          // The prefix becomes part of every published "<prefix>_<tool>" name, which must satisfy
+                          // the provider-wire tool-name contract; reject an unpublishable prefix at startup.
                           let prefix =
                               match optionalString path "prefix" tool with
                               | None -> None
-                              | Some value when not (String.IsNullOrWhiteSpace value) -> Some value
-                              | Some _ -> invalid (path + ".prefix") "a non-empty string when present"
+                              | Some value when Format.isValidToolName value -> Some value
+                              | Some _ ->
+                                  invalid (path + ".prefix") "letters, digits, '_' or '-' (at most 64) when present"
 
                           let transport =
                               match present "command", present "url" with

@@ -16,6 +16,20 @@ module Format =
         hash.Length = 64
         && hash |> Seq.forall (fun c -> '0' <= c && c <= '9' || 'a' <= c && c <= 'f')
 
+    // The provider-wire tool-name contract. Anthropic and OpenAI both require `^[a-zA-Z0-9_-]{1,64}$` for a
+    // published tool/function name; a name outside it fails every model attempt while the catalog is mounted.
+    // Validated where catalog names are formed (config prefixes, MCP discovery), not inside provider adapters.
+    let isValidToolName (name: string) =
+        name.Length >= 1
+        && name.Length <= 64
+        && name
+           |> Seq.forall (fun c ->
+               'a' <= c && c <= 'z'
+               || 'A' <= c && c <= 'Z'
+               || '0' <= c && c <= '9'
+               || c = '_'
+               || c = '-')
+
     let isImageMediaType (mediaType: string) =
         match mediaType with
         | "image/png"
