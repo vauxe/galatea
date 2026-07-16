@@ -1,13 +1,12 @@
 // galatea.config.example.json - copy to ~/.config/galatea/config.json, or pass a copy explicitly with --config.
 // Optional automatically discovered overrides live at ~/.config/galatea/config.local.json. Project selection never
 // grants authority; a config stored in a project is used only when selected explicitly with --config.
-// This file is JSONC: // and /* */ comments and trailing commas are allowed (parsed with System.Text.Json's lenient
-// options). Config files hold only the NAMES of env vars to read keys from (keyEnv) - never a secret.
+// Comments and trailing commas are allowed. Config stores environment-variable names in keyEnv, never secrets.
 {
   "model": {
     // The active provider NAME selects a profile below. Each profile's `kind` selects the native wire dialect:
     //   "openai"           = OpenAI Chat Completions
-    //   "openai-responses" = the OpenAI Responses API (/v1/responses; stateless, store:false)
+    //   "openai-responses" = OpenAI Responses API
     //   "anthropic"        = Anthropic Messages
     // `kind` is required so profile names can describe deployment purpose (work, local gateway, fast, reasoning, etc.)
     // instead of doubling as protocol names.
@@ -23,9 +22,7 @@
         // REQUIRED by the Anthropic API. The runtime never guesses or probes model metadata at startup.
         // OpenAI dialects omit their optional maxTokens field when unset.
         "maxTokens": 8192,
-        // Anthropic, OPTIONAL: provider/model-dependent reasoning effort. Set -> the request enables provider-native
-        // reasoning at that effort, and any replay material the provider returns is replayed across a tool-use
-        // continuation. Omit -> reasoning is not requested. A resource knob, never a disposition.
+        // OPTIONAL output effort. Omit to use the provider/model default; this does not enable a thinking mode.
         "reasoningEffort": "low",
         // REQUIRED owner-provisioned input-token limit. Startup performs no provider IO; this value defines the
         // heuristic UTF-16 code-unit envelope, while the provider remains authoritative for token accounting.
@@ -45,9 +42,7 @@
         "model": "replace-with-openai-responses-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
-        // OpenAI Responses, OPTIONAL: a reasoning model's effort ("low"/"medium"/"high"). Set → the request enables
-        // reasoning at that effort and asks for the encrypted reasoning, replayed across a tool-use continuation (the API
-        // requires it). Omit → no reasoning requested. A resource knob, never a disposition.
+        // OPTIONAL reasoning effort ("low"/"medium"/"high"). Omit to use the provider/model default.
         "reasoningEffort": "low",
         // REQUIRED owner-provisioned input-token limit.
         "contextWindow": 256000

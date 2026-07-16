@@ -388,13 +388,11 @@ let ``the Anthropic body marks the last message with a cache breakpoint on the o
 
     Expect.isFalse (lastContentItemHasCacheControl plain) "a gateway gets no message cache breakpoint"
 
-let ``the Anthropic body enables the adaptive thinking field and effort only when reasoningEffort is set (current Claude shape, no budget_tokens)``
-    ()
-    =
+let ``the Anthropic body sends effort without choosing a thinking mode`` () =
     let blobs = blobsTmp ()
 
     let msgs = (Anthropic.anthropicMessages blobs "m" [ userMessage "x" "hi" ]).Result
-    // set → thinking:{type:adaptive, display:summarized} + output_config:{effort}; the owner's effort is sent
+
     let on =
         Anthropic.anthropicBody
             "m"
@@ -405,17 +403,12 @@ let ``the Anthropic body enables the adaptive thinking field and effort only whe
             false
             (Some "high")
 
-    Expect.stringContains on "\"adaptive\"" "reasoningEffort set → adaptive thinking field enabled"
     Expect.stringContains on "\"effort\":\"high\"" "the owner's effort is sent in output_config"
-    Expect.stringContains on "\"summarized\"" "display:summarized so the reasoning summary is recallable"
-    // The current adaptive contract contains neither a fixed token budget nor a second thinking mode.
-    Expect.isFalse (on.Contains "budget_tokens") "adaptive thinking has no fixed token budget"
-    Expect.isFalse (on.Contains "enabled") "adaptive is the only emitted thinking mode"
-    // None → no thinking / output_config field (the runtime never guesses provider reasoning support)
+    Expect.isFalse (on.Contains "\"thinking\"") "effort does not guess a model-specific thinking mode"
+
     let off =
         Anthropic.anthropicBody "m" "sys" msgs (Anthropic.anthropicTools (ToolCatalog.create [])) 1024 false None
 
-    Expect.isFalse (off.Contains "\"thinking\"") "reasoningEffort None → no thinking field"
     Expect.isFalse (off.Contains "output_config") "reasoningEffort None → no output_config field"
 
 let ``Anthropic merges a tool-result message adjacent to a user message into one user message (no consecutive same-role)``
@@ -473,7 +466,7 @@ let ``the OpenAI body carries a stable prompt_cache_key derived from the standin
         (keyOf "frame B")
         "a different frame yields a different cache key (derived from the frame)"
 
-let ``a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect`` () =
+let ``a tool result image renders natively where supported and keeps a hashed handle in every dialect`` () =
     let blobs = blobsTmp ()
     let bytes = [| 1uy; 2uy; 3uy |]
     let b = (blobs.put "image/png" bytes).Result
@@ -520,6 +513,23 @@ let ``a tool result image renders natively to Anthropic and keeps a hashed handl
         oa
         (sprintf "[image %s image/png %d]" b.hash b.byteLength)
         "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
+
+    let responses =
+        OpenAiResponses.responsesBody
+            "m"
+            "sys"
+            (OpenAiResponses.responsesInput blobs "m" recent).Result
+            (OpenAiResponses.responsesTools (ToolCatalog.create []))
+            None
+            None
+
+    Expect.stringContains responses "\"type\":\"input_image\"" "Responses sends a native tool-output image"
+    Expect.stringContains responses "data:image/png;base64" "the Responses model receives the image bytes"
+
+    Expect.stringContains
+        responses
+        (sprintf "[image %s image/png %d]" b.hash b.byteLength)
+        "Responses also keeps the copyable image handle"
 
 let ``provider adapters reject an orphaned tool result instead of silently dropping semantic content`` () =
     let blobs = blobsTmp ()
@@ -811,7 +821,7 @@ let ``extractResponses reads assistant text from output_text, function_call, and
     Expect.isFalse
         (r.artifact |> Option.exists (fun s -> s.Contains "rs_1"))
         "the server item id is dropped (a store:false continuation has no persisted item)"
-    // a reasoning item WITHOUT encrypted_content (reasoning not enabled) is not captured — nothing to replay
+    // a reasoning item WITHOUT encrypted_content has no replayable provider state
     let rNoEnc =
         OpenAiResponses.extractResponses
             """{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"x"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"""
@@ -843,6 +853,20 @@ let ``extractResponses preserves the authored order of text and function calls``
                 "call:" + name)
 
     Expect.equal observed [ "content:before"; "call:run"; "content:after" ] "provider-neutral replies preserve order"
+
+let ``extractResponses preserves a refusal as authored model content`` () =
+    let response =
+        OpenAiResponses.extractResponses
+            """{"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot help with that."}]}]}"""
+
+    Expect.equal (responseText response) "I cannot help with that." "a completed refusal must not become an empty reply"
+
+let ``extractResponses rejects an unsupported output item instead of erasing it`` () =
+    Expect.throws
+        (fun () ->
+            OpenAiResponses.extractResponses """{"output":[{"type":"web_search_call"}]}"""
+            |> ignore)
+        "unsupported provider output must fail the model attempt"
 
 let ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId``
     ()
@@ -966,13 +990,12 @@ let ``the Responses body: flat tool defs (omitted when empty), owner-provisioned
     Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key"
     Expect.notEqual (keyOf "frame A") (keyOf "frame B") "a different frame yields a different cache key"
 
-let ``the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set`` () =
+let ``the Responses body sends only the configured reasoning effort`` () =
     let blobs = blobsTmp ()
 
     let input =
         (OpenAiResponses.responsesInput blobs "m" [ userMessage "x" "hi" ]).Result
-    // reasoningEffort set → reasoning.effort at that level + include asks for the encrypted reasoning (so a store:false
-    // tool-use continuation can replay it, which the API requires)
+
     let on =
         OpenAiResponses.responsesBody
             "m"
@@ -983,8 +1006,9 @@ let ``the Responses body enables reasoning (effort + encrypted_content) only whe
             (Some "high")
 
     Expect.stringContains on "\"effort\":\"high\"" "reasoningEffort set → reasoning.effort at that level"
-    Expect.stringContains on "reasoning.encrypted_content" "...and include asks for the encrypted reasoning"
-    // None → the runtime never guesses provider reasoning support: no reasoning param, no include
+    Expect.isFalse (on.Contains "\"summary\"") "effort does not implicitly request a reasoning summary"
+    Expect.isFalse (on.Contains "\"include\"") "store:false returns encrypted reasoning without the legacy include"
+
     let off =
         OpenAiResponses.responsesBody
             "m"
@@ -995,7 +1019,7 @@ let ``the Responses body enables reasoning (effort + encrypted_content) only whe
             None
 
     Expect.isFalse (off.Contains "\"reasoning\"") "reasoningEffort None → no reasoning param"
-    Expect.isFalse (off.Contains "encrypted_content") "...and no include"
+    Expect.isFalse (off.Contains "\"include\"") "no legacy include is emitted"
 
 let ``responses reasoning item is replayed only to the same model and credential`` () =
     let blobs = blobsTmp ()
@@ -2309,8 +2333,8 @@ let tests =
                     "the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway"
                     ``the Anthropic body marks the last message with a cache breakpoint on the official host (the conversation prefix), none on a gateway``
                 testCase
-                    "the Anthropic body enables the adaptive thinking field and effort only when reasoningEffort is set (current Claude shape, no budget_tokens)"
-                    ``the Anthropic body enables the adaptive thinking field and effort only when reasoningEffort is set (current Claude shape, no budget_tokens)``
+                    "the Anthropic body sends effort without choosing a thinking mode"
+                    ``the Anthropic body sends effort without choosing a thinking mode``
                 testCase
                     "Anthropic merges a tool-result message adjacent to a user message into one user message (no consecutive same-role)"
                     ``Anthropic merges a tool-result message adjacent to a user message into one user message (no consecutive same-role)``
@@ -2318,8 +2342,8 @@ let tests =
                     "the OpenAI body carries a stable prompt_cache_key derived from the standing frame"
                     ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
                 testCase
-                    "a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect"
-                    ``a tool result image renders natively to Anthropic and keeps a hashed handle in every dialect``
+                    "a tool result image renders natively where supported and keeps a hashed handle in every dialect"
+                    ``a tool result image renders natively where supported and keeps a hashed handle in every dialect``
                 testCase
                     "provider adapters reject an orphaned tool result instead of silently dropping semantic content"
                     ``provider adapters reject an orphaned tool result instead of silently dropping semantic content``
@@ -2357,14 +2381,20 @@ let tests =
                     "extractResponses preserves the authored order of text and function calls"
                     ``extractResponses preserves the authored order of text and function calls``
                 testCase
+                    "extractResponses preserves a refusal as authored model content"
+                    ``extractResponses preserves a refusal as authored model content``
+                testCase
+                    "extractResponses rejects an unsupported output item instead of erasing it"
+                    ``extractResponses rejects an unsupported output item instead of erasing it``
+                testCase
                     "responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId"
                     ``responsesInput lays out flat sibling items and pairs a function_call to its output by the shell's ToolCallId``
                 testCase
                     "the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key"
                     ``the Responses body: flat tool defs (omitted when empty), owner-provisioned max_output_tokens, instructions omitted when empty, stable cache key``
                 testCase
-                    "the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set"
-                    ``the Responses body enables reasoning (effort + encrypted_content) only when reasoningEffort is set``
+                    "the Responses body sends only the configured reasoning effort"
+                    ``the Responses body sends only the configured reasoning effort``
                 testCase
                     "responses reasoning item is replayed only to the same model and credential"
                     ``responses reasoning item is replayed only to the same model and credential``
