@@ -630,12 +630,12 @@ module Store =
     let private effectCoordinates (ToolCallId(SemanticSeq replySequence, index)) = replySequence, index
 
     let private storedEffectAttempt (attempt: EffectAttempt) : StoredEffectAttempt =
-        { contract = attempt.contract
-          args = attempt.args
+        { contract = attempt.call.contract
+          args = attempt.call.args
           implementationDigest = attempt.implementationDigest
-          authorityRevision = attempt.authorityRevision
-          catalogRevision = attempt.catalogRevision
-          bindingSetDigest = attempt.bindingSetDigest }
+          authorityRevision = attempt.activation.authorityRevision
+          catalogRevision = attempt.activation.catalogRevision
+          bindingSetDigest = attempt.activation.bindingSetDigest }
 
     let private parseEffectAttempt
         storedReplySequence
@@ -670,13 +670,15 @@ module Store =
                 EffectAttemptProgress.Closed(sequence, outcome)
             | _ -> failwithf "effect attempt %s has inconsistent relational progress" (callIdText callId)
 
-        { callId = callId
-          contract = stored.contract
-          args = stored.args
+        { call =
+            { id = callId
+              contract = stored.contract
+              args = stored.args }
           implementationDigest = stored.implementationDigest
-          authorityRevision = stored.authorityRevision
-          catalogRevision = stored.catalogRevision
-          bindingSetDigest = stored.bindingSetDigest
+          activation =
+            { authorityRevision = stored.authorityRevision
+              catalogRevision = stored.catalogRevision
+              bindingSetDigest = stored.bindingSetDigest }
           progress = progress }
 
     let private readEffectAttemptRow (reader: SqliteDataReader) =
@@ -715,14 +717,14 @@ module Store =
 
     let private storedModelAttempt (attempt: ModelAttempt) : StoredModelAttempt =
         { frameDigest = attempt.frameDigest
-          model = attempt.model
-          provider = attempt.provider
-          endpoint = attempt.endpoint
-          credentialPrincipal = attempt.credentialPrincipal
-          authorityRevision = attempt.authorityRevision
-          catalogRevision = attempt.catalogRevision
-          toolAuthorityRevision = attempt.toolAuthorityRevision
-          bindingSetDigest = attempt.bindingSetDigest
+          model = attempt.binding.identity
+          provider = attempt.binding.provider
+          endpoint = attempt.binding.endpoint
+          credentialPrincipal = attempt.binding.credentialPrincipal
+          authorityRevision = attempt.binding.authorityRevision
+          catalogRevision = attempt.toolActivation.catalogRevision
+          toolAuthorityRevision = attempt.toolActivation.authorityRevision
+          bindingSetDigest = attempt.toolActivation.bindingSetDigest
           budgetCodeUnits = attempt.budgetCodeUnits }
 
     let private modelProgressColumns progress =
@@ -764,14 +766,16 @@ module Store =
             { id = storedId
               basedOn = SemanticSeq storedBasedOn
               frameDigest = stored.frameDigest
-              model = stored.model
-              provider = stored.provider
-              endpoint = stored.endpoint
-              credentialPrincipal = stored.credentialPrincipal
-              authorityRevision = stored.authorityRevision
-              catalogRevision = stored.catalogRevision
-              toolAuthorityRevision = stored.toolAuthorityRevision
-              bindingSetDigest = stored.bindingSetDigest
+              binding =
+                { identity = stored.model
+                  provider = stored.provider
+                  endpoint = stored.endpoint
+                  credentialPrincipal = stored.credentialPrincipal
+                  authorityRevision = stored.authorityRevision }
+              toolActivation =
+                { catalogRevision = stored.catalogRevision
+                  authorityRevision = stored.toolAuthorityRevision
+                  bindingSetDigest = stored.bindingSetDigest }
               budgetCodeUnits = stored.budgetCodeUnits
               progress = progress }
 
@@ -805,16 +809,14 @@ module Store =
         if blockingEffectCount connection transaction <> 0L then
             failwith "semantic work cannot overtake a blocking tool effect"
 
-    let private inputAdmissionAvailableInTransaction
-        (connection: SqliteConnection)
-        (transaction: SqliteTransaction)
-        =
+    let private inputAdmissionAvailableInTransaction (connection: SqliteConnection) (transaction: SqliteTransaction) =
         requireGenesis connection transaction
         let head = currentHead connection transaction
         let state = currentState connection transaction head
 
         use command = connection.CreateCommand()
         command.Transaction <- transaction
+
         command.CommandText <-
             "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE based_on=@head AND status IN ('Failed','Interrupted'));"
 
@@ -1140,22 +1142,25 @@ module Store =
         (transaction: SqliteTransaction)
         (attempt: ModelAttempt)
         =
-        requireRevision connection transaction "authority_revisions" (authorityRevisionValue attempt.authorityRevision)
+        requireRevision
+            connection
+            transaction
+            "authority_revisions"
+            (authorityRevisionValue attempt.binding.authorityRevision)
 
         requireRevision
             connection
             transaction
             "authority_revisions"
-            (authorityRevisionValue attempt.toolAuthorityRevision)
+            (authorityRevisionValue attempt.toolActivation.authorityRevision)
 
-        requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
-
-        requireBindingSet
+        requireRevision
             connection
             transaction
-            { catalogRevision = attempt.catalogRevision
-              authorityRevision = attempt.toolAuthorityRevision
-              bindingSetDigest = attempt.bindingSetDigest }
+            "catalog_revisions"
+            (catalogRevisionValue attempt.toolActivation.catalogRevision)
+
+        requireBindingSet connection transaction attempt.toolActivation
 
     let openModelAttempt (dir: string) (attempt: ModelAttempt) =
         validateModelAttemptShape attempt
@@ -1354,7 +1359,7 @@ module Store =
         use catalogCommand = connection.CreateCommand()
         catalogCommand.Transaction <- transaction
         catalogCommand.CommandText <- "SELECT catalog_json FROM catalog_revisions WHERE revision=@revision;"
-        parameter catalogCommand "@revision" (catalogRevisionValue attempt.catalogRevision)
+        parameter catalogCommand "@revision" (catalogRevisionValue attempt.toolActivation.catalogRevision)
 
         let catalog =
             match catalogCommand.ExecuteScalar() with
@@ -1451,21 +1456,27 @@ module Store =
           bindingSets = bindingSets }
 
     let private validateModelActivation (facts: ModelActivationFacts) (attempt: ModelAttempt) =
-        if not (facts.authorityRevisions.Contains attempt.authorityRevision) then
-            failwithf "unknown authority_revisions revision %s" (authorityRevisionValue attempt.authorityRevision)
+        if not (facts.authorityRevisions.Contains attempt.binding.authorityRevision) then
+            failwithf
+                "unknown authority_revisions revision %s"
+                (authorityRevisionValue attempt.binding.authorityRevision)
 
-        if not (facts.authorityRevisions.Contains attempt.toolAuthorityRevision) then
-            failwithf "unknown authority_revisions revision %s" (authorityRevisionValue attempt.toolAuthorityRevision)
+        if not (facts.authorityRevisions.Contains attempt.toolActivation.authorityRevision) then
+            failwithf
+                "unknown authority_revisions revision %s"
+                (authorityRevisionValue attempt.toolActivation.authorityRevision)
 
-        if not (facts.catalogRevisions.Contains attempt.catalogRevision) then
-            failwithf "unknown catalog_revisions revision %s" (catalogRevisionValue attempt.catalogRevision)
+        if not (facts.catalogRevisions.Contains attempt.toolActivation.catalogRevision) then
+            failwithf
+                "unknown catalog_revisions revision %s"
+                (catalogRevisionValue attempt.toolActivation.catalogRevision)
 
         if
             not (
                 facts.bindingSets.Contains(
-                    attempt.bindingSetDigest,
-                    attempt.catalogRevision,
-                    attempt.toolAuthorityRevision
+                    attempt.toolActivation.bindingSetDigest,
+                    attempt.toolActivation.catalogRevision,
+                    attempt.toolActivation.authorityRevision
                 )
             )
         then
@@ -1526,7 +1537,7 @@ module Store =
         (transaction: SqliteTransaction)
         (attempt: EffectAttempt)
         =
-        let (ToolCallId(SemanticSeq replySequence, _)) = attempt.callId
+        let (ToolCallId(SemanticSeq replySequence, _)) = attempt.call.id
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- "SELECT event_json FROM semantic_events WHERE seq=@seq;"
@@ -1540,21 +1551,20 @@ module Store =
                 let accepted =
                     readAcceptedModelAttemptForReply connection transaction (SemanticSeq replySequence)
 
-                if accepted.catalogRevision <> attempt.catalogRevision then
+                if accepted.toolActivation.catalogRevision <> attempt.activation.catalogRevision then
                     failwith "effect attempt catalog does not match its semantic reply"
 
-                if accepted.toolAuthorityRevision <> attempt.authorityRevision then
+                if
+                    accepted.toolActivation.authorityRevision
+                    <> attempt.activation.authorityRevision
+                then
                     failwith "effect attempt authority does not match its accepted model attempt"
 
-                if accepted.bindingSetDigest <> attempt.bindingSetDigest then
+                if accepted.toolActivation.bindingSetDigest <> attempt.activation.bindingSetDigest then
                     failwith "effect attempt binding set does not match its accepted model attempt"
 
                 let exactCall =
-                    ReplyPart.calls (SemanticSeq replySequence) parts
-                    |> List.exists (fun call ->
-                        call.id = attempt.callId
-                        && call.contract = attempt.contract
-                        && call.args = attempt.args)
+                    ReplyPart.calls (SemanticSeq replySequence) parts |> List.contains attempt.call
 
                 if not exactCall then
                     failwith "effect attempt does not match a call in its semantic reply"
@@ -1585,18 +1595,21 @@ module Store =
         (transaction: SqliteTransaction)
         (attempt: EffectAttempt)
         =
-        requireRevision connection transaction "authority_revisions" (authorityRevisionValue attempt.authorityRevision)
-
-        requireRevision connection transaction "catalog_revisions" (catalogRevisionValue attempt.catalogRevision)
-
-        requireBindingSet
+        requireRevision
             connection
             transaction
-            { catalogRevision = attempt.catalogRevision
-              authorityRevision = attempt.authorityRevision
-              bindingSetDigest = attempt.bindingSetDigest }
+            "authority_revisions"
+            (authorityRevisionValue attempt.activation.authorityRevision)
 
-        boundImplementation connection transaction attempt.bindingSetDigest attempt.contract
+        requireRevision
+            connection
+            transaction
+            "catalog_revisions"
+            (catalogRevisionValue attempt.activation.catalogRevision)
+
+        requireBindingSet connection transaction attempt.activation
+
+        boundImplementation connection transaction attempt.activation.bindingSetDigest attempt.call.contract
 
     let private requireEffectLineage
         (connection: SqliteConnection)
@@ -1607,12 +1620,7 @@ module Store =
         let state = currentState connection transaction head
 
         match state.phase with
-        | ToolsDue(pending, _) when
-            pending.id = attempt.callId
-            && pending.contract = attempt.contract
-            && pending.args = attempt.args
-            ->
-            ()
+        | ToolsDue(pending, _) when pending = attempt.call -> ()
         | _ -> failwith "effect attempt does not match the authoritative pending call"
 
         requireEffectCallLineage connection transaction attempt
@@ -1636,9 +1644,7 @@ module Store =
                 let attempt =
                     readAcceptedModelAttemptForReply connection transaction (SemanticSeq replySequence)
 
-                { catalogRevision = attempt.catalogRevision
-                  authorityRevision = attempt.toolAuthorityRevision
-                  bindingSetDigest = attempt.bindingSetDigest }
+                attempt.toolActivation
             | _ -> failwith "tool call does not belong to its semantic reply"
 
     let openEffectAttempt (dir: string) (attempt: EffectAttempt) : EffectAttemptOpenResult =
@@ -1649,7 +1655,7 @@ module Store =
         use transaction = connection.BeginTransaction()
         requireEffectLineage connection transaction attempt
 
-        match readEffectAttempt connection transaction attempt.callId with
+        match readEffectAttempt connection transaction attempt.call.id with
         | None ->
             if blockingEffectCount connection transaction <> 0L then
                 failwith "a tool effect cannot overtake another blocking effect"
@@ -1664,7 +1670,7 @@ module Store =
                 use insert = connection.CreateCommand()
                 insert.Transaction <- transaction
 
-                let replySequence, index = effectCoordinates attempt.callId
+                let replySequence, index = effectCoordinates attempt.call.id
 
                 insert.CommandText <-
                     "INSERT INTO effect_attempts(reply_seq, call_index, status, attempt_json) VALUES (@reply_seq, @call_index, 'Open', @attempt);"
@@ -1710,18 +1716,18 @@ module Store =
         for attempt in rows do
             match attempt.progress with
             | EffectAttemptProgress.Barrier(outcomeSequence, _) when outcomeSequence <> head ->
-                failwithf "effect barrier %s was overtaken by later semantic work" (callIdText attempt.callId)
+                failwithf "effect barrier %s was overtaken by later semantic work" (callIdText attempt.call.id)
             | EffectAttemptProgress.Open
             | EffectAttemptProgress.Barrier _ -> ()
             | EffectAttemptProgress.Closed _ ->
-                invalidOp (sprintf "closed effect attempt %s was selected as blocking" (callIdText attempt.callId))
+                invalidOp (sprintf "closed effect attempt %s was selected as blocking" (callIdText attempt.call.id))
 
             requireEffectCallLineage connection transaction attempt
 
             let expected = requiredEffectImplementation connection transaction attempt
 
             if expected <> attempt.implementationDigest then
-                failwithf "effect attempt %s implementation does not match its binding set" (callIdText attempt.callId)
+                failwithf "effect attempt %s implementation does not match its binding set" (callIdText attempt.call.id)
 
         rows
 
@@ -1843,12 +1849,12 @@ module Store =
         { replySeq = storedReplySequence
           basedOn = attempt.basedOn
           frameDigest = attempt.frameDigest
-          model = attempt.model
-          provider = attempt.provider
-          endpoint = attempt.endpoint
-          credentialPrincipal = attempt.credentialPrincipal
-          authorityRevision = attempt.authorityRevision
-          catalogRevision = attempt.catalogRevision
+          model = attempt.binding.identity
+          provider = attempt.binding.provider
+          endpoint = attempt.binding.endpoint
+          credentialPrincipal = attempt.binding.credentialPrincipal
+          authorityRevision = attempt.binding.authorityRevision
+          catalogRevision = attempt.toolActivation.catalogRevision
           artifactDigest = stored.artifactDigest
           artifact = stored.artifact }
 

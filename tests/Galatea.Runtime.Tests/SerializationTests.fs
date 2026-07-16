@@ -59,25 +59,18 @@ let ``operational attempt records round-trip`` () =
         { id = "model-1"
           basedOn = seq 1L
           frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
+          binding = modelBinding
+          toolActivation = toolActivation
           budgetCodeUnits = 1000
           progress = ModelAttemptProgress.Open }
 
     let effectAttempt =
-        { callId = ToolCallId(seq 2L, 0)
-          contract = (contract "first").contract
-          args = ToolArgs "{}"
+        { call =
+            { id = ToolCallId(seq 2L, 0)
+              contract = (contract "first").contract
+              args = ToolArgs "{}" }
           implementationDigest = Digest "impl"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
+          activation = toolActivation
           progress = EffectAttemptProgress.Open }
 
     Expect.equal (Json.deserialize<ModelAttempt> (Json.serialize modelAttempt)) modelAttempt "model attempt round-trips"

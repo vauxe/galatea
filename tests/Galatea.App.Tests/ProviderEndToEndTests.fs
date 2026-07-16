@@ -408,12 +408,12 @@ let ``key rotation after client construction cannot split authority attempt and 
 
                 for attempt in attempts do
                     Expect.equal
-                        attempt.credentialPrincipal
-                        (ModelAdapter.credFingerprint attempt.endpoint "first-key")
+                        attempt.binding.credentialPrincipal
+                        (ModelAdapter.credFingerprint attempt.binding.endpoint "first-key")
                         "attempt lineage names the credential actually sent"
 
                     Expect.equal
-                        attempt.authorityRevision
+                        attempt.binding.authorityRevision
                         expectedAuthority.Value.Value
                         "the same captured principal derived the registered provider authority")
     finally

@@ -91,14 +91,8 @@ let private modelAttempt id basedOn =
     { id = id
       basedOn = basedOn
       frameDigest = Digest "frame"
-      model = modelBinding.identity
-      provider = modelBinding.provider
-      endpoint = modelBinding.endpoint
-      credentialPrincipal = modelBinding.credentialPrincipal
-      authorityRevision = authorityRevision
-      catalogRevision = catalog.revision
-      toolAuthorityRevision = authorityRevision
-      bindingSetDigest = toolActivation.bindingSetDigest
+      binding = modelBinding
+      toolActivation = toolActivation
       budgetCodeUnits = 1000
       progress = ModelAttemptProgress.Open }
 
@@ -132,13 +126,12 @@ let private acceptToolReply dir (definitions: ToolDefinition list) =
 let private effectAttempt callId (definition: ToolDefinition) args : EffectAttempt =
     let (ToolName name) = definition.tool
 
-    { callId = callId
-      contract = definition.contract
-      args = args
+    { call =
+        { id = callId
+          contract = definition.contract
+          args = args }
       implementationDigest = Digest("implementation:" + name)
-      authorityRevision = authorityRevision
-      catalogRevision = catalog.revision
-      bindingSetDigest = toolActivation.bindingSetDigest
+      activation = toolActivation
       progress = EffectAttemptProgress.Open }
 
 let ``the only development schema separates semantic and operational records`` () =
@@ -503,20 +496,7 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
     let state1 = accepted State.initial (semanticInput event)
     Store.commitInput dir 1000L event event.content state1 |> ignore
 
-    let attempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let attempt = modelAttempt "model-1" (seq 1L)
 
     Store.openModelAttempt dir attempt
     let parts = [ ReplyPart.Content(Text "hello") ]
@@ -553,19 +533,7 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
 
 let ``model attempt opens only for the current due head`` () =
     let attempt basedOn =
-        { id = Guid.NewGuid().ToString "N"
-          basedOn = basedOn
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+        modelAttempt (Guid.NewGuid().ToString "N") basedOn
 
     let resting = tmpDir ()
 
@@ -594,20 +562,7 @@ let ``an open model attempt owns semantic input admission`` () =
     let state1 = accepted State.initial (semanticInput first)
     Store.commitInput dir 1000L first first.content state1 |> ignore
 
-    let opened =
-        { id = "model-exact-head"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let opened = modelAttempt "model-exact-head" (seq 1L)
 
     Store.openModelAttempt dir opened
 
@@ -676,20 +631,7 @@ let ``relational model progress cannot hide an open attempt with an incomplete t
         "the rejected input leaves semantic history unchanged"
 
 let ``reply acceptance rejects contracts absent from the recorded catalog`` () =
-    let attempt id =
-        { id = id
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let attempt id = modelAttempt id (seq 1L)
 
     let reject id part =
         let dir = tmpDir ()
@@ -720,22 +662,9 @@ let ``effect completion closes the open attempt with ToolResolved atomically`` (
 
     let definition = contract "first"
 
-    let modelAttempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let openedModelAttempt = modelAttempt "model-1" (seq 1L)
 
-    Store.openModelAttempt dir modelAttempt
+    Store.openModelAttempt dir openedModelAttempt
 
     let callId = ToolCallId(seq 2L, 0)
 
@@ -743,17 +672,11 @@ let ``effect completion closes the open attempt with ToolResolved atomically`` (
     let reply = Reply parts
 
     let state2 = accepted state1 reply
-    Store.acceptModelReply dir modelAttempt.id 1001L parts state2 None |> ignore
 
-    let attempt =
-        { callId = callId
-          contract = definition.contract
-          args = ToolArgs "{}"
-          implementationDigest = Digest "implementation:first"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    Store.acceptModelReply dir openedModelAttempt.id 1001L parts state2 None
+    |> ignore
+
+    let attempt = effectAttempt callId definition (ToolArgs "{}")
 
     Expect.equal (Store.openEffectAttempt dir attempt) EffectAttemptOpened "attempt opens once"
     Expect.equal (Store.openEffectAttempt dir attempt) (EffectAttemptExists attempt) "an open attempt is never reopened"
@@ -782,39 +705,22 @@ let ``effect opening refuses a changed implementation binding before dispatch`` 
     let state1 = accepted State.initial (semanticInput inputEvent)
     Store.commitInput dir 1000L inputEvent inputEvent.content state1 |> ignore
 
-    let modelAttempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let openedModelAttempt = modelAttempt "model-1" (seq 1L)
 
-    Store.openModelAttempt dir modelAttempt
+    Store.openModelAttempt dir openedModelAttempt
     let callId = ToolCallId(seq 2L, 0)
 
     let parts = [ ReplyPart.ToolCall(definition.contract, ToolArgs "{}") ]
     let reply = Reply parts
 
     let state2 = accepted state1 reply
-    Store.acceptModelReply dir modelAttempt.id 1001L parts state2 None |> ignore
+
+    Store.acceptModelReply dir openedModelAttempt.id 1001L parts state2 None
+    |> ignore
 
     let attempt =
-        { callId = callId
-          contract = definition.contract
-          args = ToolArgs "{}"
-          implementationDigest = Digest "new-implementation"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+        { effectAttempt callId definition (ToolArgs "{}") with
+            implementationDigest = Digest "new-implementation" }
 
     Expect.equal
         (Store.openEffectAttempt dir attempt)
@@ -827,22 +733,9 @@ let ``effect attempt must match the authoritative pending call`` () =
     let state1 = accepted State.initial (semanticInput inputEvent)
     Store.commitInput dir 1000L inputEvent inputEvent.content state1 |> ignore
 
-    let modelAttempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let openedModelAttempt = modelAttempt "model-1" (seq 1L)
 
-    Store.openModelAttempt dir modelAttempt
+    Store.openModelAttempt dir openedModelAttempt
     let definition = contract "first"
     let callId = ToolCallId(seq 2L, 0)
 
@@ -852,17 +745,13 @@ let ``effect attempt must match the authoritative pending call`` () =
     let reply = Reply parts
 
     let state2 = accepted state1 reply
-    Store.acceptModelReply dir modelAttempt.id 1001L parts state2 None |> ignore
+
+    Store.acceptModelReply dir openedModelAttempt.id 1001L parts state2 None
+    |> ignore
 
     let mismatched =
-        { callId = callId
-          contract = definition.contract
-          args = ToolArgs "{\"expected\":false}"
-          implementationDigest = Digest "impl"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+        { effectAttempt callId definition (ToolArgs "{\"expected\":false}") with
+            implementationDigest = Digest "impl" }
 
     Expect.throws
         (fun () -> Store.openEffectAttempt dir mismatched |> ignore)
@@ -874,20 +763,7 @@ let ``delivery remains pending until its sequence is acknowledged`` () =
     let state1 = accepted State.initial (semanticInput event)
     Store.commitInput dir 1000L event event.content state1 |> ignore
 
-    let attempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let attempt = modelAttempt "model-1" (seq 1L)
 
     Store.openModelAttempt dir attempt
     let parts = [ ReplyPart.Content(Text "hello") ]
@@ -1058,15 +934,7 @@ let ``a quiescence barrier prevents a later model attempt`` () =
     let state2 = accepted state1 (Reply parts)
     Store.acceptModelReply dir "model-1" 1001L parts state2 None |> ignore
 
-    let effect =
-        { callId = callId
-          contract = definition.contract
-          args = args
-          implementationDigest = Digest "implementation:first"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    let effect = effectAttempt callId definition args
 
     Store.openEffectAttempt dir effect |> ignore
     let outcome, observation = returnedMayStillRun [ Text "done" ]
@@ -1095,17 +963,7 @@ let ``a quiescence barrier prevents a later tool effect attempt`` () =
     Store.acceptModelReply dir "model-1" 1001L parts state2 None |> ignore
     let firstId = ToolCallId(seq 2L, 0)
 
-    let effect callId (definition: ToolDefinition) : EffectAttempt =
-        let (ToolName name) = definition.tool
-
-        { callId = callId
-          contract = definition.contract
-          args = args
-          implementationDigest = Digest("implementation:" + name)
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    let effect callId (definition: ToolDefinition) : EffectAttempt = effectAttempt callId definition args
 
     Store.openEffectAttempt dir (effect firstId first) |> ignore
     let outcome, observation = returnedMayStillRun [ Text "done" ]
@@ -1207,28 +1065,20 @@ let ``blocking effect reads prove the complete originating call lineage`` () =
     let state2 = accepted state1 (Reply parts)
     Store.acceptModelReply dir "model-1" 1001L parts state2 None |> ignore
 
-    let effect =
-        { callId = callId
-          contract = definition.contract
-          args = args
-          implementationDigest = Digest "implementation:first"
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          progress = EffectAttemptProgress.Open }
+    let effect = effectAttempt callId definition args
 
     Store.openEffectAttempt dir effect |> ignore
 
     use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
     connection.Open()
     use command = connection.CreateCommand()
+    command.CommandText <- "SELECT attempt_json FROM effect_attempts WHERE reply_seq=2 AND call_index=0;"
+    let persisted = command.ExecuteScalar() :?> string
     command.CommandText <- "UPDATE effect_attempts SET attempt_json=@attempt WHERE reply_seq=2 AND call_index=0;"
 
     command.Parameters.AddWithValue(
         "@attempt",
-        Json.serialize
-            { effect with
-                args = ToolArgs "{\"tampered\":true}" }
+        replaceJsonProperty persisted "args" (Json.serialize (ToolArgs "{\"tampered\":true}"))
     )
     |> ignore
 
@@ -1257,6 +1107,14 @@ let ``model attempt JSON contains only immutable dispatch lineage`` () =
     Expect.stringContains json "budgetCodeUnits" "the persisted lineage uses the domain unit name"
     Expect.isFalse (json.Contains("budgetChars", StringComparison.Ordinal)) "the dispatch lineage has one budget field"
 
+    Expect.isFalse
+        (json.Contains("\"binding\"", StringComparison.Ordinal))
+        "storage remains independent of runtime grouping"
+
+    Expect.isFalse
+        (json.Contains("\"toolActivation\"", StringComparison.Ordinal))
+        "storage remains independent of runtime grouping"
+
 let ``effect attempt JSON contains only immutable dispatch lineage`` () =
     let dir = tmpDir ()
     let first = contract "first"
@@ -1277,6 +1135,8 @@ let ``effect attempt JSON contains only immutable dispatch lineage`` () =
         "semantic coordinates are not duplicated"
 
     Expect.isFalse (json.Contains("progress", StringComparison.OrdinalIgnoreCase)) "mutable progress is not duplicated"
+    Expect.isFalse (json.Contains("\"call\"", StringComparison.Ordinal)) "storage keeps semantic coordinates relational"
+    Expect.isFalse (json.Contains("\"activation\"", StringComparison.Ordinal)) "storage keeps flat immutable lineage"
 
 let ``recovery rejects a failed model attempt with invalid authority lineage`` () =
     let dir = tmpDir ()
@@ -1413,20 +1273,7 @@ let ``relational model progress rejects acceptance without reply lineage`` () =
     let state1 = accepted State.initial (semanticInput event)
     Store.commitInput dir 1000L event event.content state1 |> ignore
 
-    let attempt =
-        { id = "model-1"
-          basedOn = seq 1L
-          frameDigest = Digest "frame"
-          model = modelBinding.identity
-          provider = modelBinding.provider
-          endpoint = modelBinding.endpoint
-          credentialPrincipal = modelBinding.credentialPrincipal
-          authorityRevision = authorityRevision
-          catalogRevision = catalog.revision
-          toolAuthorityRevision = authorityRevision
-          bindingSetDigest = toolActivation.bindingSetDigest
-          budgetCodeUnits = 1000
-          progress = ModelAttemptProgress.Open }
+    let attempt = modelAttempt "model-1" (seq 1L)
 
     Store.openModelAttempt dir attempt
     use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
@@ -1532,9 +1379,7 @@ let tests =
                 testCase
                     "semantic append requires authoritative genesis"
                     ``semantic append requires authoritative genesis``
-                testCase
-                    "recovery requires authoritative genesis"
-                    ``recovery requires authoritative genesis``
+                testCase "recovery requires authoritative genesis" ``recovery requires authoritative genesis``
                 testCase
                     "model reply closes its attempt and binds artifact and delivery atomically"
                     ``model reply closes its attempt and binds artifact and delivery atomically``
