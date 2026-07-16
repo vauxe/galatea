@@ -1403,7 +1403,7 @@ let ``recovery preflight fails before interrupting attempts or delivering output
         connection.Open()
         use command = connection.CreateCommand()
 
-        command.CommandText <- "INSERT INTO deliveries(seq, text, status) VALUES (1, 'not a reply', 'Pending');"
+        command.CommandText <- "INSERT INTO deliveries(seq, status) VALUES (1, 'Pending');"
 
         command.ExecuteNonQuery() |> ignore
 

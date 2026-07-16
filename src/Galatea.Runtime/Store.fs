@@ -64,6 +64,15 @@ module Store =
 
     let private callIdText (ToolCallId(SemanticSeq sequence, index)) = sprintf "%d:%d" sequence index
 
+    // The expressed text of a committed reply, rendered the same way at admission (to decide whether a delivery is
+    // owed) and at read (to produce it). Nothing derived is stored.
+    let private renderedReplyText (parts: ReplyPart list) =
+        parts
+        |> List.choose (function
+            | ReplyPart.Content value -> Some(ContentPart.render value)
+            | ReplyPart.ToolCall _ -> None)
+        |> String.concat ""
+
     let private openConnectionWithMode mode (dir: string) =
         let builder = SqliteConnectionStringBuilder()
         builder.DataSource <- statePath dir
@@ -204,7 +213,6 @@ module Store =
             CREATE UNIQUE INDEX effect_attempts_one_blocking ON effect_attempts((1)) WHERE status IN ('Open','Barrier');
             CREATE TABLE deliveries (
                 seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
-                text TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('Pending','Delivered'))
             );
             CREATE INDEX deliveries_pending ON deliveries(seq) WHERE status='Pending';
@@ -296,6 +304,12 @@ module Store =
 
         if snapshotColumns <> expectedSnapshotColumns then
             failwith "state.sqlite uses an unsupported development snapshot schema; choose a new store"
+
+        let deliveryColumns = columnNames connection "deliveries"
+        let expectedDeliveryColumns = set [ "seq"; "status" ]
+
+        if deliveryColumns <> expectedDeliveryColumns then
+            failwith "state.sqlite uses an unsupported development delivery schema; choose a new store"
 
         let identity = readStoreIdentity connection
         let presentIndexes = indexDefinitions connection
@@ -1402,19 +1416,13 @@ module Store =
             command.ExecuteNonQuery() |> ignore
         | None -> ()
 
-        let text =
-            parts
-            |> List.choose (function
-                | ReplyPart.Content value -> Some(ContentPart.render value)
-                | _ -> None)
-            |> String.concat ""
-
-        if text <> "" then
+        // Delivery text derives from the committed reply whenever it is read; only the pending cursor is stored.
+        // A reply that renders to nothing expressed owes no delivery.
+        if renderedReplyText parts <> "" then
             use command = connection.CreateCommand()
             command.Transaction <- transaction
-            command.CommandText <- "INSERT INTO deliveries(seq, text, status) VALUES (@seq, @text, 'Pending');"
+            command.CommandText <- "INSERT INTO deliveries(seq, status) VALUES (@seq, 'Pending');"
             parameter command "@seq" (sequenceValue sequence)
-            parameter command "@text" text
             command.ExecuteNonQuery() |> ignore
 
         writeSnapshot connection transaction sequence state
@@ -1955,16 +1963,15 @@ module Store =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, d.seq, d.text, s.event_json FROM deliveries d LEFT JOIN semantic_events s ON s.seq=d.seq LEFT JOIN model_attempts m ON m.reply_seq=d.seq AND m.status='Accepted' WHERE d.status='Pending' ORDER BY d.seq;"
+            "SELECT m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, d.seq, s.event_json FROM deliveries d LEFT JOIN semantic_events s ON s.seq=d.seq LEFT JOIN model_attempts m ON m.reply_seq=d.seq AND m.status='Accepted' WHERE d.status='Pending' ORDER BY d.seq;"
 
         use reader = command.ExecuteReader()
-        let rows = ResizeArray<PendingDelivery * string option * ModelAttempt option>()
+        let rows = ResizeArray<SemanticSeq * string option * ModelAttempt option>()
 
         while reader.Read() do
             rows.Add(
-                { sequence = SemanticSeq(reader.GetInt64 6)
-                  text = reader.GetString 7 },
-                (if reader.IsDBNull 8 then None else Some(reader.GetString 8)),
+                SemanticSeq(reader.GetInt64 6),
+                (if reader.IsDBNull 7 then None else Some(reader.GetString 7)),
                 (if reader.IsDBNull 0 then
                      None
                  else
@@ -1973,23 +1980,16 @@ module Store =
 
         reader.Close()
 
-        for delivery, eventJson, acceptedAttempt in rows do
-            let expected =
-                match eventJson |> Option.map Json.deserialize<Event> with
-                | Some(Reply parts) when acceptedAttempt.IsSome ->
-                    parts
-                    |> List.choose (function
-                        | ReplyPart.Content value -> Some(ContentPart.render value)
-                        | _ -> None)
-                    |> String.concat ""
-                | Some(Reply _) ->
-                    failwithf "semantic reply %d has no accepted model attempt" (sequenceValue delivery.sequence)
-                | _ -> failwithf "pending delivery at %A does not reference a semantic reply" delivery.sequence
-
-            if expected = "" || delivery.text <> expected then
-                failwithf "pending delivery at %A does not match its semantic reply" delivery.sequence
-
-        rows |> Seq.map (fun (delivery, _, _) -> delivery) |> List.ofSeq
+        rows
+        |> Seq.map (fun (sequence, eventJson, acceptedAttempt) ->
+            match eventJson |> Option.map Json.deserialize<Event> with
+            | Some(Reply parts) when acceptedAttempt.IsSome ->
+                match renderedReplyText parts with
+                | "" -> failwithf "pending delivery at %A does not match its semantic reply" sequence
+                | text -> { sequence = sequence; text = text }
+            | Some(Reply _) -> failwithf "semantic reply %d has no accepted model attempt" (sequenceValue sequence)
+            | _ -> failwithf "pending delivery at %A does not reference a semantic reply" sequence)
+        |> List.ofSeq
 
     let pendingDeliveries (dir: string) : PendingDelivery list =
         use connection = openConnection dir
