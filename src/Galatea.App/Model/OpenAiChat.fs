@@ -104,8 +104,9 @@ module OpenAiChat =
           "stream", box true
           "stream_options", box {| include_usage = true |}
           "prompt_cache_key", box (cacheKeyOf system) ]
+        // max_completion_tokens is the current cap field; `max_tokens` is deprecated and rejected by reasoning models.
         @ (match maxTokens with
-           | Some n -> [ "max_tokens", box n ]
+           | Some n -> [ "max_completion_tokens", box n ]
            | None -> [])
         @ (if tools.Length > 0 then
                [ "tools", box tools; "tool_choice", box "auto" ]

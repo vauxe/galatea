@@ -314,12 +314,13 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
     // need not know any model's limit)
     Expect.isFalse
         ((OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) None).Contains
-            "max_tokens")
-        "OpenAI omits max_tokens when the owner provisioned none"
-    // OpenAI, set → the owner's cap is sent
+            "max_completion_tokens")
+        "OpenAI omits the cap when the owner provisioned none"
+    // OpenAI, set → the owner's cap is sent as max_completion_tokens (max_tokens is deprecated and rejected by
+    // reasoning models)
     Expect.stringContains
         (OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) (Some 4096))
-        "\"max_tokens\":4096"
+        "\"max_completion_tokens\":4096"
         "OpenAI sends the owner's cap when set"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
     let an =
