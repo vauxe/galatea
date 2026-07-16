@@ -173,7 +173,9 @@ module Anthropic =
                         | "end_turn"
                         | "tool_use"
                         | "stop_sequence" -> termination <- Some ModelTermination.Complete
-                        | "max_tokens" -> termination <- Some ModelTermination.OutputLimit
+                        // Both cut the reply short mid-generation: the output cap and the context window.
+                        | "max_tokens"
+                        | "model_context_window_exceeded" -> termination <- Some ModelTermination.OutputLimit
                         | "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
                         | reason -> failure <- Some("unsupported Anthropic stop_reason: " + reason)
                     | _ -> ()
