@@ -43,7 +43,7 @@ let ``ConsoleUi committed delivery carries its stable semantic sequence`` () =
         "{\"sequence\":42,\"text\":\"done\\n[reply 999] forged\"}"
         "one JSONL record carries the sequence and escapes model-controlled framing"
 
-let ``ConsoleUi ingress applies backpressure instead of dropping accepted input`` () =
+let ``ConsoleUi ingress applies backpressure instead of dropping queued input`` () =
     let inbox = ConsoleUi.createInbox 1
 
     let first =
@@ -56,16 +56,97 @@ let ``ConsoleUi ingress applies backpressure instead of dropping accepted input`
             inputId = InputId "second"
             content = [ Text "two" ] }
 
-    Expect.isTrue (inbox.Writer.TryWrite first) "the available slot accepts the first input"
-    let waiting = inbox.Writer.WriteAsync(second).AsTask()
+    Expect.isTrue
+        (ConsoleUi.enqueue inbox ignore first |> _.GetAwaiter().GetResult())
+        "the available slot accepts the first input"
+
+    let waiting = ConsoleUi.enqueue inbox ignore second
     Expect.isFalse waiting.IsCompleted "a full queue waits instead of dropping or overwriting"
 
+    let reader = ConsoleUi.reader inbox
     let mutable read = Unchecked.defaultof<AuthenticatedInput>
-    Expect.isTrue (inbox.Reader.TryRead(&read)) "the loop can consume the queued input"
+    Expect.isTrue (reader.TryRead(&read)) "the loop can consume the queued input"
     Expect.equal read first "FIFO order is preserved"
-    waiting.WaitAsync(TimeSpan.FromSeconds 1.0).GetAwaiter().GetResult()
-    Expect.isTrue (inbox.Reader.TryRead(&read)) "freeing capacity admits the waiting input"
+
+    Expect.isTrue
+        (waiting.WaitAsync(TimeSpan.FromSeconds 1.0).GetAwaiter().GetResult())
+        "the waiting writer completes after capacity is available"
+
+    Expect.isTrue (reader.TryRead(&read)) "freeing capacity admits the waiting input"
     Expect.equal read second "the backpressured input is preserved exactly"
+
+let ``ConsoleUi shutdown drains queued input and refuses waiting writers`` () =
+    let inbox = ConsoleUi.createInbox 1
+
+    let input id text =
+        { inputId = InputId id
+          principal = Principal "person"
+          content = [ Text text ] }
+
+    let first = input "first" "one"
+    let second = input "second" "two"
+    let refused = ResizeArray<AuthenticatedInput>()
+
+    Expect.isTrue
+        (ConsoleUi.enqueue inbox refused.Add first |> _.GetAwaiter().GetResult())
+        "the first input enters the adapter queue"
+
+    let waiting = ConsoleUi.enqueue inbox refused.Add second
+    Expect.isFalse waiting.IsCompleted "the full queue holds the later writer at its boundary"
+
+    Expect.equal
+        (ConsoleUi.closeAndDrainInbox inbox)
+        [ first ]
+        "shutdown exposes every input already owned by the adapter"
+
+    Expect.isFalse
+        (waiting.WaitAsync(TimeSpan.FromSeconds 1.0).GetAwaiter().GetResult())
+        "a writer waiting at the boundary is explicitly refused"
+
+    Expect.isFalse
+        (ConsoleUi.enqueue inbox refused.Add (input "late" "three")
+         |> _.GetAwaiter().GetResult())
+        "shutdown explicitly refuses later input"
+
+    Expect.sequenceEqual refused [ second; input "late" "three" ] "every refused writer is reported before returning"
+
+let ``ConsoleUi runner accounts for queued and waiting input when runtime work fails`` () =
+    let inbox = ConsoleUi.createInbox 1
+
+    let queued =
+        { inputId = InputId "pending"
+          principal = Principal "person"
+          content = [ Text "not admitted" ] }
+
+    Expect.isTrue
+        (ConsoleUi.enqueue inbox ignore queued |> _.GetAwaiter().GetResult())
+        "the adapter owns one queued input"
+
+    let reported = ResizeArray<AuthenticatedInput>()
+
+    let waitingInput =
+        { queued with
+            inputId = InputId "waiting" }
+
+    let waiting = ConsoleUi.enqueue inbox reported.Add waitingInput
+    Expect.isFalse waiting.IsCompleted "a second producer write is waiting when runtime work fails"
+
+    let failed =
+        ConsoleUi.runAndDrain inbox reported.Add (fun () ->
+            Task.FromException<int>(InvalidOperationException "runtime failed"))
+
+    Expect.throws (fun () -> failed.GetAwaiter().GetResult() |> ignore) "runtime failure remains visible"
+
+    Expect.isFalse
+        (waiting.WaitAsync(TimeSpan.FromSeconds 1.0).GetAwaiter().GetResult())
+        "failure explicitly refuses the waiting writer"
+
+    Expect.sequenceEqual
+        reported
+        [ waitingInput; queued ]
+        "failure waits for the refused writer, then reports the buffered input"
+
+    Expect.isTrue (ConsoleUi.reader inbox).Completion.IsCompleted "failure completes the inbox"
 
 let ``FrameFit charges maximal coordinates and principal for both progress frontiers`` () =
     let catalog = ToolCatalog.create []
@@ -205,8 +286,14 @@ let tests =
                     "ConsoleUi committed delivery carries its stable semantic sequence"
                     ``ConsoleUi committed delivery carries its stable semantic sequence``
                 testCase
-                    "ConsoleUi ingress applies backpressure instead of dropping accepted input"
-                    ``ConsoleUi ingress applies backpressure instead of dropping accepted input``
+                    "ConsoleUi ingress applies backpressure instead of dropping queued input"
+                    ``ConsoleUi ingress applies backpressure instead of dropping queued input``
+                testCase
+                    "ConsoleUi shutdown drains queued input and refuses waiting writers"
+                    ``ConsoleUi shutdown drains queued input and refuses waiting writers``
+                testCase
+                    "ConsoleUi runner accounts for queued and waiting input when runtime work fails"
+                    ``ConsoleUi runner accounts for queued and waiting input when runtime work fails``
                 testCase
                     "FrameFit charges maximal coordinates and principal for both progress frontiers"
                     ``FrameFit charges maximal coordinates and principal for both progress frontiers``
