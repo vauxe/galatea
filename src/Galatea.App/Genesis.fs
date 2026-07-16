@@ -65,11 +65,10 @@ module Genesis =
         | None ->
             let created = fromRole roleIdentity projectIdentity roleDir createdAt
             admit created
-            Store.createGenesis dir created State.initial
+            Store.createGenesis dir created
             created
 
-    let core (record: GenesisRecord) : Genesis =
-        { constitution = [ Text record.constitution ] }
+    let core = GenesisRecord.core
 
     let private writeProjection (dir: string) (name: string) (text: string) =
         let path = Path.Combine(dir, name)

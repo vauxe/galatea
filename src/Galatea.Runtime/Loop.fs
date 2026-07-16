@@ -717,10 +717,10 @@ module Loop =
 
         advance 0 live
 
-    let private inputAdmissionAvailable live =
-        match live.semanticState.phase, live.block with
-        | Rest, OperationalBlock.Ready
-        | ModelDue, OperationalBlock.ModelPaused -> true
+    let private inputAdmissionAvailable env live =
+        match live.block with
+        | OperationalBlock.Ready
+        | OperationalBlock.ModelPaused -> Store.inputAdmissionAvailable env.storeDir
         | _ -> false
 
     let private acceptInput env live (input: AuthenticatedInput) =
@@ -737,7 +737,7 @@ module Loop =
                 | Some ExistingConflict ->
                     do! env.output.notify (InputRefused "principal/inputId was reused with different content")
                     return live
-                | None when not (inputAdmissionAvailable live) ->
+                | None when not (inputAdmissionAvailable env live) ->
                     do! env.output.notify (InputRefused "input cannot overtake active semantic cadence")
                     return live
                 | None ->
@@ -787,6 +787,12 @@ module Loop =
                                     return live
             }
 
+    let private requireStoreGenesis env =
+        match Store.readGenesis env.storeDir with
+        | Some record when env.genesis = GenesisRecord.core record -> ()
+        | Some _ -> invalidOp "loop genesis does not match the authoritative store genesis"
+        | None -> invalidOp "loop requires authoritative store genesis"
+
     let private resume env (recovered: Persistence.RecoveryPlan) =
         task {
             let history =
@@ -812,6 +818,7 @@ module Loop =
         }
 
     let private recover env =
+        requireStoreGenesis env
         let recovered = Persistence.recover env.storeDir
         Persistence.requireStore env.storeDir recovered |> resume env
 
@@ -954,6 +961,7 @@ module Loop =
 
     let runRecovered env recovered inbox =
         task {
+            requireStoreGenesis env
             let plan = Persistence.requireStore env.storeDir recovered
             let! initial = resume env plan
             return! runFrom env initial inbox

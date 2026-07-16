@@ -322,6 +322,16 @@ let ``a consumed wake instant cannot be rearmed`` () =
     let dir = tmpDir ()
     Store.init dir
 
+    Store.createGenesis
+        dir
+        { roleIdentity = "test-role"
+          projectIdentity = "test-project"
+          constitutionSource = "test"
+          constitution = "test"
+          profileSource = None
+          profile = None
+          createdAt = Instant 0L }
+
     let state =
         Decide.decide State.initial (Input(due.principal, due.content))
         |> Option.defaultWith (fun () -> failtest "the canonical wake input should be admissible")
