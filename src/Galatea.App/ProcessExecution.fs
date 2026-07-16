@@ -884,12 +884,12 @@ module ProcessSessions =
         | Ok request -> Ok(observed handler request)
 
     let private reconcileRun baseDirectory (attempt: EffectAttempt) =
-        match parseRun baseDirectory attempt.args with
+        match parseRun baseDirectory attempt.call.args with
         | Error _ -> Task.FromResult InvocationStopped
         | Ok _ -> Task.FromResult(StillUnknown "process sessions are process-local and are not recovered after a crash")
 
     let private reconcileSession (host: Host) (attempt: EffectAttempt) =
-        match parseSession attempt.args with
+        match parseSession attempt.call.args with
         | Error _ -> Task.FromResult InvocationStopped
         | Ok(Io request) -> host.ReconcileSessionAsync request.session
         | Ok(Close session) -> host.ReconcileSessionAsync session
