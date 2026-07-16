@@ -1,10 +1,10 @@
 # Galatea
 
-Galatea is a self-hosted minimal continuous-agent substrate for stateless
-large language models. One transactional instance store keeps semantic history
-and operational evidence distinct; a pure core assembles model views and emits
-pending tool calls, while the runtime and adapters authorize execution and
-record honest effect outcomes.
+Galatea is a self-hosted minimal continuous-agent substrate for model calls
+whose state is not trusted as durable. One transactional instance store keeps
+semantic history and operational evidence distinct; a pure core assembles
+model views and emits pending tool calls, while the runtime and adapters
+authorize execution and record honest effect outcomes.
 
 In the default runtime, the model remains the only component that chooses what
 to say or which tools to call. The runtime supplies continuity, persistence,
@@ -67,16 +67,15 @@ operational records: model/effect attempts, authority/catalog revisions, deliver
 
 Implemented:
 
-- The full substrate described by ARCHITECTURE.md invariants I1–I14: one
-  SQLite instance store (`schema_version` 1; incompatible versions are
-  rejected and invariant-bearing store shape is validated at startup),
-  append-only semantic history,
-  idempotent serialized
-  ingress, attempt-before-IO model dispatch and tool effects, three-state tool
-  outcomes with independent quiescence barriers, reconcile-only recovery, and
-  commit-before-delivery output. If the interactive runner cannot clear a
-  retained barrier, it reports blocked and exits nonzero rather than claiming
-  the instance is at rest.
+- One SQLite instance store (`schema_version` 1) with transactional,
+  recoverable initialization, authoritative genesis, append-only semantic
+  history, and separately linked operational evidence. Incompatible versions
+  and invalid store lineage fail closed.
+- Idempotent serialized input admission, attempt-before-IO model dispatch and
+  tool effects, three-state tool outcomes with independent quiescence barriers,
+  reconcile-only recovery, and commit-before-delivery output. Pending console
+  input is backpressured while running and explicitly accounted for when the
+  runner stops.
 - Frame admission with content-addressed blobs, explicit elision, and bounded
   exact `recall` over memory, history, blobs, and provider artifacts.
 - Built-in tools: `recall`, `status`, `remember`/`retire`,
@@ -91,8 +90,7 @@ Implemented:
   OpenAI Responses, and OpenAI ChatGPT-over-Responses (ChatGPT subscription
   via `codex login`, no API key).
 
-Deferred (ARCHITECTURE.md guards G1–G4 constrain the retry, lifecycle,
-blob-GC, and durable-spawn items below):
+Deferred:
 
 - A fenced model-dispatch retry protocol — today one semantic frontier admits
   one physical attempt; an ambiguous failure pauses until admitted input
