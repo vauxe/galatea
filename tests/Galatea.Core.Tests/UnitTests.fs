@@ -772,6 +772,18 @@ let ``core content and elision projections do not name an App retrieval tool`` (
     Expect.stringContains rendered reference.blob.hash "the exact content address remains visible"
     Expect.stringContains rendered "1..3" "the exact omitted semantic range remains visible"
 
+let ``standing material is attributed to the App without inventing model authorship`` () =
+    let rendered =
+        Assemble.frameSystem (genesis []) (standing [ Text "owner seed or committed memory" ])
+        |> List.map ContentPart.render
+        |> String.concat ""
+
+    Expect.stringContains rendered "App-supplied" "the frame identifies the boundary that furnished standing material"
+
+    Expect.isFalse
+        (rendered.Contains("model-authored", System.StringComparison.Ordinal))
+        "opaque standing material cannot claim one author for mixed provenance"
+
 let tests =
     testList
         "Galatea.Core.UnitTests"
@@ -877,4 +889,7 @@ let tests =
                     ``overflowing artifact replacement cannot retain stale metadata``
                 testCase
                     "core content and elision projections do not name an App retrieval tool"
-                    ``core content and elision projections do not name an App retrieval tool`` ] ]
+                    ``core content and elision projections do not name an App retrieval tool``
+                testCase
+                    "standing material is attributed to the App without inventing model authorship"
+                    ``standing material is attributed to the App without inventing model authorship`` ] ]

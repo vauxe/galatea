@@ -669,7 +669,7 @@ let ``a user message carries its sender (the API has no sender field), and conse
     // ...and the two same-role user messages coalesce into a single user message (no consecutive-user-role on the wire)
     Expect.equal (List.length msgs) 1 "consecutive user messages merge into one user message"
 
-let ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])`` () =
+let ``an empty assistant reply remains an explicit turn without rendering empty native content`` () =
     let blobs = blobsTmp ()
     // an empty model reply (no text, no calls) landed in the tail; a later model call must still produce a valid Anthropic body
     let recent =
@@ -680,11 +680,13 @@ let ``an empty assistant reply does not render an empty content array (Anthropic
             artifact = None }
           userMessage "ada" "still there?" ]
 
+    let messages = (ModelAdapter.anthropicMessages blobs "m" recent).Result
+
     let body =
         ModelAdapter.anthropicBody
             "m"
             "sys"
-            (ModelAdapter.anthropicMessages blobs "m" recent).Result
+            messages
             (ModelAdapter.anthropicTools (ToolCatalog.create []))
             1024
             false
@@ -692,7 +694,10 @@ let ``an empty assistant reply does not render an empty content array (Anthropic
 
     Expect.isFalse
         (body.Contains "\"content\":[]")
-        "an empty assistant message must be dropped, never rendered as content:[]"
+        "an empty assistant message must use an honest textual representation"
+
+    Expect.stringContains body "(empty reply)" "the accepted empty reply remains visible in the provider view"
+    Expect.equal (List.length messages) 3 "the empty reply preserves the boundary between the two user turns"
 
 let ``input images carry a copyable handle marker into the native request (so the model can remember them)`` () =
     let blobs = blobsTmp ()
@@ -2351,8 +2356,8 @@ let tests =
                     "a user message carries its sender (the API has no sender field), and consecutive senders merge into one message"
                     ``a user message carries its sender (the API has no sender field), and consecutive senders merge into one message``
                 testCase
-                    "an empty assistant reply does not render an empty content array (Anthropic rejects content:[])"
-                    ``an empty assistant reply does not render an empty content array (Anthropic rejects content:[])``
+                    "an empty assistant reply remains an explicit turn without rendering empty native content"
+                    ``an empty assistant reply remains an explicit turn without rendering empty native content``
                 testCase
                     "input images carry a copyable handle marker into the native request (so the model can remember them)"
                     ``input images carry a copyable handle marker into the native request (so the model can remember them)``
