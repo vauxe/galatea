@@ -8,10 +8,8 @@ authorize execution and record honest effect outcomes.
 
 In the default runtime, the model remains the only component that chooses what
 to say or which tools to call. The runtime supplies continuity, persistence,
-tool execution, and honest failure reporting. Prefer precise terms such as
-**runtime**, **loop**, **semantic history**, **operational record**,
-**instance store**, **owner authority**, **tool access**, or **provider
-adapter**.
+tool execution, and honest failure reporting. The precise vocabulary is the
+terms table in [ARCHITECTURE.md § Terms](ARCHITECTURE.md#terms).
 
 ## Read First
 
