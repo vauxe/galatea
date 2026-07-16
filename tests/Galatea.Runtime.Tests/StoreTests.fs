@@ -193,7 +193,7 @@ let ``the only development schema separates semantic and operational records`` (
     let pendingPlan =
         queryPlan
             dir
-            "SELECT m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, d.seq, d.text, s.event_json FROM deliveries d LEFT JOIN semantic_events s ON s.seq=d.seq LEFT JOIN model_attempts m ON m.reply_seq=d.seq AND m.status='Accepted' WHERE d.status='Pending' ORDER BY d.seq;"
+            "SELECT m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, d.seq, s.event_json FROM deliveries d LEFT JOIN semantic_events s ON s.seq=d.seq LEFT JOIN model_attempts m ON m.reply_seq=d.seq AND m.status='Accepted' WHERE d.status='Pending' ORDER BY d.seq;"
 
     Expect.isTrue
         (pendingPlan
@@ -858,7 +858,7 @@ let ``recovery validates pending delivery before repairing its snapshot`` () =
     use command = connection.CreateCommand()
 
     command.CommandText <-
-        "UPDATE snapshots SET phase_json=@phase WHERE id=1; INSERT INTO deliveries(seq, text, status) VALUES (1, 'not a reply', 'Pending');"
+        "UPDATE snapshots SET phase_json=@phase WHERE id=1; INSERT INTO deliveries(seq, status) VALUES (1, 'Pending');"
 
     command.Parameters.AddWithValue("@phase", Json.serialize corrupt.phase)
     |> ignore
