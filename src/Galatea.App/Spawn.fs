@@ -67,7 +67,7 @@ module Spawn =
                 Store.init childDir
                 let genesisRecord = childGenesis (dependencies.clock.now ()) childDir
                 let genesis = Genesis.core genesisRecord
-                Store.createGenesis childDir genesisRecord State.initial
+                Store.createGenesis childDir genesisRecord
 
                 Store.registerAuthority
                     childDir

@@ -187,7 +187,6 @@ let private withWiredChatUsing createModel script assertion =
               profileSource = None
               profile = None
               createdAt = now0 }
-            State.initial
 
         let blobs = FileBlobStore.create dir
         let memory = FileMemory.create dir clock

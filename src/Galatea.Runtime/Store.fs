@@ -131,8 +131,11 @@ module Store =
     let private ensureSchema (connection: SqliteConnection) =
         execute connection "PRAGMA journal_mode=DELETE;"
 
-        execute
-            connection
+        use transaction = connection.BeginTransaction()
+        use schema = connection.CreateCommand()
+        schema.Transaction <- transaction
+
+        schema.CommandText <-
             """
             CREATE TABLE metadata (
                 key TEXT NOT NULL PRIMARY KEY,
@@ -219,10 +222,14 @@ module Store =
             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
             """
 
+        schema.ExecuteNonQuery() |> ignore
+
         use identity = connection.CreateCommand()
+        identity.Transaction <- transaction
         identity.CommandText <- "INSERT INTO metadata(key, value) VALUES ('store_id', @store_id);"
         parameter identity "@store_id" (Guid.NewGuid().ToString "D")
         identity.ExecuteNonQuery() |> ignore
+        transaction.Commit()
 
     let private tableNames (connection: SqliteConnection) =
         use command = connection.CreateCommand()
@@ -319,7 +326,7 @@ module Store =
 
         use connection = openConnectionWithMode mode dir
 
-        if creating then
+        if creating || Set.isEmpty (tableNames connection) then
             ensureSchema connection
         else
             validateSchema connection |> ignore
@@ -347,6 +354,14 @@ module Store =
         command.Transaction <- transaction
         command.CommandText <- "SELECT COALESCE(MAX(seq), 0) FROM semantic_events;"
         command.ExecuteScalar() |> Convert.ToInt64
+
+    let private requireGenesis (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT EXISTS(SELECT 1 FROM genesis WHERE id=1);"
+
+        if Convert.ToInt64(command.ExecuteScalar()) <> 1L then
+            failwith "semantic work requires authoritative genesis"
 
     let private requireStateHead (expected: int64) (state: State) =
         if sequenceValue state.head <> expected then
@@ -379,6 +394,7 @@ module Store =
         (event: Event)
         (state: State)
         =
+        requireGenesis connection transaction
         let head = currentHead connection transaction
         let sequence = nextSequenceValue head
         let before = currentState connection transaction head
@@ -789,15 +805,37 @@ module Store =
         if blockingEffectCount connection transaction <> 0L then
             failwith "semantic work cannot overtake a blocking tool effect"
 
-    let private requireInputAdmissionAvailable (connection: SqliteConnection) (transaction: SqliteTransaction) =
+    let private inputAdmissionAvailableInTransaction
+        (connection: SqliteConnection)
+        (transaction: SqliteTransaction)
+        =
+        requireGenesis connection transaction
+        let head = currentHead connection transaction
+        let state = currentState connection transaction head
+
         use command = connection.CreateCommand()
         command.Transaction <- transaction
-        command.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
+        command.CommandText <-
+            "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE based_on=@head AND status IN ('Failed','Interrupted'));"
 
-        if Convert.ToInt64(command.ExecuteScalar()) <> 0L then
-            failwith "semantic input admission is owned by an open model attempt"
+        parameter command "@head" head
+        let hasPause = Convert.ToInt64(command.ExecuteScalar()) = 1L
 
-        requireNoBlockingEffect connection transaction
+        match state.phase with
+        | Rest -> blockingEffectCount connection transaction = 0L
+        | ModelDue -> hasPause && blockingEffectCount connection transaction = 0L
+        | ToolsDue _ -> false
+
+    let internal inputAdmissionAvailable (dir: string) =
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+        let available = inputAdmissionAvailableInTransaction connection transaction
+        transaction.Commit()
+        available
+
+    let private requireInputAdmissionAvailable (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        if not (inputAdmissionAvailableInTransaction connection transaction) then
+            failwith "semantic input admission requires rest or a durable model pause"
 
     let checkInput (dir: string) (input: AuthenticatedInput) : ExistingInput option =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
@@ -1064,7 +1102,7 @@ module Store =
 
         transaction.Commit()
 
-    let createGenesis (dir: string) (genesis: GenesisRecord) (state: State) =
+    let createGenesis (dir: string) (genesis: GenesisRecord) =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
         use read = connection.CreateCommand()
@@ -1082,7 +1120,7 @@ module Store =
             insert.CommandText <- "INSERT INTO genesis(id, genesis_json) VALUES (1, @genesis);"
             parameter insert "@genesis" json
             insert.ExecuteNonQuery() |> ignore
-            writeSnapshot connection transaction (SemanticSeq 0L) state
+            writeSnapshot connection transaction (SemanticSeq 0L) State.initial
         elif unbox<string> existing <> json then
             failwith "conflicting genesis for existing store"
 
@@ -1957,6 +1995,7 @@ module Store =
     let internal readRecoveryFacts (dir: string) : RecoveryFacts =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
+        requireGenesis connection transaction
         let storeIdentity = readStoreIdentityInTransaction connection transaction
         let snapshot = readSnapshotInTransaction connection transaction
         let blockingEffects = readBlockingEffectAttemptsInTransaction connection transaction
