@@ -132,7 +132,7 @@ module Assemble =
 
     let frameSystem (genesis: Genesis) (StandingMaterial standing) =
         frame "Constitution — seeded required context:" genesis.constitution
-        @ frame "Pinned — model-authored, furnished every model call:" standing
+        @ frame "Standing material — App-supplied, furnished every model call:" standing
 
     let private elisionText (cut: ElisionCut) =
         let (SemanticSeq first) = cut.first

@@ -173,20 +173,23 @@ module ModelCommon =
                         content = MessagePart.Content(Text(who + ": ")) :: content }
             | _ -> t)
 
-    let private ensureNonEmpty (recent: Message list) : Message list =
-        match recent with
-        | [] ->
-            [ { source = None
-                role = User(Principal "")
-                content = [ MessagePart.Content(Text "(continuing)") ]
-                artifact = None } ]
-        | _ -> recent
+    let private representEmpty (message: Message) : Message =
+        if List.isEmpty message.content then
+            let text =
+                match message.role with
+                | User _ -> "(empty input)"
+                | Agent -> "(empty reply)"
+                | Tool -> "(empty result)"
+
+            { message with
+                content = [ MessagePart.Content(Text text) ] }
+        else
+            message
 
     let prepare (recent: Message list) : Message list =
         recent
         |> repairPairs
-        |> List.filter (fun message -> not (List.isEmpty message.content))
-        |> ensureNonEmpty
+        |> List.map representEmpty
         |> prefixSenders
         |> mergeAdjacentMessages
 
