@@ -182,13 +182,27 @@ startup instead of being silently ignored.
   selection, and TLS validation remain the platform's. Stdio and HTTP use the
   same call deadline and complete-message byte boundary described below.
 - Exact `recall` does not go through external tool access. Other built-in tools
-  remain model-authored tool calls but are not external reach; see
-  [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
+  remain model-authored tool calls but are not external reach; see invariants
+  I3 and I5 in [ARCHITECTURE.md](../ARCHITECTURE.md#invariants).
 
 In-process built-in tools publish stable catalog entries after pure local
 validation. An unconfigured `skill` reports an empty set, and a context without
 live status sources reports status unavailable; external tool policy cannot
 hide or replace either tool.
+
+### Joined Scratch Spawn
+
+`spawn` is an App-owned, depth-bounded effectful tool. The parent attempt opens
+before a fresh scratch child is created. The child receives only the authored
+task and optional context, and has separate genesis, semantic history, and
+curated memory; it reuses the parent's active model and external bindings in
+the same unconfined process, so delegation is not isolation.
+
+The call returns only after the child rests, its output is collected, and its
+scratch store is deleted. Failure after attempt opening is `Uncertain` unless
+non-execution is proven. Restart reconciliation never creates another child;
+without durable parent-call/child identity it retains the ordering barrier as
+still unknown. That durable identity and recovery protocol remain deferred.
 
 When no durable effect awaits reconciliation, current MCP candidates mount
 synchronously at startup. A successful mount contributes its discovered
@@ -222,16 +236,16 @@ Example entries:
 }
 ```
 
-See [ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access) for the
-current trust boundary and [sandbox.md](sandbox.md) for the target process
-sandbox design.
+See [ARCHITECTURE.md § Trust Boundaries](../ARCHITECTURE.md#trust-boundaries)
+for the current trust boundary and [sandbox.md](sandbox.md) for the target
+process sandbox design.
 
 ## Provider Authority
 
 External tool access never authorizes sending history to a model provider.
 Selecting an active provider profile is an owner decision to disclose the
 assembled frame to that profile's endpoint and credential principal and to
-incur its cost; attempt binding and pause behavior are invariants I3–I4 in
+incur its cost; attempt binding and pause behavior are invariant I2 in
 [ARCHITECTURE.md](../ARCHITECTURE.md#invariants).
 
 Provider resolution reads only local configuration and credential presence.
@@ -246,8 +260,8 @@ Its optional `authFile` follows the absolute-path rule above. When `authFile` is
 omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empty
 `CODEX_HOME` must be absolute and is normalized before use.
 Startup performs no provider metadata request outside a model attempt, and raw
-provider credentials remain environment-only. Frame fit (I9) and provider
-rejection, credential principals, and artifact lineage (I4) are owned by
+provider credentials remain environment-only. Frame fit (I4) and provider
+rejection, credential principals, and artifact lineage (I2) are owned by
 ARCHITECTURE.md.
 
 ## Resource Envelope
@@ -274,7 +288,7 @@ Reaching the cadence limit preserves due semantic work, emits an
 operational notice, and stops the interactive run as not-at-rest rather than
 inventing completion.
 
-These controls implement I14; they do not approve semantic choices or impose a
+These controls implement I7; they do not approve semantic choices or impose a
 total quota. Provider spend, store growth, live children, adapter-process count,
 and wake count remain unmetered. A scheduled wake stores its absolute
 millisecond instant; the loop waits in cancelable slices of at most one day and

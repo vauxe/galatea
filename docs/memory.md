@@ -125,7 +125,7 @@ a concrete tool, backend, and authority contract.
 
 ## Overflow
 
-Closed-group elision and lossless blob projection are invariants I9–I10 in
+Closed-group elision and lossless blob projection are invariant I4 in
 [ARCHITECTURE.md](../ARCHITECTURE.md#invariants). Locally that means: the
 runtime retains only the newest complete-group suffix that can still contribute
 to a frame and never trims durable semantic history; a trimmed view records the
@@ -173,9 +173,9 @@ candidate group. The live map advances only after that exact `ToolResolved`
 commits; a fixed standing-frame reserve is not used as a substitute for this
 check.
 
-Blob address binding and read verification follow invariant I10.
+Blob address binding and read verification follow invariant I4.
 
 A `spawn` child has its own curated memory; parent memory is not implicitly
 shared, and the scratch store is deleted after successful rest and join. The
-spawn contract itself is in
-[ARCHITECTURE.md § Tool Access](../ARCHITECTURE.md#tool-access).
+spawn contract is in
+[Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn).
