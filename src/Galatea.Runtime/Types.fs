@@ -6,6 +6,15 @@ open System.Threading.Tasks
 open Galatea.Core
 
 type InputId = InputId of string
+
+module InputId =
+
+    [<Literal>]
+    let maxLength = 256
+
+    let isValid (InputId value) =
+        not (String.IsNullOrEmpty value) && value.Length <= maxLength
+
 type AuthorityRevision = AuthorityRevision of string
 
 type RuntimeNotice =
@@ -210,6 +219,11 @@ type GenesisRecord =
       profile: string option
       createdAt: Instant }
 
+module GenesisRecord =
+
+    let core record: Genesis =
+        { constitution = [ Text record.constitution ] }
+
 type AuthenticatedInput =
     { inputId: InputId
       principal: Principal
@@ -255,7 +269,9 @@ module WakeInput =
 module AuthenticatedInput =
 
     let validate input =
-        if not (Principal.isValid input.principal) then
+        if not (InputId.isValid input.inputId) then
+            Error(sprintf "inputId length must be 1..%d UTF-16 code units" InputId.maxLength)
+        elif not (Principal.isValid input.principal) then
             Error(sprintf "principal length must be 1..%d UTF-16 code units" Principal.maxLength)
         elif input.principal = Principal "clock" then
             match WakeInput.tryInstant (Input(input.principal, input.content)) with

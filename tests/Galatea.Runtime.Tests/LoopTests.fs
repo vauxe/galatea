@@ -1512,6 +1512,31 @@ let ``delivery failure leaves the accepted reply pending without rewriting its m
 
     Expect.equal (Store.pendingDeliveries dir |> List.map _.text) [ "committed" ] "delivery remains durably owed"
 
+let ``loop framing requires the genesis owned by the store`` () =
+    let dir = tmpDir ()
+    let model = { binding = modelBinding; respond = fun _ _ -> failwith "genesis mismatch must fail before model IO" }
+
+    let boundary =
+        { env dir model (immediateToolsWith (ResizeArray())) noOutput with
+            genesis = { constitution = [ Text "different" ] } }
+
+    let committedInput = input "one" "committed"
+    let state1 = accepted State.initial (semanticInput committedInput)
+
+    Store.commitInput dir 1000L committedInput committedInput.content state1
+    |> ignore
+
+    Store.openModelAttempt dir (openModelAttemptRecord "must-remain-open" state1.head)
+
+    Expect.throws
+        (fun () -> Loop.drive boundary [] |> _.GetAwaiter().GetResult() |> ignore)
+        "a caller cannot substitute another genesis for an existing store"
+
+    Expect.equal
+        (modelAttemptRecords dir |> List.exactlyOne |> _.progress)
+        ModelAttemptProgress.Open
+        "genesis mismatch fails before recovery mutates operational evidence"
+
 let tests =
     testList
         "Galatea.Runtime.LoopTests"
@@ -1606,4 +1631,7 @@ let tests =
                     ``recovery preflight fails before interrupting attempts or delivering output``
                 testCase
                     "delivery failure leaves the accepted reply pending without rewriting its model attempt"
-                    ``delivery failure leaves the accepted reply pending without rewriting its model attempt`` ] ]
+                    ``delivery failure leaves the accepted reply pending without rewriting its model attempt``
+                testCase
+                    "loop framing requires the genesis owned by the store"
+                    ``loop framing requires the genesis owned by the store`` ] ]

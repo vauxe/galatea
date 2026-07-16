@@ -44,7 +44,16 @@ let accepted state event =
     Decide.decide state event
     |> Option.defaultWith (fun () -> failwithf "expected %A to be admissible in %A" event state)
 
-let tmpDir () =
+let testGenesisRecord =
+    { roleIdentity = "test-role"
+      projectIdentity = "/test-project"
+      constitutionSource = "/test-role/constitution.md"
+      constitution = ""
+      profileSource = None
+      profile = None
+      createdAt = Instant 0L }
+
+let rawStore () =
     let dir =
         Path.Combine(Path.GetTempPath(), "galatea-test-" + Guid.NewGuid().ToString "N")
 
@@ -53,13 +62,18 @@ let tmpDir () =
     Store.registerCatalogBindings dir toolActivation catalog (catalogBindings (fun name -> "implementation:" + name))
     dir
 
+let tmpDir () =
+    let dir = rawStore ()
+    Store.createGenesis dir testGenesisRecord
+    dir
+
 let clock = { now = fun () -> Instant 1000L }
 
 let noOutput =
     { deliver = fun _ _ -> Task.FromResult()
       notify = fun _ -> Task.FromResult() }
 
-let genesis = { constitution = [] }
+let genesis = GenesisRecord.core testGenesisRecord
 let standing = StandingMaterial []
 
 let semanticRecordsAfter dir watermark =

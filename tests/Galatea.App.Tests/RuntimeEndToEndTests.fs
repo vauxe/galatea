@@ -75,7 +75,7 @@ let private createEnv
 let ``whole wired runtime executes an inward tool then delivers the following reply`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
     let memory = FileMemory.create dir clock
     let calls = ref 0
 
@@ -182,7 +182,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
 let ``input arriving during a model attempt waits until the observed reply commits`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
 
     let firstStarted =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -243,7 +243,7 @@ let ``input arriving during a model attempt waits until the observed reply commi
 let ``prequeued inputs each wait for the preceding semantic cadence to rest`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
     let calls = ref 0
 
     let model: ModelClient =
@@ -281,7 +281,7 @@ let ``prequeued inputs each wait for the preceding semantic cadence to rest`` ()
 let ``an oversized model reply is committed only as a lossless view that fits the actual frame`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
     let full = String.replicate 50000 "x"
 
     let model: ModelClient =
@@ -333,7 +333,7 @@ let ``an oversized model reply is committed only as a lossless view that fits th
 let ``an identical oversized input retry is deduplicated by its raw payload before context-sensitive admission`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
     let calls = ref 0
 
     let model: ModelClient =
@@ -366,7 +366,7 @@ let ``an identical oversized input retry is deduplicated by its raw payload befo
 let ``a many-part tool result crosses the full loop through one bounded lossless handle`` () =
     let dir = tmpDir ()
     Store.init dir
-    Store.createGenesis dir (genesis now0) State.initial
+    Store.createGenesis dir (genesis now0)
     let calls = ref 0
 
     let original =

@@ -281,6 +281,25 @@ let ``reading an uninitialized directory does not create a store`` () =
     Store.init dir
     Expect.isTrue (File.Exists(Store.statePath dir)) "explicit initialization remains the sole store creator"
 
+let ``initialization completes an existing empty database`` () =
+    let dir =
+        Path.Combine(Path.GetTempPath(), "galatea-empty-store-" + Guid.NewGuid().ToString "N")
+
+    Directory.CreateDirectory dir |> ignore
+
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    connection.Close()
+
+    Store.init dir
+
+    Expect.equal (metadataValue dir "schema_version") "1" "an empty database is an interrupted initialization"
+
+    let identity = metadataValue dir "store_id" :?> string
+    let valid, parsed = Guid.TryParseExact(identity, "D")
+    Expect.isTrue valid "recovered initialization has a canonical store identity"
+    Expect.notEqual parsed Guid.Empty "recovered initialization has a non-empty store identity"
+
 let ``store lock preserves acquisition failures without guessing their cause`` () =
     let dir = tmpDir ()
 
@@ -358,6 +377,31 @@ let ``input commit is idempotent by principal and InputId`` () =
 
     Expect.equal (semanticRecordsAfter dir (seq 0L) |> List.length) 1 "only one semantic event exists"
 
+let ``input identity is bounded at the runtime boundary`` () =
+    let invalid id =
+        { inputId = InputId id
+          principal = Principal "ada"
+          content = [ Text "hello" ] }
+
+    Expect.isError (AuthenticatedInput.validate (invalid "")) "an empty input identity is not durable attribution"
+
+    Expect.isError
+        (AuthenticatedInput.validate (invalid (String.replicate (InputId.maxLength + 1) "x")))
+        "an unbounded input identity cannot become a database key"
+
+let ``input continuation requires a durable model pause`` () =
+    let dir = tmpDir ()
+    let first = input "one" "first"
+    let state1 = accepted State.initial (semanticInput first)
+    Store.commitInput dir 1000L first first.content state1 |> ignore
+
+    let second = input "two" "second"
+    let state2 = accepted state1 (semanticInput second)
+
+    Expect.throws
+        (fun () -> Store.commitInput dir 1001L second second.content state2 |> ignore)
+        "ModelDue alone is not evidence that input may bypass the owed model step"
+
 let ``input identity is bound to the raw payload while semantic history stores the admitted view`` () =
     let dir = tmpDir ()
     let raw = input "large" (String.replicate 10000 "x")
@@ -415,7 +459,7 @@ let ``scheduled wake admission cannot change the canonical instant`` () =
     Expect.isEmpty (semanticRecordsAfter dir (seq 0L)) "a divergent wake admission leaves no semantic fact"
 
 let ``genesis is authoritative in SQLite`` () =
-    let dir = tmpDir ()
+    let dir = rawStore ()
 
     let record =
         { roleIdentity = "default"
@@ -426,15 +470,32 @@ let ``genesis is authoritative in SQLite`` () =
           profile = Some "profile"
           createdAt = Instant 1000L }
 
-    Store.createGenesis dir record State.initial
+    Store.createGenesis dir record
     Expect.equal (Store.readGenesis dir) (Some record) "the exact genesis record is authoritative"
-    Store.createGenesis dir record State.initial
+    Expect.equal (Persistence.recover dir).state State.initial "genesis fixes the only valid initial semantic state"
+    Store.createGenesis dir record
 
     let conflict =
         { record with
             projectIdentity = "/other" }
 
-    Expect.throws (fun () -> Store.createGenesis dir conflict State.initial) "conflicting genesis is refused"
+    Expect.throws (fun () -> Store.createGenesis dir conflict) "conflicting genesis is refused"
+
+let ``semantic append requires authoritative genesis`` () =
+    let dir = rawStore ()
+    let value = input "one" "hello"
+    let state = accepted State.initial (semanticInput value)
+
+    Expect.throws
+        (fun () -> Store.commitInput dir 1000L value value.content state |> ignore)
+        "semantic history cannot exist without its immutable genesis"
+
+let ``recovery requires authoritative genesis`` () =
+    let dir = rawStore ()
+
+    Expect.throws
+        (fun () -> Persistence.recover dir |> ignore)
+        "recovery cannot manufacture an identity for an unseeded store"
 
 let ``model reply closes its attempt and binds artifact and delivery atomically`` () =
     let dir = tmpDir ()
@@ -845,6 +906,9 @@ let ``semantic reads fail stop on a sequence gap`` () =
     let first = input "one" "first"
     let state1 = accepted State.initial (semanticInput first)
     Store.commitInput dir 1000L first first.content state1 |> ignore
+    let paused = modelAttempt "paused-before-continuation" state1.head
+    Store.openModelAttempt dir paused
+    Store.failModelAttempt dir paused.id "provider unavailable"
     let second = input "two" "second"
     let state2 = accepted state1 (semanticInput second)
     Store.commitInput dir 1001L second second.content state2 |> ignore
@@ -1435,6 +1499,9 @@ let tests =
                     "reading an uninitialized directory does not create a store"
                     ``reading an uninitialized directory does not create a store``
                 testCase
+                    "initialization completes an existing empty database"
+                    ``initialization completes an existing empty database``
+                testCase
                     "store lock preserves acquisition failures without guessing their cause"
                     ``store lock preserves acquisition failures without guessing their cause``
                 testCase
@@ -1447,6 +1514,12 @@ let tests =
                     "input commit is idempotent by principal and InputId"
                     ``input commit is idempotent by principal and InputId``
                 testCase
+                    "input identity is bounded at the runtime boundary"
+                    ``input identity is bounded at the runtime boundary``
+                testCase
+                    "input continuation requires a durable model pause"
+                    ``input continuation requires a durable model pause``
+                testCase
                     "input identity is bound to the raw payload while semantic history stores the admitted view"
                     ``input identity is bound to the raw payload while semantic history stores the admitted view``
                 testCase
@@ -1456,6 +1529,12 @@ let tests =
                     "scheduled wake admission cannot change the canonical instant"
                     ``scheduled wake admission cannot change the canonical instant``
                 testCase "genesis is authoritative in SQLite" ``genesis is authoritative in SQLite``
+                testCase
+                    "semantic append requires authoritative genesis"
+                    ``semantic append requires authoritative genesis``
+                testCase
+                    "recovery requires authoritative genesis"
+                    ``recovery requires authoritative genesis``
                 testCase
                     "model reply closes its attempt and binds artifact and delivery atomically"
                     ``model reply closes its attempt and binds artifact and delivery atomically``
