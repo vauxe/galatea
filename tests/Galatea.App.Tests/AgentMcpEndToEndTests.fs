@@ -27,7 +27,7 @@ let private callMounted prefix toolName transport args =
     try
         let tools = entries |> Map.ofList |> ToolRegistry.create
 
-        match callTool tools (ToolName(prefix + "." + toolName)) (ToolArgs args) with
+        match callTool tools (ToolName(prefix + "_" + toolName)) (ToolArgs args) with
         | Returned parts ->
             let text = Format.partsText parts.content
             Expect.isFalse (String.IsNullOrWhiteSpace text) "the agent returned content"
@@ -55,7 +55,7 @@ let ``in-repo Claude Code MCP executable mounts without invoking Claude`` () =
 
     try
         let names = entries |> List.map fst |> Set.ofList
-        Expect.equal names (set [ "cc.claude"; "cc.claude_reply" ]) "the built executable publishes its exact catalog"
+        Expect.equal names (set [ "cc_claude"; "cc_claude_reply" ]) "the built executable publishes its exact catalog"
     finally
         client.dispose ()
 

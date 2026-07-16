@@ -334,15 +334,15 @@ let ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping t
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = reg.catalog.tools |> List.map (fun s -> s.tool)
-    Expect.contains names (ToolName "test.echo") "should contain" // namespaced "<prefix>.<tool>"
-    Expect.contains names (ToolName "test.pic") "should contain"
-    Expect.contains names (ToolName "test.thread") "tools/list pagination should mount later pages"
+    Expect.contains names (ToolName "test_echo") "should contain" // namespaced "<prefix>_<tool>"
+    Expect.contains names (ToolName "test_pic") "should contain"
+    Expect.contains names (ToolName "test_thread") "tools/list pagination should mount later pages"
 
-    match callTool reg (ToolName "test.echo") (ToolArgs "{\"msg\":\"hi\"}") with
+    match callTool reg (ToolName "test_echo") (ToolArgs "{\"msg\":\"hi\"}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts.content) "echoed" "should contain" // the result is quarantined as a Returned
     | Refused e -> failwith ("echo should return: " + refusalText e)
 
-    match callTool reg (ToolName "test.pic") (ToolArgs "{}") with
+    match callTool reg (ToolName "test_pic") (ToolArgs "{}") with
     | Returned { content = [ Image _ ] } -> () // an image block becomes a native Image part
     | _ -> failwith "an image result must map to an Image part"
 
@@ -352,9 +352,9 @@ let ``MCP client matches concurrent calls to their own responses by id`` () =
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    let a = invokeTool reg (ToolName "t.echo") (ToolArgs "{\"n\":1}")
+    let a = invokeTool reg (ToolName "t_echo") (ToolArgs "{\"n\":1}")
 
-    let b = invokeTool reg (ToolName "t.echo") (ToolArgs "{\"n\":2}")
+    let b = invokeTool reg (ToolName "t_echo") (ToolArgs "{\"n\":2}")
 
     Task.WhenAll(a, b).Wait()
 
@@ -371,7 +371,7 @@ let ``MCP maps a tool's isError result to an opaque Returned (the tool's own fai
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    match callTool reg (ToolName "t.boom") (ToolArgs "{}") with
+    match callTool reg (ToolName "t_boom") (ToolArgs "{}") with
     | Returned parts -> Expect.stringContains (Format.partsText parts.content) "the tool failed" "should contain" // the error is surfaced, attributed/untrusted
     | Refused _ -> failwith "an MCP isError is the tool's own failure (Returned), not a boundary Refused"
 
@@ -383,7 +383,7 @@ let ``MCP surfaces a tool's structuredContent (e.g. a codex threadId), not just 
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    match callTool reg (ToolName "t.thread") (ToolArgs "{}") with
+    match callTool reg (ToolName "t_thread") (ToolArgs "{}") with
     | Returned parts ->
         let txt = Format.partsText parts.content
         Expect.stringContains txt "OK" "the content answer is surfaced"
@@ -397,14 +397,14 @@ let ``MCP distinguishes malformed missing content from a deliberate structured-o
     let entries, client = mountFake "t"
     let reg = ToolRegistry.create (Map.ofList entries)
 
-    for name in [ "t.missing"; "t.badcontent" ] do
+    for name in [ "t_missing"; "t_badcontent" ] do
         match callTool reg (ToolName name) (ToolArgs "{}") with
         | Uncertain uncertainty ->
             Expect.equal uncertainty.stage ResponseReceived "the response reached the adapter"
             Expect.equal uncertainty.code "mcp_result_not_ingested" "malformed result bytes are not fabricated"
         | other -> failtestf "%s must be uncertain, got %A" name other
 
-    match callTool reg (ToolName "t.structuredonly") (ToolArgs "{}") with
+    match callTool reg (ToolName "t_structuredonly") (ToolArgs "{}") with
     | Returned parts ->
         Expect.stringContains (Format.partsText parts.content) "T-ONLY" "structured-only content is explicit"
     | other -> failtestf "a valid structured-only result should be returned, got %A" other
@@ -429,7 +429,7 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
         |> _.Result
         |> Option.defaultWith (fun () -> failwith "even the minimal lossless projection must fit")
 
-    match call "t.huge" with
+    match call "t_huge" with
     | Returned { content = [ Referenced reference ] } ->
         Expect.isLessThan reference.preview.Length 300000 "the semantic view is bounded explicitly"
 
@@ -438,7 +438,7 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
         | None -> failwith "the complete MCP text must be preserved"
     | other -> failwithf "expected a bounded complete text result, got %A" other
 
-    match call "t.bigimg" with
+    match call "t_bigimg" with
     | Uncertain uncertainty ->
         Expect.equal uncertainty.stage ResponseReceived "the result reached the adapter"
         Expect.stringContains uncertainty.detail "8 MiB" "the hard binary boundary is explicit"
@@ -451,7 +451,7 @@ let ``Mcp tools preserve object arguments and refuse invalid arguments without m
     let reg = ToolRegistry.create (Map.ofList entries)
 
     let echoed (a: string) =
-        match callTool reg (ToolName "t.echo") (ToolArgs a) with
+        match callTool reg (ToolName "t_echo") (ToolArgs a) with
         | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
@@ -465,9 +465,9 @@ let ``Mcp tools preserve object arguments and refuse invalid arguments without m
           "{not valid"
           "{\"a\":1,\"a\":2}"
           "{\"nested\":{\"a\":1,\"a\":2}}" ] do
-        match callTool reg (ToolName "t.echo") (ToolArgs bad) with
+        match callTool reg (ToolName "t_echo") (ToolArgs bad) with
         | Refused refusal ->
-            Expect.equal refusal.code "invalid_arguments" "invalid arguments are rejected at the adapter boundary"
+            Expect.equal refusal.code "invalid_args" "invalid arguments are rejected at the adapter boundary"
         | other -> failtestf "invalid arguments (%s) must not become another request, got %A" bad other
 
     client.dispose ()
@@ -476,21 +476,36 @@ let ``Mcp.mount rejects missing or ambiguous input schemas with the public tool 
     for name, toolsListResult, expected in
         [ "missing",
           "{\"tools\":[{\"name\":\"missing\",\"description\":\"missing schema\"}]}",
-          "MCP tool 'schema.missing' is missing inputSchema"
+          "MCP tool 'schema_missing' is missing inputSchema"
           "nonobject",
           "{\"tools\":[{\"name\":\"nonobject\",\"inputSchema\":[]}]}",
-          "MCP tool 'schema.nonobject' inputSchema must be a JSON object"
+          "MCP tool 'schema_nonobject' inputSchema must be a JSON object"
           "duplicate",
           "{\"tools\":[{\"name\":\"duplicate\",\"inputSchema\":{\"properties\":{\"value\":{\"type\":\"string\",\"type\":\"number\"}}}}]}",
-          "MCP tool 'schema.duplicate' declaration contains duplicate member 'type'"
+          "MCP tool 'schema_duplicate' declaration contains duplicate member 'type'"
           "outer-duplicate",
           "{\"tools\":[{\"name\":\"outer-duplicate\",\"inputSchema\":[],\"inputSchema\":{}}]}",
-          "MCP tool 'schema.outer-duplicate' declaration contains duplicate member 'inputSchema'" ] do
+          "MCP tool 'schema_outer-duplicate' declaration contains duplicate member 'inputSchema'" ] do
         let error = mountFakeError "schema" toolsListResult
 
         match error with
         | Some cause -> Expect.equal cause.Message expected "the exact schema boundary failure remains diagnostic"
-        | None -> failtestf "MCP tool schema.%s must not publish without one unambiguous object schema" name
+        | None -> failtestf "MCP tool schema_%s must not publish without one unambiguous object schema" name
+
+let ``Mcp.mount rejects a tool name outside the provider tool-name contract`` () =
+    // Providers require published tool names to match [a-zA-Z0-9_-]{1,64}; a dotted or oversized composed name
+    // would fail every later model attempt, so the candidate must reject the mount instead.
+    for advertised in [ "read.file"; "read file"; String.replicate 64 "x" ] do
+        let toolsListResult =
+            sprintf "{\"tools\":[{\"name\":%s,\"inputSchema\":{}}]}" (JsonSerializer.Serialize advertised)
+
+        match mountFakeError "schema" toolsListResult with
+        | Some cause ->
+            Expect.stringContains
+                cause.Message
+                "must match [a-zA-Z0-9_-]{1,64}"
+                "an unpublishable name is rejected before disclosure"
+        | None -> failtestf "MCP tool name %s must not publish" advertised
 
 let ``Mcp.mount rejects malformed tools list containers`` () =
     for toolsListResult, expected in
@@ -522,7 +537,7 @@ let ``Mcp.mount rejects a present non-string tool description`` () =
     | Some cause ->
         Expect.equal
             cause.Message
-            "MCP tool 'discovery.bad-description' description must be a string"
+            "MCP tool 'discovery_bad-description' description must be a string"
             "a present malformed description cannot be replaced with the tool name"
     | None -> failtest "a present non-string tool description must fail discovery"
 
@@ -612,7 +627,7 @@ let ``MCP call fails fast (does not hang) once the transport is closed`` () =
 
     let failed =
         try
-            callTool reg (ToolName "t.echo") (ToolArgs "{}") |> ignore
+            callTool reg (ToolName "t_echo") (ToolArgs "{}") |> ignore
 
             false
         with _ ->
@@ -767,10 +782,10 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
     let names = reg.catalog.tools |> List.map (fun s -> s.tool)
-    Expect.contains names (ToolName "test.resource") "should contain"
-    Expect.contains names (ToolName "test.prompt") "should contain"
+    Expect.contains names (ToolName "test_resource") "should contain"
+    Expect.contains names (ToolName "test_prompt") "should contain"
 
-    for name in [ ToolName "test.resource"; ToolName "test.prompt" ] do
+    for name in [ ToolName "test_resource"; ToolName "test_prompt" ] do
         let definition = reg.catalog.tools |> List.find (fun tool -> tool.tool = name)
         Expect.isSome definition.schema "the dual-mode contract should be machine-readable"
 
@@ -779,19 +794,19 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
         | Returned p -> Format.partsText p.content
         | Refused e -> failwith (refusalText e)
 
-    let resourceList = txt "test.resource" "{}"
+    let resourceList = txt "test_resource" "{}"
     Expect.stringContains resourceList "file:///a" "should contain" // {} → list
     Expect.stringContains resourceList "file:///b" "resources/list pagination should include later pages"
-    Expect.stringContains (txt "test.resource" "{\"uri\":\"file:///a\"}") "resource body" "should contain" // uri → read
-    let promptList = txt "test.prompt" "{}"
+    Expect.stringContains (txt "test_resource" "{\"uri\":\"file:///a\"}") "resource body" "should contain" // uri → read
+    let promptList = txt "test_prompt" "{}"
     Expect.stringContains promptList "greet" "should contain" // {} → list
     Expect.stringContains promptList "bye" "prompts/list pagination should include later pages"
-    Expect.stringContains (txt "test.prompt" "{\"name\":\"greet\"}") "hello from prompt" "should contain" // name → get
+    Expect.stringContains (txt "test_prompt" "{\"name\":\"greet\"}") "hello from prompt" "should contain" // name → get
 
     for name, args in
-        [ "test.resource", ""
-          "test.resource", "{\"uri\":1}"
-          "test.prompt", "{\"name\":\"greet\",\"arguments\":[]}" ] do
+        [ "test_resource", ""
+          "test_resource", "{\"uri\":1}"
+          "test_prompt", "{\"name\":\"greet\",\"arguments\":[]}" ] do
         match callTool reg (ToolName name) (ToolArgs args) with
         | Refused _ -> ()
         | outcome -> failtestf "%s must refuse malformed arguments, got %A" name outcome
@@ -805,13 +820,13 @@ let ``MCP tool and resource image ingestion share the supported media set`` () =
     let call name args =
         callTool registry (ToolName name) (ToolArgs args)
 
-    for name, args in [ "test.pic", "{}"; "test.resource", "{\"uri\":\"file:///image\"}" ] do
+    for name, args in [ "test_pic", "{}"; "test_resource", "{\"uri\":\"file:///image\"}" ] do
         match call name args with
         | Returned { content = [ Image image ] } ->
             Expect.equal image.mediaType "image/png" "both MCP image paths accept image media"
         | outcome -> failtestf "%s should return a native image, got %A" name outcome
 
-    for name, args in [ "test.notimage", "{}"; "test.resource", "{\"uri\":\"file:///binary\"}" ] do
+    for name, args in [ "test_notimage", "{}"; "test_resource", "{\"uri\":\"file:///binary\"}" ] do
         match call name args with
         | Uncertain uncertainty ->
             Expect.equal uncertainty.stage ResponseReceived "the unsupported media arrived from the MCP server"
@@ -920,9 +935,9 @@ let ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a
 
             let reg = ToolRegistry.create (Map.ofList entries)
 
-            Expect.contains (reg.catalog.tools |> List.map (fun s -> s.tool)) (ToolName "h.ping") "should contain" // listed over HTTP
+            Expect.contains (reg.catalog.tools |> List.map (fun s -> s.tool)) (ToolName "h_ping") "should contain" // listed over HTTP
 
-            match callTool reg (ToolName "h.ping") (ToolArgs "{}") with
+            match callTool reg (ToolName "h_ping") (ToolArgs "{}") with
             | Returned p -> Expect.stringContains (Format.partsText p.content) "pong-via-http" "should contain" // the SSE-carried result reached the model
             | Refused e -> failwith (refusalText e)
 
@@ -956,7 +971,7 @@ let ``Mcp.mountHttp closes a held-open SSE response after the matching result`` 
 
             let reg = ToolRegistry.create (Map.ofList entries)
 
-            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+            let call = invokeTool reg (ToolName "h_ping") (ToolArgs "{}")
 
             Expect.isTrue
                 (call.Wait(TimeSpan.FromSeconds 8.0))
@@ -987,7 +1002,7 @@ let ``Mcp.mountHttp fails a call on a non-2xx response, never a silent stall`` (
 
             let reg = ToolRegistry.create (Map.ofList entries)
 
-            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+            let call = invokeTool reg (ToolName "h_ping") (ToolArgs "{}")
 
             let settled =
                 try
@@ -1013,7 +1028,7 @@ let ``Mcp.mountHttp rejects an empty successful call response promptly`` () =
                 |> _.GetAwaiter().GetResult()
 
             let reg = ToolRegistry.create (Map.ofList entries)
-            let call = invokeTool reg (ToolName "h.ping") (ToolArgs "{}")
+            let call = invokeTool reg (ToolName "h_ping") (ToolArgs "{}")
 
             let settled =
                 try
@@ -1044,7 +1059,7 @@ let ``Mcp.mountHttp rejects an oversized error body without truncating it into a
                 |> _.GetAwaiter().GetResult()
 
             let call =
-                invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h.ping") (ToolArgs "{}")
+                invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h_ping") (ToolArgs "{}")
 
             Expect.throws
                 (fun () -> call.GetAwaiter().GetResult() |> ignore)
@@ -1072,7 +1087,7 @@ let ``Mcp.mountHttp does not forward a POST across redirects`` () =
 
             Expect.throws
                 (fun () ->
-                    invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h.ping") (ToolArgs "{}")
+                    invokeTool (ToolRegistry.create (Map.ofList entries)) (ToolName "h_ping") (ToolArgs "{}")
                     |> _.GetAwaiter().GetResult()
                     |> ignore)
                 "redirects are outside the exact endpoint authority grant"
@@ -1379,6 +1394,9 @@ let tests =
                 testCase
                     "Mcp.mount rejects missing or ambiguous input schemas with the public tool name"
                     ``Mcp.mount rejects missing or ambiguous input schemas with the public tool name``
+                testCase
+                    "Mcp.mount rejects a tool name outside the provider tool-name contract"
+                    ``Mcp.mount rejects a tool name outside the provider tool-name contract``
                 testCase
                     "Mcp.mount rejects malformed tools list containers"
                     ``Mcp.mount rejects malformed tools list containers``
