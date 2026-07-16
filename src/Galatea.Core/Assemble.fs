@@ -154,8 +154,11 @@ module Assemble =
         prompt.system
         @ (prompt.elision |> Option.map elisionParts |> Option.defaultValue [])
 
+    // The frame total is a plain sum of its three parts. Only leaf values carry the length-prefixed charge; prefixing
+    // the aggregates too would make budget arithmetic self-referential (the charge of the total depends on the digits
+    // of the total) and force an inverse search, for no gain — the budget is a heuristic envelope, not a wire format.
     let private frameChargeFrom systemCharge recentCharge catalogCharge =
-        fieldsCharge [ systemCharge; recentCharge; catalogCharge ]
+        sumCharge [ systemCharge; recentCharge; catalogCharge ]
 
     let frameCharge prompt =
         frameChargeFrom (partsCharge (systemParts prompt)) (messagesCharge prompt.recent) (catalogCharge prompt.catalog)
@@ -523,33 +526,14 @@ module Assemble =
                 { draft with
                     messages = selected |> List.map (fun message -> { message with artifact = None }) }
 
-    let private maximumFieldValue availableCharge =
-        if availableCharge < fieldCharge 0L then
-            None
-        else
-            // A field costs `digits(value) + 1 + value`. `availableCharge - 2` is an upper bound; using its
-            // digit width yields a fitting value, at most one step below the exact decimal-boundary answer.
-            let upperBound = availableCharge - 2L
-            let width = decimalLength upperBound
-            let mutable value = availableCharge - width - 1L
-
-            while value < int64 System.Int32.MaxValue
-                  && fieldCharge (value + 1L) <= availableCharge do
-                value <- value + 1L
-
-            Some value
-
     let private appendCapacity budgetCodeUnits systemCharge recentCharge catalogChargeValue =
-        let fixedCharge =
-            addCharge (fieldCharge systemCharge) (fieldCharge catalogChargeValue)
+        let used = frameChargeFrom systemCharge recentCharge catalogChargeValue
 
-        if fixedCharge > budgetCodeUnits then
+        // used ≤ budget < the saturation sentinel, so the difference below is exact arithmetic.
+        if used > budgetCodeUnits then
             None
         else
-            match maximumFieldValue (budgetCodeUnits - fixedCharge) with
-            | Some maximumRecent when recentCharge <= maximumRecent -> Some(maximumRecent - recentCharge)
-            | Some _
-            | None -> None
+            Some(budgetCodeUnits - used)
 
     let prepareFit (budget: FrameBudget) (projection: FrameProjection) =
         let budgetCodeUnits = int64 (max 0 budget.codeUnits)
