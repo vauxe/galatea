@@ -624,8 +624,8 @@ let main argv =
             log (sprintf "awake — %s (watermark %d). Type to talk; Ctrl-D to let it rest." storeDir watermarkValue)
 
             // stdin → inbox on a dedicated background thread, isolating an indefinitely blocked synchronous console read.
-            // The reader thread waits when the finite ingress queue is full. The loop remains the single State writer,
-            // and accepted console input is never silently dropped.
+            // The reader thread waits when the finite ingress queue is full. Queued input remains adapter-owned until
+            // the loop admits it to semantic history.
             let inbox = ConsoleUi.createInbox limits.ingressCapacity
             use stdin = Console.OpenStandardInput()
 
@@ -636,6 +636,13 @@ let main argv =
                 { inputId = InputId id
                   principal = principal
                   content = content }
+
+            let reportUnadmitted input =
+                let (InputId inputId) = input.inputId
+                log (sprintf "input not admitted — runtime stopped before %s entered semantic history" inputId)
+
+            let enqueue input =
+                ConsoleUi.enqueue inbox reportUnadmitted input |> _.GetAwaiter().GetResult()
 
             let who =
                 let u = Environment.UserName
@@ -657,11 +664,10 @@ let main argv =
                         | Eof -> go <- false // EOF (Ctrl-D / end of piped input)
                         | Blank -> ()
                         | Say l ->
-                            inbox.Writer
-                                .WriteAsync(ingress ("console:" + Guid.NewGuid().ToString "N") who [ Text l ])
-                                .AsTask()
-                                .GetAwaiter()
-                                .GetResult()
+                            let input = ingress ("console:" + Guid.NewGuid().ToString "N") who [ Text l ]
+
+                            if not (enqueue input) then
+                                go <- false
                         | ImageCmd(path, caption) ->
                             if not (File.Exists path) then
                                 log ("no such image file: " + path)
@@ -675,25 +681,25 @@ let main argv =
                                         let bytes = BoundedIO.readFile limits.maxIngressBytes "image input" path
                                         let blob = (blobs.put mt bytes).GetAwaiter().GetResult() // durable before the event
                                         let parts = Image blob :: if caption = "" then [] else [ Text caption ]
+                                        let input = ingress ("console:" + Guid.NewGuid().ToString "N") who parts
 
-                                        inbox.Writer
-                                            .WriteAsync(ingress ("console:" + Guid.NewGuid().ToString "N") who parts)
-                                            .AsTask()
-                                            .GetAwaiter()
-                                            .GetResult()
+                                        if not (enqueue input) then
+                                            go <- false
                                     with ex ->
                                         log ("could not read image " + path + ": " + ex.Message)
                 with ex ->
                     log ("input error: " + ex.Message) // a genuine stdin I/O error (clean EOF is the Eof path above)
 
-                inbox.Writer.Complete() // EOF or a stdin error always closes the inbox — never an orphaned loop
+                ConsoleUi.complete inbox // EOF or a stdin error always closes the inbox.
 
             // a background thread, so a blocking read can never keep the process alive after the loop rests.
             Threading.Thread(Threading.ThreadStart readLoop, IsBackground = true).Start()
 
             // The loop is the lifecycle owner; it ends on a closed inbox (EOF) or a durable effect barrier that requires
             // reconciliation. The model governs cadence (rest / scheduled wake); the process lifecycle is the runner's.
-            let! final = Loop.runRecovered env startupRecovery inbox.Reader
+            let! final =
+                ConsoleUi.runAndDrain inbox reportUnadmitted (fun () ->
+                    Loop.runRecovered env startupRecovery (ConsoleUi.reader inbox))
 
             match final.block, final.semanticState.phase with
             | OperationalBlock.EffectBlocked(ToolCallId(SemanticSeq replySequence, index)), _ ->
