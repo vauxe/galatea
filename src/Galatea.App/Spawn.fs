@@ -34,7 +34,7 @@ module Spawn =
           toolAuthorityPayload: string
           // The child's complete tool surface for its genesis and curated memory. Wiring closes this over the same
           // assembly the parent surface uses, so a child's tool wiring cannot drift from the parent's.
-          childTools: Genesis -> CuratedMemory -> ToolRuntime }
+          childTools: string -> Genesis -> CuratedMemory -> ToolRuntime }
 
     let schema =
         { tool = spawnRef
@@ -77,7 +77,7 @@ module Spawn =
                 Store.registerAuthority childDir dependencies.toolAuthorityRevision dependencies.toolAuthorityPayload
 
                 let memory = FileMemory.createCurrent childDir dependencies.clock []
-                let tools = dependencies.childTools genesis memory
+                let tools = dependencies.childTools childDir genesis memory
                 Store.registerCatalogBindings childDir tools.activation tools.catalog (ToolRegistry.bindings tools)
 
                 let output: OutputSink =
@@ -186,9 +186,7 @@ module Spawn =
             try
                 let! result = runChild dependencies request.brief
 
-                return
-                    { outcome = ToolOutcome.returned [ Text result ]
-                      quiescence = ProvenStopped }
+                return ProvenStopped(ToolOutcome.returned [ Text result ])
             finally
                 depth.Value <- request.depth
         }

@@ -552,19 +552,6 @@ let main argv =
                         "substrate: disk " + disk ]
               ) ]
 
-    let recallStored (request: BuiltinTools.StoredRecallRequest) : Threading.Tasks.Task<ToolOutcome> =
-        match request with
-        | BuiltinTools.StoredRecallRequest.History filter ->
-            Task.FromResult(BuiltinTools.recallHistory (Store.readSemanticBefore storeDir) filter)
-        | BuiltinTools.StoredRecallRequest.Artifacts filter ->
-            Task.FromResult(
-                BuiltinTools.recallArtifacts
-                    (Store.readProviderArtifactsBefore storeDir)
-                    (Store.tryReadProviderArtifact storeDir)
-                    filter
-            )
-        | BuiltinTools.StoredRecallRequest.Blob filter -> BuiltinTools.readBlob blobs filter
-
     // The full tool surface. The loop admits every result against its actual candidate frame; tools do not guess a size.
     let tools =
         Wiring.buildTools
@@ -584,7 +571,7 @@ let main argv =
               externalTools = externalEntries
               skillsDir = skillsDir
               status = Some renderStatus
-              recall = Some recallStored }
+              recall = Some(BuiltinTools.recallStored storeDir blobs) }
 
     let catalog = tools.catalog
 

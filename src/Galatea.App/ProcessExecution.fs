@@ -872,9 +872,7 @@ module ProcessSessions =
             let! result = handler request
 
             // A successful start creates an explicitly owned resource; the invocation itself can no longer dispatch.
-            return
-                { outcome = result
-                  quiescence = ProvenStopped }
+            return ProvenStopped result
         }
 
     let private preflight parser handler args : Result<PreparedEffectInvocation, ToolRefusal> =

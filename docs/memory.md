@@ -121,7 +121,7 @@ are available through status/owner diagnostics, not history recall as agent
 experience.
 
 Semantic `search` is deferred; do not add a speculative embedding port without
-the tool and backend. Guard G6 in ARCHITECTURE.md binds any future index.
+a concrete tool, backend, and authority contract.
 
 ## Overflow
 

@@ -642,9 +642,7 @@ module Mcp =
 
             // A completed JSON-RPC response closes this adapter invocation. Work that the remote endpoint accepted
             // into its own lifecycle is external state, not a second unobserved dispatch from this invocation.
-            return
-                { outcome = outcome
-                  quiescence = ProvenStopped }
+            return ProvenStopped outcome
         }
 
     let private reconcileRpc (_: EffectAttempt) =

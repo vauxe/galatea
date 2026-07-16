@@ -54,11 +54,11 @@ module Wiring =
         FrameFit.require budget genesis (StandingMaterial pinned) tools.catalog
         tools
 
-    // The tool surface a spawned child receives: the same assembly over per-child entries, without live status /
-    // recall readers (a scratch child has no live shell state to read).
+    // A child has no live shell status, but its semantic store and shared durable blobs remain exactly recallable.
     let childTools blobs clock budget authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
-        fun (genesis: Genesis) (memory: CuratedMemory) ->
-            assemble blobs clock budget authority None None (entries ()) genesis memory
+        fun childDir (genesis: Genesis) (memory: CuratedMemory) ->
+            let recall = BuiltinTools.recallStored childDir blobs
+            assemble blobs clock budget authority None (Some recall) (entries ()) genesis memory
 
     let buildTools (t: ToolDependencies) : ToolRuntime =
         let withSkill =

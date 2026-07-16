@@ -63,6 +63,43 @@ let ``ToolRegistry rejects an ambiguous schema before catalog publication`` () =
         Expect.stringContains cause.Message "duplicate" "the ambiguity is explicit"
     | None -> failtest "a recursively ambiguous schema must not enter the catalog"
 
+let ``ToolRegistry rejects a map key that aliases another public tool name`` () =
+    let definition = ToolDefinition.create (ToolName "actual") "actual" None
+
+    let entry =
+        ToolRegistry.immediate "test/actual:v1" definition (fun _ -> Task.FromResult(ToolOutcome.returned []))
+
+    let error =
+        try
+            ToolRegistry.create (Map.ofList [ "alias", entry ]) |> ignore
+            None
+        with cause ->
+            Some cause
+
+    match error with
+    | Some cause ->
+        Expect.stringContains cause.Message "alias" "the candidate key is identified"
+        Expect.stringContains cause.Message "actual" "the declared public name is identified"
+    | None -> failtest "a registry key must not silently rename its public tool"
+
+let ``ToolRegistry rejects a binding for a different contract`` () =
+    let actual = ToolDefinition.create (ToolName "actual") "actual" None
+    let other = ToolDefinition.create (ToolName "other") "other" None
+
+    let handler _ =
+        Task.FromResult(ToolOutcome.returned [])
+
+    let entry = ToolRegistry.immediate "test/actual:v1" actual handler
+    let otherEntry = ToolRegistry.immediate "test/other:v1" other handler
+
+    let mismatched =
+        { entry with
+            binding = otherEntry.binding }
+
+    Expect.throws
+        (fun () -> ToolRegistry.create (Map.ofList [ "actual", mismatched ]) |> ignore)
+        "a published definition and its operational binding must describe the same contract"
+
 let ``ToolRegistry keeps public catalog identity separate from operational activation`` () =
     let definition = ToolDefinition.create (ToolName "echo") "echo" None
 
@@ -105,11 +142,7 @@ let ``ToolRegistry implementation identity includes binding mode`` () =
         ToolRegistry.effectfulWith
             "test/echo:v1"
             definition
-            (fun _ ->
-                Ok(fun _ ->
-                    Task.FromResult
-                        { outcome = outcome
-                          quiescence = ProvenStopped }))
+            (fun _ -> Ok(fun _ -> Task.FromResult(ProvenStopped outcome)))
             (fun _ -> Task.FromResult InvocationStopped)
 
     Expect.notEqual
@@ -997,6 +1030,12 @@ let tests =
                 testCase
                     "ToolRegistry rejects an ambiguous schema before catalog publication"
                     ``ToolRegistry rejects an ambiguous schema before catalog publication``
+                testCase
+                    "ToolRegistry rejects a map key that aliases another public tool name"
+                    ``ToolRegistry rejects a map key that aliases another public tool name``
+                testCase
+                    "ToolRegistry rejects a binding for a different contract"
+                    ``ToolRegistry rejects a binding for a different contract``
                 testCase
                     "ToolRegistry keeps public catalog identity separate from operational activation"
                     ``ToolRegistry keeps public catalog identity separate from operational activation``
