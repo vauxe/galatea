@@ -346,12 +346,7 @@ module Anthropic =
           "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", systemVal ] else [])
         @ (match reasoningEffort with
-           | Some effort ->
-               [ "thinking",
-                 box
-                     {| ``type`` = "adaptive"
-                        display = "summarized" |}
-                 "output_config", box {| effort = effort |} ]
+           | Some effort -> [ "output_config", box {| effort = effort |} ]
            | None -> [])
         @ (if tools.Length > 0 then [ "tools", box tools ] else [])
         |> Map.ofList
