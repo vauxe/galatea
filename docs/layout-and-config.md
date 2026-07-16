@@ -134,10 +134,9 @@ Each `tools` entry is one exact variant. `run` accepts only `kind`, `timeout`,
 kinds, cross-variant fields, and an MCP entry with zero or two transports reject
 startup instead of being silently ignored.
 
-- `fs` entries are rejected in the current build. A path string plus root
-  check cannot enforce filesystem authority across links, hardlinks, and races;
-  no `fs_*` configuration state or tool is created until an OS-backed boundary
-  exists.
+- `fs` entries are rejected in the current build; no `fs_*` configuration
+  state or tool is created until an OS-backed boundary exists. The rationale
+  is owned by [sandbox.md](sandbox.md#current-boundary).
 - At most one `run` entry is permitted. It must contain the literal
   `unconfined: true`; an absent or false value rejects startup. An accepted
   entry publishes two tools.
@@ -160,9 +159,9 @@ startup instead of being silently ignored.
   Non-empty input after completion is refused without consuming the final
   observation. Neither tool starts a reusable interactive shell.
   There is no TTY, job control, window size, or Ctrl-C character convention.
-  Requested waits are at most 30 seconds; the configured `timeout` caps the
-  initial `run` wait and a stdin write, but is not a command/session lifetime or
-  a global reconciliation deadline.
+  Requested waits are at most 30 seconds; the configured `timeout` (default
+  30 seconds) caps the initial `run` wait and a stdin write, but is not a
+  command/session lifetime or a global reconciliation deadline.
   The process-local buffer
   retains the newest 65,536 unread characters; `droppedChars` reports discarded
   older text and `error` reports capture failure separately. The merged order
@@ -172,7 +171,12 @@ startup instead of being silently ignored.
   cleanup is not OS confinement and does not contain a command that deliberately
   detaches.
 - `mcp` is owner-trusted stdio or Streamable HTTP reach. Use exactly one of
-  `command` or `url`; `args` applies only to `command`. A discovered tool must
+  `command` or `url`; `args` applies only to `command`. Discovered tools
+  publish as `<prefix>_<tool>` (the resource and prompt tools as
+  `<prefix>_resource` and `<prefix>_prompt`). Every published name — so the
+  `prefix` too — must match the provider tool-name contract
+  `[a-zA-Z0-9_-]{1,64}`; an unpublishable prefix rejects startup and an
+  unpublishable discovered name rejects the mount. A discovered tool must
   supply its `inputSchema`, or the candidate is rejected before disclosure.
   When a server advertises resources or prompts, their synthesized tools
   publish exact schemas: `{}` is the list operation, while read/get requires

@@ -146,11 +146,12 @@ Standing material is never trimmed or ranked.
 `FrameFit` uses Core's deterministic UTF-16-based charge. A length-prefixed
 field of length `n` costs `digits(n) + 1 + n` (the length of `n:value`); the
 same rule recursively charges standing content, projected messages, catalogs,
-tool data, and artifacts. An image costs its metadata plus `4096 + 4 ×
-byteLength`. Accumulation stops at `Int32.MaxValue + 1`, a sentinel strictly
-above every legal budget, so overflow cannot compare equal to the largest
-budget. This is a provider-independent fit metric, not a token estimate;
-`contextWindow × 3` only selects its heuristic envelope.
+tool data, and artifacts. The frame total is the plain sum of its system,
+elision, recent, and catalog charges. An image costs its metadata plus `4096 +
+4 × byteLength`. Accumulation stops at `Int32.MaxValue + 1`, a sentinel
+strictly above every legal budget, so overflow cannot compare equal to the
+largest budget. This is a provider-independent fit metric, not a token
+estimate; `contextWindow × 3` only selects its heuristic envelope.
 
 The progress reserve charges the canonical minimal lossless content handle,
 maximum semantic/elision coordinates, and maximum bounded `Principal`, then

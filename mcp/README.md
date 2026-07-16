@@ -15,6 +15,8 @@ When no durable tool effect awaits reconciliation, the current build mounts
 configured servers synchronously at startup and publishes only successful
 discovery results in the startup catalog. Otherwise it skips MCP activation and
 catalog publication so startup reach cannot overtake the unresolved effect.
+Discovered tools publish as `<prefix>_<tool>` under the naming rule in
+[layout-and-config.md § Tool Access](../docs/layout-and-config.md#tool-access).
 Durable dynamic activation, hot publication, drain, and crash reconciliation
 remain deferred; see [README Current Status](../README.md#current-status).
 

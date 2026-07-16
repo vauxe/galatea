@@ -32,7 +32,7 @@ durable facts; App adapters validate and perform external work.
 | instance store | One transaction domain containing one genesis, semantic history, and their operational records. |
 | owner authority | Permission to disclose data, spend resources, or reach an external capability. |
 | quiescence | Evidence that an ordered tool invocation cannot dispatch again or produce another observation. |
-| model view | An attributed, bounded projection of semantic history for one model call. |
+| model view (frame) | An attributed, bounded projection of semantic history for one model call. "Frame" is the same value seen from the code (`ModelFrame`, frame digest, frame budget). |
 | loop | The single writer that admits input, records attempts and outcomes, and advances work while it is due. |
 | provider artifact | Operational continuation data bound to one exact provider and model-view lineage. |
 
@@ -259,6 +259,6 @@ Galatea does not promise:
   compromised host;
 - infinite capacity or current total spend, storage, child, or process quotas.
 
-Provider-native request fit, transport identity, OS confinement, proactive
-bit-rot scrubbing, durable adapter lifecycle, fixed-snapshot recall cursors,
-and global quotas remain boundary work, not claims of Core.
+Deferred boundary work is tracked in
+[README.md § Current Status](README.md#current-status); nothing listed there
+is a claim of Core.
