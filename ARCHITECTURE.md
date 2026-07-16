@@ -15,7 +15,7 @@ must link back rather than introduce a second contract:
   a tunable value.
 - [README.md](README.md#current-status) owns implementation status.
   Conditional mechanisms apply only when the corresponding feature exists;
-  deferred designs are not present-day invariants, only their guards (G1–G6)
+  deferred designs are not present-day invariants, only their guards (G1–G4)
   are.
 - [AGENTS.md](AGENTS.md) owns contributor workflow.
 
@@ -180,10 +180,12 @@ subsystem notes.
   inputId)` plus the validated pre-admission envelope serialization digest.
   Its operational witness and semantic `Input` commit atomically; an exact
   retry reuses the fact and conflicting reuse is refused. Uncommitted ingress
-  stays the adapter's responsibility. `InputId` is not semantic content,
-  `Principal` is bounded and non-empty, and `clock` accepts only a raw envelope
-  and admitted semantic input that are both canonical for the same absolute
-  instant. Input admitted after an operational pause is an explicit
+  stays the adapter's responsibility. New ingress cannot overtake owed model
+  or tool cadence: it admits at `Rest`, except that `ModelPaused` accepts an
+  explicit continuation before cadence resumes. `InputId` is not semantic
+  content, `Principal` is bounded and non-empty, and `clock` accepts only a raw
+  envelope and admitted semantic input that are both canonical for the same
+  absolute instant. Input admitted after an operational pause is an explicit
   continuation, not an implicit retry. Semantic sequence is durable admission
   order, not invented causality between independent inputs.
 
@@ -219,8 +221,9 @@ subsystem notes.
   and authority and open an attempt before external IO. `Returned` proves
   adapter completion, not truth or business success; `Refused` proves
   non-execution; missing proof after an attempt opens is `Uncertain`.
-  Runtime converts `Refused` with `MayStillRun` to `Uncertain`; persistence
-  rejects that contradictory pair.
+  An effect observation without stop proof can carry only `Returned` or
+  `Uncertain`; its type excludes `Refused` with `MayStillRun`, and persistence
+  independently rejects contradictory stored evidence.
 - **I7** Semantic outcome and operational quiescence are independent.
   Quiescence evidence is linked to the attempt and commits atomically with
   `ToolResolved`; `MayStillRun` retains a durable ordering barrier afterward.
@@ -319,11 +322,6 @@ them, not descriptions of current behavior.
 - **G4** A durable spawn requires binding one parent call to one child before
   child IO and reconciling that same child; until then, inconclusive spawn
   evidence blocks and never creates another child by replay.
-- **G5** In-process credential-principal rotation requires an explicit
-  authority-publication protocol.
-- **G6** A semantic search index must be local by default, derived from
-  semantic history, watermark its offset, scan when behind, and rebuild when
-  corrupt — never a source of truth.
 
 ## Provider Dialects
 

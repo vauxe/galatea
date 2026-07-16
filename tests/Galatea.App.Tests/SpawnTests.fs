@@ -149,6 +149,44 @@ let ``spawned child furnishes its own pinned memory on the next model call`` () 
         Expect.stringContains (Format.partsText returned.content) "child-pin" "child pin is furnished"
     | outcome -> failwithf "unexpected spawn outcome: %A" outcome
 
+let ``spawned child exact recall reads its own semantic history`` () =
+    let calls = ref 0
+
+    let model: ModelClient =
+        { binding = binding
+          respond =
+            fun prompt _ ->
+                calls.Value <- calls.Value + 1
+
+                if calls.Value = 1 then
+                    Task.FromResult(
+                        response
+                            ""
+                            [ { tool = ToolName "recall"
+                                args = ToolArgs "{\"scope\":\"history\"}" } ]
+                            None
+                    )
+                else
+                    let recalled =
+                        prompt.recent
+                        |> List.collect _.content
+                        |> List.choose (function
+                            | MessagePart.ToolResult(_, Returned returned) -> Some(Format.partsText returned.content)
+                            | MessagePart.ToolResult(_, Refused refusal) -> Some(refusalText refusal)
+                            | MessagePart.ToolResult(_, Uncertain uncertainty) -> Some uncertainty.detail
+                            | _ -> None)
+                        |> String.concat "\n"
+
+                    Task.FromResult(response ("child recalled: " + recalled) [] None) }
+
+    match callTool (spawnWith model) (ToolName "spawn") (ToolArgs "{\"task\":\"child-history-marker\"}") with
+    | Returned returned ->
+        Expect.stringContains
+            (Format.partsText returned.content)
+            "child-history-marker"
+            "the child can recover its exact brief from its own semantic store"
+    | outcome -> failwithf "unexpected child recall outcome: %A" outcome
+
 let ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs`` () =
     let task =
         invokeTool (spawnWith recursingModel) (ToolName "spawn") (ToolArgs "{\"task\": \"recurse\"}")
@@ -180,6 +218,9 @@ let tests =
                 testCase
                     "spawned child furnishes its own pinned memory on the next model call"
                     ``spawned child furnishes its own pinned memory on the next model call``
+                testCase
+                    "spawned child exact recall reads its own semantic history"
+                    ``spawned child exact recall reads its own semantic history``
                 testCase
                     "spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs"
                     ``spawn recursion is depth-bounded — the depth guard refuses past the limit, never fork-bombs`` ] ]

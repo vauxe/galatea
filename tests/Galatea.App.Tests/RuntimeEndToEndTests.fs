@@ -240,6 +240,44 @@ let ``input arriving during a model attempt waits until the observed reply commi
             "operational attempts retain exact reply lineage"
     | other -> failwithf "unexpected semantic history: %A" other
 
+let ``prequeued inputs each wait for the preceding semantic cadence to rest`` () =
+    let dir = tmpDir ()
+    Store.init dir
+    Store.createGenesis dir (genesis now0) State.initial
+    let calls = ref 0
+
+    let model: ModelClient =
+        { binding = modelBinding
+          respond =
+            fun _ _ ->
+                calls.Value <- calls.Value + 1
+                Task.FromResult(response (sprintf "reply-%d" calls.Value) [] None) }
+
+    let tools = ToolRegistry.createWithAuthority authority Map.empty
+    let delivered = ConcurrentQueue<SemanticSeq * string>()
+    let env = createEnv dir model tools delivered
+    let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
+
+    for index in 1..2 do
+        inbox.Writer.TryWrite
+            { inputId = InputId(sprintf "source:%d" index)
+              principal = Principal "source"
+              content = [ Text(sprintf "input-%d" index) ] }
+        |> ignore
+
+    inbox.Writer.Complete()
+    Loop.run env inbox.Reader |> _.GetAwaiter().GetResult() |> ignore
+
+    Expect.equal calls.Value 2 "each admitted input owns one complete model cadence"
+
+    match semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event with
+    | [ Input _; Reply _; Input _; Reply _ ] ->
+        Expect.sequenceEqual
+            (modelAttemptRecords dir |> List.map _.basedOn)
+            [ SemanticSeq 1L; SemanticSeq 3L ]
+            "queued ingress cannot advance a model-due frontier"
+    | other -> failwithf "unexpected semantic history: %A" other
+
 let ``an oversized model reply is committed only as a lossless view that fits the actual frame`` () =
     let dir = tmpDir ()
     Store.init dir
@@ -422,6 +460,9 @@ let tests =
                 testCase
                     "input arriving during a model attempt waits until the observed reply commits"
                     ``input arriving during a model attempt waits until the observed reply commits``
+                testCase
+                    "prequeued inputs each wait for the preceding semantic cadence to rest"
+                    ``prequeued inputs each wait for the preceding semantic cadence to rest``
                 testCase
                     "an oversized model reply is committed only as a lossless view that fits the actual frame"
                     ``an oversized model reply is committed only as a lossless view that fits the actual frame``

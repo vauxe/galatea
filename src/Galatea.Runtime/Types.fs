@@ -55,10 +55,6 @@ type ModelClient =
     { binding: ModelBinding
       respond: ModelFrame -> CancellationToken -> Task<ModelResponse> }
 
-type Quiescence =
-    | ProvenStopped
-    | MayStillRun
-
 [<RequireQualifiedAccess>]
 type EffectAttemptProgress =
     | Open
@@ -82,9 +78,26 @@ type OperationalBlock =
     | EffectBlocked of ToolCallId
     | CadenceLimited of int
 
+[<RequireQualifiedAccess>]
+type DispatchedEffectOutcome =
+    | Returned of ToolReturn
+    | Uncertain of EffectUncertainty
+
 type EffectObservation =
-    { outcome: ToolOutcome
-      quiescence: Quiescence }
+    | ProvenStopped of ToolOutcome
+    | MayStillRun of DispatchedEffectOutcome
+
+module EffectObservation =
+    let outcome =
+        function
+        | ProvenStopped outcome -> outcome
+        | MayStillRun(DispatchedEffectOutcome.Returned returned) -> Returned returned
+        | MayStillRun(DispatchedEffectOutcome.Uncertain uncertainty) -> Uncertain uncertainty
+
+    let retainsBarrier =
+        function
+        | ProvenStopped _ -> false
+        | MayStillRun _ -> true
 
 type PreparedEffectInvocation = EffectAttempt -> Task<EffectObservation>
 

@@ -76,6 +76,12 @@ let private executeSql dir sql =
     command.CommandText <- sql
     command.ExecuteNonQuery() |> ignore
 
+let private returnedMayStillRun content =
+    let observation =
+        MayStillRun(DispatchedEffectOutcome.Returned { content = content })
+
+    EffectObservation.outcome observation, observation
+
 let private replaceJsonProperty (raw: string) (name: string) (serializedValue: string) =
     let fields = JsonNode.Parse(raw).AsObject()
     fields[name] <- JsonNode.Parse(serializedValue)
@@ -694,7 +700,11 @@ let ``effect completion closes the open attempt with ToolResolved atomically`` (
     let outcome = ToolOutcome.returned [ Text "done" ]
     let resolution = ToolResolved(callId, outcome)
     let state3 = accepted state2 resolution
-    Expect.equal (Store.completeEffect dir 1002L callId outcome ProvenStopped state3) (seq 3L) "resolution commits next"
+
+    Expect.equal
+        (Store.completeEffect dir 1002L callId (ProvenStopped outcome) state3)
+        (seq 3L)
+        "resolution commits next"
 
     let terminal = Store.tryReadEffectAttempt dir callId |> Option.get
 
@@ -995,9 +1005,9 @@ let ``a quiescence barrier prevents a later model attempt`` () =
           progress = EffectAttemptProgress.Open }
 
     Store.openEffectAttempt dir effect |> ignore
-    let outcome = ToolOutcome.returned [ Text "done" ]
+    let outcome, observation = returnedMayStillRun [ Text "done" ]
     let state3 = accepted state2 (ToolResolved(callId, outcome))
-    Store.completeEffect dir 1002L callId outcome MayStillRun state3 |> ignore
+    Store.completeEffect dir 1002L callId observation state3 |> ignore
 
     Expect.throws
         (fun () -> Store.openModelAttempt dir (modelAttempt "model-2" state3.head))
@@ -1034,9 +1044,9 @@ let ``a quiescence barrier prevents a later tool effect attempt`` () =
           progress = EffectAttemptProgress.Open }
 
     Store.openEffectAttempt dir (effect firstId first) |> ignore
-    let outcome = ToolOutcome.returned [ Text "done" ]
+    let outcome, observation = returnedMayStillRun [ Text "done" ]
     let state3 = accepted state2 (ToolResolved(firstId, outcome))
-    Store.completeEffect dir 1002L firstId outcome MayStillRun state3 |> ignore
+    Store.completeEffect dir 1002L firstId observation state3 |> ignore
 
     Expect.throws
         (fun () -> Store.openEffectAttempt dir (effect (ToolCallId(seq 2L, 1)) second) |> ignore)
@@ -1048,9 +1058,9 @@ let ``a quiescence barrier prevents later input admission`` () =
     let state2, args = acceptToolReply dir [ first ]
     let firstId = ToolCallId(seq 2L, 0)
     Store.openEffectAttempt dir (effectAttempt firstId first args) |> ignore
-    let outcome = ToolOutcome.returned [ Text "done" ]
+    let outcome, observation = returnedMayStillRun [ Text "done" ]
     let state3 = accepted state2 (ToolResolved(firstId, outcome))
-    Store.completeEffect dir 1002L firstId outcome MayStillRun state3 |> ignore
+    Store.completeEffect dir 1002L firstId observation state3 |> ignore
     let later = input "two" "continue"
     let state4 = accepted state3 (semanticInput later)
 
@@ -1071,9 +1081,9 @@ let ``a quiescence barrier prevents a later no-effect tool outcome`` () =
     let firstId = ToolCallId(seq 2L, 0)
     let secondId = ToolCallId(seq 2L, 1)
     Store.openEffectAttempt dir (effectAttempt firstId first args) |> ignore
-    let firstOutcome = ToolOutcome.returned [ Text "first done" ]
+    let firstOutcome, observation = returnedMayStillRun [ Text "first done" ]
     let state3 = accepted state2 (ToolResolved(firstId, firstOutcome))
-    Store.completeEffect dir 1002L firstId firstOutcome MayStillRun state3 |> ignore
+    Store.completeEffect dir 1002L firstId observation state3 |> ignore
     let secondOutcome = ToolOutcome.returned [ Text "second done" ]
     let state4 = accepted state3 (ToolResolved(secondId, secondOutcome))
 
@@ -1100,7 +1110,7 @@ let ``recovery rejects a stale quiescence barrier overtaken by semantic work`` (
     let firstOutcome = ToolOutcome.returned [ Text "first done" ]
     let state3 = accepted state2 (ToolResolved(firstId, firstOutcome))
 
-    Store.completeEffect dir 1002L firstId firstOutcome ProvenStopped state3
+    Store.completeEffect dir 1002L firstId (ProvenStopped firstOutcome) state3
     |> ignore
 
     let secondOutcome = ToolOutcome.returned [ Text "second done" ]
@@ -1320,7 +1330,7 @@ let ``recovery rejects a persisted Refused outcome with MayStillRun`` () =
     Store.openEffectAttempt dir attempt |> ignore
     let refusal = ToolOutcome.refused "not_started" "the target did not start"
     let state3 = accepted state2 (ToolResolved(firstId, refusal))
-    Store.completeEffect dir 1002L firstId refusal ProvenStopped state3 |> ignore
+    Store.completeEffect dir 1002L firstId (ProvenStopped refusal) state3 |> ignore
 
     use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
     connection.Open()
@@ -1396,6 +1406,16 @@ let ``recovery streams across multiple semantic and model-attempt pages`` () =
         (Store.foldSemantic dir (fun count _ -> count + 1) 0)
         514
         "the streaming fold visits the complete gapless history"
+
+    use connection = new SqliteConnection("Data Source=" + Store.statePath dir)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "DELETE FROM inputs WHERE seq=257; DELETE FROM semantic_events WHERE seq=257;"
+    command.ExecuteNonQuery() |> ignore
+
+    Expect.throws
+        (fun () -> Persistence.recover dir |> ignore)
+        "incremental recovery detects a gap after crossing its first page"
 
 let tests =
     testList

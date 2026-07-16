@@ -690,6 +690,19 @@ module BuiltinTools =
                     return ToolOutcome.refused "blob_read_failed" error.Message
         }
 
+    let recallStored (storeDir: string) (blobs: BlobStore) (request: StoredRecallRequest) : Task<ToolOutcome> =
+        match request with
+        | StoredRecallRequest.History filter ->
+            Task.FromResult(recallHistory (Store.readSemanticBefore storeDir) filter)
+        | StoredRecallRequest.Artifacts filter ->
+            Task.FromResult(
+                recallArtifacts
+                    (Store.readProviderArtifactsBefore storeDir)
+                    (Store.tryReadProviderArtifact storeDir)
+                    filter
+            )
+        | StoredRecallRequest.Blob filter -> readBlob blobs filter
+
     let private recallScope =
         function
         | StoredRecallRequest.History _ -> "history"

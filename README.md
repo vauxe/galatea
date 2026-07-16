@@ -68,7 +68,8 @@ operational records: model/effect attempts, authority/catalog revisions, deliver
 Implemented:
 
 - The full substrate described by ARCHITECTURE.md invariants I1–I14: one
-  SQLite instance store (`schema_version` 1; every other layout is rejected),
+  SQLite instance store (`schema_version` 1; incompatible versions are
+  rejected and invariant-bearing store shape is validated at startup),
   append-only semantic history,
   idempotent serialized
   ingress, attempt-before-IO model dispatch and tool effects, three-state tool
@@ -90,7 +91,8 @@ Implemented:
   OpenAI Responses, and OpenAI ChatGPT-over-Responses (ChatGPT subscription
   via `codex login`, no API key).
 
-Deferred (guards G1–G6 in ARCHITECTURE.md bind these before they are built):
+Deferred (ARCHITECTURE.md guards G1–G4 constrain the retry, lifecycle,
+blob-GC, and durable-spawn items below):
 
 - A fenced model-dispatch retry protocol — today one semantic frontier admits
   one physical attempt; an ambiguous failure pauses until admitted input

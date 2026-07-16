@@ -49,7 +49,7 @@ let invokeTool (tools: ToolRuntime) (name: ToolName) (args: ToolArgs) =
                           bindingSetDigest = activation.bindingSetDigest
                           progress = EffectAttemptProgress.Open }
 
-                return observation.outcome
+                return EffectObservation.outcome observation
             }
     | None -> Task.FromResult(ToolOutcome.refused "binding_unavailable" "tool binding is unavailable")
 

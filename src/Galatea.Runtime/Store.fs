@@ -445,6 +445,19 @@ module Store =
         transaction.Commit()
         snapshot
 
+    let private readSemanticRecord (reader: SqliteDataReader) =
+        { sequence = SemanticSeq(reader.GetInt64 0)
+          timestamp = reader.GetInt64 1
+          event = Json.deserialize<Event> (reader.GetString 2) }
+
+    let private requireNextSemantic previous (record: SemanticRecord) =
+        let (SemanticSeq current) = record.sequence
+
+        if previous = Int64.MaxValue || current <> previous + 1L then
+            failwith "semantic history is not a gapless sequence from genesis"
+
+        current
+
     let readSemanticPageAfter (dir: string) (watermark: SemanticSeq) (limit: int) : SemanticRecord list =
         if limit < 1 || limit > 256 then
             invalidArg (nameof limit) "semantic history page size must be between 1 and 256"
@@ -457,18 +470,14 @@ module Store =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
 
-        use validate = connection.CreateCommand()
-        validate.Transaction <- transaction
-        validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
-        use summary = validate.ExecuteReader()
-        summary.Read() |> ignore
-        let count = summary.GetInt64 0
-        let minimum = summary.GetInt64 1
-        let maximum = summary.GetInt64 2
-        summary.Close()
+        if requested > 0L then
+            use cursor = connection.CreateCommand()
+            cursor.Transaction <- transaction
+            cursor.CommandText <- "SELECT 1 FROM semantic_events WHERE seq=@watermark;"
+            parameter cursor "@watermark" requested
 
-        if (count > 0L && (minimum <> 1L || maximum <> count)) || requested > maximum then
-            failwith "semantic history is not a gapless sequence from genesis"
+            if isNull (cursor.ExecuteScalar()) then
+                failwith "semantic history is not a gapless sequence from genesis"
 
         use command = connection.CreateCommand()
         command.Transaction <- transaction
@@ -480,12 +489,12 @@ module Store =
         parameter command "@limit" limit
         use reader = command.ExecuteReader()
         let records = ResizeArray<SemanticRecord>()
+        let mutable previous = requested
 
         while reader.Read() do
-            records.Add
-                { sequence = SemanticSeq(reader.GetInt64 0)
-                  timestamp = reader.GetInt64 1
-                  event = Json.deserialize<Event> (reader.GetString 2) }
+            let record = readSemanticRecord reader
+            previous <- requireNextSemantic previous record
+            records.Add record
 
         transaction.Commit()
         List.ofSeq records
@@ -493,32 +502,17 @@ module Store =
     let foldSemantic (dir: string) (folder: 'state -> SemanticRecord -> 'state) (initial: 'state) : 'state =
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        use validate = connection.CreateCommand()
-        validate.Transaction <- transaction
-        validate.CommandText <- "SELECT COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM semantic_events;"
-        use summary = validate.ExecuteReader()
-        summary.Read() |> ignore
-        let count = summary.GetInt64 0
-        let minimum = summary.GetInt64 1
-        let maximum = summary.GetInt64 2
-        summary.Close()
-
-        if count > 0L && (minimum <> 1L || maximum <> count) then
-            failwith "semantic history is not a gapless sequence from genesis"
-
         use command = connection.CreateCommand()
         command.Transaction <- transaction
         command.CommandText <- "SELECT seq, ts, event_json FROM semantic_events ORDER BY seq;"
         use reader = command.ExecuteReader()
         let mutable state = initial
+        let mutable previous = 0L
 
         while reader.Read() do
-            state <-
-                folder
-                    state
-                    { sequence = SemanticSeq(reader.GetInt64 0)
-                      timestamp = reader.GetInt64 1
-                      event = Json.deserialize<Event> (reader.GetString 2) }
+            let record = readSemanticRecord reader
+            previous <- requireNextSemantic previous record
+            state <- folder state record
 
         transaction.Commit()
         state
@@ -1705,8 +1699,7 @@ module Store =
         (dir: string)
         (timestamp: int64)
         (callId: ToolCallId)
-        (outcome: ToolOutcome)
-        (quiescence: Quiescence)
+        (observation: EffectObservation)
         (state: State)
         : SemanticSeq =
         use connection = openConnection dir
@@ -1725,14 +1718,16 @@ module Store =
         if blockingEffectCount connection transaction <> 1L then
             failwithf "effect attempt %s is not the sole blocking effect" (callIdText callId)
 
+        let outcome = EffectObservation.outcome observation
+
         let sequence =
             insertSemantic connection transaction timestamp (ToolResolved(callId, outcome)) state
 
         let status =
-            match outcome, quiescence with
-            | Refused _, MayStillRun -> invalidOp "a refused effect cannot retain a quiescence barrier"
-            | _, MayStillRun -> "Barrier"
-            | _, ProvenStopped -> "Closed"
+            if EffectObservation.retainsBarrier observation then
+                "Barrier"
+            else
+                "Closed"
 
         let replySequence, index = effectCoordinates callId
 
