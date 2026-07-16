@@ -37,7 +37,7 @@ let ``LIVE opt-in provider returns an accepted response shape`` () =
         failtest "GALATEA_E2E_CONFIG must be an absolute path"
 
     let cfg = File.ReadAllText configPath |> Config.parse
-    let resolved = ModelAdapter.resolve cfg
+    let resolved = ModelRegistry.resolve cfg
     Expect.isTrue resolved.canUseProvider (resolved.readinessError |> Option.defaultValue "provider is unavailable")
 
     let model = modelFromConfig (FileBlobStore.create (tmpDir ())) ignore cfg

@@ -44,7 +44,7 @@ let ``Config projects validated provider fields without string sentinels`` () =
         SkillConfig.Disabled
         "null explicitly revokes role and lower-layer skill reach"
 
-    let emptyResolution = ModelAdapter.resolve empty
+    let emptyResolution = ModelRegistry.resolve empty
     Expect.isFalse emptyResolution.canUseProvider "an absent selection is not provider-ready"
     Expect.equal emptyResolution.readinessError None "absence is not a provider readiness error"
 

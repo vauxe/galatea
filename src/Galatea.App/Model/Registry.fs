@@ -63,58 +63,29 @@ module ModelRegistry =
 
         member this.canUseProvider = this.readiness = ProviderReady
 
+    // Config validated the effective owner configuration once at the parse boundary (profile membership,
+    // contextWindow, per-kind fields). Resolution adds only what parsing cannot see: whether the selected
+    // credential is resolvable in this environment right now.
     let resolve (cfg: ModelConfig) : ModelResolution =
         let provider = Config.activeProvider cfg
-
-        let contextTarget =
-            provider |> Option.bind _.contextWindow |> Option.filter (fun w -> w >= 1000)
-
         let kindName = activeKindName cfg
-        let label = providerLabel cfg.active kindName
 
-        let modelName = provider |> Option.map _.model |> Option.defaultValue "?"
-
-        let readinessError =
-            match cfg.active with
-            | None -> None
-            | Some activeName when provider.IsNone ->
-                Some(sprintf "active provider profile '%s' is not configured" activeName)
-            | Some _ when Option.isNone contextTarget ->
-                Some(
-                    sprintf
-                        "no valid contextWindow is configured for model '%s' on provider '%s' — set contextWindow to at least 1000 to use the provider"
-                        modelName
-                        label
-                )
-            | Some _ when
-                (provider |> Option.exists (fun configured -> configured.kind = AnthropicKind))
-                && (provider |> Option.bind _.maxTokens |> Option.isNone)
-                ->
-                Some(
-                    sprintf
-                        "no maxTokens is configured for model '%s' on provider 'anthropic' — set maxTokens to use the provider"
-                        modelName
-                )
-            | Some _ when provider |> Option.exists (authAvailable >> not) ->
+        let readiness =
+            match provider with
+            | None -> NoProviderSelected
+            | Some configured when authAvailable configured -> ProviderReady
+            | Some configured ->
                 let why =
-                    if
-                        provider
-                        |> Option.exists (fun configured -> configured.kind = OpenAiChatGptKind)
-                    then
+                    if configured.kind = OpenAiChatGptKind then
                         "no ChatGPT session found — run `codex login` (or set authFile)"
                     else
                         "its key environment variable is unset"
 
-                Some(sprintf "provider '%s' is configured but %s" label why)
-            | Some _ -> None
+                ProviderUnavailable(
+                    sprintf "provider '%s' is configured but %s" (providerLabel cfg.active kindName) why
+                )
 
-        let readiness =
-            match cfg.active, readinessError with
-            | None, None -> NoProviderSelected
-            | Some _, None -> ProviderReady
-            | _, Some error -> ProviderUnavailable error
-
-        { contextTarget = contextTarget
+        { contextTarget = provider |> Option.bind _.contextWindow
           activeKindName = kindName
           readiness = readiness }
 

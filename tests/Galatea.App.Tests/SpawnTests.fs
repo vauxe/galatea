@@ -74,7 +74,7 @@ let private spawnWith (model: ModelClient) : ToolRuntime =
     let blobs = blobsIn ()
     let budget = { codeUnits = 8000 }
 
-    let rec spawnEntry () =
+    let rec spawnEntry depth =
         Spawn.entry
             { model = model
               blobs = blobs
@@ -87,10 +87,11 @@ let private spawnWith (model: ModelClient) : ToolRuntime =
               providerAuthorityPayload = "spawn-test-provider-authority"
               toolAuthorityRevision = toolAuthority
               toolAuthorityPayload = "spawn-test-tool-authority"
+              depth = depth
               childTools =
-                Wiring.childTools blobs clock budget toolAuthority (fun () -> Map.ofList [ "spawn", spawnEntry () ]) }
+                Wiring.childTools blobs budget toolAuthority (fun () -> Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
 
-    ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry () ])
+    ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry 0 ])
 
 let ``joined spawn runs a child to rest on the brief and returns its expressed result`` () =
     let tools = spawnWith echoModel
