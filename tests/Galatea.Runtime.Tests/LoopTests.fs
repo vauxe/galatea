@@ -60,9 +60,7 @@ let private toolsWith (called: ResizeArray<string>) reconcile =
                         Ok(fun _ ->
                             called.Add name
 
-                            Task.FromResult
-                                { outcome = ToolOutcome.returned [ Text(name + " result") ]
-                                  quiescence = ProvenStopped })
+                            Task.FromResult(ProvenStopped(ToolOutcome.returned [ Text(name + " result") ])))
                   reconcile = reconcile })
         |> Map.ofList
 
@@ -370,12 +368,13 @@ let ``a committed semantic outcome does not prevent independent quiescence recov
     let invocations = ref 0
     let modelCalls = ref 0
 
-    let uncertain =
-        Uncertain
-            { stage = ResponseReceived
-              code = "detached_work"
-              detail = "the adapter returned while its target may still run"
-              evidence = None }
+    let uncertainty =
+        { stage = ResponseReceived
+          code = "detached_work"
+          detail = "the adapter returned while its target may still run"
+          evidence = None }
+
+    let uncertain = Uncertain uncertainty
 
     let called = ResizeArray<string>()
 
@@ -400,9 +399,9 @@ let ``a committed semantic outcome does not prevent independent quiescence recov
                                         Ok(fun _ ->
                                             invocations.Value <- invocations.Value + 1
 
-                                            Task.FromResult
-                                                { outcome = uncertain
-                                                  quiescence = MayStillRun }) }
+                                            Task.FromResult(
+                                                MayStillRun(DispatchedEffectOutcome.Uncertain uncertainty)
+                                            )) }
                     | Immediate _ -> failwith "expected an effectful test binding") }
 
     let model =
@@ -811,12 +810,13 @@ let ``cadence limit stops before dispatching the next due action`` () =
 let ``drive fails explicitly instead of dropping inputs behind an effect barrier`` () =
     let dir = tmpDir ()
 
-    let uncertain =
-        Uncertain
-            { stage = ResponseReceived
-              code = "detached_work"
-              detail = "the target may still run"
-              evidence = None }
+    let uncertainty =
+        { stage = ResponseReceived
+          code = "detached_work"
+          detail = "the target may still run"
+          evidence = None }
+
+    let uncertain = Uncertain uncertainty
 
     let baseline =
         toolsWith (ResizeArray()) (fun _ -> Task.FromResult(StillUnknown "the target may still run"))
@@ -833,9 +833,9 @@ let ``drive fails explicitly instead of dropping inputs behind an effect barrier
                                 preflight =
                                     fun _ ->
                                         Ok(fun _ ->
-                                            Task.FromResult
-                                                { outcome = uncertain
-                                                  quiescence = MayStillRun }) }
+                                            Task.FromResult(
+                                                MayStillRun(DispatchedEffectOutcome.Uncertain uncertainty)
+                                            )) }
                     | Immediate _ -> failwith "expected an effectful test binding") }
 
     let model =
@@ -856,61 +856,6 @@ let ``drive fails explicitly instead of dropping inputs behind an effect barrier
             |> _.GetAwaiter().GetResult()
             |> ignore)
         "drive must surface unconsumed input when a durable ordering barrier stops progress"
-
-let ``an effect refusal without stop proof becomes an uncertain barrier`` () =
-    let dir = tmpDir ()
-    let modelCalls = ref 0
-
-    let model =
-        { binding = modelBinding
-          respond =
-            fun _ _ ->
-                modelCalls.Value <- modelCalls.Value + 1
-
-                Task.FromResult(
-                    response
-                        ""
-                        [ { tool = ToolName "first"
-                            args = ToolArgs "{}" } ]
-                        None
-                ) }
-
-    let baseline =
-        toolsWith (ResizeArray()) (fun _ -> Task.FromResult(StillUnknown "the invocation may still run"))
-
-    let tools =
-        { baseline with
-            bindings =
-                baseline.bindings
-                |> Map.map (fun _ ->
-                    function
-                    | Effectful binding ->
-                        Effectful
-                            { binding with
-                                preflight =
-                                    fun _ ->
-                                        Ok(fun _ ->
-                                            Task.FromResult
-                                                { outcome = ToolOutcome.refused "adapter_refused" "not accepted"
-                                                  quiescence = MayStillRun }) }
-                    | Immediate _ -> failwith "expected an effectful test binding") }
-
-    let live =
-        Loop.drive (env dir model tools noOutput) [ input "one" "go" ] |> _.Result
-
-    Expect.equal modelCalls.Value 1 "cadence cannot overtake an invocation that may still run"
-
-    Expect.equal
-        live.block
-        (OperationalBlock.EffectBlocked(ToolCallId(seq 2L, 0)))
-        "the contradictory observation keeps a barrier"
-
-    let attempt = Store.tryReadEffectAttempt dir (ToolCallId(seq 2L, 0)) |> Option.get
-
-    match attempt.progress with
-    | EffectAttemptProgress.Barrier(_, Uncertain uncertainty) ->
-        Expect.equal uncertainty.code "invalid_effect_observation" "refusal is not persisted as proof of non-execution"
-    | other -> failtestf "expected an honest uncertain outcome, got %A" other
 
 let ``model failure is operational and leaves the semantic step due`` () =
     let dir = tmpDir ()
@@ -1284,9 +1229,7 @@ let ``the runtime cannot fabricate uncertainty while a tool invocation is still 
         2
         "the stable Uncertain outcome is committed only after the invocation task completes"
 
-    pending.SetResult
-        { outcome = ToolOutcome.returned [ Text "late completion" ]
-          quiescence = ProvenStopped }
+    pending.SetResult(ProvenStopped(ToolOutcome.returned [ Text "late completion" ]))
 
     Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.0)) "the loop resumes after the invocation task completes"
     Expect.equal calls.Value 2 "the model observes the terminal uncertainty only after the barrier clears"
@@ -1302,7 +1245,9 @@ let ``the runtime cannot fabricate uncertainty while a tool invocation is still 
         Expect.equal text "late completion" "the actual terminal result is preserved"
     | other -> failtestf "expected the invocation's actual terminal outcome, got %A" other
 
-let ``a derived effect result is refused when its prospective standing frame cannot close the candidate group`` () =
+let ``a dispatched effect result becomes uncertain when its prospective standing frame cannot close the candidate group``
+    ()
+    =
     let dir = tmpDir ()
     let modelCalls = ref 0
 
@@ -1338,9 +1283,12 @@ let ``a derived effect result is refused when its prospective standing frame can
                                 preflight =
                                     fun _ ->
                                         Ok(fun _ ->
-                                            Task.FromResult
-                                                { outcome = ToolOutcome.returned [ Text "validated" ]
-                                                  quiescence = ProvenStopped }) }
+                                            Task.FromResult(
+                                                MayStillRun(
+                                                    DispatchedEffectOutcome.Returned
+                                                        { content = [ Text "validated" ] }
+                                                )
+                                            )) }
                     | Immediate _ -> failwith "expected an effectful test binding") }
 
     let boundary =
@@ -1353,19 +1301,15 @@ let ``a derived effect result is refused when its prospective standing frame can
                         | _ -> Task.FromResult None
                   apply = fun _ _ _ -> Task.FromResult() } }
 
-    Loop.drive boundary [ input "one" "go" ] |> _.Wait()
-    Expect.equal modelCalls.Value 2 "the proven refusal closes the call and returns cadence to the model"
+    let live = Loop.drive boundary [ input "one" "go" ] |> _.Result
+    let callId = ToolCallId(seq 2L, 0)
+    Expect.equal modelCalls.Value 1 "the retained barrier prevents later cadence"
+    Expect.equal live.block (OperationalBlock.EffectBlocked callId) "the missing stop proof remains operational"
 
-    match
-        semanticRecordsAfter dir (seq 0L)
-        |> List.map _.event
-        |> List.tryPick (function
-            | ToolResolved(_, outcome) -> Some outcome
-            | _ -> None)
-    with
-    | Some(Refused refusal) ->
-        Expect.equal refusal.code "derived_effect_refused" "the uncommitted derived edit is definitely refused"
-    | other -> failtestf "expected a terminal derived-state refusal, got %A" other
+    match (Store.tryReadEffectAttempt dir callId |> Option.get).progress with
+    | EffectAttemptProgress.Barrier(_, Uncertain uncertainty) ->
+        Expect.equal uncertainty.code "effect_result_invalid" "a dispatched effect cannot be reclassified as unexecuted"
+    | other -> failtestf "expected durable uncertainty with a retained barrier, got %A" other
 
 let ``a refused input admission leaves no identity or semantic fact and the loop accepts later input`` () =
     let dir = tmpDir ()
@@ -1628,9 +1572,6 @@ let tests =
                     "drive fails explicitly instead of dropping inputs behind an effect barrier"
                     ``drive fails explicitly instead of dropping inputs behind an effect barrier``
                 testCase
-                    "an effect refusal without stop proof becomes an uncertain barrier"
-                    ``an effect refusal without stop proof becomes an uncertain barrier``
-                testCase
                     "model failure is operational and leaves the semantic step due"
                     ``model failure is operational and leaves the semantic step due``
                 testCase
@@ -1649,8 +1590,8 @@ let tests =
                     "the runtime cannot fabricate uncertainty while a tool invocation is still running"
                     ``the runtime cannot fabricate uncertainty while a tool invocation is still running``
                 testCase
-                    "a derived effect result is refused when its prospective standing frame cannot close the candidate group"
-                    ``a derived effect result is refused when its prospective standing frame cannot close the candidate group``
+                    "a dispatched effect result becomes uncertain when its prospective standing frame cannot close the candidate group"
+                    ``a dispatched effect result becomes uncertain when its prospective standing frame cannot close the candidate group``
                 testCase
                     "a refused input admission leaves no identity or semantic fact and the loop accepts later input"
                     ``a refused input admission leaves no identity or semantic fact and the loop accepts later input``

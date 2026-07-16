@@ -339,37 +339,60 @@ module Loop =
     let private admitOutcome env live callId outcome =
         admitOutcomeWith env live callId (env.standing ()) outcome
 
-    let private admitToolOutcome env live pending stage outcome =
+    let private tryAdmitProjectedOutcome env live pending outcome =
         task {
             try
                 let! prospectiveStanding = env.outcomeProjection.previewStanding pending outcome
 
                 try
-                    return!
+                    let! admitted =
                         admitOutcomeWith
                             env
                             live
                             pending.id
                             (prospectiveStanding |> Option.defaultWith env.standing)
                             outcome
+
+                    return Ok admitted
                 with error ->
-                    match prospectiveStanding with
-                    | Some _ ->
-                        return!
-                            admitOutcome
-                                env
-                                live
-                                pending.id
-                                (ToolOutcome.refused "derived_effect_refused" (errorText error))
-                    | None ->
-                        return!
-                            admitOutcome
-                                env
-                                live
-                                pending.id
-                                (uncertainty stage "effect_result_invalid" (errorText error))
+                    return Error(prospectiveStanding, error)
             with error ->
+                return Error(None, error)
+        }
+
+    let private admitImmediateOutcome env live pending stage outcome =
+        task {
+            match! tryAdmitProjectedOutcome env live pending outcome with
+            | Ok admitted -> return admitted
+            | Error(Some _, error) ->
+                return!
+                    admitOutcome env live pending.id (ToolOutcome.refused "derived_effect_refused" (errorText error))
+            | Error(None, error) ->
                 return! admitOutcome env live pending.id (uncertainty stage "effect_result_invalid" (errorText error))
+        }
+
+    let private admitEffectOutcome env live pending stage outcome =
+        task {
+            match! tryAdmitProjectedOutcome env live pending outcome with
+            | Ok admitted -> return admitted
+            | Error(_, error) ->
+                return! admitOutcome env live pending.id (uncertainty stage "effect_result_invalid" (errorText error))
+        }
+
+    let private admitEffectObservation env live pending stage observation =
+        task {
+            let! outcome = admitEffectOutcome env live pending stage (EffectObservation.outcome observation)
+
+            match observation, outcome with
+            | ProvenStopped _, admitted -> return ProvenStopped admitted
+            | MayStillRun _, Returned returned -> return MayStillRun(DispatchedEffectOutcome.Returned returned)
+            | MayStillRun _, Uncertain uncertainty -> return MayStillRun(DispatchedEffectOutcome.Uncertain uncertainty)
+            | MayStillRun _, Refused refusal ->
+                return
+                    invalidOp (
+                        "effect outcome admission changed a dispatched observation to refusal: "
+                        + ToolOutcome.refusalText refusal
+                    )
         }
 
     let private preOpenRefusal env live callId code detail =
@@ -386,18 +409,6 @@ module Loop =
             return advanceSemantic event state' live
         }
 
-    let private honestEffectObservation stage observation =
-        match observation.outcome, observation.quiescence with
-        | Refused refusal, MayStillRun ->
-            { outcome =
-                uncertainty
-                    stage
-                    "invalid_effect_observation"
-                    ("the adapter reported refusal without proving that its invocation stopped: "
-                     + ToolOutcome.refusalText refusal)
-              quiescence = MayStillRun }
-        | _ -> observation
-
     let private commitInitialEffectObservation
         (env: LoopEnv)
         (live: LoopState)
@@ -412,14 +423,13 @@ module Loop =
             | EffectAttemptProgress.Closed _ ->
                 invalidOp "an effect observation cannot replace a committed semantic outcome"
 
-            let observation = honestEffectObservation stage observation
-
             let pending =
                 { id = attempt.callId
                   contract = attempt.contract
                   args = attempt.args }
 
-            let! outcome = admitToolOutcome env live pending stage observation.outcome
+            let! observation = admitEffectObservation env live pending stage observation
+            let outcome = EffectObservation.outcome observation
             let event = ToolResolved(attempt.callId, outcome)
 
             let state' =
@@ -427,7 +437,7 @@ module Loop =
 
             let committedAt = timestamp env
 
-            Store.completeEffect env.storeDir committedAt attempt.callId outcome observation.quiescence state'
+            Store.completeEffect env.storeDir committedAt attempt.callId observation state'
             |> ignore
 
             do! env.outcomeProjection.apply committedAt pending outcome
@@ -435,9 +445,10 @@ module Loop =
             return
                 { advanceSemantic event state' live with
                     block =
-                        match observation.quiescence with
-                        | ProvenStopped -> OperationalBlock.Ready
-                        | MayStillRun -> OperationalBlock.EffectBlocked attempt.callId }
+                        if EffectObservation.retainsBarrier observation then
+                            OperationalBlock.EffectBlocked attempt.callId
+                        else
+                            OperationalBlock.Ready }
         }
 
     let private effectfulBinding env (attempt: EffectAttempt) =
@@ -504,12 +515,12 @@ module Loop =
                         live
                         attempt
                         Cleanup
-                        { outcome =
+                        (ProvenStopped(
                             uncertainty
                                 Cleanup
                                 "effect_outcome_unavailable"
                                 "reconciliation proved the invocation stopped but could not recover its result"
-                          quiescence = ProvenStopped }
+                        ))
             | _, EffectAttemptProgress.Closed _ ->
                 return invalidOp "a closed effect attempt cannot require reconciliation"
         }
@@ -529,7 +540,7 @@ module Loop =
                         return ToolOutcome.refused "immediate_tool_failed" (errorText error)
                 }
 
-            let! outcome = admitToolOutcome env live call ResponseReceived rawOutcome
+            let! outcome = admitImmediateOutcome env live call ResponseReceived rawOutcome
             let event = ToolResolved(call.id, outcome)
 
             let state' =
@@ -591,9 +602,13 @@ module Loop =
                                 return! invoke attempt
                             with error ->
                                 return
-                                    ({ outcome = uncertainty Dispatched "effect_result_unavailable" (errorText error)
-                                       quiescence = MayStillRun }
-                                    : EffectObservation)
+                                    MayStillRun(
+                                        DispatchedEffectOutcome.Uncertain
+                                            { stage = Dispatched
+                                              code = "effect_result_unavailable"
+                                              detail = errorText error
+                                              evidence = None }
+                                    )
                         }
 
                     return! commitInitialEffectObservation env live attempt ResponseReceived observation
@@ -702,6 +717,12 @@ module Loop =
 
         advance 0 live
 
+    let private inputAdmissionAvailable live =
+        match live.semanticState.phase, live.block with
+        | Rest, OperationalBlock.Ready
+        | ModelDue, OperationalBlock.ModelPaused -> true
+        | _ -> false
+
     let private acceptInput env live (input: AuthenticatedInput) =
         match AuthenticatedInput.validate input with
         | Error reason ->
@@ -715,6 +736,9 @@ module Loop =
                 | Some(ExistingDuplicate _) -> return live
                 | Some ExistingConflict ->
                     do! env.output.notify (InputRefused "principal/inputId was reused with different content")
+                    return live
+                | None when not (inputAdmissionAvailable live) ->
+                    do! env.output.notify (InputRefused "input cannot overtake active semantic cadence")
                     return live
                 | None ->
                     match Decide.decide live.semanticState (Input(input.principal, [])) with
@@ -919,7 +943,7 @@ module Loop =
                         | Some true ->
                             let mutable ingress = Unchecked.defaultof<AuthenticatedInput>
 
-                            while inbox.TryRead(&ingress) do
+                            if inbox.TryRead(&ingress) then
                                 let! accepted = acceptInput env live ingress
                                 live <- accepted
                         | Some false -> inboxOpen <- false

@@ -38,13 +38,21 @@ module ToolRegistry =
                   reconcile = reconcile } }
 
     let createWithAuthority (authorityRevision: AuthorityRevision) (entries: Map<string, Entry>) : ToolRuntime =
-        for KeyValue(_, entry) in entries do
+        for KeyValue(publicName, entry) in entries do
+            let (ToolName declaredName) = entry.definition.tool
+
+            if publicName <> declaredName then
+                invalidArg
+                    "entries"
+                    (sprintf "tool registry key '%s' does not match declared public name '%s'" publicName declaredName)
+
+            if ToolBinding.contract entry.binding <> entry.definition.contract then
+                invalidArg "entries" (sprintf "tool '%s' binding does not match its published contract" declaredName)
+
             match entry.definition.schema with
             | None -> ()
             | Some schema ->
-                let (ToolName name) = entry.definition.tool
-
-                match MachineJson.parseObject (sprintf "tool schema for '%s'" name) schema with
+                match MachineJson.parseObject (sprintf "tool schema for '%s'" declaredName) schema with
                 | Ok _ -> ()
                 | Error reason -> invalidArg "entries" reason
 
