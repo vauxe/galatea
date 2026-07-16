@@ -19,9 +19,9 @@ to ARCHITECTURE.md and reference its number. Mechanics and tunable limits
 belong to the note under `docs/` that owns the subsystem; implementation
 status belongs to [README.md](README.md#current-status).
 
-Non-goals are also binding: keep persona, semantic approval, critics, hidden
-summaries, workflow, supervision, agendas, and mailboxes out of the runtime
-Core (see ARCHITECTURE.md § Non-Goals).
+Non-goals are also binding: keep everything listed in
+[ARCHITECTURE.md § Non-Goals and Honest Limits](ARCHITECTURE.md#non-goals-and-honest-limits)
+out of the runtime Core; that list is owned there, not restated here.
 
 ## Code Boundaries
 
@@ -37,7 +37,9 @@ Prefer removing a concept to adding machinery. Keep changes close to the layer t
 ## Documentation
 
 - Developer docs and code comments are English, neutral, and mechanism-focused.
-- Say model, loop, semantic history, operational record, instance store, owner authority, agent, or runtime. Do not use gendered or anthropomorphic developer prose.
+- Use the terms defined in [ARCHITECTURE.md § Terms](ARCHITECTURE.md#terms);
+  do not invent synonyms for them, and do not use gendered or anthropomorphic
+  developer prose.
 - `seed/constitution.md` is repository seed material: it may use first-person
   agent text, but it is not an implicit runtime default.
 - Keep root docs for entry points and policy; put secondary design notes under `docs/`; keep subsystem docs beside the subsystem.
