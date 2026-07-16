@@ -281,28 +281,6 @@ module BuiltinTools =
             | Some property -> Error(sprintf "%s does not accept field '%s'" tool property.Name)
             | None -> parse root
 
-    // JSON Schema's `integer` is a mathematical value, not a lexical form: 1, 1.0, and 1e0 are equivalent. Parsing the
-    // raw token preserves the exact Int64 value instead of routing an absolute instant through floating point.
-    let private tryParseWakeInstant (value: Text.Json.JsonElement) =
-        let styles =
-            Globalization.NumberStyles.AllowLeadingSign
-            ||| Globalization.NumberStyles.AllowDecimalPoint
-            ||| Globalization.NumberStyles.AllowExponent
-
-        match Int64.TryParse(value.GetRawText(), styles, Globalization.CultureInfo.InvariantCulture) with
-        | true, milliseconds when milliseconds >= 0L -> Some(Instant milliseconds)
-        | _ -> None
-
-    let private parseWakeArgs (raw: string) : Result<Instant, string> =
-        parseClosedToolObject "wake" (set [ "at" ]) raw (fun root ->
-            match root.TryGetProperty "at" with
-            | false, _ -> Error "wake requires field 'at'"
-            | true, value when value.ValueKind = Text.Json.JsonValueKind.Number ->
-                match tryParseWakeInstant value with
-                | Some instant -> Ok instant
-                | _ -> Error "wake field 'at' must be an integer between 0 and 9223372036854775807"
-            | _ -> Error "wake field 'at' must be an integer")
-
     let private parseNoArgs (tool: string) (raw: string) : Result<unit, string> =
         parseClosedToolObject tool Set.empty raw (fun _ -> Ok())
 
@@ -361,7 +339,8 @@ module BuiltinTools =
                   """{"type":"object","additionalProperties":false,"properties":{"at":{"type":"integer","minimum":0,"maximum":9223372036854775807,"description":"absolute Unix time in milliseconds"}},"required":["at"]}"""
                   (fun (ToolArgs raw) ->
                       task {
-                          match parseWakeArgs raw with
+                          // The recorded call is replayed through the same parser by FileWake's projection fold.
+                          match FileWake.parseArgs raw with
                           | Ok(Instant milliseconds) ->
                               return ToolOutcome.returned [ Text(sprintf "armed — wake at %d." milliseconds) ]
                           | Error reason -> return ToolOutcome.refused "invalid_args" reason
@@ -560,16 +539,6 @@ module BuiltinTools =
 
         ToolOutcome.returned [ Text(body + cursor) ]
 
-    let renderArtifacts (artifacts: ProviderArtifact list) (filter: ArtifactRecall) : ToolOutcome =
-        let matching =
-            artifacts
-            |> List.sortByDescending (fun artifact -> let (SemanticSeq sequence) = artifact.replySeq in sequence)
-            |> List.filter (matchesArtifact filter)
-
-        let size = pageSize filter.limit
-        let kept = matching |> List.truncate size
-        artifactOutcome (not (List.isEmpty artifacts)) (List.length matching > List.length kept) kept
-
     let recallArtifacts
         (readPage: SemanticSeq option -> int -> ProviderArtifact list)
         (readExact: SemanticSeq -> ProviderArtifact option)
@@ -712,7 +681,6 @@ module BuiltinTools =
     // recall = the inward read of curated memory or an explicitly selected durable scope supplied by the shell.
     let handlers
         (memory: CuratedMemory)
-        (clock: Clock)
         (statusReader: (unit -> ToolOutcome) option)
         (recallStored: (StoredRecallRequest -> Task<ToolOutcome>) option)
         (extra: Map<string, ToolRegistry.Entry>)
@@ -816,9 +784,8 @@ module BuiltinTools =
     // A tool runtime carrying the inward self-read built-ins (recall + status) plus any extra external handlers.
     let registry
         (memory: CuratedMemory)
-        (clock: Clock)
         (statusReader: (unit -> ToolOutcome) option)
         (recallStored: (StoredRecallRequest -> Task<ToolOutcome>) option)
         (extra: Map<string, ToolRegistry.Entry>)
         : ToolRuntime =
-        ToolRegistry.create (handlers memory clock statusReader recallStored extra)
+        ToolRegistry.create (handlers memory statusReader recallStored extra)

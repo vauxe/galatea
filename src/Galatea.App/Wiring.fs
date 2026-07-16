@@ -30,7 +30,6 @@ module Wiring =
     // Guard memory against the live catalog before activating the complete tool surface.
     let private assemble
         (blobs: BlobStore)
-        (clock: Clock)
         (budget: FrameBudget)
         (authority: AuthorityRevision)
         (status: (unit -> ToolOutcome) option)
@@ -45,7 +44,7 @@ module Wiring =
             FrameFit.guardMemory blobs budget genesis (fun () -> catalog.Value) memory
 
         let tools =
-            BuiltinTools.handlers guardedMemory clock status recall entries
+            BuiltinTools.handlers guardedMemory status recall entries
             |> ToolRegistry.createWithAuthority authority
 
         catalog.Value <- Some tools.catalog
@@ -55,10 +54,10 @@ module Wiring =
         tools
 
     // A child has no live shell status, but its semantic store and shared durable blobs remain exactly recallable.
-    let childTools blobs clock budget authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
+    let childTools blobs budget authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
         fun childDir (genesis: Genesis) (memory: CuratedMemory) ->
             let recall = BuiltinTools.recallStored childDir blobs
-            assemble blobs clock budget authority None (Some recall) (entries ()) genesis memory
+            assemble blobs budget authority None (Some recall) (entries ()) genesis memory
 
     let buildTools (t: ToolDependencies) : ToolRuntime =
         let withSkill =
@@ -70,7 +69,8 @@ module Wiring =
 
         // The thunk closes the recursive registry without making tool resolution dynamic: every parent and child gets
         // its own immutable ToolRuntime snapshot, while the rebuilt spawn entry retains the same contract/implementation.
-        let rec spawnEntry () =
+        // Each child surface is constructed one spawn level deeper, so the depth bound is a construction fact.
+        let rec spawnEntry depth =
             Spawn.entry
                 { model = t.spawnModel
                   blobs = t.blobs
@@ -83,9 +83,10 @@ module Wiring =
                   providerAuthorityPayload = t.providerAuthorityPayload
                   toolAuthorityRevision = t.toolAuthorityRevision
                   toolAuthorityPayload = t.toolAuthorityPayload
+                  depth = depth
                   childTools =
-                    childTools t.blobs t.clock t.budget t.toolAuthorityRevision (fun () ->
-                        Map.add "spawn" (spawnEntry ()) withSkill) }
+                    childTools t.blobs t.budget t.toolAuthorityRevision (fun () ->
+                        Map.add "spawn" (spawnEntry (depth + 1)) withSkill) }
 
-        let withSpawn = Map.add "spawn" (spawnEntry ()) withSkill
-        assemble t.blobs t.clock t.budget t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory
+        let withSpawn = Map.add "spawn" (spawnEntry 0) withSkill
+        assemble t.blobs t.budget t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory

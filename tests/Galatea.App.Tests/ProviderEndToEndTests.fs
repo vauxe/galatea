@@ -193,7 +193,7 @@ let private withWiredChatUsing createModel script assertion =
         let rawModel, authority, authorityPayload = createModel baseUrl blobs
         Store.registerAuthority dir authority authorityPayload
 
-        let model = rawModel |> ModelAdapter.authorize authority
+        let model = rawModel |> ModelRegistry.authorize authority
 
         let tools =
             Wiring.buildTools
@@ -263,7 +263,7 @@ let private withWiredChatUsing createModel script assertion =
 
 let private withWiredChat script assertion =
     let createModel baseUrl blobs =
-        ModelAdapter.openAi "model" baseUrl "key" responseLimit blobs None ignore,
+        OpenAiChat.create "model" baseUrl "key" responseLimit blobs None ignore,
         AuthorityRevision "provider-e2e-authority",
         "provider-e2e-authority"
 
@@ -273,7 +273,7 @@ let private withWiredChat script assertion =
 let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, chatText "hello from chat" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
@@ -290,7 +290,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         match (run model).parts with
         | [ ModelContent(Text "content"); ModelToolCall call ] ->
@@ -300,7 +300,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
 let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, responsesText "hello from responses" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.responses "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from responses" "the completed response item is accepted"
@@ -310,7 +310,7 @@ let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
 let ``Anthropic crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, anthropicText "hello from anthropic" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
 
         let response = run model
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
@@ -320,27 +320,27 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
 let ``OpenAI Chat preserves length termination evidence`` () =
     withServer [ 200, chatOutputLimit "partial chat answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "length is not stop")
 
 let ``Responses preserves max-output termination evidence`` () =
     withServer [ 200, responsesOutputLimit "partial responses answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.responses "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
 
 let ``Anthropic preserves max-token termination evidence`` () =
     withServer [ 200, anthropicOutputLimit "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
-            ModelAdapter.anthropic "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
 
 let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
     withServer [ 200, chatText (String.replicate 512 "x") ] (fun baseUrl _ ->
-        let model = ModelAdapter.openAi "model" baseUrl "key" 128 (blobsIn ()) None ignore
+        let model = OpenAiChat.create "model" baseUrl "key" 128 (blobsIn ()) None ignore
 
         let error =
             try
@@ -354,7 +354,7 @@ let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
 let ``a transient provider failure does not redispatch an unproven-idempotent request`` () =
     withServer [ 503, "{\"error\":\"overloaded\"}"; 200, chatText "after retry" ] (fun baseUrl requests ->
         let model =
-            ModelAdapter.openAi "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None ignore
 
         Expect.throws
             (fun () -> run model |> ignore)
@@ -409,7 +409,7 @@ let ``key rotation after client construction cannot split authority attempt and 
                 for attempt in attempts do
                     Expect.equal
                         attempt.binding.credentialPrincipal
-                        (ModelAdapter.credFingerprint attempt.binding.endpoint "first-key")
+                        (ModelCommon.credFingerprint attempt.binding.endpoint "first-key")
                         "attempt lineage names the credential actually sent"
 
                     Expect.equal

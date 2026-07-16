@@ -17,9 +17,6 @@ module Spawn =
     [<Literal>]
     let private maxDepth = 3
 
-    // AsyncLocal follows one joined spawn chain without imposing a process-global depth across unrelated calls.
-    let private depth = AsyncLocal<int>()
-
     type Dependencies =
         { model: ModelClient
           blobs: BlobStore
@@ -32,6 +29,9 @@ module Spawn =
           providerAuthorityPayload: string
           toolAuthorityRevision: AuthorityRevision
           toolAuthorityPayload: string
+          // This entry's position in the joined spawn chain. Depth is a construction fact, not ambient state:
+          // the caller builds each child's tool surface one level deeper, so the bound needs no runtime context.
+          depth: int
           // The child's complete tool surface for its genesis and curated memory. Wiring closes this over the same
           // assembly the parent surface uses, so a child's tool wiring cannot drift from the parent's.
           childTools: string -> Genesis -> CuratedMemory -> ToolRuntime }
@@ -87,15 +87,6 @@ module Spawn =
                             Task.FromResult()
                       notify = fun _ -> Task.FromResult() }
 
-                let projection =
-                    { previewStanding = FileMemory.previewResolvedStanding memory
-                      apply =
-                        fun committedAt call outcome ->
-                            task {
-                                do! FileMemory.projectResolved memory committedAt call outcome
-                                do! FileWake.projectResolved childDir committedAt call outcome
-                            } }
-
                 let env: LoopEnv =
                     { storeDir = childDir
                       model = dependencies.model
@@ -104,11 +95,7 @@ module Spawn =
                       clock = dependencies.clock
                       budget = dependencies.budget
                       genesis = genesis
-                      standing =
-                        fun () ->
-                            memory.readAll().GetAwaiter().GetResult()
-                            |> FileMemory.pinnedParts
-                            |> StandingMaterial
+                      standing = FileMemory.standing memory
                       providerAuthorityRevision = dependencies.providerAuthorityRevision
                       toolAuthorityRevision = dependencies.toolAuthorityRevision
                       modelTimeout = dependencies.modelTimeout
@@ -119,7 +106,7 @@ module Spawn =
                       admitOutcome = Oversized.admitOutcome dependencies.blobs
                       responseReservation = Oversized.reservedContent
                       outcomeReservation = Oversized.reservedOutcome
-                      outcomeProjection = projection
+                      outcomeProjection = InstanceProjection.outcome memory childDir
                       report = ignore }
 
                 let input =
@@ -154,8 +141,6 @@ module Spawn =
                     Directory.Delete(childDir, true)
         }
 
-    type private SpawnRequest = { brief: string; depth: int }
-
     let private parseArgs (ToolArgs raw) =
         let invalid = "expected exactly {task, context?}"
 
@@ -179,16 +164,11 @@ module Spawn =
                     | true, _ -> Error invalid
                 | _ -> Error invalid
 
-    let private invoke (dependencies: Dependencies) (request: SpawnRequest) (_: EffectAttempt) =
+    let private invoke (dependencies: Dependencies) (brief: string) (_: EffectAttempt) =
         task {
-            depth.Value <- request.depth + 1
+            let! result = runChild dependencies brief
 
-            try
-                let! result = runChild dependencies request.brief
-
-                return ProvenStopped(ToolOutcome.returned [ Text result ])
-            finally
-                depth.Value <- request.depth
+            return ProvenStopped(ToolOutcome.returned [ Text result ])
         }
 
     let private preflight (dependencies: Dependencies) args =
@@ -198,9 +178,7 @@ module Spawn =
                 { code = "invalid_args"
                   detail = detail }
         | Ok(taskBrief, context) ->
-            let currentDepth = depth.Value
-
-            if currentDepth >= maxDepth then
+            if dependencies.depth >= maxDepth then
                 Error
                     { code = "resource_limit"
                       detail = sprintf "spawn nested too deep (depth %d)" maxDepth }
@@ -212,7 +190,7 @@ module Spawn =
                       else
                           "\n\nContext supplied:\n" + context
 
-                Ok(invoke dependencies { brief = brief; depth = currentDepth })
+                Ok(invoke dependencies brief)
 
     let private reconcile (_: EffectAttempt) =
         Task.FromResult(

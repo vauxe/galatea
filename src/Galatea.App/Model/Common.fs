@@ -159,6 +159,10 @@ module ModelCommon =
                 | None -> return raise (InvalidOperationException "frame references a missing or invalid blob")
         }
 
+    // Wire-only attribution: provider dialects have no sender-name channel, so the accepted principal is prefixed
+    // into the first text part the model sees. Semantic history holds the unprefixed content; the "who: " text
+    // exists only on the wire, so the model can quote words that no semantic event contains. This preserves I4's
+    // attribution requirement at the representation boundary without rewriting accepted content.
     let private prefixSenders (recent: Message list) : Message list =
         recent
         |> List.map (fun t ->
