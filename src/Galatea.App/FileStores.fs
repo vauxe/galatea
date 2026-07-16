@@ -696,6 +696,10 @@ module FileMemory =
             (if index = 0 then [] else [ Text "\n" ]) @ header @ item.content)
         |> List.concat
 
+    // The standing-material thunk a loop wires in: the current pinned entries, re-read on every model call.
+    let standing (memory: CuratedMemory) () : StandingMaterial =
+        memory.readAll().GetAwaiter().GetResult() |> pinnedParts |> StandingMaterial
+
     let private initialCurrent (initialProfile: MemoryItem option) =
         initialProfile
         |> Option.map (fun profile -> Map.ofList [ "profile", profile ])
@@ -879,25 +883,33 @@ module FileMemory =
 // the table advances after ToolResolved commits and is reconstructed from that ledger after a crash.
 module FileWake =
 
-    let private parseInstant (ToolArgs raw) =
+    // The one wake-argument parser, used by execution and replay alike so the rebuilt projection cannot drift from
+    // what the tool accepted (the same rule memory follows with parseRemember). JSON Schema's `integer` is a
+    // mathematical value, not a lexical form: 1, 1.0, and 1e0 are equivalent. Parsing the raw token preserves the
+    // exact Int64 value instead of routing an absolute instant through floating point.
+    let parseArgs (raw: string) : Result<Instant, string> =
         match MachineJson.parseObject "wake arguments" raw with
-        | Ok root when root.EnumerateObject() |> Seq.forall (fun property -> property.Name = "at") ->
-            match root.TryGetProperty "at" with
-            | true, value when value.ValueKind = Text.Json.JsonValueKind.Number ->
-                let styles =
-                    NumberStyles.AllowLeadingSign
-                    ||| NumberStyles.AllowDecimalPoint
-                    ||| NumberStyles.AllowExponent
+        | Error reason -> Error reason
+        | Ok root ->
+            match root.EnumerateObject() |> Seq.tryFind (fun property -> property.Name <> "at") with
+            | Some property -> Error(sprintf "wake does not accept field '%s'" property.Name)
+            | None ->
+                match root.TryGetProperty "at" with
+                | false, _ -> Error "wake requires field 'at'"
+                | true, value when value.ValueKind = Text.Json.JsonValueKind.Number ->
+                    let styles =
+                        NumberStyles.AllowLeadingSign
+                        ||| NumberStyles.AllowDecimalPoint
+                        ||| NumberStyles.AllowExponent
 
-                match Int64.TryParse(value.GetRawText(), styles, CultureInfo.InvariantCulture) with
-                | true, milliseconds when milliseconds >= 0L -> Some(Instant milliseconds)
-                | _ -> None
-            | _ -> None
-        | _ -> None
+                    match Int64.TryParse(value.GetRawText(), styles, CultureInfo.InvariantCulture) with
+                    | true, milliseconds when milliseconds >= 0L -> Ok(Instant milliseconds)
+                    | _ -> Error "wake field 'at' must be an integer between 0 and 9223372036854775807"
+                | _ -> Error "wake field 'at' must be an integer"
 
     let private instantOfResolvedCall (call: ToolCall) outcome =
         match call.contract.name, outcome with
-        | ToolName "wake", Returned _ -> parseInstant call.args
+        | ToolName "wake", Returned _ -> let (ToolArgs raw) = call.args in parseArgs raw |> Result.toOption
         | _ -> None
 
     let private foldWake (armed, consumed) record resolved =
@@ -944,3 +956,16 @@ module FileWake =
 
     let reconcileStore dir =
         reconcileExpected dir (currentStore dir)
+
+// The projection composition every store-backed instance wires into its loop: curated memory previews the
+// prospective standing frame; the memory and wake projections advance after the semantic outcome commits.
+module InstanceProjection =
+
+    let outcome (memory: CuratedMemory) (storeDir: string) : ToolOutcomeProjection =
+        { previewStanding = FileMemory.previewResolvedStanding memory
+          apply =
+            fun committedAt call outcome ->
+                task {
+                    do! FileMemory.projectResolved memory committedAt call outcome
+                    do! FileWake.projectResolved storeDir committedAt call outcome
+                } }

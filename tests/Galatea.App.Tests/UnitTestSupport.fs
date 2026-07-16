@@ -79,12 +79,12 @@ let memoryTool (memory: CuratedMemory) (name: string) (args: string) : ToolOutco
 
 // Production wiring (Program) branches on readiness itself; tests keep this compact construct-or-reject helper.
 let modelFromConfig (blobs: BlobStore) (reportUsage: string -> unit) (cfg: ModelConfig) : ModelClient =
-    let resolved = ModelAdapter.resolve cfg
+    let resolved = ModelRegistry.resolve cfg
 
     if cfg.active.IsNone then
-        ModelAdapter.stub
+        ModelRegistry.stub
     elif resolved.canUseProvider then
-        ModelAdapter.fromResolvedConfig (Config.parseLimits "{}").maxResponseBytes blobs reportUsage cfg
+        ModelRegistry.fromResolvedConfig (Config.parseLimits "{}").maxResponseBytes blobs reportUsage cfg
     else
         invalidOp (resolved.readinessError |> Option.defaultValue "active provider is unavailable")
 

@@ -92,10 +92,11 @@ let classifyInput (line: string) : InputLine =
 let private isRoleDir (dir: string) =
     File.Exists(Path.Combine(dir, "constitution.md"))
 
+// Blank option values were already rejected by parseArgs; these resolvers trust that boundary.
 let resolveRole (explicitRole: string option) : (string * string) option =
     match explicitRole with
-    | Some r when r <> "" -> Some(Layout.roleNameAndDir r)
-    | _ ->
+    | Some r -> Some(Layout.roleNameAndDir r)
+    | None ->
         let rolesDir = Layout.rolesDir ()
         let defaultRole = Path.Combine(rolesDir, "default")
 
@@ -106,21 +107,13 @@ let resolveRole (explicitRole: string option) : (string * string) option =
 
 let resolveStore (explicitStore: string option) (roleIdentity: string) (project: string) : string =
     match explicitStore with
-    | Some s when s <> "" -> Path.GetFullPath s
-    | _ -> Layout.derivedStore roleIdentity project
+    | Some s -> Path.GetFullPath s
+    | None -> Layout.derivedStore roleIdentity project
 
 // Owner authority comes only from the user's config root or a file selected explicitly for this invocation. Project
 // selection chooses instance identity and an already-authorized run baseline; it never grants provider or tool reach.
 let ownerConfigFiles (explicitConfig: string option) : string list * string option =
-    let required =
-        explicitConfig
-        |> Option.map (fun path ->
-            if String.IsNullOrWhiteSpace path then
-                raise (FormatException "--config requires a non-empty file path.")
-
-            Path.GetFullPath path)
-
-    [ Layout.configFile (); Layout.configLocalFile () ], required
+    [ Layout.configFile (); Layout.configLocalFile () ], explicitConfig |> Option.map Path.GetFullPath
 
 // Operational logging is the shell's, not the model's: stderr, so the expressed output (stdout) stays clean.
 let private log (msg: string) = eprintfn "galatea: %s" msg
@@ -203,7 +196,7 @@ let main argv =
     // model attempt; startup never performs an unrecorded metadata request.
     let resolvedModel =
         try
-            loadedConfig |> Option.map (fun config -> ModelAdapter.resolve config.model)
+            loadedConfig |> Option.map (fun config -> ModelRegistry.resolve config.model)
         with :? FormatException as ex ->
             log ("configuration rejected — " + ex.Message)
             exit 1
@@ -313,7 +306,7 @@ let main argv =
     let activeKindName = resolvedModel |> Option.bind (fun r -> r.activeKindName)
 
     let providerLabel () =
-        ModelAdapter.providerLabel modelConfig.active activeKindName
+        ModelRegistry.providerLabel modelConfig.active activeKindName
 
     let canUseProvider =
         match resolvedModel with
@@ -325,7 +318,7 @@ let main argv =
         | Some r when r.canUseProvider ->
             log ("model — " + providerLabel ())
 
-            ModelAdapter.fromResolvedConfig
+            ModelRegistry.fromResolvedConfig
                 limits.maxResponseBytes
                 blobs
                 (fun u ->
@@ -334,12 +327,12 @@ let main argv =
                 modelConfig
         | Some _ ->
             log "model — stub (no active provider selected)"
-            ModelAdapter.stub
+            ModelRegistry.stub
         | None ->
             log
                 "model — stub (no owner provider config; copy galatea.config.example.json to the user config root or pass --config)"
 
-            ModelAdapter.stub
+            ModelRegistry.stub
 
     // Resolve procedure-document reach before deriving tool authority. An absent setting selects the role-owned
     // directory when it exists; null explicitly revokes that fallback; an owner directory is already absolute and
@@ -363,7 +356,7 @@ let main argv =
 
     Store.registerAuthority storeDir authorities.providerRevision authorities.providerPayload
     Store.registerAuthority storeDir authorities.toolRevision authorities.toolPayload
-    let model = ModelAdapter.authorize authorities.providerRevision unboundModel
+    let model = ModelRegistry.authorize authorities.providerRevision unboundModel
 
     use processHost = new ProcessSessions.Host()
     let onProcessExit = EventHandler(fun _ _ -> processHost.Dispose())
@@ -583,15 +576,6 @@ let main argv =
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
-    let outcomeProjection =
-        { previewStanding = FileMemory.previewResolvedStanding memory
-          apply =
-            fun committedAt call outcome ->
-                task {
-                    do! FileMemory.projectResolved memory committedAt call outcome
-                    do! FileWake.projectResolved storeDir committedAt call outcome
-                } }
-
     let env: LoopEnv =
         { storeDir = storeDir
           model = model
@@ -600,11 +584,7 @@ let main argv =
           clock = clock
           budget = budget
           genesis = coreGenesis
-          standing =
-            fun () ->
-                memory.readAll().GetAwaiter().GetResult()
-                |> FileMemory.pinnedParts
-                |> StandingMaterial
+          standing = FileMemory.standing memory
           providerAuthorityRevision = authorities.providerRevision
           toolAuthorityRevision = authorities.toolRevision
           modelTimeout = modelCallHardCap
@@ -615,7 +595,7 @@ let main argv =
           admitOutcome = Oversized.admitOutcome blobs
           responseReservation = Oversized.reservedContent
           outcomeReservation = Oversized.reservedOutcome
-          outcomeProjection = outcomeProjection
+          outcomeProjection = InstanceProjection.outcome memory storeDir
           report = fun rs -> statusSnapshot.Value <- rs }
 
     let exitCode =

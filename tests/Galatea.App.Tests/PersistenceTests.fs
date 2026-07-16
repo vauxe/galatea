@@ -134,15 +134,15 @@ let ``anthropicImg / openAiImg render an image natively; a missing blob fails th
     let blobs = FileBlobStore.create (tmpDir ())
     let bytes = [| 9uy; 8uy; 7uy |]
     let b = (blobs.put "image/png" bytes).Result
-    let a = Json.serialize (ModelAdapter.anthropicImg blobs b).Result
+    let a = Json.serialize (ModelCommon.anthropicImg blobs b).Result
     Expect.stringContains a "\"type\":\"image\"" "should contain"
     Expect.stringContains a (Convert.ToBase64String bytes) "should contain"
-    let o = Json.serialize (ModelAdapter.openAiImg blobs b).Result
+    let o = Json.serialize (ModelCommon.openAiImg blobs b).Result
     Expect.stringContains o ("data:image/png;base64," + Convert.ToBase64String bytes) "should contain"
 
     Expect.throws
         (fun () ->
-            ModelAdapter.anthropicImg
+            ModelCommon.anthropicImg
                 blobs
                 { hash = String.replicate 64 "0"
                   mediaType = "image/png"

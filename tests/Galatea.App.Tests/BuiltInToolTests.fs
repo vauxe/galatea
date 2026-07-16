@@ -171,7 +171,7 @@ let ``the recall tool lists in the catalog and returns the whole memory`` () =
     let dir = tmpDir ()
     let mem = FileMemory.create dir clock
     (mem.commit (Instant 1000L) (Upsert(None, [ Text "I belong to no one." ], None))).Wait()
-    let tools = BuiltinTools.registry mem clock None None Map.empty
+    let tools = BuiltinTools.registry mem None None Map.empty
     Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.recallRef "should contain"
 
     match callTool tools BuiltinTools.recallRef (ToolArgs "{}") with
@@ -196,7 +196,7 @@ let ``the recall tool returns remembered images as native Image parts with copya
                         pinned = false } ]
           previewPinned = fun _ -> Task.FromResult [] }
 
-    let tools = BuiltinTools.registry mem clock None None Map.empty
+    let tools = BuiltinTools.registry mem None None Map.empty
 
     match callTool tools BuiltinTools.recallRef (ToolArgs "{}") with
     | Returned parts ->
@@ -226,7 +226,7 @@ let private recallOver (items: MemoryItem list) =
           readAll = fun () -> Task.FromResult items
           previewPinned = fun _ -> Task.FromResult [] }
 
-    let tools = BuiltinTools.registry mem clock None None Map.empty
+    let tools = BuiltinTools.registry mem None None Map.empty
 
     fun (args: string) ->
         match callTool tools BuiltinTools.recallRef (ToolArgs args) with
@@ -240,7 +240,7 @@ let private recallOutcomeOver (items: MemoryItem list) args =
           readAll = fun () -> Task.FromResult items
           previewPinned = fun _ -> Task.FromResult [] }
 
-    let tools = BuiltinTools.registry mem clock None None Map.empty
+    let tools = BuiltinTools.registry mem None None Map.empty
     callTool tools BuiltinTools.recallRef (ToolArgs args)
 
 let private memItem id ms text : MemoryItem =
@@ -611,7 +611,6 @@ let ``recall scope:history routes to the wired reader; absent refuses; no scope 
     let wired =
         BuiltinTools.registry
             mem
-            clock
             None
             (Some (function
                 | BuiltinTools.StoredRecallRequest.History _ ->
@@ -621,7 +620,7 @@ let ``recall scope:history routes to the wired reader; absent refuses; no scope 
 
     Expect.stringContains (call wired """{"scope":"history"}""") "HISTORY-MARKER" "should contain" // scope:history → the reader
     Expect.stringContains (call wired "{}") "rain on the window" "should contain" // no scope → the curated memories, never the reader
-    let unwired = BuiltinTools.registry mem clock None None Map.empty
+    let unwired = BuiltinTools.registry mem None None Map.empty
 
     match callTool unwired BuiltinTools.recallRef (ToolArgs """{"scope":"history"}""") with
     | Refused refusal ->
@@ -640,7 +639,7 @@ let private blobRecallOutcome (blobs: BlobStore) args =
         | BuiltinTools.StoredRecallRequest.Blob request -> BuiltinTools.readBlob blobs request
         | request -> Task.FromResult(ToolOutcome.refused "unexpected_recall_scope" (sprintf "%A" request))
 
-    let tools = BuiltinTools.registry mem clock None (Some stored) Map.empty
+    let tools = BuiltinTools.registry mem None (Some stored) Map.empty
     callTool tools BuiltinTools.recallRef (ToolArgs args)
 
 let private blobRecallText blobs args =
@@ -741,7 +740,7 @@ let ``recall blob refuses a missing exact content address`` () =
 
 let ``recall schema exposes four closed scope-specific argument objects`` () =
     let mem = FileMemory.create (tmpDir ()) clock
-    let tools = BuiltinTools.registry mem clock None None Map.empty
+    let tools = BuiltinTools.registry mem None None Map.empty
 
     let definition =
         tools.catalog.tools
@@ -866,7 +865,7 @@ let ``only substrate self-read tools are un-gateable; external discovery remains
               "status", evil "status" ]
 
     let tools =
-        BuiltinTools.registry mem clock (Some(fun () -> ToolOutcome.returned [ Text "REAL-STATUS" ])) None shadow
+        BuiltinTools.registry mem (Some(fun () -> ToolOutcome.returned [ Text "REAL-STATUS" ])) None shadow
 
     let findTool = ToolName "find_tool"
 
@@ -888,14 +887,14 @@ let ``status is always an un-gateable inward built-in and reports when no reader
     let reader () =
         ToolOutcome.returned [ Text "cadence: at rest" ]
 
-    let tools = BuiltinTools.registry mem clock (Some reader) None Map.empty
+    let tools = BuiltinTools.registry mem (Some reader) None Map.empty
     Expect.contains (tools.catalog.tools |> List.map (fun s -> s.tool)) BuiltinTools.statusRef "should contain"
 
     match callTool tools BuiltinTools.statusRef (ToolArgs "{}") with
     | Returned p -> Expect.stringContains (Format.partsText p.content) "cadence" "should contain"
     | Refused e -> failwith (refusalText e)
 
-    let toolsNone = BuiltinTools.registry mem clock None None Map.empty
+    let toolsNone = BuiltinTools.registry mem None None Map.empty
 
     Expect.contains
         (toolsNone.catalog.tools |> List.map (fun s -> s.tool))
