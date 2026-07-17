@@ -21,6 +21,7 @@ module ModelCommon =
                 PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
                 ConnectTimeout = TimeSpan.FromSeconds 10.0,
                 AllowAutoRedirect = false,
+                UseCookies = false,
                 AutomaticDecompression = Net.DecompressionMethods.All
             ),
             Timeout = Threading.Timeout.InfiniteTimeSpan
@@ -252,14 +253,6 @@ module ModelCommon =
             | MessagePart.ToolResult(id, outcome) -> Some(id, outcome)
             | _ -> None)
 
-    let outcomeWireText (o: ToolOutcome) : string =
-        ToolOutcome.project o
-        |> List.map (function
-            | Text t -> t
-            | Image b -> imageMarker b
-            | Referenced reference -> ContentRef.render reference)
-        |> String.concat ""
-
     let argsObj (a: string) : obj = objectJson "tool arguments" a
 
     let private anyObj =
@@ -272,35 +265,34 @@ module ModelCommon =
         | Some j -> objectJson "tool schema" j
         | None -> anyObj
 
-    // Raised on a 401 so a caller holding a refreshable credential can prepare the next Runtime-owned attempt.
+    // Raised after a 401 and any request-scoped credential recovery. Recovery may prepare a later Runtime-owned
+    // attempt, but this request is never redispatched here.
     exception ProviderUnauthorized of string
 
-    // Authorization and rejection recovery belong to the same HTTP request. Keeping them together prevents a concurrent
-    // credential rotation from making one request recover a different request's bearer.
+    // Authorization and its 401 marker belong to the same HTTP request. Keeping them together prevents a concurrent
+    // credential rotation from marking a different request's bearer as rejected.
     type RequestAuthorization =
         { headers: (string * string) list
-          onUnauthorized: (unit -> unit) option }
+          onUnauthorized: (unit -> Task<unit>) option }
 
-    // zstd-compress a UTF-8 string; None if compression fails, so the caller falls back to sending it uncompressed.
-    let zstdCompress (s: string) : byte[] option =
-        try
-            use c = new ZstdSharp.Compressor 3
-            // Wrap returns a Span into a pooled buffer; ToArray copies it out before the Compressor is disposed.
-            Some((c.Wrap(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray())
-        with _ ->
-            None
+    type RequestAuthorizer = Threading.CancellationToken -> Task<RequestAuthorization>
+
+    let zstdCompress (s: string) : byte[] =
+        use c = new ZstdSharp.Compressor 3
+        // Wrap returns a Span into a pooled buffer; ToArray copies it out before the Compressor is disposed.
+        (c.Wrap(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray()
 
     let private sendOnce
         (maxResponseBytes: int)
         (url: string)
-        (authorize: unit -> RequestAuthorization)
+        (authorize: RequestAuthorizer)
         (body: string)
         (compress: bool)
         (ct: Threading.CancellationToken)
         : Task<HttpResponseMessage> =
-        // Optionally zstd-compress the request body (Content-Encoding: zstd) — a backend that accepts it (the ChatGPT Codex
-        // endpoint) then decompresses; fall back to plain JSON if compression is unavailable, so it never blocks the call.
-        let compressed = if compress then zstdCompress body else None
+        // ChatGPT's Codex endpoint uses zstd request encoding. Encoding failure is a request-preparation failure; silently
+        // choosing a different wire would make the dispatched request differ from the selected provider contract.
+        let compressed = if compress then Some(zstdCompress body) else None
 
         let content: HttpContent =
             match compressed with
@@ -319,24 +311,36 @@ module ModelCommon =
 
                 // Resolve mutable credential authority at the last application-controlled boundary before external IO.
                 // Body compression and request-content construction deliberately happen before this thunk is evaluated.
-                let authorization = authorize ()
+                let! authorization = authorize ct
 
                 for k, v in authorization.headers do
-                    req.Headers.TryAddWithoutValidation(k, v) |> ignore
+                    if
+                        String.IsNullOrWhiteSpace k
+                        || v |> Seq.exists (fun c -> c < '\u0020' || c > '\u007e')
+                        || not (req.Headers.TryAddWithoutValidation(k, v))
+                    then
+                        invalidOp (sprintf "provider authorization produced an invalid HTTP header '%s'" k)
 
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
 
                 if resp.IsSuccessStatusCode then
                     return resp
                 else
-                    let! body = HttpBody.readUtf8 maxResponseBytes resp.Content ct
-                    let code = int resp.StatusCode
-                    resp.Dispose()
+                    use failedResponse = resp
+                    let code = int failedResponse.StatusCode
+
+                    // Status is sufficient to reject this request's credential. Body decoding is bounded diagnostic IO
+                    // and may itself fail, so it must not decide whether a genuine 401 is remembered.
+                    if code = 401 then
+                        match authorization.onUnauthorized with
+                        | Some recover -> do! recover ()
+                        | None -> ()
+
+                    let! body = HttpBody.readUtf8 maxResponseBytes failedResponse.Content ct
 
                     let message = if body.Length > 300 then body.Substring(0, 300) else body
 
                     if code = 401 then
-                        authorization.onUnauthorized |> Option.iter (fun recover -> recover ())
                         return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" message))
                     else
                         return failwithf "provider HTTP %d: %s" code message
@@ -349,7 +353,7 @@ module ModelCommon =
     let readSse
         (maxResponseBytes: int)
         (url: string)
-        (authorize: unit -> RequestAuthorization)
+        (authorize: RequestAuthorizer)
         (body: string)
         (compress: bool)
         (onData: string -> bool)
@@ -360,11 +364,14 @@ module ModelCommon =
                 sendOnce
                     maxResponseBytes
                     url
-                    (fun () ->
-                        let authorization = authorize ()
+                    (fun token ->
+                        task {
+                            let! authorization = authorize token
 
-                        { authorization with
-                            headers = ("Accept", "text/event-stream") :: authorization.headers })
+                            return
+                                { authorization with
+                                    headers = ("Accept", "text/event-stream") :: authorization.headers }
+                        })
                     body
                     compress
                     ct
@@ -373,7 +380,18 @@ module ModelCommon =
         }
 
     let renderSystem (frame: ModelFrame) : string =
-        Format.partsText (Assemble.systemParts frame)
+        let parts = Assemble.systemParts frame
+
+        if
+            parts
+            |> List.exists (function
+                | Image _ -> true
+                | Text _
+                | Referenced _ -> false)
+        then
+            invalidOp "this provider cannot represent an image in its text-only system field"
+
+        Format.partsText parts
 
     let cacheKeyOf (s: string) =
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)

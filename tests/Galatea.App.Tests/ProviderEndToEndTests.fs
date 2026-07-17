@@ -53,7 +53,7 @@ let private chatText text =
 let private chatRefusal text =
     sse (
         sprintf
-            """{"id":"chatcmpl_refusal","choices":[{"index":0,"delta":{"role":"assistant","refusal":%s},"finish_reason":"stop"}],"usage":null}"""
+            """{"id":"chatcmpl_refusal","choices":[{"index":0,"delta":{"role":"assistant","refusal":%s},"finish_reason":"stop"}]}"""
             (jsonString text)
     )
     + sse "[DONE]"
@@ -400,6 +400,9 @@ let private prompt =
 let private run (model: ModelClient) : ModelResponse =
     model.respond prompt CancellationToken.None |> _.GetAwaiter().GetResult()
 
+let private runWith (frame: ModelFrame) (model: ModelClient) : ModelResponse =
+    model.respond frame CancellationToken.None |> _.GetAwaiter().GetResult()
+
 let private withWiredChatUsing createModel script assertion =
     withCapturedServer script (fun baseUrl requests authorizations ->
         let dir = tmpDir ()
@@ -708,6 +711,94 @@ let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
         Expect.equal response.termination ModelTermination.Complete "the terminal event reported completion"
         Expect.stringContains (requests |> Seq.exactlyOne) "\"store\":false" "provider storage remains disabled")
 
+let ``ChatGPT subscription accepts the lean Codex Responses stream`` () =
+    let wire =
+        sse
+            """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"before"}]}}"""
+        + sse
+            """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_lean","name":"lookup","arguments":"{\"q\":\"cats\"}"}}"""
+        + sse
+            """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after"}]}}"""
+        + sse """{"type":"response.completed","response":{"id":"resp_lean","end_turn":true}}"""
+
+    withServer [ 200, wire ] (fun baseUrl _ ->
+        let response =
+            OpenAiResponses.codexStreamReply
+                responseLimit
+                ignore
+                (baseUrl + "/responses")
+                (fun _ ->
+                    Task.FromResult
+                        { headers = [ "Authorization", "Bearer subscription" ]
+                          onUnauthorized = None })
+                "{}"
+                false
+                CancellationToken.None
+            |> _.GetAwaiter().GetResult()
+
+        Expect.equal (responseText response) "beforeafter" "completed items retain event order"
+        Expect.equal (responseCalls response).Length 1 "the lean function call remains dispatchable"
+
+        let artifact =
+            response.artifact
+            |> Option.defaultWith (fun () -> failtest "expected a continuation artifact")
+
+        Expect.stringContains artifact "call_lean" "the exact lean output items remain replayable")
+
+let ``ChatGPT subscription never commits a response that requests a follow-up turn`` () =
+    let wire endTurn =
+        sse
+            """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"not terminal"}]}}"""
+        + sse (sprintf """{"type":"response.completed","response":{"id":"resp_more","end_turn":%s}}""" endTurn)
+
+    for endTurn in [ "false"; "\"false\"" ] do
+        withServer [ 200, wire endTurn ] (fun baseUrl _ ->
+            Expect.throws
+                (fun () ->
+                    OpenAiResponses.codexStreamReply
+                        responseLimit
+                        ignore
+                        (baseUrl + "/responses")
+                        (fun _ ->
+                            Task.FromResult
+                                { headers = [ "Authorization", "Bearer subscription" ]
+                                  onUnauthorized = None })
+                        "{}"
+                        false
+                        CancellationToken.None
+                    |> _.GetAwaiter().GetResult()
+                    |> ignore)
+                "Galatea has no hidden follow-up dispatch, so false or malformed end_turn must fail the attempt")
+
+let ``Responses sends standing images natively instead of flattening them into instructions`` () =
+    withServer [ 200, responsesText "seen" ] (fun baseUrl requests ->
+        let blobs = blobsIn ()
+        let image = (blobs.put "image/png" [| 1uy; 2uy; 3uy |]).Result
+
+        let frame =
+            { prompt with
+                system = [ Text "inspect this"; Image image ] }
+
+        let model =
+            OpenAiResponses.create "model" baseUrl "key" responseLimit blobs None None ignore
+
+        Expect.equal (runWith frame model |> responseText) "seen" "the native standing image reaches the provider"
+
+        use document = JsonDocument.Parse(requests |> Seq.exactlyOne)
+        let root = document.RootElement
+        Expect.isFalse (root.TryGetProperty("instructions") |> fst) "the image is not flattened into a text-only field"
+
+        let systemMessage = root.GetProperty("input").EnumerateArray() |> Seq.head
+
+        Expect.equal
+            (systemMessage.GetProperty("role").GetString())
+            "developer"
+            "standing material stays authoritative"
+
+        let content = systemMessage.GetProperty("content").GetRawText()
+        Expect.stringContains content "\"type\":\"input_image\"" "the image uses the native Responses content part"
+        Expect.stringContains content "data:image/png;base64" "the exact bytes are carried as a data URL")
+
 let ``OpenAI Responses projects terminal message content in authored order`` () =
     let item =
         """{"id":"msg_mixed_content","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"answer","annotations":[]},{"type":"refusal","refusal":"refusal"}]}"""
@@ -907,10 +998,9 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
         let request = requests |> Seq.exactlyOne
         Expect.stringContains request "\"max_tokens\":512" "the native request body crossed HTTP"
 
-        Expect.stringContains
-            request
-            "\"cache_control\":{\"type\":\"ephemeral\"}"
-            "an endpoint selected for the Anthropic dialect receives the same official request shape at every base URL")
+        Expect.isFalse
+            (request.Contains "\"cache_control\"")
+            "the adapter does not silently opt the owner into billed prompt caching")
 
 let ``Anthropic preserves native continuation blocks with direct tool attribution`` () =
     withServer [ 200, anthropicThinkingTool ] (fun baseUrl _ ->
@@ -1218,6 +1308,35 @@ let ``provider HTTP errors preserve status and bounded provider details without 
                 (sprintf "provider HTTP %d: %s" status body)
                 "the common HTTP boundary reports facts without applying one provider's error taxonomy to another")
 
+let ``a 401 marks its request credential even when the diagnostic body is oversized`` () =
+    withServer [ 401, String.replicate 512 "x" ] (fun baseUrl _ ->
+        let marked = ref false
+
+        let authorize _ =
+            let authorization: ModelCommon.RequestAuthorization =
+                { headers = []
+                  onUnauthorized =
+                    Some(fun () ->
+                        marked.Value <- true
+                        Task.FromResult()) }
+
+            Task.FromResult authorization
+
+        Expect.throwsT<InvalidDataException>
+            (fun () ->
+                ModelCommon.readSse
+                    32
+                    (baseUrl + "/responses")
+                    authorize
+                    "{}"
+                    false
+                    (fun _ -> true)
+                    CancellationToken.None
+                |> _.GetAwaiter().GetResult())
+            "the oversized body remains a bounded diagnostic failure"
+
+        Expect.isTrue marked.Value "the response status, not optional body decoding, rejects the bearer")
+
 let ``key rotation after client construction cannot split authority attempt and dispatch lineage`` () =
     let keyEnv = "GALATEA_E2E_ROTATING_KEY"
     let previous = Environment.GetEnvironmentVariable keyEnv
@@ -1363,6 +1482,15 @@ let tests =
                     "OpenAI Responses crosses the real HTTP and SSE boundary"
                     ``OpenAI Responses crosses the real HTTP and SSE boundary``
                 testCase
+                    "ChatGPT subscription accepts the lean Codex Responses stream"
+                    ``ChatGPT subscription accepts the lean Codex Responses stream``
+                testCase
+                    "ChatGPT subscription never commits a response that requests a follow-up turn"
+                    ``ChatGPT subscription never commits a response that requests a follow-up turn``
+                testCase
+                    "Responses sends standing images natively instead of flattening them into instructions"
+                    ``Responses sends standing images natively instead of flattening them into instructions``
+                testCase
                     "OpenAI Responses projects terminal message content in authored order"
                     ``OpenAI Responses projects terminal message content in authored order``
                 testCase
@@ -1427,7 +1555,10 @@ let tests =
                     ``a transient provider failure does not redispatch an unproven-idempotent request``
                 testCase
                     "provider HTTP errors preserve status and bounded provider details without guessing semantics"
-                    ``provider HTTP errors preserve status and bounded provider details without guessing semantics`` ]
+                    ``provider HTTP errors preserve status and bounded provider details without guessing semantics``
+                testCase
+                    "a 401 marks its request credential even when the diagnostic body is oversized"
+                    ``a 401 marks its request credential even when the diagnostic body is oversized`` ]
           testList
               "e2e"
               [ testCase

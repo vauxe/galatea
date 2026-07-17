@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -269,6 +270,82 @@ module OpenAiResponses =
 
         parts
 
+    // The ChatGPT Codex backend emits the semantic item only on output_item.done. Its first-party client deliberately
+    // accepts items without the public Responses API's ids, statuses, or annotations, so keep that wire decoder separate
+    // instead of weakening the public API contract.
+    let private codexOutputParts (items: seq<JsonElement>) =
+        let items = List.ofSeq items
+
+        let itemIds =
+            [ for item in items do
+                  let kind = strProp item "type" ""
+
+                  match kind with
+                  | "message"
+                  | "function_call"
+                  | "reasoning" ->
+                      match optionalOutputId kind item with
+                      | Some id -> yield id
+                      | None -> ()
+                  | _ -> () ]
+
+        if itemIds.Length <> (itemIds |> Set.ofList |> Set.count) then
+            invalidOp "Codex Responses output contains duplicate item ids"
+
+        let parts =
+            [ for item in items do
+                  match strProp item "type" "" with
+                  | "message" ->
+                      outputStatus false "message" item |> ignore
+
+                      if requiredString "message" "role" item <> "assistant" then
+                          invalidOp "Codex Responses output message role must be assistant"
+
+                      optionalMessagePhase item |> ignore
+
+                      let content =
+                          match tryProp item "content" with
+                          | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray()
+                          | _ -> invalidOp "Codex Responses message missing content"
+
+                      let text =
+                          content
+                          |> Seq.map (fun part ->
+                              if part.ValueKind <> JsonValueKind.Object then
+                                  invalidOp "Codex Responses output content part was malformed"
+
+                              match strProp part "type" "" with
+                              | "output_text" -> requiredString "output_text" "text" part
+                              | "refusal" -> requiredString "refusal" "refusal" part
+                              | kind -> invalidOp ("unsupported Codex Responses message content type: " + kind))
+                          |> String.concat ""
+
+                      if text <> "" then
+                          yield OutputText text
+                  | "function_call" ->
+                      outputStatus false "function_call" item |> ignore
+                      dispatchableFunctionAttribution item |> ignore
+
+                      yield
+                          OutputCall(
+                              requiredCallString "call_id" item,
+                              requiredCallString "name" item,
+                              requiredCallString "arguments" item
+                          )
+                  | "reasoning" -> requireReasoningContinuation item
+                  | kind -> invalidOp ("unsupported Codex Responses output item type: " + kind) ]
+
+        let callIds =
+            parts
+            |> List.choose (function
+                | OutputCall(callId, _, _) -> Some callId
+                | OutputText _ -> None)
+
+        if callIds.Length <> (callIds |> Set.ofList |> Set.count) then
+            invalidOp "Codex Responses output contains duplicate function call ids"
+
+        parts
+
     let private acceptedParts (content: MessagePart list) =
         [ for part in content do
               match part with
@@ -288,7 +365,12 @@ module OpenAiResponses =
         | OutputText text -> OutputText text
         | OutputCall(_, name, arguments) -> OutputCall("", name, arguments)
 
-    let responsesInput (blobs: BlobStore) (recent: Message list) : Task<obj list> =
+    let private responsesInputWith
+        decodeOutput
+        (artifactItem: JsonElement -> obj)
+        (blobs: BlobStore)
+        (recent: Message list)
+        : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
 
@@ -301,7 +383,7 @@ module OpenAiResponses =
 
                     match outputArtifact t with
                     | Some items ->
-                        let nativeParts = outputParts items
+                        let nativeParts = decodeOutput items
 
                         let nativeCalls =
                             nativeParts
@@ -327,7 +409,7 @@ module OpenAiResponses =
                             invalidOp "Responses continuation does not match the accepted Agent content"
 
                         for item in items do
-                            out.Add(box item)
+                            out.Add(artifactItem item)
 
                         if explicitEmpty then
                             out.Add(
@@ -389,6 +471,19 @@ module OpenAiResponses =
             return List.ofSeq out
         }
 
+    let responsesInput (blobs: BlobStore) (recent: Message list) : Task<obj list> =
+        responsesInputWith outputParts (fun item -> box item) blobs recent
+
+    let private withoutItemId (item: JsonElement) : obj =
+        match JsonNode.Parse(item.GetRawText()) with
+        | :? JsonObject as clone ->
+            clone.Remove "id" |> ignore
+            box clone
+        | _ -> invalidOp "Responses continuation item must be an object"
+
+    let chatGptInput (blobs: BlobStore) (recent: Message list) : Task<obj list> =
+        responsesInputWith codexOutputParts withoutItemId blobs recent
+
     let responsesTools (catalog: ToolCatalogView) : obj[] =
         catalog.tools
         |> List.map (fun (s: ToolDefinition) ->
@@ -402,10 +497,16 @@ module OpenAiResponses =
                    strict = false |})
         |> List.toArray
 
+    type private ResponsesDialect =
+        | PublicApi
+        | ChatGptStandard
+        | ChatGptLite
+
     // Build the body with an EXPLICIT prompt_cache_key. The key is a cache-ROUTING hint: requests sharing it route together
     // for better cache locality. The api-key path derives it from the frame (see responsesBody); the openai-chatgpt path
     // passes a per-session id, so heavily-parallel instances get DISTINCT keys and don't contend on one routing key.
     let private responsesBodyWith
+        (dialect: ResponsesDialect)
         (cacheKey: string)
         (model: string)
         (instructions: string)
@@ -414,8 +515,26 @@ module OpenAiResponses =
         (maxTokens: int option)
         (reasoningEffort: string option)
         : string =
+        let wireReasoningEffort =
+            match dialect, reasoningEffort with
+            // Ultra is Codex's client-side proactive multi-agent mode; the ChatGPT backend receives Max.
+            | ChatGptStandard, Some "ultra"
+            | ChatGptLite, Some "ultra" -> Some "max"
+            | _ -> reasoningEffort
+
+        let bodyInput =
+            match dialect with
+            | ChatGptLite ->
+                box
+                    {| ``type`` = "additional_tools"
+                       role = "developer"
+                       tools = tools |}
+                :: input
+            | PublicApi
+            | ChatGptStandard -> input
+
         [ "model", box model
-          "input", box (List.toArray input)
+          "input", box (List.toArray bodyInput)
           "store", box false
           "stream", box true
           // Stateless continuation requires every reasoning item to return with encrypted_content
@@ -423,20 +542,31 @@ module OpenAiResponses =
           // store:false; keeping the accepted explicit include also matches the first-party Codex request contract.
           "include", box [| "reasoning.encrypted_content" |]
           "prompt_cache_key", box cacheKey ]
-        @ (if instructions <> "" then
+        @ (if instructions <> "" && dialect <> ChatGptLite then
                [ "instructions", box instructions ]
            else
                [])
         @ (match maxTokens with
            | Some n -> [ "max_output_tokens", box n ]
            | None -> [])
-        @ (match reasoningEffort with
-           | Some effort -> [ "reasoning", box {| effort = effort |} ]
-           | None -> [])
-        @ (if tools.Length > 0 then
-               [ "tools", box tools; "tool_choice", box "auto" ]
+        @ (match dialect, wireReasoningEffort with
+           | ChatGptLite, Some effort ->
+               [ "reasoning",
+                 box
+                     {| effort = effort
+                        context = "all_turns" |} ]
+           | ChatGptLite, None -> [ "reasoning", box {| context = "all_turns" |} ]
+           | _, Some effort -> [ "reasoning", box {| effort = effort |} ]
+           | _, None -> [])
+        @ (if tools.Length > 0 && dialect <> ChatGptLite then
+               [ "tools", box tools ]
            else
                [])
+        @ (match dialect with
+           | ChatGptStandard -> [ "tool_choice", box "auto"; "parallel_tool_calls", box true ]
+           | ChatGptLite -> [ "tool_choice", box "auto"; "parallel_tool_calls", box false ]
+           | PublicApi when tools.Length > 0 -> [ "tool_choice", box "auto" ]
+           | PublicApi -> [])
         |> Map.ofList
         |> Json.serialize
 
@@ -449,9 +579,28 @@ module OpenAiResponses =
         (maxTokens: int option)
         (reasoningEffort: string option)
         : string =
-        responsesBodyWith (cacheKeyOf instructions) model instructions input tools maxTokens reasoningEffort
+        responsesBodyWith PublicApi (cacheKeyOf instructions) model instructions input tools maxTokens reasoningEffort
 
-    let extractResponses (txt: string) : ModelResponse =
+    let chatGptBody
+        (lite: bool)
+        (cacheKey: string)
+        (model: string)
+        (instructions: string)
+        (input: obj list)
+        (tools: obj[])
+        (reasoningEffort: string option)
+        : string =
+        responsesBodyWith
+            (if lite then ChatGptLite else ChatGptStandard)
+            cacheKey
+            model
+            instructions
+            input
+            tools
+            None
+            reasoningEffort
+
+    let private extractWith decodeOutput (txt: string) : ModelResponse =
         use doc = JsonDocument.Parse txt
 
         let outputElement =
@@ -460,7 +609,7 @@ module OpenAiResponses =
             | _ -> failwith "Responses response missing output"
 
         let parts =
-            outputParts (outputElement.EnumerateArray())
+            decodeOutput (outputElement.EnumerateArray())
             |> List.map (function
                 | OutputText text -> ModelContent(Text text)
                 | OutputCall(_, name, arguments) ->
@@ -476,160 +625,125 @@ module OpenAiResponses =
                 Some(outputElement.GetRawText())
           termination = ModelTermination.Complete }
 
+    let extractResponses (txt: string) : ModelResponse = extractWith outputParts txt
+
     type private ResponsesTerminal =
         { termination: ModelTermination
           outputJson: string }
 
-    type private ResponsesFallbackIdentity =
-        | FallbackMessage of id: string * phase: string option
-        | FallbackFunctionCall of callId: string * name: string * id: string option * hasDirectCaller: bool
-        | FallbackReasoning of id: string
+    let private responseData (root: JsonElement) =
+        match tryProp root "response" with
+        | Some response when response.ValueKind = JsonValueKind.Object ->
+            match tryProp response "id" with
+            | Some id when
+                id.ValueKind = JsonValueKind.String
+                && not (System.String.IsNullOrWhiteSpace(id.GetString()))
+                ->
+                response, id.GetString()
+            | _ -> invalidOp "Responses event was missing response id"
+        | _ -> invalidOp "Responses event was missing response"
 
-    type private ResponsesStream =
-        { responseId: string option
-          activeItems: Map<int, ResponsesFallbackIdentity option>
-          completedItems: Map<int, string>
-          outcome: Result<ResponsesTerminal, string> option }
+    let private reportResponseUsage reportUsage (response: JsonElement) =
+        match tryProp response "usage" with
+        | Some usage when usage.ValueKind = JsonValueKind.Object ->
+            let cached =
+                tryProp usage "input_tokens_details"
+                |> Option.map (fun details -> intProp details "cached_tokens")
+                |> Option.defaultValue 0
+
+            reportUsage (formatUsage (intProp usage "input_tokens") (intProp usage "output_tokens") cached 0)
+        | Some usage when usage.ValueKind = JsonValueKind.Null -> ()
+        | None -> ()
+        | Some _ -> invalidOp "terminal response usage was malformed"
+
+    let private streamErrorMessage (root: JsonElement) =
+        let stringAt (path: string list) =
+            (Some root, path)
+            ||> List.fold (fun element field -> element |> Option.bind (fun value -> tryProp value field))
+            |> Option.bind (fun value ->
+                if value.ValueKind = JsonValueKind.String then
+                    Some(value.GetString())
+                else
+                    None)
+
+        [ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ]
+        |> List.tryPick stringAt
+        |> Option.defaultValue (strProp root "type" "stream failed")
+
+    let private validateTerminalStatuses (termination: ModelTermination) (output: JsonElement) =
+        for item in output.EnumerateArray() do
+            let status =
+                match strProp item "type" "" with
+                | "message" -> outputStatus true "message" item
+                | "function_call" -> outputStatus false "function_call" item
+                | "reasoning" -> outputStatus false "reasoning" item
+                | _ -> None
+
+            match termination, status with
+            | ModelTermination.Complete, Some "completed"
+            | ModelTermination.Complete, None
+            | ModelTermination.OutputLimit, Some "completed"
+            | ModelTermination.OutputLimit, Some "incomplete"
+            | ModelTermination.OutputLimit, None -> ()
+            | _ -> invalidOp "terminal output item status contradicted the response termination"
 
     let responsesStreamReply
         (maxResponseBytes: int)
         (reportUsage: string -> unit)
-        (allowNullTerminalOutput: bool)
         (url: string)
-        (authorize: unit -> RequestAuthorization)
+        (authorize: RequestAuthorizer)
         (body: string)
         (compress: bool)
         (ct: System.Threading.CancellationToken)
         : Task<ModelResponse> =
         task {
-            let mutable stream =
-                { responseId = None
-                  activeItems = Map.empty
-                  completedItems = Map.empty
-                  outcome = None }
+            let mutable responseId: string option = None
+            let mutable terminal: ResponsesTerminal option = None
 
-            let fail why state =
-                { state with outcome = Some(Error why) }
+            let startResponse root =
+                let _, id = responseData root
 
-            let responseData (root: JsonElement) =
-                match tryProp root "response" with
-                | Some response when response.ValueKind = JsonValueKind.Object ->
-                    match tryProp response "id" with
-                    | Some id when
-                        id.ValueKind = JsonValueKind.String
-                        && not (System.String.IsNullOrWhiteSpace(id.GetString()))
-                        ->
-                        Ok(response, id.GetString())
-                    | _ -> Error "response event was missing id"
-                | _ -> Error "response event was missing response"
+                match responseId with
+                | None -> responseId <- Some id
+                | Some _ -> invalidOp "Responses stream started more than one response"
 
-            let startResponse root state =
-                match state.responseId, responseData root with
-                | None, Ok(_, responseId) ->
-                    { state with
-                        responseId = Some responseId }
-                | Some _, _ -> fail "Responses stream started more than one response" state
-                | None, Error why -> fail why state
+            let terminalResponse termination expectedStatus root =
+                let response, id = responseData root
 
-            let requireResponse root state =
-                match state.responseId, responseData root with
-                | None, _ -> Error "Responses terminal event occurred before response.created"
-                | Some current, Ok(response, responseId) when current = responseId -> Ok response
-                | Some _, Ok _ -> Error "Responses stream mixed response ids"
-                | Some _, Error why -> Error why
+                match responseId with
+                | None -> invalidOp "Responses terminal event occurred before response.created"
+                | Some current when current <> id -> invalidOp "Responses stream mixed response ids"
+                | Some _ -> ()
 
-            let responseStatus (element: JsonElement) =
-                match tryProp element "status" with
-                | Some value when value.ValueKind = JsonValueKind.String && value.GetString() <> "" ->
-                    Ok(value.GetString())
-                | _ -> Error "terminal response status was missing or malformed"
+                match tryProp response "status" with
+                | Some value when value.ValueKind = JsonValueKind.String && value.GetString() = expectedStatus -> ()
+                | _ -> invalidOp "terminal response status contradicted its event type"
 
-            let completedOutput state =
-                let indexed = state.completedItems |> Map.toList
-                let indexes = indexed |> List.map fst
+                let absentOrNull field =
+                    match tryProp response field with
+                    | None -> true
+                    | Some value -> value.ValueKind = JsonValueKind.Null
 
-                if not (Map.isEmpty state.activeItems) then
-                    Error "Responses stream ended with incomplete output activity"
-                elif indexes <> List.init indexed.Length id then
-                    Error "Responses stream completed with a sparse output index"
-                else
-                    indexed |> List.map snd |> String.concat "," |> sprintf "[%s]" |> Ok
+                if
+                    not (absentOrNull "error")
+                    || (termination = ModelTermination.Complete
+                        && not (absentOrNull "incomplete_details"))
+                then
+                    invalidOp "terminal response carried contradictory error or incomplete details"
 
-            let terminalOutput (response: JsonElement) state =
-                match tryProp response "output" with
-                | Some output when output.ValueKind = JsonValueKind.Array -> Ok(output.GetRawText())
-                | Some output when allowNullTerminalOutput && output.ValueKind = JsonValueKind.Null ->
-                    completedOutput state
-                | None -> Error "terminal response was missing output"
-                | Some _ -> Error "terminal response output must be an array"
+                let output =
+                    match tryProp response "output" with
+                    | Some value when value.ValueKind = JsonValueKind.Array -> value
+                    | _ -> invalidOp "terminal response was missing output"
 
-            let validateTerminalStatuses (termination: ModelTermination) (outputJson: string) =
-                use document = JsonDocument.Parse outputJson
+                outputParts (output.EnumerateArray()) |> ignore
+                validateTerminalStatuses termination output
+                reportResponseUsage reportUsage response
 
-                for item in document.RootElement.EnumerateArray() do
-                    let status =
-                        match strProp item "type" "" with
-                        | "message" -> outputStatus true "message" item
-                        | "function_call" -> outputStatus false "function_call" item
-                        | "reasoning" -> outputStatus false "reasoning" item
-                        | _ -> None
-
-                    match termination, status with
-                    | ModelTermination.Complete, Some "completed"
-                    | ModelTermination.Complete, None
-                    | ModelTermination.OutputLimit, Some "completed"
-                    | ModelTermination.OutputLimit, Some "incomplete"
-                    | ModelTermination.OutputLimit, None -> ()
-                    | _ -> invalidOp "terminal output item status contradicted the response termination"
-
-            let reportTerminalUsage (response: JsonElement) =
-                match tryProp response "usage" with
-                | Some usage when usage.ValueKind = JsonValueKind.Object ->
-                    let cached =
-                        tryProp usage "input_tokens_details"
-                        |> Option.map (fun details -> intProp details "cached_tokens")
-                        |> Option.defaultValue 0
-
-                    reportUsage (formatUsage (intProp usage "input_tokens") (intProp usage "output_tokens") cached 0)
-
-                    Ok()
-                | Some usage when usage.ValueKind = JsonValueKind.Null -> Ok()
-                | None -> Ok()
-                | Some _ -> Error "terminal response usage was malformed"
-
-            let terminalResponse termination expectedStatus root state =
-                match requireResponse root state with
-                | Error why -> fail why state
-                | Ok response ->
-                    let absentOrNull field =
-                        match tryProp response field with
-                        | None -> true
-                        | Some value -> value.ValueKind = JsonValueKind.Null
-
-                    let detailsValid =
-                        absentOrNull "error"
-                        && (termination <> ModelTermination.Complete || absentOrNull "incomplete_details")
-
-                    match responseStatus response with
-                    | Error why -> fail why state
-                    | Ok status when status <> expectedStatus ->
-                        fail "terminal response status contradicted its event type" state
-                    | _ when not detailsValid ->
-                        fail "terminal response carried contradictory error or incomplete details" state
-                    | _ ->
-                        match terminalOutput response state, reportTerminalUsage response with
-                        | Ok outputJson, Ok() ->
-                            validateTerminalStatuses termination outputJson
-
-                            { state with
-                                outcome =
-                                    Some(
-                                        Ok
-                                            { termination = termination
-                                              outputJson = outputJson }
-                                    ) }
-                        | Error why, _
-                        | _, Error why -> fail why state
+                terminal <-
+                    Some
+                        { termination = termination
+                          outputJson = output.GetRawText() }
 
             let incompleteReason (root: JsonElement) =
                 tryProp root "response"
@@ -641,140 +755,23 @@ module OpenAiResponses =
                     else
                         None)
 
-            let errorMessage (root: JsonElement) =
-                let stringAt (path: string list) =
-                    (Some root, path)
-                    ||> List.fold (fun element field -> element |> Option.bind (fun value -> tryProp value field))
-                    |> Option.bind (fun value ->
-                        if value.ValueKind = JsonValueKind.String then
-                            Some(value.GetString())
-                        else
-                            None)
-
-                [ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ]
-                |> List.tryPick stringAt
-                |> Option.defaultValue (strProp root "type" "stream failed")
-
-            let fallbackIdentity (item: JsonElement) =
-                match strProp item "type" "" with
-                | "message" -> FallbackMessage(requiredOutputId "message" item, optionalMessagePhase item)
-                | "function_call" ->
-                    let caller = dispatchableFunctionAttribution item
-
-                    FallbackFunctionCall(
-                        requiredCallString "call_id" item,
-                        requiredCallString "name" item,
-                        optionalOutputId "function_call" item,
-                        caller.IsSome
-                    )
-                | "reasoning" -> FallbackReasoning(requiredOutputId "reasoning" item)
-                | kind -> invalidOp ("unsupported Responses fallback output item type: " + kind)
-
-            let fallbackIdentityMatches expected actual =
-                let preserves expectedValue actualValue =
-                    match expectedValue with
-                    | None -> true
-                    | Some value -> actualValue = Some value
-
-                match expected, actual with
-                | FallbackReasoning expectedId, FallbackReasoning actualId -> expectedId = actualId
-                | FallbackMessage(expectedId, expectedPhase), FallbackMessage(actualId, actualPhase) ->
-                    expectedId = actualId && preserves expectedPhase actualPhase
-                | FallbackFunctionCall(expectedCallId, expectedName, expectedId, expectedCaller),
-                  FallbackFunctionCall(actualCallId, actualName, actualId, actualCaller) ->
-                    expectedCallId = actualCallId
-                    && expectedName = actualName
-                    && preserves expectedId actualId
-                    && (not expectedCaller || actualCaller)
-                | _ -> false
-
-            let rememberCompletedItem root state =
-                if not allowNullTerminalOutput then
-                    state
-                elif state.responseId.IsNone then
-                    fail "Responses output item completed before response.created" state
-                else
-                    match tryProp root "output_index", tryProp root "item" with
-                    | Some index, Some item when
-                        index.ValueKind = JsonValueKind.Number && item.ValueKind = JsonValueKind.Object
-                        ->
-                        match index.TryGetInt32() with
-                        | true, value when value >= 0 && not (Map.containsKey value state.completedItems) ->
-                            let actual = fallbackIdentity item
-
-                            match Map.tryFind value state.activeItems with
-                            | Some(Some expected) when not (fallbackIdentityMatches expected actual) ->
-                                fail "Responses completed output item changed identity" state
-                            | _ ->
-                                { state with
-                                    activeItems = Map.remove value state.activeItems
-                                    completedItems = Map.add value (item.GetRawText()) state.completedItems }
-                        | true, value when value >= 0 ->
-                            fail "Responses stream completed a duplicate output index" state
-                        | _ -> fail "Responses completed output item was malformed" state
-                    | _ -> fail "Responses completed output item was malformed" state
-
-            let outputIndex root =
-                match tryProp root "output_index" with
-                | Some index when index.ValueKind = JsonValueKind.Number ->
-                    match index.TryGetInt32() with
-                    | true, value when value >= 0 -> Some value
-                    | _ -> None
-                | _ -> None
-
-            let rememberAddedItem root state =
-                if not allowNullTerminalOutput then
-                    state
-                elif state.responseId.IsNone then
-                    fail "Responses output activity occurred before response.created" state
-                else
-                    match outputIndex root, tryProp root "item" with
-                    | Some index, Some item when
-                        item.ValueKind = JsonValueKind.Object
-                        && not (Map.containsKey index state.activeItems)
-                        && not (Map.containsKey index state.completedItems)
-                        ->
-                        { state with
-                            activeItems = Map.add index (Some(fallbackIdentity item)) state.activeItems }
-                    | _ -> fail "Responses output activity was malformed" state
-
-            let rememberOutputActivity root state =
-                if not allowNullTerminalOutput then
-                    state
-                elif state.responseId.IsNone then
-                    fail "Responses output activity occurred before response.created" state
-                else
-                    match outputIndex root with
-                    | Some index when not (Map.containsKey index state.completedItems) ->
-                        { state with
-                            activeItems =
-                                if Map.containsKey index state.activeItems then
-                                    state.activeItems
-                                else
-                                    Map.add index None state.activeItems }
-                    | _ -> fail "Responses output activity was malformed" state
-
-            let onData state (payload: string) =
+            let onData (payload: string) =
                 use document = JsonDocument.Parse payload
                 let root = document.RootElement
                 let eventType = strProp root "type" ""
 
                 match eventType with
-                | "response.created" -> startResponse root state
-                | "response.output_item.added" -> rememberAddedItem root state
-                | "response.output_item.done" -> rememberCompletedItem root state
-                | "response.completed" -> terminalResponse ModelTermination.Complete "completed" root state
+                | "response.created" -> startResponse root
+                | "response.completed" -> terminalResponse ModelTermination.Complete "completed" root
                 | "response.incomplete" ->
                     match incompleteReason root with
-                    | Some "max_output_tokens" -> terminalResponse ModelTermination.OutputLimit "incomplete" root state
-                    | Some reason -> fail ("responses stream incomplete: " + reason) state
-                    | None -> fail "responses stream incomplete without a usable reason" state
+                    | Some "max_output_tokens" -> terminalResponse ModelTermination.OutputLimit "incomplete" root
+                    | Some reason -> invalidOp ("Responses stream incomplete: " + reason)
+                    | None -> invalidOp "Responses stream incomplete without a usable reason"
                 | "response.failed"
-                | "error" -> fail (errorMessage root) state
-                | _ when allowNullTerminalOutput && (tryProp root "output_index").IsSome ->
-                    rememberOutputActivity root state
-                | _ when state.responseId.IsNone -> fail "Responses event occurred before response.created" state
-                | _ -> state
+                | "error" -> invalidOp (streamErrorMessage root)
+                | _ when responseId.IsNone -> invalidOp "Responses event occurred before response.created"
+                | _ -> ()
 
             do!
                 readSse
@@ -784,75 +781,205 @@ module OpenAiResponses =
                     body
                     compress
                     (fun payload ->
-                        stream <- onData stream payload
-                        stream.outcome.IsNone)
+                        onData payload
+                        terminal.IsNone)
                     ct
 
-            match stream.outcome with
-            | Some(Error why) -> return failwithf "responses stream failed: %s" why
-            | None -> return failwith "responses stream ended before a terminal response event"
-            | Some(Ok terminal) ->
+            match terminal with
+            | None -> return failwith "Responses stream ended before a terminal response event"
+            | Some completed ->
                 return
-                    extractResponses (sprintf "{\"output\":%s}" terminal.outputJson)
-                    |> ModelResponse.withTermination terminal.termination
+                    extractResponses (sprintf "{\"output\":%s}" completed.outputJson)
+                    |> ModelResponse.withTermination completed.termination
         }
 
-    // The Responses respond loop, parameterized by its auth. `bindingKey` is immutable for the client's lifetime and
-    // supplies the credential principal recorded by Runtime. Runtime alone attaches continuation artifacts whose full
-    // model/provider/endpoint/credential/authority/catalog lineage matches this client. `authorize` may still refresh an
-    // access token within that stable principal before each ChatGPT-subscription dispatch.
-    // `promptCacheKey`: None → derive a stable key from the frame (api-key path); Some k → use k as the cache-routing key
-    // (the openai-chatgpt path passes its per-session id, so parallel instances route independently). A request-scoped
-    // authorization may prepare fresh credentials after its own 401, but the rejection is still surfaced; a later model
-    // dispatch requires a new Runtime-owned attempt.
-    let private makeModel
-        (dialect: string)
-        (model: string)
-        (baseUrl: string)
+    // The first-party Codex client accepts only semantic output_item.done events plus a terminal response id. Galatea does
+    // the same and stores those exact items as its continuation artifact; delta events are transport progress, not a second
+    // source of accepted semantics.
+    let codexStreamReply
         (maxResponseBytes: int)
-        (authorize: unit -> RequestAuthorization)
-        (bindingKey: string)
-        (promptCacheKey: string option)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (compress: bool)
+        (ct: System.Threading.CancellationToken)
+        : Task<ModelResponse> =
+        task {
+            let mutable responseId: string option = None
+            let completedItems = System.Collections.Generic.List<string>()
+            let mutable terminalId: string option = None
+
+            let onData (payload: string) =
+                use document = JsonDocument.Parse payload
+                let root = document.RootElement
+
+                match strProp root "type" "" with
+                | "response.created" ->
+                    let _, id = responseData root
+
+                    match responseId with
+                    | None -> responseId <- Some id
+                    | Some _ -> invalidOp "Codex Responses stream started more than one response"
+                | "response.output_item.done" ->
+                    match tryProp root "item" with
+                    | Some item when item.ValueKind = JsonValueKind.Object ->
+                        codexOutputParts [ item ] |> ignore
+                        completedItems.Add(item.GetRawText())
+                    | _ -> invalidOp "Codex Responses completed output item was malformed"
+                | "response.completed" ->
+                    let response, id = responseData root
+
+                    match responseId with
+                    | Some current when current <> id -> invalidOp "Codex Responses stream mixed response ids"
+                    | _ -> ()
+
+                    match tryProp response "end_turn" with
+                    | None -> ()
+                    | Some value when value.ValueKind = JsonValueKind.Null || value.ValueKind = JsonValueKind.True -> ()
+                    | Some value when value.ValueKind = JsonValueKind.False ->
+                        invalidOp "Codex Responses requested an unsupported follow-up turn"
+                    | Some _ -> invalidOp "Codex Responses end_turn was malformed"
+
+                    reportResponseUsage reportUsage response
+                    terminalId <- Some id
+                | "response.incomplete" -> invalidOp "Codex Responses stream was incomplete"
+                | "response.failed"
+                | "error" -> invalidOp (streamErrorMessage root)
+                | _ -> ()
+
+            do!
+                readSse
+                    maxResponseBytes
+                    url
+                    authorize
+                    body
+                    compress
+                    (fun payload ->
+                        onData payload
+                        terminalId.IsNone)
+                    ct
+
+            match terminalId with
+            | None -> return failwith "Codex Responses stream ended before response.completed"
+            | Some _ ->
+                let outputJson = completedItems |> String.concat "," |> sprintf "[%s]"
+                return extractWith codexOutputParts (sprintf "{\"output\":%s}" outputJson)
+        }
+
+    type private ResponsesTarget =
+        { dialect: ResponsesDialect
+          provider: string
+          baseUrl: string
+          authorize: RequestAuthorizer
+          bindingKey: string
+          cacheKey: string -> string
+          maxTokens: int option
+          compressRequest: bool }
+
+    // The target owns the few transport differences between the public Responses API and the ChatGPT subscription
+    // backend. Its binding key is immutable for the client's lifetime; authorization may rotate an access token only
+    // within that stable principal. Request-scoped 401 recovery may update that credential for a later Runtime-owned
+    // attempt, never dispatch the rejected model request a second time here.
+    let private makeModel
+        (target: ResponsesTarget)
+        (model: string)
+        (maxResponseBytes: int)
         (blobs: BlobStore)
-        (maxTokens: int option)
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
         : ModelClient =
-        { binding = modelBinding dialect model baseUrl bindingKey
+        { binding = modelBinding target.provider model target.baseUrl target.bindingKey
           respond =
             fun prompt ct ->
                 task {
                     do! validateFrameBlobs blobs prompt
-                    let! input = responsesInput blobs prompt.recent
-                    let instructions = renderSystem prompt
-                    let cacheKey = promptCacheKey |> Option.defaultValue (cacheKeyOf instructions)
+
+                    let! recentInput =
+                        match target.dialect with
+                        | PublicApi -> responsesInput blobs prompt.recent
+                        | ChatGptStandard
+                        | ChatGptLite -> chatGptInput blobs prompt.recent
+
+                    let systemParts = Assemble.systemParts prompt
+                    let systemText = Format.partsText systemParts
+
+                    let hasSystemImage =
+                        systemParts
+                        |> List.exists (function
+                            | Image _ -> true
+                            | Text _
+                            | Referenced _ -> false)
+
+                    let! input, instructions =
+                        task {
+                            match target.dialect with
+                            | ChatGptLite ->
+                                if List.isEmpty systemParts then
+                                    return recentInput, ""
+                                else
+                                    let! content = responsesContent blobs systemParts
+
+                                    return
+                                        box
+                                            {| ``type`` = "message"
+                                               role = "developer"
+                                               content = content |}
+                                        :: recentInput,
+                                        ""
+                            | PublicApi
+                            | ChatGptStandard ->
+                                if hasSystemImage then
+                                    let! content = responsesContent blobs systemParts
+
+                                    return
+                                        box
+                                            {| ``type`` = "message"
+                                               role = "developer"
+                                               content = content |}
+                                        :: recentInput,
+                                        ""
+                                else
+                                    return recentInput, systemText
+                        }
 
                     let body =
                         responsesBodyWith
-                            cacheKey
+                            target.dialect
+                            (target.cacheKey systemText)
                             model
                             instructions
                             input
                             (responsesTools prompt.catalog)
-                            maxTokens
+                            target.maxTokens
                             reasoningEffort
-                    // zstd-compress the request body only for the ChatGPT-subscription backend (which accepts it); the
-                    // api.openai.com Responses path sends plain JSON.
-                    let compress = dialect = "openai-chatgpt"
-                    let url = baseUrl.TrimEnd '/' + "/responses"
+
+                    let url = target.baseUrl.TrimEnd '/' + "/responses"
                     // Authentication is resolved inside sendOnce after body compression, at the last application-controlled
                     // boundary before SendAsync. This send is deliberately single-shot: credential rejection belongs to this
                     // model attempt and cannot authorize another model dispatch.
-                    return!
-                        responsesStreamReply
-                            maxResponseBytes
-                            reportUsage
-                            (dialect = "openai-chatgpt")
-                            url
-                            authorize
-                            body
-                            compress
-                            ct
+                    match target.dialect with
+                    | PublicApi ->
+                        return!
+                            responsesStreamReply
+                                maxResponseBytes
+                                reportUsage
+                                url
+                                target.authorize
+                                body
+                                target.compressRequest
+                                ct
+                    | ChatGptStandard
+                    | ChatGptLite ->
+                        return!
+                            codexStreamReply
+                                maxResponseBytes
+                                reportUsage
+                                url
+                                target.authorize
+                                body
+                                target.compressRequest
+                                ct
                 } }
 
     let create
@@ -866,17 +993,21 @@ module OpenAiResponses =
         (reportUsage: string -> unit)
         : ModelClient =
         makeModel
-            "openai-responses"
+            { dialect = PublicApi
+              provider = "openai-responses"
+              baseUrl = baseUrl
+              authorize =
+                fun _ ->
+                    Task.FromResult
+                        { headers = [ "Authorization", "Bearer " + key ]
+                          onUnauthorized = None }
+              bindingKey = key
+              cacheKey = cacheKeyOf
+              maxTokens = maxTokens
+              compressRequest = false }
             model
-            baseUrl
             maxResponseBytes
-            (fun () ->
-                { headers = [ "Authorization", "Bearer " + key ]
-                  onUnauthorized = None })
-            key
-            None
             blobs
-            maxTokens
             reasoningEffort
             reportUsage
 
@@ -889,14 +1020,48 @@ module OpenAiResponses =
         (reportUsage: string -> unit)
         : ModelClient =
         makeModel
-            "openai-chatgpt"
+            { dialect = ChatGptStandard
+              provider = "openai-chatgpt"
+              baseUrl = chatGptBaseUrl
+              authorize = source.authorize
+              bindingKey = source.bindingKey
+              cacheKey = fun _ -> source.sessionId
+              maxTokens = None
+              compressRequest = true }
             model
-            chatGptBaseUrl
             maxResponseBytes
-            source.authorize
-            source.bindingKey
-            (Some source.sessionId)
             blobs
-            None
+            reasoningEffort
+            reportUsage
+
+    let createChatGptLite
+        (model: string)
+        (maxResponseBytes: int)
+        (source: CodexAuth.Source)
+        (blobs: BlobStore)
+        (reasoningEffort: string option)
+        (reportUsage: string -> unit)
+        : ModelClient =
+        let authorize ct =
+            task {
+                let! authorization = source.authorize ct
+
+                return
+                    { authorization with
+                        headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
+            }
+
+        makeModel
+            { dialect = ChatGptLite
+              provider = "openai-chatgpt-lite"
+              baseUrl = chatGptBaseUrl
+              authorize = authorize
+              bindingKey = source.bindingKey
+              cacheKey = fun _ -> source.sessionId
+              maxTokens = None
+              compressRequest = true }
+            model
+            maxResponseBytes
+            blobs
             reasoningEffort
             reportUsage

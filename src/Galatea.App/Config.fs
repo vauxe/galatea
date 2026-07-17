@@ -10,6 +10,7 @@ type ProviderKind =
     | OpenAiResponsesKind
     | AnthropicKind
     | OpenAiChatGptKind
+    | OpenAiChatGptLiteKind
 
 module ProviderKind =
 
@@ -19,6 +20,7 @@ module ProviderKind =
         | "openai-responses" -> Some OpenAiResponsesKind
         | "anthropic" -> Some AnthropicKind
         | "openai-chatgpt" -> Some OpenAiChatGptKind
+        | "openai-chatgpt-lite" -> Some OpenAiChatGptLiteKind
         | _ -> None
 
     let name =
@@ -27,6 +29,7 @@ module ProviderKind =
         | OpenAiResponsesKind -> "openai-responses"
         | AnthropicKind -> "anthropic"
         | OpenAiChatGptKind -> "openai-chatgpt"
+        | OpenAiChatGptLiteKind -> "openai-chatgpt-lite"
 
 // Provider wiring and resource limits. keyEnv names an environment variable; configuration never contains the secret.
 type ProviderConfig =
@@ -221,12 +224,17 @@ module Config =
                             requiredString path "kind" value
                             |> ProviderKind.tryParse
                             |> Option.defaultWith (fun () ->
-                                invalid (path + ".kind") "one of: openai, openai-responses, anthropic, openai-chatgpt")
+                                invalid
+                                    (path + ".kind")
+                                    "one of: openai, openai-responses, anthropic, openai-chatgpt, openai-chatgpt-lite")
 
                         let baseUrlProperty = value.TryGetProperty "baseUrl"
 
-                        if kind = OpenAiChatGptKind && fst baseUrlProperty then
-                            invalid (path + ".baseUrl") "absent for openai-chatgpt"
+                        if
+                            (kind = OpenAiChatGptKind || kind = OpenAiChatGptLiteKind)
+                            && fst baseUrlProperty
+                        then
+                            invalid (path + ".baseUrl") "absent for a ChatGPT subscription provider"
 
                         let baseUrl =
                             match baseUrlProperty with
@@ -287,12 +295,13 @@ module Config =
 
                     if provider.authFile.IsSome then
                         invalid (path + ".authFile") "absent for a key-based provider"
-                | OpenAiChatGptKind ->
+                | OpenAiChatGptKind
+                | OpenAiChatGptLiteKind ->
                     if provider.keyEnv.IsSome then
-                        invalid (path + ".keyEnv") "absent for openai-chatgpt"
+                        invalid (path + ".keyEnv") "absent for a ChatGPT subscription provider"
 
                     if provider.maxTokens.IsSome then
-                        invalid (path + ".maxTokens") "absent for openai-chatgpt"
+                        invalid (path + ".maxTokens") "absent for a ChatGPT subscription provider"
 
                 match provider.kind with
                 | AnthropicKind when provider.maxTokens.IsNone ->
