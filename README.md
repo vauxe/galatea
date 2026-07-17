@@ -34,11 +34,12 @@ The full test matrix and run variants are in [AGENTS.md](AGENTS.md).
 Without provider config, the app uses the honest stub model adapter. To use a
 real provider, copy `galatea.config.example.json` to
 `~/.config/galatea/config.json` (or pass its path with `--config`), choose an
-active provider profile, set its `kind` and `keyEnv`, and set that environment
-variable outside the repo. Configuration rules, provider requirements, and
-tool-access entries are specified in
-[docs/layout-and-config.md](docs/layout-and-config.md); secrets are named,
-never stored.
+active provider profile, and configure its credential source. API-key profiles
+name an environment variable with `keyEnv`; `openai-chatgpt` reuses a Codex
+login session. Configuration rules, provider requirements, and tool-access
+entries are specified in
+[docs/layout-and-config.md](docs/layout-and-config.md); configuration stores
+credential references, never secret values.
 
 Runtime input:
 

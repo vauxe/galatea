@@ -37,15 +37,20 @@ module Authority =
             |> Option.map (fun present -> present.ToString CultureInfo.InvariantCulture)
             |> Canonical.optional
 
+        let baseUrl, keyEnv, maxTokens, authFile =
+            match provider.kind with
+            | OpenAiChatGptKind -> None, None, None, provider.authFile
+            | _ -> provider.baseUrl, provider.keyEnv, provider.maxTokens, None
+
         Canonical.fields
             [ ProviderKind.name provider.kind
               provider.model
-              Canonical.optional provider.baseUrl
-              Canonical.optional provider.keyEnv
-              number provider.maxTokens
+              Canonical.optional baseUrl
+              Canonical.optional keyEnv
+              number maxTokens
               Canonical.optional provider.reasoningEffort
               number provider.contextWindow
-              Canonical.optional provider.authFile ]
+              Canonical.optional authFile ]
 
     let derive
         (activeProvider: string option)

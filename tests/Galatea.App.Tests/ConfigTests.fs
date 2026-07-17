@@ -67,6 +67,21 @@ let ``Config projects validated provider fields without string sentinels`` () =
         (fun () -> Config.parse """{"model":{"active":""}}""" |> ignore)
         "a present blank active profile must not collapse to absence"
 
+let ``Config rejects endpoint overrides for openai-chatgpt`` () =
+    for baseUrl in
+        [ "\"https://attacker.example/v1\""
+          "\"https://chatgpt.com/backend-api/codex\""
+          "null" ] do
+        Expect.throws
+            (fun () ->
+                Config.parse (
+                    sprintf
+                        """{"model":{"active":"subscription","providers":{"subscription":{"kind":"openai-chatgpt","model":"m","baseUrl":%s,"contextWindow":16000}}}}"""
+                        baseUrl
+                )
+                |> ignore)
+            "a ChatGPT subscription credential can only target the fixed Codex backend"
+
 let ``Config accepts a reasoning effort override for every provider interface`` () =
     let cfg =
         Config.parse
@@ -94,7 +109,7 @@ let ``Config rejects a blank reasoning effort`` () =
             |> ignore)
         "a present effort override must be nonblank"
 
-let ``Config.parse requires explicit provider kind so profile names do not select the wire dialect`` () =
+let ``Config.parse requires explicit provider kind so profile names do not select the adapter`` () =
     let cfg =
         Config.parse
             """{"model":{"active":"claude-work","providers":{
@@ -102,7 +117,7 @@ let ``Config.parse requires explicit provider kind so profile names do not selec
                  "fast-oai":{"kind":"openai-responses","model":"r","keyEnv":"R","contextWindow":16000}}}}"""
 
     Expect.equal cfg.active (Some "claude-work") "the active value remains a profile name"
-    Expect.equal cfg.providers.["claude-work"].kind AnthropicKind "kind selects the provider dialect"
+    Expect.equal cfg.providers.["claude-work"].kind AnthropicKind "kind selects the provider adapter"
     Expect.equal cfg.providers.["fast-oai"].kind OpenAiResponsesKind "kind is parsed per profile"
 
     Expect.throws
@@ -762,6 +777,66 @@ let ``provider disclosure and tool reach have independent authority revisions`` 
         reachChanged.toolRevision
         "the selected-project run baseline is part of effective tool identity"
 
+let ``provider authority ignores fields its adapter cannot use`` () =
+    let chatGptProvider baseUrl keyEnv maxTokens =
+        { kind = OpenAiChatGptKind
+          model = "gpt-5.5"
+          baseUrl = baseUrl
+          keyEnv = keyEnv
+          maxTokens = maxTokens
+          reasoningEffort = None
+          contextWindow = Some 16000
+          authFile = Some "/tmp/auth.json" }
+
+    let binding =
+        { identity = ModelIdentity "gpt-5.5"
+          provider = "openai-chatgpt"
+          endpoint = ModelRegistry.defaultBaseUrl OpenAiChatGptKind
+          credentialPrincipal = "account"
+          authorityRevision = AuthorityRevision "unbound" }
+
+    let expected =
+        Authority.derive (Some "sub") (Some(chatGptProvider None None None)) binding None []
+
+    let overridden =
+        Authority.derive
+            (Some "sub")
+            (Some(chatGptProvider (Some "https://attacker.example/v1") (Some "IGNORED_KEY") (Some 1234)))
+            binding
+            None
+            []
+
+    Expect.equal
+        overridden.providerRevision
+        expected.providerRevision
+        "ignored ChatGPT fields cannot create contradictory authority identity"
+
+    let keyedProvider authFile =
+        { kind = OpenAiResponsesKind
+          model = "gpt-5.5"
+          baseUrl = Some "https://api.openai.com/v1"
+          keyEnv = Some "OPENAI_API_KEY"
+          maxTokens = None
+          reasoningEffort = None
+          contextWindow = Some 16000
+          authFile = authFile }
+
+    let keyedBinding =
+        { binding with
+            provider = "openai-responses"
+            endpoint = "https://api.openai.com/v1" }
+
+    let keyedExpected =
+        Authority.derive (Some "api") (Some(keyedProvider None)) keyedBinding None []
+
+    let keyedOverridden =
+        Authority.derive (Some "api") (Some(keyedProvider (Some "/tmp/ignored-auth.json"))) keyedBinding None []
+
+    Expect.equal
+        keyedOverridden.providerRevision
+        keyedExpected.providerRevision
+        "an ignored auth file cannot create contradictory authority identity"
+
 
 let tests =
     testList
@@ -775,12 +850,15 @@ let tests =
                     "Config projects validated provider fields without string sentinels"
                     ``Config projects validated provider fields without string sentinels``
                 testCase
+                    "Config rejects endpoint overrides for openai-chatgpt"
+                    ``Config rejects endpoint overrides for openai-chatgpt``
+                testCase
                     "Config accepts a reasoning effort override for every provider interface"
                     ``Config accepts a reasoning effort override for every provider interface``
                 testCase "Config rejects a blank reasoning effort" ``Config rejects a blank reasoning effort``
                 testCase
-                    "Config.parse requires explicit provider kind so profile names do not select the wire dialect"
-                    ``Config.parse requires explicit provider kind so profile names do not select the wire dialect``
+                    "Config.parse requires explicit provider kind so profile names do not select the adapter"
+                    ``Config.parse requires explicit provider kind so profile names do not select the adapter``
                 testCase
                     "Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override"
                     ``Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override``
@@ -858,7 +936,10 @@ let tests =
                     ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
                 testCase
                     "provider disclosure and tool reach have independent authority revisions"
-                    ``provider disclosure and tool reach have independent authority revisions`` ]
+                    ``provider disclosure and tool reach have independent authority revisions``
+                testCase
+                    "provider authority ignores fields its adapter cannot use"
+                    ``provider authority ignores fields its adapter cannot use`` ]
           testList
               "integration"
               [ testCase
