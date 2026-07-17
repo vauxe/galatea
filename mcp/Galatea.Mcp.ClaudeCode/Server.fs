@@ -31,10 +31,40 @@ module Server =
         { name: string
           description: string
           inputSchema: obj // a JSON Schema object for the arguments
-          run: JsonElement -> Task<Part list> }
+          run: JsonElement -> CancellationToken -> Task<Part list> }
+
+    // A tool boundary may report an ordinary attributed failure only after its external work is proven stopped. This
+    // exception bypasses CallToolResult so the parent Runtime retains a MayStillRun barrier.
+    type InvocationMayStillRun(message: string, inner: exn) =
+        inherit Exception(message, inner)
 
     [<Literal>]
-    let private ProtocolVersion = "2025-11-25" // current stable; only the fallback — initialize echoes the client's requested version
+    let private ProtocolVersion = "2025-11-25"
+
+    type private Lifecycle =
+        | PreInit
+        | AwaitingInitialized
+        | Running
+
+    type private Inbound =
+        | Request of id: JsonElement * method: string * params': JsonElement option
+        | Notification of method: string * params': JsonElement option
+        | Response
+        | InvalidRequest of id: JsonElement option
+        | ParseError
+
+    type private ActiveCall =
+        { id: string
+          cancellation: CancellationTokenSource
+          running: Task }
+
+    let private isIntegerRequestId (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Number then
+            false
+        else
+            let raw = value.GetRawText()
+            let start = if raw[0] = '-' then 1 else 0
+            start < raw.Length && (raw.Substring(start) |> Seq.forall Char.IsAsciiDigit)
 
     let private emptyObj: obj = Dictionary<string, obj>() // serializes to {}
     let private emptyArgsDoc = JsonDocument.Parse "{}" // held so its RootElement (below) stays valid for the process's life
@@ -116,6 +146,15 @@ module Server =
             let handlerGate = new SemaphoreSlim(1, 1) // one active tools/call; additional calls fail instead of queueing
             let byName = tools |> List.map (fun t -> t.name, t) |> dict
 
+            let toolsPayload =
+                box
+                    {| tools =
+                        [| for tool in tools ->
+                               box
+                                   {| name = tool.name
+                                      description = tool.description
+                                      inputSchema = tool.inputSchema |} |] |}
+
             let writeLine (line: string) : Task<unit> =
                 task {
                     if utf8.GetByteCount line > MaxMessageBytes then
@@ -129,100 +168,230 @@ module Server =
                         writeGate.Release() |> ignore
                 }
 
-            // echo the request's id back with its EXACT JSON type (JsonElement serializes as its own value), + result/error
-            let respond (idEl: JsonElement) (key: string) (payload: obj) : Task<unit> =
+            let responseLine (id: obj) (key: string) (payload: obj) =
                 let m = Dictionary<string, obj>()
                 m["jsonrpc"] <- "2.0"
-                m["id"] <- box idEl
+                m["id"] <- id
                 m[key] <- payload
-                writeLine (JsonSerializer.Serialize m)
+                JsonSerializer.Serialize m
+
+            let responseLimitError =
+                box
+                    {| code = -32603
+                       message = "response exceeds MCP limit" |}
+
+            let correlatedResponseFits (idEl: JsonElement) =
+                responseLine (box idEl) "error" responseLimitError
+                |> utf8.GetByteCount
+                |> fun count -> count <= MaxMessageBytes
+
+            // Serialize before writing. If a tool result fits the capture bound but its JSON wrapper does not, answer the
+            // correlated request with a small protocol error instead of leaving the client to time out.
+            let respondValue (id: obj) (key: string) (payload: obj) : Task<unit> =
+                let line = responseLine id key payload
+
+                if utf8.GetByteCount line <= MaxMessageBytes then
+                    writeLine line
+                else
+                    writeLine (responseLine id "error" responseLimitError)
+
+            let respond (idEl: JsonElement) key payload = respondValue (box idEl) key payload
 
             let resultOf idEl payload = respond idEl "result" payload
 
             let errorOf idEl code message =
                 respond idEl "error" (box {| code = code; message = message |})
 
+            let nullError code message =
+                respondValue null "error" (box {| code = code; message = message |})
+
             let isErrorText (text: string) : obj =
                 box
                     {| content = [| box {| ``type`` = "text"; text = text |} |]
                        isError = true |}
 
-            // Handle one request (id present). Runs detached from the read loop so a long tool call can't stall it; the
-            // client matches responses to requests by id, so out-of-order completion is fine.
-            let handle (idEl: JsonElement) (method: string) (paramsEl: JsonElement option) : Task<unit> =
+            let mutable lifecycle = PreInit
+            let activeSync = obj ()
+            let mutable activeCall: ActiveCall option = None
+
+            let requestIdKey (idEl: JsonElement) =
+                match idEl.ValueKind with
+                | JsonValueKind.String -> "s:" + idEl.GetString()
+                | JsonValueKind.Number -> "n:" + idEl.GetRawText()
+                | _ -> invalidArg (nameof idEl) "JSON-RPC request id must be a string or number"
+
+            let cancelRequest (paramsEl: JsonElement option) =
+                match paramsEl with
+                | Some value when value.ValueKind = JsonValueKind.Object ->
+                    match value.TryGetProperty "requestId" with
+                    | true, requestId when
+                        requestId.ValueKind = JsonValueKind.String
+                        || requestId.ValueKind = JsonValueKind.Number
+                        ->
+                        let cancellation =
+                            lock activeSync (fun () ->
+                                match activeCall with
+                                | Some active when active.id = requestIdKey requestId -> Some active.cancellation
+                                | _ -> None)
+
+                        cancellation |> Option.iter (fun value -> value.Cancel())
+                    | _ -> ()
+                | _ -> ()
+
+            // Handle one request (id present). Only tools/call runs detached; lifecycle transitions stay on the read loop.
+            let handle
+                (idEl: JsonElement)
+                (method: string)
+                (paramsEl: JsonElement option)
+                (ct: CancellationToken)
+                : Task<unit> =
                 task {
-                    match method with
-                    | "initialize" ->
-                        // Echo the client's requested protocol version when it sent one — the spec says a server that
-                        // supports the requested version MUST respond with the same one, and we speak only the
-                        // version-agnostic stable core (initialize / tools/list / tools/call / ping). Fall back to our
-                        // default otherwise. (This is what the Codex MCP server does.)
-                        let ver =
-                            match paramsEl with
-                            | Some p ->
-                                match p.TryGetProperty "protocolVersion" with
-                                | true, v when v.ValueKind = JsonValueKind.String -> v.GetString()
-                                | _ -> ProtocolVersion
-                            | None -> ProtocolVersion
+                    match method, lifecycle with
+                    | "initialize", PreInit ->
+                        match paramsEl with
+                        | Some p when p.ValueKind = JsonValueKind.Object ->
+                            let requiredString (parent: JsonElement) (name: string) =
+                                match parent.TryGetProperty name with
+                                | true, value when value.ValueKind = JsonValueKind.String -> true
+                                | _ -> false
 
-                        do!
-                            resultOf
-                                idEl
-                                (box
-                                    {| protocolVersion = ver
-                                       capabilities = {| tools = emptyObj |}
-                                       serverInfo = {| name = serverName; version = "1" |} |})
-                    | "ping" -> do! resultOf idEl emptyObj
-                    | "tools/list" ->
-                        let arr =
-                            [| for t in tools ->
-                                   box
-                                       {| name = t.name
-                                          description = t.description
-                                          inputSchema = t.inputSchema |} |]
+                            let objectProperty (name: string) =
+                                match p.TryGetProperty name with
+                                | true, value when value.ValueKind = JsonValueKind.Object -> Some value
+                                | _ -> None
 
-                        do! resultOf idEl (box {| tools = arr |})
-                    | "tools/call" ->
-                        let name =
-                            match paramsEl with
-                            | Some p ->
+                            match
+                                requiredString p "protocolVersion",
+                                objectProperty "capabilities",
+                                objectProperty "clientInfo"
+                            with
+                            | true, Some _, Some clientInfo when
+                                requiredString clientInfo "name" && requiredString clientInfo "version"
+                                ->
+                                lifecycle <- AwaitingInitialized
+
+                                do!
+                                    resultOf
+                                        idEl
+                                        (box
+                                            {| protocolVersion = ProtocolVersion
+                                               capabilities = {| tools = emptyObj |}
+                                               serverInfo = {| name = serverName; version = "1" |} |})
+                            | _ ->
+                                do!
+                                    errorOf
+                                        idEl
+                                        -32602
+                                        "initialize requires protocolVersion, capabilities, and clientInfo"
+                        | _ -> do! errorOf idEl -32602 "initialize params must be an object"
+                    | "initialize", _ -> do! errorOf idEl -32600 "server is already initialized"
+                    | "ping", AwaitingInitialized
+                    | "ping", Running ->
+                        match paramsEl with
+                        | None -> do! resultOf idEl emptyObj
+                        | Some value when value.ValueKind = JsonValueKind.Object -> do! resultOf idEl emptyObj
+                        | _ -> do! errorOf idEl -32602 "ping params must be an object"
+                    | _, PreInit
+                    | _, AwaitingInitialized -> do! errorOf idEl -32600 "server is not initialized"
+                    | "tools/list", Running ->
+                        match paramsEl with
+                        | None -> do! resultOf idEl toolsPayload
+                        | Some value when value.ValueKind = JsonValueKind.Object -> do! resultOf idEl toolsPayload
+                        | _ -> do! errorOf idEl -32602 "tools/list params must be an object"
+                    | "tools/call", Running ->
+                        match paramsEl with
+                        | Some p when p.ValueKind = JsonValueKind.Object ->
+                            let name =
                                 match p.TryGetProperty "name" with
-                                | true, n when n.ValueKind = JsonValueKind.String -> n.GetString()
-                                | _ -> ""
-                            | None -> ""
+                                | true, value when
+                                    value.ValueKind = JsonValueKind.String
+                                    && not (String.IsNullOrWhiteSpace(value.GetString()))
+                                    ->
+                                    Some(value.GetString())
+                                | _ -> None
 
-                        let argsEl =
-                            match paramsEl with
-                            | Some p ->
+                            let arguments =
                                 match p.TryGetProperty "arguments" with
-                                | true, a when a.ValueKind = JsonValueKind.Object -> a
-                                | _ -> emptyArgs
-                            | None -> emptyArgs
-                        // Compute the result payload FIRST (a tool's own failure → an isError payload), then write it
-                        // exactly ONCE. Keeping the write outside the tool's try/with means a transport write error can't
-                        // be misread as a tool error, and the same id can never get a second response.
-                        let! payload =
-                            task {
+                                | false, _ -> Some emptyArgs
+                                | true, value when value.ValueKind = JsonValueKind.Object -> Some value
+                                | _ -> None
+
+                            match name, arguments with
+                            | None, _ -> do! errorOf idEl -32602 "tools/call requires a non-blank name"
+                            | _, None -> do! errorOf idEl -32602 "tools/call arguments must be an object"
+                            | Some name, Some argsEl ->
                                 match byName.TryGetValue name with
+                                | false, _ -> do! errorOf idEl -32602 (sprintf "unknown tool '%s'" name)
                                 | true, tool ->
-                                    try
-                                        let! parts = tool.run argsEl
+                                    let! payload =
+                                        task {
+                                            try
+                                                let! parts = tool.run argsEl ct
 
-                                        return
-                                            box
-                                                {| content = parts |> List.map partObj |> List.toArray
-                                                   isError = false |}
-                                    with ex ->
-                                        return isErrorText ex.Message // attributed, untrusted — the model sees it, never a stall
-                                | _ -> return isErrorText (sprintf "unknown tool '%s'" name)
-                            }
+                                                return
+                                                    box
+                                                        {| content = parts |> List.map partObj |> List.toArray
+                                                           isError = false |}
+                                            with
+                                            | :? InvocationMayStillRun as error -> return raise error
+                                            | :? OperationCanceledException when ct.IsCancellationRequested ->
+                                                return raise (OperationCanceledException ct)
+                                            | ex -> return isErrorText ex.Message
+                                        }
 
-                        do! resultOf idEl payload
-                    | other -> do! errorOf idEl -32601 (sprintf "method not found: %s" other)
+                                    do! resultOf idEl payload
+                        | _ -> do! errorOf idEl -32602 "tools/call params must be an object"
+                    | other, Running -> do! errorOf idEl -32601 (sprintf "method not found: %s" other)
                 }
 
-            // Read loop: one message per line. A request (has id) is dispatched detached; a notification (no id, e.g.
-            // notifications/initialized) needs no response; a malformed line is skipped — the loop never crashes.
+            let decode (line: string) =
+                try
+                    use document = JsonDocument.Parse line
+                    let root = document.RootElement
+
+                    if root.ValueKind <> JsonValueKind.Object then
+                        InvalidRequest None
+                    else
+                        let id, idIsValid =
+                            match root.TryGetProperty "id" with
+                            | false, _ -> None, true
+                            | true, value when value.ValueKind = JsonValueKind.String || isIntegerRequestId value ->
+                                Some(value.Clone()), true
+                            | _ -> None, false
+
+                        let hasMethod = root.TryGetProperty("method") |> fst
+
+                        let method =
+                            match root.TryGetProperty "method" with
+                            | true, value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
+                            | _ -> None
+
+                        let jsonRpcIsValid =
+                            match root.TryGetProperty "jsonrpc" with
+                            | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "2.0"
+                            | _ -> false
+
+                        let isResponse =
+                            root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst
+
+                        if isResponse && not hasMethod && jsonRpcIsValid then
+                            Response
+                        elif not idIsValid || method.IsNone || not jsonRpcIsValid || isResponse then
+                            InvalidRequest(if idIsValid then id else None)
+                        else
+                            let paramsEl =
+                                match root.TryGetProperty "params" with
+                                | true, value -> Some(value.Clone())
+                                | _ -> None
+
+                            match id with
+                            | Some requestId -> Request(requestId, method.Value, paramsEl)
+                            | None -> Notification(method.Value, paramsEl)
+                with :? JsonException ->
+                    ParseError
+
+            // Read loop: one message per line. Exactly one tools/call may run detached; every representable request id
+            // receives a result or protocol error, while notifications remain one-way.
             try
                 let mutable go = true
 
@@ -231,48 +400,77 @@ module Server =
                     | None -> go <- false // stdin closed → exit
                     | Some line when String.IsNullOrWhiteSpace line -> ()
                     | Some line ->
-                        let parsed =
-                            try
-                                use d = JsonDocument.Parse line
-                                let root = d.RootElement
-
-                                let method =
-                                    match root.TryGetProperty "method" with
-                                    | true, m when m.ValueKind = JsonValueKind.String -> Some(m.GetString())
-                                    | _ -> None
-                                // clone what we keep: the doc is disposed at the end of this scope
-                                let idEl =
-                                    match root.TryGetProperty "id" with
-                                    | true, v -> Some(v.Clone())
-                                    | _ -> None
-
-                                let paramsEl =
-                                    match root.TryGetProperty "params" with
-                                    | true, p -> Some(p.Clone())
-                                    | _ -> None
-
-                                Some(method, idEl, paramsEl)
-                            with _ ->
-                                None
-
-                        match parsed with
-                        | Some(Some "tools/call", Some idEl, paramsEl) ->
+                        match decode line with
+                        | ParseError -> do! nullError -32700 "parse error"
+                        | Response -> ()
+                        | InvalidRequest(Some idEl) when not (correlatedResponseFits idEl) -> go <- false
+                        | InvalidRequest(Some idEl) -> do! errorOf idEl -32600 "invalid request"
+                        | InvalidRequest None -> do! nullError -32600 "invalid request"
+                        | Notification("notifications/initialized", paramsEl) when
+                            lifecycle = AwaitingInitialized
+                            && (paramsEl.IsNone
+                                || paramsEl |> Option.exists (fun value -> value.ValueKind = JsonValueKind.Object))
+                            ->
+                            lifecycle <- Running
+                        | Notification("notifications/cancelled", paramsEl) -> cancelRequest paramsEl
+                        | Notification _ -> ()
+                        | Request(idEl, _, _) when not (correlatedResponseFits idEl) -> go <- false
+                        | Request(idEl, "tools/call", paramsEl) when lifecycle = Running ->
                             if handlerGate.Wait 0 then
-                                // Exactly one detached call keeps EOF responsive without allowing an unbounded task queue.
-                                (task {
-                                    try
+                                let cancellation = new CancellationTokenSource()
+
+                                let start =
+                                    TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
+
+                                // A start gate makes publication of the active call atomic with starting its hot task.
+                                let running =
+                                    task {
+                                        do! start.Task
+
                                         try
-                                            do! handle idEl "tools/call" paramsEl
-                                        with _ ->
-                                            ()
-                                    finally
-                                        handlerGate.Release() |> ignore
-                                })
-                                |> ignore
+                                            try
+                                                do! handle idEl "tools/call" paramsEl cancellation.Token
+                                            with
+                                            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                                                ()
+                                            | error -> do! errorOf idEl -32603 error.Message
+                                        finally
+                                            lock activeSync (fun () ->
+                                                match activeCall with
+                                                | Some active when
+                                                    obj.ReferenceEquals(active.cancellation, cancellation)
+                                                    ->
+                                                    activeCall <- None
+                                                | _ -> ())
+
+                                            cancellation.Dispose()
+                                            handlerGate.Release() |> ignore
+                                    }
+
+                                lock activeSync (fun () ->
+                                    activeCall <-
+                                        Some
+                                            { id = requestIdKey idEl
+                                              cancellation = cancellation
+                                              running = running :> Task })
+
+                                start.TrySetResult() |> ignore
+                                running |> ignore
                             else
                                 do! errorOf idEl -32000 "server busy"
-                        | Some(Some method, Some idEl, paramsEl) -> do! handle idEl method paramsEl
-                        | _ -> () // a notification, or a line with no method — nothing to answer
+                        | Request(idEl, method, paramsEl) -> do! handle idEl method paramsEl CancellationToken.None
             with _ ->
                 () // stdin broke / was closed mid-read → end the loop and let the process exit
+
+            let active = lock activeSync (fun () -> activeCall)
+
+            match active with
+            | Some active ->
+                active.cancellation.Cancel()
+
+                try
+                    do! active.running
+                with _ ->
+                    ()
+            | None -> ()
         }

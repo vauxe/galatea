@@ -62,7 +62,7 @@ let private fakeMcpServer (toolsListOverride: string option) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-11-25","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"1"}}"""
                     | "notifications/initialized" -> () // no id, no response
                     | "tools/list" ->
                         match toolsListOverride with
@@ -124,6 +124,8 @@ let private fakeMcpServer (toolsListOverride: string option) : Mcp.Transport =
                         let uri = root.GetProperty("params").GetProperty("uri").GetString()
 
                         match uri with
+                        | "file:///missing-contents" -> respond "{}"
+                        | "file:///invalid-contents" -> respond """{"contents":{}}"""
                         | "file:///image" ->
                             respond """{"contents":[{"uri":"file:///image","blob":"AQID","mimeType":"image/png"}]}"""
                         | "file:///binary" ->
@@ -137,8 +139,14 @@ let private fakeMcpServer (toolsListOverride: string option) : Mcp.Transport =
                             respond
                                 """{"prompts":[{"name":"greet","description":"a greeting"}],"nextCursor":"prompts-2"}"""
                     | "prompts/get" ->
-                        respond
-                            """{"messages":[{"role":"user","content":{"type":"text","text":"hello from prompt"}}]}"""
+                        let name = root.GetProperty("params").GetProperty("name").GetString()
+
+                        match name with
+                        | "missing-messages" -> respond "{}"
+                        | "invalid-messages" -> respond """{"messages":{}}"""
+                        | _ ->
+                            respond
+                                """{"messages":[{"role":"user","content":{"type":"text","text":"hello from prompt"}}]}"""
                     | _ -> ()
         }
 
@@ -184,6 +192,45 @@ let private mountFakeError prefix toolsListResult =
     with cause ->
         Some cause
 
+let private mountInitError (resultJson: string) =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                use document = JsonDocument.Parse message
+                let root = document.RootElement
+
+                if root.GetProperty("method").GetString() = "initialize" then
+                    let id = root.GetProperty("id").GetInt32()
+
+                    incoming.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":%s}""" id resultJson)
+                    |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! available = incoming.Reader.WaitToReadAsync().AsTask()
+
+                    if available then
+                        let! line = incoming.Reader.ReadAsync().AsTask()
+                        return Some line
+                    else
+                        return None
+                }
+          dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+    try
+        let _, client =
+            Mcp.mount (blobsIn ()) "init" (TimeSpan.FromSeconds 1.0) (TimeSpan.FromSeconds 1.0) transport
+            |> _.GetAwaiter().GetResult()
+
+        client.dispose ()
+        None
+    with cause ->
+        Some cause
+
 let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
     let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
     let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
@@ -222,7 +269,7 @@ let private cursorLoopMcpServer (listCalls: int ref) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"loop","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"loop","version":"1"}}"""
                     | "notifications/initialized" -> ()
                     | "tools/list" ->
                         System.Threading.Interlocked.Increment listCalls |> ignore
@@ -292,7 +339,7 @@ let private endlessCursorMcpServer (listCalls: int ref) : Mcp.Transport =
                     match method with
                     | "initialize" ->
                         respond
-                            """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"endless","version":"1"}}"""
+                            """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"endless","version":"1"}}"""
                     | "notifications/initialized" -> ()
                     | "tools/list" ->
                         let n = System.Threading.Interlocked.Increment listCalls
@@ -541,6 +588,93 @@ let ``Mcp.mount rejects a present non-string tool description`` () =
             "a present malformed description cannot be replaced with the tool name"
     | None -> failtest "a present non-string tool description must fail discovery"
 
+let ``Mcp.mount skips tools discovery when the server did not advertise tools`` () =
+    let toServer = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let toClient = System.Threading.Channels.Channel.CreateUnbounded<string>()
+    let toolsListed = ref false
+
+    let serve =
+        task {
+            let mutable running = true
+
+            while running do
+                let! available = toServer.Reader.WaitToReadAsync().AsTask()
+
+                if not available then
+                    running <- false
+                else
+                    let! line = toServer.Reader.ReadAsync().AsTask()
+                    use document = JsonDocument.Parse line
+                    let root = document.RootElement
+                    let method = root.GetProperty("method").GetString()
+
+                    match method with
+                    | "initialize" ->
+                        let id = root.GetProperty("id").GetInt32()
+
+                        toClient.Writer.TryWrite(
+                            sprintf
+                                """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"no-tools","version":"1"}}}"""
+                                id
+                        )
+                        |> ignore
+                    | "tools/list" ->
+                        toolsListed.Value <- true
+                        let id = root.GetProperty("id").GetInt32()
+
+                        toClient.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}""" id)
+                        |> ignore
+                    | _ -> ()
+        }
+
+    serve |> ignore
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                toServer.Writer.TryWrite message |> ignore
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! available = toClient.Reader.WaitToReadAsync().AsTask()
+
+                    if available then
+                        let! line = toClient.Reader.ReadAsync().AsTask()
+                        return Some line
+                    else
+                        return None
+                }
+          dispose =
+            fun () ->
+                toServer.Writer.TryComplete() |> ignore
+                toClient.Writer.TryComplete() |> ignore }
+
+    let entries, client =
+        Mcp.mount (blobsIn ()) "none" (TimeSpan.FromSeconds 1.0) (TimeSpan.FromSeconds 1.0) transport
+        |> _.GetAwaiter().GetResult()
+
+    try
+        Expect.isEmpty entries "a server may validly expose no tools"
+        Expect.isFalse toolsListed.Value "the client uses only negotiated capabilities"
+    finally
+        client.dispose ()
+
+let ``Mcp.mount validates the complete initialize result before entering the running phase`` () =
+    for result, expected in
+        [ """{"protocolVersion":"2025-11-25","serverInfo":{"name":"x","version":"1"}}""", "capabilities"
+          """{"protocolVersion":"2025-11-25","capabilities":{"tools":true},"serverInfo":{"name":"x","version":"1"}}""",
+          "capability 'tools'"
+          """{"protocolVersion":"2025-11-25","capabilities":{}}""", "serverInfo"
+          """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"x"}}""", "serverInfo.version" ] do
+        match mountInitError result with
+        | Some cause ->
+            Expect.stringContains
+                cause.Message
+                expected
+                "an incomplete initialize result cannot silently become a narrower mounted server"
+        | None -> failtestf "the malformed initialize result must fail: %s" result
+
 let ``Mcp.mount preserves a timeout when the server never answers`` () =
     // A transport whose server never responds must time out with its concrete cause, dispose, and never hang.
     let disposed = ref false
@@ -570,6 +704,96 @@ let ``Mcp.mount preserves a timeout when the server never answers`` () =
     | other -> failtestf "a silent server must preserve its timeout cause, got %A" other
 
     Expect.isTrue disposed.Value "a failed handshake releases its transport"
+
+let ``MCP request timeout closes the transport so a late write cannot execute`` () =
+    let blockedSend =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let disposed =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send = fun _ -> blockedSend.Task
+          receive =
+            fun () ->
+                task {
+                    let! available = incoming.Reader.WaitToReadAsync().AsTask()
+
+                    if available then
+                        let! line = incoming.Reader.ReadAsync().AsTask()
+                        return Some line
+                    else
+                        return None
+                }
+          dispose =
+            fun () ->
+                disposed.TrySetResult() |> ignore
+                blockedSend.TrySetResult() |> ignore
+                incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromMilliseconds 100.0) transport
+
+    try
+        let call = client.call "tools/call" (box {| |})
+
+        Expect.throwsT<TimeoutException>
+            (fun () -> call.GetAwaiter().GetResult() |> ignore)
+            "the expired request keeps its concrete timeout"
+
+        Expect.isTrue
+            (disposed.Task.Wait(TimeSpan.FromSeconds 1.0))
+            "timeout is fatal to a transport that could otherwise deliver the physical write later"
+
+        Expect.isTrue blockedSend.Task.IsCompleted "closing releases the blocked physical write"
+    finally
+        client.dispose ()
+
+let ``MCP timeout settles only after synchronous transport cleanup finishes`` () =
+    let disposeStarted =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    use releaseDispose = new Threading.ManualResetEventSlim(false)
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send = fun _ -> Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! available = incoming.Reader.WaitToReadAsync().AsTask()
+
+                    return
+                        if available then
+                            Some(incoming.Reader.ReadAsync().AsTask().Result)
+                        else
+                            None
+                }
+          dispose =
+            fun () ->
+                disposeStarted.TrySetResult() |> ignore
+                releaseDispose.Wait()
+                incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromMilliseconds 100.0) transport
+    let pending = client.call "tools/call" (box {| |})
+
+    try
+        disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds 1.0).Wait()
+
+        Expect.isFalse
+            pending.IsCompleted
+            "an effect timeout cannot settle while the transport may still execute the request"
+
+        releaseDispose.Set()
+
+        Expect.throwsT<TimeoutException>
+            (fun () -> pending.GetAwaiter().GetResult() |> ignore)
+            "the original timeout remains the call's cause after cleanup"
+    finally
+        releaseDispose.Set()
+        client.dispose ()
 
 let ``Mcp.mount refuses repeated pagination cursors without spinning until timeout`` () =
     let listCalls = ref 0
@@ -778,6 +1002,281 @@ let ``MCP client ignores notifications and unknown ids while completing the matc
     client.dispose ()
     Expect.isTrue (result.GetProperty("ok").GetBoolean()) "only the matching response completes the call"
 
+let ``MCP client handles ping, rejects unadvertised elicitation, and completes the matching call`` () =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let callId =
+        TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let reverseResponses = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                use document = JsonDocument.Parse message
+                let root = document.RootElement
+
+                if root.TryGetProperty("method") |> fst then
+                    callId.TrySetResult(root.GetProperty("id").GetInt32()) |> ignore
+                else
+                    reverseResponses.Writer.TryWrite message |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromSeconds 1.0) transport
+
+    try
+        let pending = client.call "tools/call" (box {| |})
+        let expectedCallId = callId.Task.WaitAsync(TimeSpan.FromSeconds 1.0).Result
+
+        incoming.Writer.TryWrite
+            """{"jsonrpc":"2.0","id":"ask-1","method":"elicitation/create","params":{"message":"approve?","requestedSchema":{"type":"object"}}}"""
+        |> ignore
+
+        let rejected =
+            reverseResponses.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds 1.0).Result
+
+        use rejection = JsonDocument.Parse rejected
+        let root = rejection.RootElement
+
+        Expect.equal (root.GetProperty("id").GetString()) "ask-1" "the server request id is preserved"
+        Expect.equal (root.GetProperty("error").GetProperty("code").GetInt32()) -32602 "the MCP-required error is sent"
+
+        incoming.Writer.TryWrite """{"jsonrpc":"2.0","id":"ping-1","method":"ping"}"""
+        |> ignore
+
+        let pong =
+            reverseResponses.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds 1.0).Result
+
+        use pongDocument = JsonDocument.Parse pong
+        let pongRoot = pongDocument.RootElement
+        Expect.equal (pongRoot.GetProperty("id").GetString()) "ping-1" "the ping id is preserved"
+        Expect.equal (pongRoot.GetProperty("result").GetRawText()) "{}" "ping receives the required empty result"
+
+        let largeIntegerId = "9223372036854775808"
+
+        incoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"method\":\"ping\"}" largeIntegerId)
+        |> ignore
+
+        let largePong =
+            reverseResponses.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds 1.0).Result
+
+        use largePongDocument = JsonDocument.Parse largePong
+
+        Expect.equal
+            (largePongDocument.RootElement.GetProperty("id").GetRawText())
+            largeIntegerId
+            "an integer request id is echoed losslessly without an Int64 restriction"
+
+        incoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"ok\":true}}" expectedCallId)
+        |> ignore
+
+        let result = pending.GetAwaiter().GetResult()
+
+        Expect.isTrue
+            (result.GetProperty("ok").GetBoolean())
+            "the reverse request does not consume the pending response"
+    finally
+        client.dispose ()
+
+let ``MCP client rejects invalid request ids and ignores responses outside its integer id space`` () =
+    let invalidMessages =
+        [ "null request id", """{"jsonrpc":"2.0","id":null,"method":"elicitation/create","params":{}}"""
+          "boolean request id", """{"jsonrpc":"2.0","id":true,"method":"elicitation/create","params":{}}"""
+          "fractional request id", """{"jsonrpc":"2.0","id":1.5,"method":"elicitation/create","params":{}}""" ]
+
+    for label, invalidMessage in invalidMessages do
+        let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+        let callId =
+            TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let transport: Mcp.Transport =
+            { send =
+                fun message ->
+                    use document = JsonDocument.Parse message
+                    let root = document.RootElement
+
+                    if root.TryGetProperty("method") |> fst then
+                        callId.TrySetResult(root.GetProperty("id").GetInt32()) |> ignore
+
+                    Task.FromResult()
+              receive =
+                fun () ->
+                    task {
+                        let! line = incoming.Reader.ReadAsync().AsTask()
+                        return Some line
+                    }
+              dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+        let client = Mcp.connect (TimeSpan.FromMilliseconds 200.0) transport
+
+        try
+            let pending = client.call "tools/call" (box {| |})
+            callId.Task.WaitAsync(TimeSpan.FromSeconds 1.0).Wait()
+
+            incoming.Writer.TryWrite invalidMessage |> ignore
+
+            let error =
+                try
+                    pending.GetAwaiter().GetResult() |> ignore
+                    None
+                with error ->
+                    Some error
+
+            match error with
+            | Some(:? InvalidDataException as invalid) ->
+                Expect.stringContains invalid.Message "id" "the invalid protocol value is explicit"
+            | other -> failtestf "%s must fail the message, got %A" label other
+        finally
+            client.dispose ()
+
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                use document = JsonDocument.Parse message
+                let id = document.RootElement.GetProperty("id").GetInt32()
+
+                incoming.Writer.TryWrite """{"jsonrpc":"2.0","id":9223372036854775808,"result":{}}"""
+                |> ignore
+
+                incoming.Writer.TryWrite(sprintf """{"jsonrpc":"2.0","id":%d,"result":{"ok":true}}""" id)
+                |> ignore
+
+                Task.FromResult()
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose = fun () -> incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromSeconds 1.0) transport
+
+    try
+        let result = client.call "test" (box {| |}) |> _.GetAwaiter().GetResult()
+        Expect.isTrue (result.GetProperty("ok").GetBoolean()) "an unrelated integer response id is ignored"
+    finally
+        client.dispose ()
+
+let ``MCP client bounds a blocked reverse-response write`` () =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let blockedWrite =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let transportDisposed =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                use document = JsonDocument.Parse message
+
+                if document.RootElement.TryGetProperty("method") |> fst then
+                    Task.FromResult()
+                else
+                    blockedWrite.Task
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose =
+            fun () ->
+                transportDisposed.TrySetResult() |> ignore
+                blockedWrite.TrySetResult() |> ignore
+                incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromMilliseconds 100.0) transport
+
+    try
+        incoming.Writer.TryWrite """{"jsonrpc":"2.0","id":"blocked","method":"ping"}"""
+        |> ignore
+
+        Task.Delay(TimeSpan.FromMilliseconds 250.0).Wait()
+        let afterBlockedWrite = client.call "tools/call" (box {| |})
+
+        Expect.isTrue
+            afterBlockedWrite.IsCompleted
+            "a blocked reverse response closes the reader within the configured deadline"
+
+        Expect.isTrue
+            transportDisposed.Task.IsCompleted
+            "reader failure disposes the transport so the physical write is released"
+
+        try
+            afterBlockedWrite.GetAwaiter().GetResult() |> ignore
+            failtest "the closed reader cannot accept another call"
+        with :? TimeoutException ->
+            ()
+    finally
+        blockedWrite.TrySetResult() |> ignore
+        client.dispose ()
+
+let ``MCP client keeps reading while a reverse-response write is pending`` () =
+    let incoming = System.Threading.Channels.Channel.CreateUnbounded<string>()
+
+    let callId =
+        TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let blockedReverseWrite =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let transport: Mcp.Transport =
+        { send =
+            fun message ->
+                use document = JsonDocument.Parse message
+                let root = document.RootElement
+
+                if root.TryGetProperty("method") |> fst then
+                    callId.TrySetResult(root.GetProperty("id").GetInt32()) |> ignore
+                    Task.FromResult()
+                else
+                    blockedReverseWrite.Task
+          receive =
+            fun () ->
+                task {
+                    let! line = incoming.Reader.ReadAsync().AsTask()
+                    return Some line
+                }
+          dispose =
+            fun () ->
+                blockedReverseWrite.TrySetResult() |> ignore
+                incoming.Writer.TryComplete() |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromSeconds 1.0) transport
+
+    try
+        let pending = client.call "tools/call" (box {| |})
+        let expectedCallId = callId.Task.WaitAsync(TimeSpan.FromSeconds 1.0).Result
+
+        incoming.Writer.TryWrite """{"jsonrpc":"2.0","id":"ping-pending","method":"ping"}"""
+        |> ignore
+
+        incoming.Writer.TryWrite(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"ok\":true}}" expectedCallId)
+        |> ignore
+
+        Expect.isTrue
+            (pending.Wait(TimeSpan.FromMilliseconds 200.0))
+            "a reverse-direction write cannot block the sole response reader"
+
+        Expect.isTrue (pending.Result.GetProperty("ok").GetBoolean()) "the queued matching response completes the call"
+    finally
+        blockedReverseWrite.TrySetResult() |> ignore
+        client.dispose ()
+
 let ``MCP mounts resources and prompts as dual-mode tools when the server advertises them`` () =
     let entries, client = mountFake "test"
     let reg = ToolRegistry.create (Map.ofList entries)
@@ -788,6 +1287,17 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
     for name in [ ToolName "test_resource"; ToolName "test_prompt" ] do
         let definition = reg.catalog.tools |> List.find (fun tool -> tool.tool = name)
         Expect.isSome definition.schema "the dual-mode contract should be machine-readable"
+
+    let promptSchema =
+        reg.catalog.tools
+        |> List.find (fun tool -> tool.tool = ToolName "test_prompt")
+        |> _.schema
+        |> Option.defaultWith (fun () -> failtest "expected prompt schema")
+
+    Expect.stringContains
+        promptSchema
+        "\"additionalProperties\":{\"type\":\"string\"}"
+        "MCP prompt arguments are a string-to-string map"
 
     let txt name args =
         match callTool reg (ToolName name) (ToolArgs args) with
@@ -806,12 +1316,37 @@ let ``MCP mounts resources and prompts as dual-mode tools when the server advert
     for name, args in
         [ "test_resource", ""
           "test_resource", "{\"uri\":1}"
-          "test_prompt", "{\"name\":\"greet\",\"arguments\":[]}" ] do
+          "test_prompt", "{\"name\":\"greet\",\"arguments\":[]}"
+          "test_prompt", "{\"name\":\"greet\",\"arguments\":{\"audience\":1}}" ] do
         match callTool reg (ToolName name) (ToolArgs args) with
         | Refused _ -> ()
         | outcome -> failtestf "%s must refuse malformed arguments, got %A" name outcome
 
     client.dispose ()
+
+let ``MCP resource and prompt reads require their official result arrays`` () =
+    let entries, client = mountFake "test"
+    let registry = ToolRegistry.create (Map.ofList entries)
+
+    try
+        for name, args, field in
+            [ "test_resource", "{\"uri\":\"file:///missing-contents\"}", "contents"
+              "test_resource", "{\"uri\":\"file:///invalid-contents\"}", "contents"
+              "test_prompt", "{\"name\":\"missing-messages\"}", "messages"
+              "test_prompt", "{\"name\":\"invalid-messages\"}", "messages" ] do
+            let error =
+                try
+                    callTool registry (ToolName name) (ToolArgs args) |> ignore
+                    None
+                with cause ->
+                    Some(cause.GetBaseException())
+
+            match error with
+            | Some cause ->
+                Expect.stringContains cause.Message field "a missing or malformed result array stays explicit"
+            | None -> failtestf "%s must reject %s" name args
+    finally
+        client.dispose ()
 
 let ``MCP tool and resource image ingestion share the supported media set`` () =
     let entries, client = mountFake "test"
@@ -884,7 +1419,7 @@ let private withHttpMcp (onToolCall: Net.HttpListenerResponse -> int -> unit) (b
                     | "initialize", Some id ->
                         writeJson (
                             sprintf
-                                """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"h","version":"1"}}}"""
+                                """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"h","version":"1"}}}"""
                                 id
                         )
                     | "notifications/initialized", _ ->
@@ -915,7 +1450,7 @@ let private sseResult (resp: Net.HttpListenerResponse) (id: int) (text: string) 
     let bytes =
         System.Text.Encoding.UTF8.GetBytes(
             sprintf
-                "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\n\n"
+                "id: prime\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\n\n"
                 id
                 text
         )
@@ -942,6 +1477,276 @@ let ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a
             | Refused e -> failwith (refusalText e)
 
             client.dispose ())
+
+let ``Mcp.mountHttp starts a new session before the call after a session 404`` () =
+    let port = freePort ()
+    use listener = new Net.HttpListener()
+    listener.Prefixes.Add(sprintf "http://127.0.0.1:%d/" port)
+    listener.Start()
+
+    let recoverySeen =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let readExpected expectedMethod expectedSession =
+        task {
+            let! context = listener.GetContextAsync()
+            use reader = new StreamReader(context.Request.InputStream)
+            let! body = reader.ReadToEndAsync()
+            use document = JsonDocument.Parse body
+            let root = document.RootElement
+
+            let actualMethod = root.GetProperty("method").GetString()
+            let actualSession = context.Request.Headers.Get("Mcp-Session-Id") |> Option.ofObj
+            Expect.equal actualMethod expectedMethod "the HTTP request follows MCP session lifecycle order"
+            Expect.equal actualSession expectedSession "only requests inside a session carry its id"
+
+            let id =
+                match root.TryGetProperty "id" with
+                | true, value -> Some(value.GetInt32())
+                | _ -> None
+
+            return context, id
+        }
+
+    let writeJson session (context: Net.HttpListenerContext) id result =
+        session
+        |> Option.iter (fun value -> context.Response.Headers.Add("Mcp-Session-Id", value))
+
+        let bytes =
+            Text.Encoding.UTF8.GetBytes(sprintf "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":%s}" id result)
+
+        context.Response.ContentType <- "application/json"
+        context.Response.OutputStream.Write(bytes, 0, bytes.Length)
+        context.Response.OutputStream.Close()
+
+    let accept (context: Net.HttpListenerContext) =
+        context.Response.StatusCode <- 202
+        context.Response.OutputStream.Close()
+
+    let initializeResult =
+        """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"session","version":"1"}}"""
+
+    let serve =
+        task {
+            let! firstInitialize, firstInitializeId = readExpected "initialize" None
+            writeJson (Some "session-1") firstInitialize firstInitializeId.Value initializeResult
+
+            let! firstInitialized, _ = readExpected "notifications/initialized" (Some "session-1")
+            accept firstInitialized
+
+            let! tools, toolsId = readExpected "tools/list" (Some "session-1")
+
+            writeJson None tools toolsId.Value """{"tools":[{"name":"ping","description":"pong","inputSchema":{}}]}"""
+
+            let! rejectedCall, _ = readExpected "tools/call" (Some "session-1")
+            rejectedCall.Response.StatusCode <- 404
+            let oversizedDiagnostic = Text.Encoding.UTF8.GetBytes(String.replicate 5000 "x")
+            rejectedCall.Response.OutputStream.Write(oversizedDiagnostic, 0, oversizedDiagnostic.Length)
+            rejectedCall.Response.OutputStream.Close()
+
+            let! secondInitialize, secondInitializeId = readExpected "initialize" None
+            recoverySeen.TrySetResult() |> ignore
+            writeJson (Some "session-2") secondInitialize secondInitializeId.Value initializeResult
+
+            let! secondInitialized, _ = readExpected "notifications/initialized" (Some "session-2")
+            accept secondInitialized
+
+            let! successfulCall, successfulCallId = readExpected "tools/call" (Some "session-2")
+
+            writeJson
+                None
+                successfulCall
+                successfulCallId.Value
+                """{"content":[{"type":"text","text":"after-reinitialize"}]}"""
+        }
+
+    try
+        let entries, client =
+            Mcp.mountHttp
+                (blobsIn ())
+                "h"
+                (TimeSpan.FromSeconds 10.0)
+                (TimeSpan.FromSeconds 10.0)
+                4096
+                (sprintf "http://127.0.0.1:%d/mcp" port)
+            |> _.GetAwaiter().GetResult()
+
+        try
+            let registry = ToolRegistry.create (Map.ofList entries)
+
+            match callTool registry (ToolName "h_ping") (ToolArgs "{}") with
+            | Uncertain uncertainty ->
+                Expect.equal uncertainty.code "mcp_session_expired" "the rejected request remains explicit"
+                Expect.stringContains uncertainty.detail "mcp HTTP 404" "the 404 remains diagnostic"
+            | outcome -> failtestf "the session rejection should be uncertain, got %A" outcome
+
+            Expect.isFalse recoverySeen.Task.IsCompleted "session recovery waits for a later Runtime-owned call"
+
+            match callTool registry (ToolName "h_ping") (ToolArgs "{}") with
+            | Returned parts ->
+                Expect.stringContains
+                    (Format.partsText parts.content)
+                    "after-reinitialize"
+                    "the later call uses the new session"
+            | outcome -> failtestf "the later call should complete through the new session, got %A" outcome
+
+            serve.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+        finally
+            client.dispose ()
+    finally
+        listener.Stop()
+
+let ``Mcp.mountHttp rejects an unadvertised reverse request and continues the SSE call`` () =
+    let port = freePort ()
+    use listener = new Net.HttpListener()
+    listener.Prefixes.Add(sprintf "http://127.0.0.1:%d/" port)
+    listener.Start()
+
+    let reverseResponse =
+        TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    use releaseReverseResponse = new Threading.ManualResetEventSlim(false)
+
+    let readRequest () =
+        task {
+            let! context = listener.GetContextAsync()
+            use reader = new StreamReader(context.Request.InputStream)
+            let! body = reader.ReadToEndAsync()
+            return context, body
+        }
+
+    let writeJson (response: Net.HttpListenerResponse) (body: string) =
+        let bytes = Text.Encoding.UTF8.GetBytes body
+        response.ContentType <- "application/json"
+        response.OutputStream.Write(bytes, 0, bytes.Length)
+        response.OutputStream.Close()
+
+    let serve =
+        task {
+            let! initializeContext, initializeBody = readRequest ()
+            use initializeDocument = JsonDocument.Parse initializeBody
+            let initializeId = initializeDocument.RootElement.GetProperty("id").GetInt32()
+
+            writeJson
+                initializeContext.Response
+                (sprintf
+                    """{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"reverse","version":"1"}}}"""
+                    initializeId)
+
+            let! initializedContext, _ = readRequest ()
+            initializedContext.Response.StatusCode <- 202
+            initializedContext.Response.OutputStream.Close()
+
+            let! toolsContext, toolsBody = readRequest ()
+            use toolsDocument = JsonDocument.Parse toolsBody
+            let toolsId = toolsDocument.RootElement.GetProperty("id").GetInt32()
+
+            writeJson
+                toolsContext.Response
+                (sprintf
+                    """{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"ping","description":"pong","inputSchema":{}}]}}"""
+                    toolsId)
+
+            let! callContext, callBody = readRequest ()
+            use callDocument = JsonDocument.Parse callBody
+            let callId = callDocument.RootElement.GetProperty("id").GetInt32()
+            let callResponse = callContext.Response
+            callResponse.SendChunked <- true
+            callResponse.ContentType <- "text/event-stream"
+
+            let reverseRequest =
+                Text.Encoding.UTF8.GetBytes(
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":\"ask-http\",\"method\":\"elicitation/create\",\"params\":{}}\n\n"
+                )
+
+            do! callResponse.OutputStream.WriteAsync reverseRequest
+            sseResult callResponse callId "after-reverse"
+            do! callResponse.OutputStream.FlushAsync()
+
+            let! reverseContext, reverseBody = readRequest ()
+            reverseResponse.TrySetResult reverseBody |> ignore
+
+            do! Task.Run(fun () -> releaseReverseResponse.Wait(TimeSpan.FromSeconds 2.0) |> ignore)
+
+            reverseContext.Response.StatusCode <- 202
+            reverseContext.Response.OutputStream.Close()
+            callResponse.OutputStream.Close()
+        }
+
+    try
+        let entries, client =
+            Mcp.mountHttp
+                (blobsIn ())
+                "h"
+                (TimeSpan.FromSeconds 2.0)
+                (TimeSpan.FromSeconds 2.0)
+                4096
+                (sprintf "http://127.0.0.1:%d/mcp" port)
+            |> _.GetAwaiter().GetResult()
+
+        try
+            let reg = ToolRegistry.create (Map.ofList entries)
+            let call = invokeTool reg (ToolName "h_ping") (ToolArgs "{}")
+
+            let reverse = reverseResponse.Task.WaitAsync(TimeSpan.FromSeconds 1.0).Result
+            use reverseDocument = JsonDocument.Parse reverse
+            let root = reverseDocument.RootElement
+            Expect.equal (root.GetProperty("id").GetString()) "ask-http" "the reverse request id is preserved"
+            Expect.equal (root.GetProperty("error").GetProperty("code").GetInt32()) -32602 "elicitation is rejected"
+
+            Expect.isFalse
+                call.IsCompleted
+                "the matching result is read without declaring success before its required reverse response is accepted"
+
+            releaseReverseResponse.Set()
+            Expect.isTrue (call.Wait(TimeSpan.FromSeconds 1.0)) "the call completes once the reverse POST is accepted"
+
+            match call.Result with
+            | Returned returned ->
+                Expect.stringContains (Format.partsText returned.content) "after-reverse" "the original call completes"
+            | outcome -> failtestf "the HTTP reverse request must not abort the original call, got %A" outcome
+
+            Expect.isTrue (serve.Wait(TimeSpan.FromSeconds 1.0)) "the fake HTTP server completes"
+            serve.GetAwaiter().GetResult()
+        finally
+            releaseReverseResponse.Set()
+            client.dispose ()
+    finally
+        releaseReverseResponse.Set()
+        listener.Stop()
+
+let ``Mcp.mountHttp bounds outbound JSON-RPC messages before POST`` () =
+    let receivedToolCall = ref false
+
+    withHttpMcp
+        (fun response id ->
+            receivedToolCall.Value <- true
+            sseResult response id "unexpected"
+            response.OutputStream.Close())
+        (fun url ->
+            let entries, client =
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 2.0) (TimeSpan.FromSeconds 2.0) 1024 url
+                |> _.GetAwaiter().GetResult()
+
+            try
+                let registry = ToolRegistry.create (Map.ofList entries)
+                let arguments = sprintf "{\"payload\":\"%s\"}" (String.replicate 1000 "x")
+
+                let error =
+                    try
+                        callTool registry (ToolName "h_ping") (ToolArgs arguments) |> ignore
+                        None
+                    with error ->
+                        Some error
+
+                match error |> Option.map _.GetBaseException() with
+                | Some(:? InvalidDataException as invalid) ->
+                    Expect.stringContains invalid.Message "message" "the outbound byte boundary is explicit"
+                | other -> failtestf "an oversized HTTP MCP request must fail before POST, got %A" other
+
+                Expect.isFalse receivedToolCall.Value "the over-limit JSON-RPC message never reaches the endpoint"
+            finally
+                client.dispose ())
 
 let ``Mcp.mountHttp closes a held-open SSE response after the matching result`` () =
     use disconnected = new Threading.ManualResetEventSlim(false)
@@ -1048,14 +1853,14 @@ let ``Mcp.mountHttp rejects an oversized error body without truncating it into a
     withHttpMcp
         (fun resp _ ->
             resp.StatusCode <- 500
-            let bytes = Array.create 512 (byte 'x')
+            let bytes = Array.create 2048 (byte 'x')
             resp.ContentType <- "text/plain"
             resp.ContentLength64 <- int64 bytes.Length
             resp.OutputStream.Write(bytes, 0, bytes.Length)
             resp.OutputStream.Close())
         (fun url ->
             let entries, client =
-                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 128 url
+                Mcp.mountHttp (blobsIn ()) "h" (TimeSpan.FromSeconds 10.0) (TimeSpan.FromSeconds 10.0) 1024 url
                 |> _.GetAwaiter().GetResult()
 
             let call =
@@ -1122,6 +1927,47 @@ let ``Mcp.stdioTransport rejects an oversized inbound message without truncating
         Expect.stringContains error.Message "32 bytes" "the configured message boundary remains visible"
     finally
         t.dispose ()
+
+let ``Mcp.stdioTransport disposal does not wait for a detached stderr writer`` () =
+    let t = Mcp.stdioTransport 4096 "sh" [ "-c"; "sleep 30 >&2 & echo \"$$ $!\"" ]
+
+    let rootPid, childPid =
+        match t.receive () |> _.GetAwaiter().GetResult() with
+        | Some value ->
+            match value.Split(' ', StringSplitOptions.RemoveEmptyEntries) with
+            | [| root; child |] -> Int32.Parse root, Int32.Parse child
+            | _ -> failtest "the helper shell did not report both process ids"
+        | None -> failtest "the helper shell did not report its process ids"
+
+    try
+        let rootExited =
+            try
+                use root = Diagnostics.Process.GetProcessById rootPid
+                root.WaitForExit 5000
+            with :? ArgumentException ->
+                true // it exited before a second Process handle could be opened
+
+        Expect.isTrue rootExited "the root shell exited before cleanup was measured"
+
+        use child = Diagnostics.Process.GetProcessById childPid
+        Expect.isFalse child.HasExited "the detached process still holds the inherited stderr pipe"
+
+        let elapsed = Diagnostics.Stopwatch.StartNew()
+        t.dispose ()
+        elapsed.Stop()
+
+        Expect.isLessThan
+            elapsed.Elapsed
+            (TimeSpan.FromSeconds 5.0)
+            "cleanup follows the root process boundary instead of waiting for inherited stderr EOF"
+    finally
+        try
+            use child = Diagnostics.Process.GetProcessById childPid
+
+            if not child.HasExited then
+                child.Kill true
+        with _ ->
+            ()
 
 let ``mounted tools stay in the frame catalog and remain callable`` () =
     let h (tag: string) : ToolRegistry.Handler =
@@ -1421,6 +2267,18 @@ let tests =
                     "Mcp.mount rejects a present non-string tool description"
                     ``Mcp.mount rejects a present non-string tool description``
                 testCase
+                    "Mcp.mount skips tools discovery when the server did not advertise tools"
+                    ``Mcp.mount skips tools discovery when the server did not advertise tools``
+                testCase
+                    "Mcp.mount validates the complete initialize result before entering the running phase"
+                    ``Mcp.mount validates the complete initialize result before entering the running phase``
+                testCase
+                    "MCP request timeout closes the transport so a late write cannot execute"
+                    ``MCP request timeout closes the transport so a late write cannot execute``
+                testCase
+                    "MCP timeout settles only after synchronous transport cleanup finishes"
+                    ``MCP timeout settles only after synchronous transport cleanup finishes``
+                testCase
                     "MCP call fails fast (does not hang) once the transport is closed"
                     ``MCP call fails fast (does not hang) once the transport is closed``
                 testCase
@@ -1430,8 +2288,23 @@ let tests =
                     "MCP client ignores notifications and unknown ids while completing the matching call"
                     ``MCP client ignores notifications and unknown ids while completing the matching call``
                 testCase
+                    "MCP client handles ping, rejects unadvertised elicitation, and completes the matching call"
+                    ``MCP client handles ping, rejects unadvertised elicitation, and completes the matching call``
+                testCase
+                    "MCP client rejects invalid request ids and ignores responses outside its integer id space"
+                    ``MCP client rejects invalid request ids and ignores responses outside its integer id space``
+                testCase
+                    "MCP client bounds a blocked reverse-response write"
+                    ``MCP client bounds a blocked reverse-response write``
+                testCase
+                    "MCP client keeps reading while a reverse-response write is pending"
+                    ``MCP client keeps reading while a reverse-response write is pending``
+                testCase
                     "MCP mounts resources and prompts as dual-mode tools when the server advertises them"
                     ``MCP mounts resources and prompts as dual-mode tools when the server advertises them``
+                testCase
+                    "MCP resource and prompt reads require their official result arrays"
+                    ``MCP resource and prompt reads require their official result arrays``
                 testCase
                     "MCP tool and resource image ingestion share the supported media set"
                     ``MCP tool and resource image ingestion share the supported media set`` ]
@@ -1453,6 +2326,15 @@ let tests =
                     "Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call"
                     ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call``
                 testCase
+                    "Mcp.mountHttp starts a new session before the call after a session 404"
+                    ``Mcp.mountHttp starts a new session before the call after a session 404``
+                testCase
+                    "Mcp.mountHttp rejects an unadvertised reverse request and continues the SSE call"
+                    ``Mcp.mountHttp rejects an unadvertised reverse request and continues the SSE call``
+                testCase
+                    "Mcp.mountHttp bounds outbound JSON-RPC messages before POST"
+                    ``Mcp.mountHttp bounds outbound JSON-RPC messages before POST``
+                testCase
                     "Mcp.mountHttp closes a held-open SSE response after the matching result"
                     ``Mcp.mountHttp closes a held-open SSE response after the matching result``
                 testCase
@@ -1473,6 +2355,9 @@ let tests =
                 unixCase
                     "Mcp.stdioTransport rejects an oversized inbound message without truncating it"
                     ``Mcp.stdioTransport rejects an oversized inbound message without truncating it``
+                unixCase
+                    "Mcp.stdioTransport disposal does not wait for a detached stderr writer"
+                    ``Mcp.stdioTransport disposal does not wait for a detached stderr writer``
                 testCase
                     "mounted tools stay in the frame catalog and remain callable"
                     ``mounted tools stay in the frame catalog and remain callable``

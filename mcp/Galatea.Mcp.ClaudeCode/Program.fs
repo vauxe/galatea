@@ -36,41 +36,53 @@ let private timeoutSeconds () =
         | true, n when n > 0 -> n
         | _ -> 600
 
-let private capture (label: string) (stream: Stream) : Task<Result<string, string>> =
+let private capture (label: string) (stream: Stream) (ct: CancellationToken) : Task<string> =
     task {
         use value = new MemoryStream 8192
         let buffer = Array.zeroCreate<byte> 8192
         let mutable total = 0
-        let mutable overflow = false
         let mutable reading = true
 
         while reading do
-            let! count = stream.ReadAsync(buffer.AsMemory())
+            let! count = stream.ReadAsync(buffer.AsMemory(), ct)
 
             if count = 0 then
                 reading <- false
-            elif not overflow && count > Server.MaxMessageBytes - total then
-                overflow <- true
-            elif not overflow then
+            elif count > Server.MaxMessageBytes - total then
+                raise (InvalidDataException(sprintf "claude %s exceeds %d bytes" label Server.MaxMessageBytes))
+            else
                 value.Write(buffer, 0, count)
                 total <- total + count
 
-        if overflow then
-            return Error(sprintf "claude %s exceeds %d bytes" label Server.MaxMessageBytes)
-        else
-            try
-                return Ok(UTF8Encoding(false, true).GetString(value.GetBuffer(), 0, total))
-            with :? DecoderFallbackException ->
-                return Error(sprintf "claude %s is not valid UTF-8" label)
+        try
+            return UTF8Encoding(false, true).GetString(value.GetBuffer(), 0, total)
+        with :? DecoderFallbackException as error ->
+            return raise (InvalidDataException(sprintf "claude %s is not valid UTF-8" label, error))
     }
 
-// Run `claude -p ... --output-format json <prompt>` once and capture (exitCode, stdout, stderr). The prompt and any
-// extra flags (e.g. --resume <id>) are argv items passed without a shell, so nothing is interpolated into a command
-// line. The child's stdin is redirected and closed at once: it must NOT share THIS server's stdin (the JSON-RPC input
-// stream) — else `claude` would block on it or steal protocol bytes. stdout/stderr are read concurrently to avoid a
-// full-pipe deadlock; a timeout kills the whole process tree.
-let private runClaude (extraArgs: string list) (prompt: string) (cwd: string option) : Task<int * string * string> =
+// Run `claude -p --output-format json` once and capture (exitCode, stdout, stderr). Galatea bounds piped prompts at
+// decimal 10 MB; stdin also avoids the platform's much smaller argv limit. The child has its own redirected stdin,
+// never this server's JSON-RPC stream. All three pipes are serviced concurrently, and a timeout kills the process tree.
+let private runClaude
+    (extraArgs: string list)
+    (prompt: string)
+    (cwd: string option)
+    (cancellationToken: CancellationToken)
+    : Task<int * string * string * string> =
     task {
+        let promptBytes = UTF8Encoding(false, true).GetByteCount prompt
+
+        if promptBytes > 10_000_000 then
+            invalidArg (nameof prompt) "Galatea bounds Claude Code piped input at 10 MB."
+
+        let resolvedCwd =
+            match cwd with
+            | Some value when not (String.IsNullOrWhiteSpace value) -> Path.GetFullPath value
+            | Some _ -> invalidArg (nameof cwd) "Claude Code cwd must be non-blank when provided."
+            | None -> Path.GetFullPath Environment.CurrentDirectory
+
+        let timeoutSec = timeoutSeconds ()
+
         let psi =
             ProcessStartInfo(
                 claudeBin (),
@@ -87,55 +99,126 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
         for a in extraArgs do
             psi.ArgumentList.Add a
 
-        psi.ArgumentList.Add prompt
+        psi.WorkingDirectory <- resolvedCwd
 
-        match cwd with
-        | Some d when d <> "" -> psi.WorkingDirectory <- d
-        | _ -> ()
+        let p = new Process(StartInfo = psi)
 
-        use p = new Process(StartInfo = psi)
-        p.Start() |> ignore
-        live[p.Id] <- p
-        // EOF the child's stdin → it uses the argv prompt and never touches ours (the JSON-RPC input stream)
-        let _ =
-            try
-                p.StandardInput.Close()
-            with _ ->
-                ()
+        if not (p.Start()) then
+            p.Dispose()
+            failwith "claude process did not start"
 
-        use cts =
-            new CancellationTokenSource(TimeSpan.FromSeconds(float (timeoutSeconds ())))
+        let mutable registered = false
+        let mutable provenExited = false
+        let ioTasks = ResizeArray<Task>()
 
-        let outT = capture "stdout" p.StandardOutput.BaseStream
-        let errT = capture "stderr" p.StandardError.BaseStream
-
-        try
-            try
-                do! p.WaitForExitAsync cts.Token
-            with :? OperationCanceledException ->
-                let _ =
+        let stopAndJoin () =
+            task {
+                try
                     try
-                        p.Kill true
+                        p.StandardInput.Close()
                     with _ ->
                         ()
 
+                    if not p.HasExited then
+                        p.Kill true
+
+                    do! p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.0)
+                    provenExited <- true
+
+                    if ioTasks.Count > 0 then
+                        try
+                            do! Task.WhenAll(ioTasks.ToArray()).WaitAsync(TimeSpan.FromSeconds 5.0)
+                        with _ ->
+                            () // exit proves quiescence; pipe failures remain the original tool failure
+
+                    return None
+                with error ->
+                    return Some error
+            }
+
+        try
+            try
+                live[p.Id] <- p
+                registered <- true
+
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(float timeoutSec))
+
+                use cancellation =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token)
+
+                let inputT =
+                    task {
+                        try
+                            do! p.StandardInput.WriteAsync(prompt.AsMemory(), cancellation.Token)
+                            do! p.StandardInput.FlushAsync cancellation.Token
+                        finally
+                            p.StandardInput.Close()
+                    }
+
+                let outT = capture "stdout" p.StandardOutput.BaseStream cancellation.Token
+                let errT = capture "stderr" p.StandardError.BaseStream cancellation.Token
+                let exitT = p.WaitForExitAsync()
+                let cancelledT = Task.Delay(Timeout.InfiniteTimeSpan, cancellation.Token)
+
+                ioTasks.Add(inputT :> Task)
+                ioTasks.Add(outT :> Task)
+                ioTasks.Add(errT :> Task)
+
+                let mutable watches: Task list =
+                    [ exitT; inputT :> Task; outT :> Task; errT :> Task; cancelledT ]
+
+                let mutable stopped = false
+                let mutable failure: exn option = None
+
+                while not stopped && failure.IsNone do
+                    let! completed = Task.WhenAny watches
+
+                    if obj.ReferenceEquals(completed, cancelledT) || completed.IsCanceled then
+                        failure <-
+                            Some(
+                                if timeout.IsCancellationRequested && not cancellationToken.IsCancellationRequested then
+                                    TimeoutException(sprintf "claude timed out after %ds" timeoutSec)
+                                else
+                                    OperationCanceledException(cancellationToken)
+                            )
+                    elif completed.IsFaulted then
+                        failure <- Some(completed.Exception.GetBaseException())
+                    elif obj.ReferenceEquals(completed, exitT) then
+                        stopped <- true
+                        provenExited <- true
+                    else
+                        watches <-
+                            watches
+                            |> List.filter (fun candidate -> not (obj.ReferenceEquals(candidate, completed)))
+
+                match failure with
+                | Some error -> return raise error
+                | None ->
+                    do! Task.WhenAll(ioTasks.ToArray())
+                    return p.ExitCode, outT.Result, errT.Result, resolvedCwd
+            with error ->
+                match! stopAndJoin () with
+                | None -> return raise error
+                | Some cleanup ->
+                    return
+                        raise (
+                            Server.InvocationMayStillRun(
+                                "claude subprocess stop could not be proven",
+                                AggregateException(error, cleanup)
+                            )
+                        )
+        finally
+            if not provenExited then
                 try
-                    do! Task.WhenAll [| outT :> Task; errT :> Task |]
+                    provenExited <- p.HasExited
                 with _ ->
                     ()
 
-                failwithf "claude timed out after %ds (killed)" (timeoutSeconds ())
+            if provenExited then
+                if registered then
+                    live.TryRemove p.Id |> ignore
 
-            do! Task.WhenAll [| outT :> Task; errT :> Task |]
-            let capturedOut = outT.Result
-            let capturedErr = errT.Result
-
-            match capturedOut, capturedErr with
-            | Error error, _
-            | _, Error error -> return failwith error
-            | Ok out, Ok err -> return p.ExitCode, out, err
-        finally
-            live.TryRemove p.Id |> ignore
+                p.Dispose()
     }
 
 // The fields of `claude --output-format json`'s single result object that matter here. Parsed ONCE (not via repeated
@@ -143,42 +226,105 @@ let private runClaude (extraArgs: string list) (prompt: string) (cwd: string opt
 // server must not surface that as a success.
 type private ClaudeResult =
     { result: string option
-      sessionId: string option
-      isError: bool }
+      sessionId: string
+      isError: bool
+      errors: string list }
 
-let private parseResult (s: string) : ClaudeResult =
+let private isErrorSubtype =
+    function
+    | "error_during_execution"
+    | "error_max_turns"
+    | "error_max_budget_usd"
+    | "error_max_structured_output_retries" -> true
+    | _ -> false
+
+let private parseResult (s: string) : Result<ClaudeResult, string> =
     try
         use d = JsonDocument.Parse s
         let r = d.RootElement
 
-        let str (name: string) =
+        let requiredString (name: string) =
             match r.TryGetProperty name with
-            | true, v when v.ValueKind = JsonValueKind.String -> Some(v.GetString())
-            | _ -> None
+            | true, value when value.ValueKind = JsonValueKind.String -> Ok(value.GetString())
+            | _ -> Error(sprintf "missing string field '%s'" name)
 
-        let isErr =
-            match r.TryGetProperty "is_error" with
-            | true, v when v.ValueKind = JsonValueKind.True -> true
-            | _ -> false
+        let requiredBool (name: string) =
+            match r.TryGetProperty name with
+            | true, value when value.ValueKind = JsonValueKind.True -> Ok true
+            | true, value when value.ValueKind = JsonValueKind.False -> Ok false
+            | _ -> Error(sprintf "missing boolean field '%s'" name)
 
-        { result = str "result"
-          sessionId = str "session_id"
-          isError = isErr }
-    with _ ->
-        { result = None
-          sessionId = None
-          isError = false }
+        let requiredSubtype = requiredString "subtype"
+
+        let optionalResult =
+            match r.TryGetProperty "result" with
+            | false, _ -> Ok None
+            | true, value when value.ValueKind = JsonValueKind.Null -> Ok None
+            | true, value when value.ValueKind = JsonValueKind.String -> Ok(Some(value.GetString()))
+            | _ -> Error "field 'result' must be a string when present"
+
+        let errors =
+            match r.TryGetProperty "errors" with
+            | false, _ -> Ok None
+            | true, value when value.ValueKind = JsonValueKind.Array ->
+                let values = value.EnumerateArray() |> Seq.toList
+
+                if values |> List.forall (fun item -> item.ValueKind = JsonValueKind.String) then
+                    Ok(Some(values |> List.map _.GetString()))
+                else
+                    Error "field 'errors' must contain only strings"
+            | _ -> Error "field 'errors' must be an array when present"
+
+        if r.ValueKind <> JsonValueKind.Object then
+            Error "root must be an object"
+        else
+            match
+                requiredString "type",
+                requiredSubtype,
+                requiredString "session_id",
+                requiredBool "is_error",
+                optionalResult,
+                errors
+            with
+            | Ok "result", Ok "success", Ok sessionId, Ok isError, Ok(Some result), Ok None when
+                not (String.IsNullOrWhiteSpace sessionId)
+                ->
+                Ok
+                    { result = Some result
+                      sessionId = sessionId
+                      isError = isError
+                      errors = [] }
+            | Ok "result", Ok subtype, Ok sessionId, Ok true, Ok None, Ok(Some errors) when
+                not (String.IsNullOrWhiteSpace sessionId) && isErrorSubtype subtype
+                ->
+                Ok
+                    { result = None
+                      sessionId = sessionId
+                      isError = true
+                      errors = errors }
+            | Ok kind, _, _, _, _, _ when kind <> "result" -> Error "field 'type' must be 'result'"
+            | _, _, Ok sessionId, _, _, _ when String.IsNullOrWhiteSpace sessionId ->
+                Error "field 'session_id' must be non-blank"
+            | Error reason, _, _, _, _, _
+            | _, Error reason, _, _, _, _
+            | _, _, Error reason, _, _, _
+            | _, _, _, Error reason, _, _
+            | _, _, _, _, Error reason, _
+            | _, _, _, _, _, Error reason -> Error reason
+            | _ -> Error "result discriminant or payload was contradictory"
+    with
+    | :? JsonException as error -> Error("invalid JSON: " + error.Message)
+    | :? InvalidOperationException -> Error "root must be an object"
 
 // Map a claude run to result parts. Failure = a non-zero exit OR the CLI's own is_error; either RAISES (→ the server's
 // honest isError result), never a fabricated success. The session id is kept recoverable even on failure, so the caller
 // can `claude_reply` to retry. Success → the assistant text + a `session_id: <id>` part.
-let private toParts (code: int, out: string, err: string) : Server.Part list =
-    let parsed = parseResult out
-
-    if code <> 0 || parsed.isError then
+let private toParts (code: int, out: string, err: string, cwd: string) : Server.Part list =
+    let fail parsed =
         let primary =
-            match parsed.result with
-            | Some r when r <> "" -> r
+            match parsed with
+            | Some value when value.result |> Option.exists (String.IsNullOrWhiteSpace >> not) -> value.result.Value
+            | Some value when not (List.isEmpty value.errors) -> String.concat "; " value.errors
             | _ ->
                 let e = err.Trim()
                 if e <> "" then e else out.Trim()
@@ -189,22 +335,23 @@ let private toParts (code: int, out: string, err: string) : Server.Part list =
             else
                 primary
 
-        let session =
-            match parsed.sessionId with
-            | Some s -> sprintf " [session_id: %s]" s
-            | None -> ""
+        let coordinates =
+            parsed
+            |> Option.map (fun value -> sprintf " [session_id: %s]" value.sessionId)
+            |> Option.defaultValue ""
+            |> fun session -> session + sprintf " [cwd: %s]" cwd
 
-        failwithf "claude failed (exit %d%s): %s%s" code (if parsed.isError then ", is_error" else "") primary session
-    else
-        let text =
-            match parsed.result with
-            | Some r -> r
-            | None -> out.Trim() // an unexpected shape: surface the raw output rather than fabricate
+        let isError = parsed |> Option.exists _.isError
+        failwithf "claude failed (exit %d%s): %s%s" code (if isError then ", is_error" else "") primary coordinates
 
-        [ yield Server.Text text
-          match parsed.sessionId with
-          | Some sid -> yield Server.Text(sprintf "\nsession_id: %s" sid) // leading newline: the parts render glued otherwise
-          | None -> () ]
+    match parseResult out with
+    | Error reason when code = 0 -> failwithf "claude --output-format json was malformed: %s [cwd: %s]" reason cwd
+    | Error _ -> fail None
+    | Ok parsed when code <> 0 || parsed.isError -> fail (Some parsed)
+    | Ok parsed ->
+        [ Server.Text parsed.result.Value
+          Server.Text(sprintf "\nsession_id: %s" parsed.sessionId)
+          Server.Text(sprintf "\ncwd: %s" cwd) ]
 
 let private argStr (args: JsonElement) (name: string) : string option =
     match args.ValueKind with
@@ -218,7 +365,7 @@ let private claudeTool: Server.Tool =
     { name = "claude"
       description =
         "Delegate a task to a Claude Code agent (one-shot). It runs with whatever your local `claude` is logged into. "
-        + "Returns its final answer plus a `session_id: <id>` line you can pass to `claude_reply` to continue the same "
+        + "Returns its final answer plus `session_id` and `cwd` lines to pass to `claude_reply` to continue the same "
         + "conversation. args: {\"prompt\": \"...\", \"cwd\"?: \"<working directory>\"}."
       inputSchema =
         {| ``type`` = "object"
@@ -231,13 +378,13 @@ let private claudeTool: Server.Tool =
                    description = "Optional working directory to run in." |} |}
            required = [| "prompt" |] |}
       run =
-        fun args ->
+        fun args ct ->
             task {
                 match argStr args "prompt" with
                 | None
                 | Some "" -> return failwith "missing required arg: prompt"
                 | Some prompt ->
-                    let! r = runClaude [] prompt (argStr args "cwd")
+                    let! r = runClaude [] prompt (argStr args "cwd") ct
                     return toParts r
             } }
 
@@ -245,7 +392,7 @@ let private replyTool: Server.Tool =
     { name = "claude_reply"
       description =
         "Continue a Claude Code session started by `claude`. args: {\"session_id\": \"<from a prior claude call>\", "
-        + "\"prompt\": \"...\", \"cwd\"?: \"<working directory>\"}."
+        + "\"prompt\": \"...\", \"cwd\": \"<cwd from the prior call>\"}."
       inputSchema =
         {| ``type`` = "object"
            properties =
@@ -257,16 +404,17 @@ let private replyTool: Server.Tool =
                    description = "The next message for the resumed session." |}
                cwd =
                 {| ``type`` = "string"
-                   description = "Optional working directory to run in." |} |}
-           required = [| "session_id"; "prompt" |] |}
+                   description = "Working directory returned by the prior claude or claude_reply call." |} |}
+           required = [| "session_id"; "prompt"; "cwd" |] |}
       run =
-        fun args ->
+        fun args ct ->
             task {
-                match argStr args "session_id", argStr args "prompt" with
-                | (None | Some ""), _ -> return failwith "missing required arg: session_id"
-                | _, (None | Some "") -> return failwith "missing required arg: prompt"
-                | Some sid, Some prompt ->
-                    let! r = runClaude [ "--resume"; sid ] prompt (argStr args "cwd")
+                match argStr args "session_id", argStr args "prompt", argStr args "cwd" with
+                | (None | Some ""), _, _ -> return failwith "missing required arg: session_id"
+                | _, (None | Some ""), _ -> return failwith "missing required arg: prompt"
+                | _, _, (None | Some "") -> return failwith "missing required arg: cwd"
+                | Some sid, Some prompt, Some cwd ->
+                    let! r = runClaude [ "--resume"; sid ] prompt (Some cwd) ct
                     return toParts r
             } }
 
@@ -274,10 +422,19 @@ let private replyTool: Server.Tool =
 let main _ =
     (Server.serve "galatea-claude-code" [ claudeTool; replyTool ]).GetAwaiter().GetResult()
 
+    let mutable allStopped = true
+
     for kv in live do
         try
-            kv.Value.Kill true
-        with _ ->
-            () // shutdown (stdin EOF): kill any claude still in flight rather than orphan it
+            if not kv.Value.HasExited then
+                kv.Value.Kill true
 
-    0
+            if kv.Value.WaitForExit 5000 then
+                live.TryRemove kv.Key |> ignore
+                kv.Value.Dispose()
+            else
+                allStopped <- false
+        with _ ->
+            allStopped <- false
+
+    if allStopped then 0 else 1
