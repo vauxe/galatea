@@ -1316,7 +1316,7 @@ let tests =
     testList
         "Galatea.App.ProviderEndToEndTests"
         [ testList
-              "e2e"
+              "integration"
               [ testCase
                     "OpenAI Chat crosses the real HTTP and SSE boundary"
                     ``OpenAI Chat crosses the real HTTP and SSE boundary``
@@ -1367,9 +1367,6 @@ let tests =
                     "Anthropic thinking signatures seal the thinking stream"
                     ``Anthropic thinking signatures seal the thinking stream``
                 testCase
-                    "Anthropic attribution and signature failures commit no Reply or tool effect"
-                    ``Anthropic attribution and signature failures commit no Reply or tool effect``
-                testCase
                     "Anthropic validates stop reason as a discriminated union"
                     ``Anthropic validates stop reason as a discriminated union``
                 testCase
@@ -1401,7 +1398,12 @@ let tests =
                     ``provider SSE fails when the configured HTTP byte budget is crossed``
                 testCase
                     "a transient provider failure does not redispatch an unproven-idempotent request"
-                    ``a transient provider failure does not redispatch an unproven-idempotent request``
+                    ``a transient provider failure does not redispatch an unproven-idempotent request`` ]
+          testList
+              "e2e"
+              [ testCase
+                    "Anthropic attribution and signature failures commit no Reply or tool effect"
+                    ``Anthropic attribution and signature failures commit no Reply or tool effect``
                 testCase
                     "key rotation after client construction cannot split authority attempt and dispatch lineage"
                     ``key rotation after client construction cannot split authority attempt and dispatch lineage``

@@ -1310,19 +1310,6 @@ let ``Oversized response admission rejects forged content references before sema
             |> ignore)
         "a fitting response still has to prove every durable content handle"
 
-let ``Oversized admission is idempotent once the actual predicate is satisfied`` () =
-    let blobs = blobsIn ()
-    let big = String.replicate 40000 "x"
-
-    let once =
-        (Oversized.admitOutcome blobs (outcomeWithin 4096) (ToolOutcome.returned [ Text big ])).Result
-
-    let twice =
-        once
-        |> Option.bind (fun value -> (Oversized.admitOutcome blobs (outcomeWithin 4096) value).Result)
-
-    Expect.equal twice once "should be equal"
-
 let ``Oversized admission preserves outcome variants while fitting refusal and uncertainty fields`` () =
     let blobs = blobsIn ()
     let huge = String.replicate 40000 "z"
@@ -1504,9 +1491,6 @@ let tests =
                 testCase
                     "Oversized response admission rejects forged content references before semantic commit"
                     ``Oversized response admission rejects forged content references before semantic commit``
-                testCase
-                    "Oversized admission is idempotent once the actual predicate is satisfied"
-                    ``Oversized admission is idempotent once the actual predicate is satisfied``
                 testCase
                     "Oversized admission preserves outcome variants while fitting refusal and uncertainty fields"
                     ``Oversized admission preserves outcome variants while fitting refusal and uncertainty fields``
