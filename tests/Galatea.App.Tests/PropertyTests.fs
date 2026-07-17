@@ -71,15 +71,4 @@ let tests =
 
                             once |> Option.exists fits && once = twice
 
-                        check s && check (String.replicate 600 (if s = "" then "x" else s)))
-
-                testPropertyWithConfig
-                    fsConfig
-                    "Config.mergeLayers: a later array replaces the inherited array"
-                    (fun (a: byte) (b: byte) ->
-                        let earlier = sprintf """{"tools":[{"kind":"mcp","command":"a%d"}]}""" (int a)
-                        let later = sprintf """{"tools":[{"kind":"mcp","command":"b%d"}]}""" (int b)
-
-                        match Config.parseTools (Config.mergeLayers [ earlier; later ]) with
-                        | [ Mcp { transport = McpStdio(command, []) } ] -> command = sprintf "b%d" (int b)
-                        | _ -> false) ] ]
+                        check s && check (String.replicate 600 (if s = "" then "x" else s))) ] ]

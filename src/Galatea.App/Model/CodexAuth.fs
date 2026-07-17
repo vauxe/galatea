@@ -199,7 +199,6 @@ module CodexAuth =
     // Is a usable ChatGPT subscription credential present at `path`? (the gate for the openai-chatgpt provider kind)
     let available (path: string) : bool = (read path).IsSome
 
-    // The refresh request body (JSON), matching what codex sends. Exposed for a unit test of its shape.
     let refreshBody (refreshToken: string) : string =
         JsonSerializer.Serialize
             {| client_id = clientId

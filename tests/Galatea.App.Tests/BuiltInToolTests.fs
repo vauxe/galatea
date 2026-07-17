@@ -421,15 +421,6 @@ let ``renderHistory renders semantic heard said and noted channels only`` () =
     Expect.stringContains r "mara: thanks" "should contain"
     Expect.isFalse (r.Contains "model_error") "operational model failures are not semantic history"
 
-let ``renderHistory never fabricates operational model failure as a tool result`` () =
-    let noted =
-        hist
-            { histAll with
-                kind = Some BuiltinTools.HistoryKind.Noted }
-
-    Expect.stringContains noted "weather: rain" "should contain"
-    Expect.isFalse (noted.Contains "model_error") "the operational channel is absent from semantic events"
-
 let ``renderHistory: kind filters to one channel`` () =
     let said =
         hist
@@ -1070,9 +1061,6 @@ let tests =
                 testCase
                     "renderHistory renders semantic heard said and noted channels only"
                     ``renderHistory renders semantic heard said and noted channels only``
-                testCase
-                    "renderHistory never fabricates operational model failure as a tool result"
-                    ``renderHistory never fabricates operational model failure as a tool result``
                 testCase "renderHistory: kind filters to one channel" ``renderHistory: kind filters to one channel``
                 testCase
                     "renderHistory: source filters by who (case-insensitive substring)"

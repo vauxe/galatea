@@ -221,6 +221,8 @@ let ``Config.parse rejects provider selections that would silently change the mo
       """{"model":{"active":"p","providers":{"p":{"kind":"openai","model":"m","contextWindow":1000}}}}""",
       "missing keyed credential source"
       """{"model":{"active":"p","providers":{"p":{"kind":"openai","model":"m","keyEnv":"K"}}}}""", "missing frame limit"
+      """{"model":{"active":"p","providers":{"p":{"kind":"openai-chatgpt","model":"m"}}}}""",
+      "missing ChatGPT frame limit"
       """{"model":{"active":"p","providers":{"p":{"kind":"anthropic","model":"m","keyEnv":"K","contextWindow":1000}}}}""",
       "missing Anthropic output limit" ]
     |> List.iter (fun (json, reason) ->
