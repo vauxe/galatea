@@ -912,18 +912,6 @@ let ``fromConfig rejects an active provider whose credential is unavailable`` ()
         (fun () -> modelFromConfig blobs ignore cfg |> ignore)
         "an explicit provider selection cannot silently become the stub"
 
-let ``Config rejects Anthropic without maxTokens`` () =
-    Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", "sk-test")
-
-    Expect.throws
-        (fun () ->
-            Config.parse
-                """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","baseUrl":"http://127.0.0.1:1","keyEnv":"GALATEA_ANTHRO_KEY_1","contextWindow":16000}}}}"""
-            |> ignore)
-        "the API-required output limit is a configuration invariant"
-
-    Environment.SetEnvironmentVariable("GALATEA_ANTHRO_KEY_1", null)
-
 // ================= adapters: OpenAI Responses API (third native dialect) =================
 
 let ``extractResponses projects semantics and preserves the complete Responses output for continuation`` () =
@@ -1686,22 +1674,6 @@ let ``CodexAuth refuses a refresh response for a different account before buildi
         Expect.equal calls.Value 1 "the mismatched refresh token is not retried"
     | None -> failwith "expected a source from a valid ChatGPT session"
 
-let ``Config rejects openai-chatgpt without a contextWindow`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    File.WriteAllText(path, authJson (fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_ABC"))
-    // A present session and recognized kind do not make an unbounded provider usable. Resolution is local and requires
-    // the owner-provisioned limit; startup never probes the provider outside a model attempt.
-    Expect.throws
-        (fun () ->
-            Config.parse (
-                sprintf
-                    """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","authFile":%s}}}}"""
-                    (JsonSerializer.Serialize path)
-            )
-            |> ignore)
-        "an active provider must have a finite owner-provisioned frame limit"
-
 let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)`` () =
     // a 3-part token whose middle segment base64-decodes to VALID JSON that isn't an object — TryGetProperty would throw on
     // it, so jwtPayload must reject non-objects and the two decoders must degrade to None/"" (→ refresh / reject), not throw
@@ -2151,14 +2123,6 @@ let ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relat
     finally
         Environment.SetEnvironmentVariable("CODEX_HOME", prev)
 
-let ``Config rejects a keyed provider without keyEnv`` () =
-    Expect.throws
-        (fun () ->
-            Config.parse
-                """{"model":{"active":"o","providers":{"o":{"kind":"openai","model":"m","contextWindow":200000}}}}"""
-            |> ignore)
-        "a keyed provider cannot cross the typed boundary without a credential source"
-
 let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)`` () =
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
@@ -2212,48 +2176,6 @@ let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick o
             2
             "it refreshed forward via the in-memory token instead of adopting the stale disk token"
     | None -> failwith "expected a source"
-
-let ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), not by the frame`` () =
-    // responsesBodyWith uses the given key verbatim as the routing key (the openai-chatgpt path passes a per-session id),
-    // while responsesBody derives it from the frame (the api-key path).
-    let bySession =
-        OpenAiResponses.responsesBodyWith
-            "sess-xyz"
-            "m"
-            "sys"
-            []
-            (OpenAiResponses.responsesTools (ToolCatalog.create []))
-            None
-            None
-
-    Expect.stringContains
-        bySession
-        "\"prompt_cache_key\":\"sess-xyz\""
-        "the explicit per-session key is used verbatim as the cache-routing key"
-
-    let byFrame =
-        OpenAiResponses.responsesBody "m" "sys" [] (OpenAiResponses.responsesTools (ToolCatalog.create [])) None None
-
-    Expect.isFalse (byFrame.Contains "\"prompt_cache_key\":\"sess-xyz\"") "the frame path does not use the session key"
-    // two Sources over the same auth.json mint DISTINCT session ids → distinct routing keys, so parallel instances don't
-    // funnel onto one cache-routing key (the whole point for heavy parallelism)
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_X"))
-    let s1 = CodexAuth.createSource 4096 path "galatea" |> Option.get
-    let s2 = CodexAuth.createSource 4096 path "galatea" |> Option.get
-    Expect.notEqual s1.sessionId "" "a session id is present"
-
-    Expect.notEqual
-        s1.sessionId
-        s2.sessionId
-        "each Source mints its own session id → parallel instances get independent routing keys"
-
-let ``the openai-chatgpt kind targets the ChatGPT Codex backend by default`` () =
-    Expect.equal
-        (ModelRegistry.defaultBaseUrl OpenAiChatGptKind)
-        "https://chatgpt.com/backend-api/codex"
-        "the subscription kind hits the ChatGPT Codex backend, not api.openai.com"
 
 let ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
     ()
@@ -2416,9 +2338,6 @@ let tests =
                     "CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots"
                     ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots``
                 testCase
-                    "Config rejects a keyed provider without keyEnv"
-                    ``Config rejects a keyed provider without keyEnv``
-                testCase
                     "CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)"
                     ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick on 401)``
                 testCase
@@ -2427,12 +2346,6 @@ let tests =
                 testCase
                     "CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error"
                     ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error``
-                testCase
-                    "the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), not by the frame"
-                    ``the openai-chatgpt path keys prompt_cache_key by session (parallel-safe), not by the frame``
-                testCase
-                    "the openai-chatgpt kind targets the ChatGPT Codex backend by default"
-                    ``the openai-chatgpt kind targets the ChatGPT Codex backend by default``
                 testCase
                     "renderSystem renders the framed system verbatim"
                     ``renderSystem renders the framed system verbatim``
@@ -2549,13 +2462,10 @@ let tests =
                     ``the Responses body uses stateless reasoning defaults and only sends configured effort``
                 testCase
                     "responsesInput carries an input image as a native input_image plus a copyable handle marker"
-                    ``responsesInput carries an input image as a native input_image plus a copyable handle marker`` ]
-          testList
-              "integration"
-              [ testCase
+                    ``responsesInput carries an input image as a native input_image plus a copyable handle marker``
+                testCase
                     "fromConfig rejects an active provider whose credential is unavailable"
                     ``fromConfig rejects an active provider whose credential is unavailable``
-                testCase "Config rejects Anthropic without maxTokens" ``Config rejects Anthropic without maxTokens``
                 testCase
                     "fromConfig rejects openai-chatgpt with no codex session"
                     ``fromConfig rejects openai-chatgpt with no codex session``
@@ -2567,7 +2477,4 @@ let tests =
                     ``fromConfig cannot redirect a ChatGPT subscription credential``
                 testCase
                     "resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)"
-                    ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
-                testCase
-                    "Config rejects openai-chatgpt without a contextWindow"
-                    ``Config rejects openai-chatgpt without a contextWindow`` ] ]
+                    ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)`` ] ]

@@ -405,7 +405,7 @@ module OpenAiResponses =
     // Build the body with an EXPLICIT prompt_cache_key. The key is a cache-ROUTING hint: requests sharing it route together
     // for better cache locality. The api-key path derives it from the frame (see responsesBody); the openai-chatgpt path
     // passes a per-session id, so heavily-parallel instances get DISTINCT keys and don't contend on one routing key.
-    let responsesBodyWith
+    let private responsesBodyWith
         (cacheKey: string)
         (model: string)
         (instructions: string)
