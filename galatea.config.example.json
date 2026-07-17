@@ -10,7 +10,8 @@
     //   "anthropic"        = Anthropic Messages
     //   "openai-chatgpt"   = OpenAI Responses wire authenticated by an existing ChatGPT subscription session
     // `kind` is required so profile names can describe deployment purpose instead of doubling as adapter names.
-    // Key-based adapters accept compatible baseUrl overrides; openai-chatgpt uses the fixed ChatGPT Codex backend.
+    // Key-based adapters accept compatible baseUrl overrides. An override changes only the endpoint: it must implement the
+    // selected kind's request, response, and authentication contract. openai-chatgpt uses the fixed ChatGPT Codex backend.
     // Define as many profiles as you like; exactly one is active.
     "active": "anthropic",
     "providers": {
