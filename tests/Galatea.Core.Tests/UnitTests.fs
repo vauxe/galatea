@@ -430,7 +430,7 @@ let ``overflow reports the exact requirement when the only semantic group cannot
             required
             "the error reports the real closed-frame requirement rather than a sentinel"
 
-let ``prepared fit preserves a reply group across the append boundary`` () =
+let ``artifact-aware fit preserves a reply group across the append boundary`` () =
     let callId = ToolCallId(seq 2L, 0)
 
     let history = [ input "old" (String.replicate 5000 "x"); reply 1L [ call "work" ] ]
@@ -455,16 +455,19 @@ let ``prepared fit preserves a reply group across the append boundary`` () =
         prepare exactBudget (genesis []) (standing []) emptyCatalog history
         |> Result.defaultWith (fun overflow -> failtestf "the base projection should fit: %A" overflow)
 
-    let exact = Assemble.prepareFit exactBudget projection
+    Expect.isTrue
+        (Assemble.fitsAppendedWithArtifacts exactBudget Assemble.ArtifactWindow.empty projection extra)
+        "the exact closed-frame boundary fits"
 
-    Expect.isTrue (Assemble.fits exact extra) "the exact closed-frame boundary fits"
+    Expect.isFalse
+        (Assemble.fitsAppendedWithArtifacts
+            { codeUnits = exactBudget.codeUnits - 1 }
+            Assemble.ArtifactWindow.empty
+            projection
+            extra)
+        "one code unit below the closed-frame boundary overflows"
 
-    let oneShort =
-        Assemble.prepareFit { codeUnits = exactBudget.codeUnits - 1 } projection
-
-    Expect.isFalse (Assemble.fits oneShort extra) "one code unit below the closed-frame boundary overflows"
-
-let ``prepared fit capacity is exact across decimal length boundaries`` () =
+let ``artifact-aware fit is exact across decimal length boundaries`` () =
     let projection =
         prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog []
         |> Result.defaultWith (fun overflow -> failtestf "the empty base projection should fit: %A" overflow)
@@ -480,14 +483,18 @@ let ``prepared fit capacity is exact across decimal length boundaries`` () =
             |> fun codeUnits -> { codeUnits = int codeUnits }
 
         Expect.isTrue
-            (Assemble.fits (Assemble.prepareFit exactBudget projection) extra)
+            (Assemble.fitsAppendedWithArtifacts exactBudget Assemble.ArtifactWindow.empty projection extra)
             (sprintf "the exact frame fits for payload length %d" size)
 
         Expect.isFalse
-            (Assemble.fits (Assemble.prepareFit { codeUnits = exactBudget.codeUnits - 1 } projection) extra)
+            (Assemble.fitsAppendedWithArtifacts
+                { codeUnits = exactBudget.codeUnits - 1 }
+                Assemble.ArtifactWindow.empty
+                projection
+                extra)
             (sprintf "one code unit less overflows for payload length %d" size)
 
-let ``prepared fit agrees at budget and semantic-coordinate boundaries`` () =
+let ``artifact-aware fit agrees at budget and semantic-coordinate boundaries`` () =
     let replyResultSplit replySequence =
         let history =
             [ for index in 1 .. int replySequence - 1 do
@@ -533,13 +540,14 @@ let ``prepared fit agrees at budget and semantic-coordinate boundaries`` () =
                 Assemble.draft budget (genesis []) (standing []) emptyCatalog allEvents
                 |> Result.isOk
 
-            let actual = Assemble.fits (Assemble.prepareFit budget projection) extra
+            let actual =
+                Assemble.fitsAppendedWithArtifacts budget Assemble.ArtifactWindow.empty projection extra
 
             Expect.equal
                 actual
                 expected
                 (sprintf
-                    "prepared admission matches canonical drafting at budget %d with %d base and %d appended events"
+                    "artifact-aware admission matches canonical drafting at budget %d with %d base and %d appended events"
                     codeUnits
                     history.Length
                     extra.Length)
@@ -645,106 +653,113 @@ let ``frame digest depends on the model projection of a tool outcome`` () =
         (digest detailAbsent)
         "provider lineage is bound to the projected model view rather than a second outcome encoding"
 
-let ``provider artifacts change the exact frame digest without becoming semantic content`` () =
-    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
+let ``artifact-aware drafting elides older groups before declaring overflow`` () =
+    let budget = { codeUnits = 10000 }
 
-    match Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
-    | Error _ -> failtest "the prompt should fit"
-    | Ok draft ->
-        let prompt = Assemble.finalize draft
+    let events =
+        [ input "one" "old question"
+          reply 1L [ ReplyPart.Content(Text "old answer") ]
+          input "two" "new question"
+          reply 3L [ ReplyPart.Content(Text "new answer") ] ]
 
-        let enriched =
-            draft
-            |> Assemble.withArtifacts { codeUnits = 1000 } (Map.ofList [ seq 2L, "private-continuation" ])
-            |> Assemble.finalize
+    let projection =
+        prepare budget (genesis []) (standing []) emptyCatalog events
+        |> Result.defaultWith (fun overflow -> failtestf "the semantic projection should fit: %A" overflow)
 
-        Expect.notEqual enriched.frameDigest prompt.frameDigest "the digest binds the actual provider view"
-        Expect.equal enriched.recent.[1].artifact (Some "private-continuation") "artifact is view metadata"
-
-        Expect.equal
-            events
-            [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
-            "semantic input is unchanged"
-
-let ``artifact absence and an explicitly empty artifact have distinct frame digests`` () =
-    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
-
-    match Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
-    | Error _ -> failtest "the prompt should fit"
-    | Ok draft ->
-        let prompt = Assemble.finalize draft
-
-        let changed =
-            draft
-            |> Assemble.withArtifacts { codeUnits = 1000 } (Map.ofList [ seq 2L, "" ])
-            |> Assemble.finalize
-
-        Expect.notEqual
-            changed.frameDigest
-            prompt.frameDigest
-            "option presence changes the provider view and therefore its lineage digest"
-
-let ``artifacts that overflow the selected draft are omitted before finalization`` () =
-    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
-
-    let referenceDraft =
-        Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events
-        |> Result.defaultWith (fun overflow -> failtestf "the reference frame should fit: %A" overflow)
-
-    let exactBudget =
-        { codeUnits = referenceDraft |> Assemble.finalize |> Assemble.frameCharge |> int }
-
-    let exactDraft =
-        Assemble.draft exactBudget (genesis []) (standing []) emptyCatalog events
-        |> Result.defaultWith (fun overflow -> failtestf "the exact frame should fit: %A" overflow)
-
-    let prompt = Assemble.finalize exactDraft
-
-    let selected =
-        exactDraft
-        |> Assemble.withArtifacts exactBudget (Map.ofList [ seq 2L, "private-continuation" ])
+    let finalized artifacts =
+        Assemble.draftPreparedWithArtifacts budget (Assemble.ArtifactWindow.ofMap artifacts) projection
+        |> Result.defaultWith (fun overflow -> failtestf "the artifact-aware frame should fit: %A" overflow)
         |> Assemble.finalize
 
-    Expect.equal selected prompt "an optional artifact cannot displace admitted semantic content"
+    let withoutArtifact = finalized Map.empty
+    let withEmptyArtifact = finalized (Map.ofList [ seq 4L, "" ])
+    let withArtifact = finalized (Map.ofList [ seq 4L, "native-continuation" ])
 
-let ``artifact selection replaces rather than accumulates draft metadata`` () =
-    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
+    Expect.notEqual withArtifact.frameDigest withoutArtifact.frameDigest "the digest binds the exact provider view"
 
-    let draft =
-        Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events
-        |> Result.defaultWith (fun overflow -> failtestf "the reference frame should fit: %A" overflow)
+    Expect.notEqual
+        withEmptyArtifact.frameDigest
+        withoutArtifact.frameDigest
+        "an explicitly present empty artifact differs from absence"
 
-    let basePrompt = Assemble.finalize draft
+    Expect.equal
+        (withArtifact.recent
+         |> List.map (fun message -> message.source, message.role, message.content))
+        (withoutArtifact.recent
+         |> List.map (fun message -> message.source, message.role, message.content))
+        "provider metadata does not alter semantic projection"
 
-    let cleared =
-        draft
-        |> Assemble.withArtifacts { codeUnits = 1000 } (Map.ofList [ seq 2L, "stale-continuation" ])
-        |> Assemble.withArtifacts { codeUnits = 1000 } Map.empty
+    let mandatoryCharge =
+        Assemble.draft budget (genesis []) (standing []) emptyCatalog []
+        |> Result.defaultWith (fun overflow -> failtestf "mandatory material should fit: %A" overflow)
+        |> Assemble.finalize
+        |> Assemble.frameCharge
+
+    let artifacts =
+        Map.ofList [ seq 2L, String.replicate 2000 "x"; seq 4L, "new-continuation" ]
+
+    let minimumClosed =
+        match
+            Assemble.draftPreparedWithArtifacts
+                { codeUnits = int mandatoryCharge }
+                (Assemble.ArtifactWindow.ofMap artifacts)
+                projection
+        with
+        | Ok _ -> failtest "the mandatory-only budget cannot contain the newest semantic group"
+        | Error overflow -> overflow.requiredCodeUnits
+
+    let frame =
+        Assemble.draftPreparedWithArtifacts
+            { codeUnits = int minimumClosed }
+            (Assemble.ArtifactWindow.ofMap artifacts)
+            projection
+        |> Result.defaultWith (fun overflow -> failtestf "the newest complete group should fit: %A" overflow)
         |> Assemble.finalize
 
-    Expect.equal cleared basePrompt "an empty current artifact set clears metadata from an older selection"
+    Expect.equal
+        (frame.recent |> List.map _.source)
+        [ Some(seq 4L) ]
+        "an older artifact is elided with its semantic group"
 
-let ``overflowing artifact replacement cannot retain stale metadata`` () =
-    let events = [ input "one" "hello"; reply 1L [ ReplyPart.Content(Text "answer") ] ]
+    Expect.equal frame.recent.Head.artifact (Some "new-continuation") "the newest required continuation remains exact"
 
-    let draft =
-        Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events
-        |> Result.defaultWith (fun overflow -> failtestf "the reference frame should fit: %A" overflow)
+    let boundedWindow =
+        Assemble.ArtifactWindow.ofMap (Map.ofList [ seq 4L, "new-continuation" ])
+        |> Assemble.ArtifactWindow.withCutoff (seq 2L) 2000L
 
-    let withStaleArtifact =
-        draft
-        |> Assemble.withArtifacts { codeUnits = 1000 } (Map.ofList [ seq 2L, "stale-continuation" ])
-
-    let semanticOnly = Assemble.finalize draft
-
-    let exactSemanticBudget = { codeUnits = int (Assemble.frameCharge semanticOnly) }
-
-    let replaced =
-        withStaleArtifact
-        |> Assemble.withArtifacts exactSemanticBudget (Map.ofList [ seq 2L, "new-continuation" ])
+    let boundedFrame =
+        Assemble.draftPreparedWithArtifacts { codeUnits = int minimumClosed } boundedWindow projection
+        |> Result.defaultWith (fun overflow -> failtestf "the metadata-only artifact boundary should fit: %A" overflow)
         |> Assemble.finalize
 
-    Expect.equal replaced semanticOnly "overflow omits every artifact, including metadata selected by an older pass"
+    Expect.equal
+        boundedFrame
+        frame
+        "an unmaterialized artifact boundary is charged exactly and cannot re-enter as an artifact-free group"
+
+    let oldProjection =
+        prepare budget (genesis []) (standing []) emptyCatalog (events |> List.take 2)
+        |> Result.defaultWith (fun overflow -> failtestf "the old semantic projection should fit: %A" overflow)
+
+    let oldArtifact = String.replicate 2000 "x"
+
+    let materializedOverflow =
+        Assemble.draftPreparedWithArtifacts
+            { codeUnits = int mandatoryCharge }
+            (Assemble.ArtifactWindow.ofMap (Map.ofList [ seq 2L, oldArtifact ]))
+            oldProjection
+
+    let boundedOverflow =
+        Assemble.draftPreparedWithArtifacts
+            { codeUnits = int mandatoryCharge }
+            (Assemble.ArtifactWindow.empty
+             |> Assemble.ArtifactWindow.withCutoff (seq 2L) 2000L)
+            oldProjection
+
+    Expect.equal
+        boundedOverflow
+        materializedOverflow
+        "a newest unmaterialized artifact reports the same exact overflow as its materialized payload"
 
 let ``core content and elision projections do not name an App retrieval tool`` () =
     let reference =
@@ -849,14 +864,14 @@ let tests =
                     "overflow reports the exact requirement when the only semantic group cannot be elided"
                     ``overflow reports the exact requirement when the only semantic group cannot be elided``
                 testCase
-                    "prepared fit preserves a reply group across the append boundary"
-                    ``prepared fit preserves a reply group across the append boundary``
+                    "artifact-aware fit preserves a reply group across the append boundary"
+                    ``artifact-aware fit preserves a reply group across the append boundary``
                 testCase
-                    "prepared fit capacity is exact across decimal length boundaries"
-                    ``prepared fit capacity is exact across decimal length boundaries``
+                    "artifact-aware fit is exact across decimal length boundaries"
+                    ``artifact-aware fit is exact across decimal length boundaries``
                 testCase
-                    "prepared fit agrees at budget and semantic-coordinate boundaries"
-                    ``prepared fit agrees at budget and semantic-coordinate boundaries``
+                    "artifact-aware fit agrees at budget and semantic-coordinate boundaries"
+                    ``artifact-aware fit agrees at budget and semantic-coordinate boundaries``
                 testCase
                     "tool contracts and catalog revisions are content addressed"
                     ``tool contracts and catalog revisions are content addressed``
@@ -873,20 +888,8 @@ let tests =
                     "frame digest depends on the model projection of a tool outcome"
                     ``frame digest depends on the model projection of a tool outcome``
                 testCase
-                    "provider artifacts change the exact frame digest without becoming semantic content"
-                    ``provider artifacts change the exact frame digest without becoming semantic content``
-                testCase
-                    "artifact absence and an explicitly empty artifact have distinct frame digests"
-                    ``artifact absence and an explicitly empty artifact have distinct frame digests``
-                testCase
-                    "artifacts that overflow the selected draft are omitted before finalization"
-                    ``artifacts that overflow the selected draft are omitted before finalization``
-                testCase
-                    "artifact selection replaces rather than accumulates draft metadata"
-                    ``artifact selection replaces rather than accumulates draft metadata``
-                testCase
-                    "overflowing artifact replacement cannot retain stale metadata"
-                    ``overflowing artifact replacement cannot retain stale metadata``
+                    "artifact-aware drafting elides older groups before declaring overflow"
+                    ``artifact-aware drafting elides older groups before declaring overflow``
                 testCase
                     "core content and elision projections do not name an App retrieval tool"
                     ``core content and elision projections do not name an App retrieval tool``

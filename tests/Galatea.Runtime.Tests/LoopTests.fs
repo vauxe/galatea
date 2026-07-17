@@ -898,6 +898,122 @@ let ``model failure is operational and leaves the semantic step due`` () =
     Expect.equal calls.Value 0 "restart must preserve the durable pause after an ambiguous failure"
     Expect.equal restarted.block OperationalBlock.ModelPaused "the failed step remains paused without new input"
 
+let ``provider continuation participates in reply admission before semantic commit`` () =
+    let dir = tmpDir ()
+
+    let model =
+        { binding = modelBinding
+          respond = fun _ _ -> Task.FromResult(response "small semantic reply" [] (Some(String.replicate 20000 "x"))) }
+
+    let live =
+        Loop.drive
+            (env dir model (toolsWith (ResizeArray()) (fun _ -> Task.FromResult(StillUnknown "no evidence"))) noOutput)
+            [ input "one" "hello" ]
+        |> _.Result
+
+    Expect.equal live.semanticState.head (seq 1L) "an unframeable continuation cannot commit its Reply"
+    Expect.isTrue (Decide.due live.semanticState) "the rejected reply remains due"
+    Expect.equal live.block OperationalBlock.ModelPaused "the failed physical attempt pauses cadence"
+    Expect.isNone (Store.tryReadProviderArtifact dir (seq 2L)) "no orphan continuation artifact is stored"
+
+    match (modelAttemptRecords dir |> List.exactlyOne).progress with
+    | ModelAttemptProgress.Failed detail ->
+        Expect.stringContains detail "minimal lossless view" "admission reports the lossless boundary"
+    | progress -> failtestf "expected durable model failure evidence, got %A" progress
+
+let ``provider continuation participates in tool outcome admission`` () =
+    let dir = tmpDir ()
+    let artifact = String.replicate 5000 "a"
+    let rawOutcome = ToolOutcome.returned [ Text(String.replicate 5000 "r") ]
+    let admittedReference = ref false
+    let rawFit = ref false
+    let modelCalls = ref 0
+    let frames = ResizeArray<ModelFrame>()
+    let called = ResizeArray<string>()
+
+    let reference =
+        { blob =
+            { hash = String.replicate 64 "b"
+              mediaType = "text/plain"
+              byteLength = 5000L }
+          preview = "large tool outcome" }
+
+    let compressedOutcome = ToolOutcome.returned [ Referenced reference ]
+
+    let tools =
+        let bindings =
+            catalog.tools
+            |> List.map (fun definition ->
+                let (ToolName name) = definition.contract.name
+
+                definition.contract,
+                Immediate
+                    { contract = definition.contract
+                      implementationDigest = Digest("implementation:" + name)
+                      invoke =
+                        fun _ ->
+                            called.Add name
+                            Task.FromResult rawOutcome })
+            |> Map.ofList
+
+        { catalog = catalog
+          activation = toolActivation
+          bindings = bindings }
+
+    let model =
+        { binding = modelBinding
+          respond =
+            fun frame _ ->
+                modelCalls.Value <- modelCalls.Value + 1
+                frames.Add frame
+
+                if modelCalls.Value = 1 then
+                    Task.FromResult(
+                        response
+                            ""
+                            [ { tool = ToolName "first"
+                                args = ToolArgs "{}" } ]
+                            (Some artifact)
+                    )
+                else
+                    Task.FromResult(response "done" [] None) }
+
+    let boundary =
+        { env dir model tools noOutput with
+            admitOutcome =
+                fun fits outcome ->
+                    if fits outcome then
+                        rawFit.Value <- true
+                        Task.FromResult(Some outcome)
+                    elif fits compressedOutcome then
+                        admittedReference.Value <- true
+                        Task.FromResult(Some compressedOutcome)
+                    else
+                        Task.FromResult None }
+
+    let live = Loop.drive boundary [ input "one" "go" ] |> _.Result
+
+    Expect.isFalse rawFit.Value "the raw outcome is too large only when continuation capacity is counted"
+    Expect.isTrue admittedReference.Value "admission reduces the outcome before semantic commit"
+    Expect.sequenceEqual called [ "first" ] "the effect executes exactly once"
+    Expect.equal modelCalls.Value 2 "the admitted result leaves a frameable continuation"
+    Expect.equal live.block OperationalBlock.Ready "the cadence completes"
+
+    let continuation = frames |> Seq.item 1
+
+    Expect.isTrue
+        (continuation.recent
+         |> List.exists (fun message -> message.artifact = Some artifact))
+        "the next dispatch receives the exact provider continuation"
+
+    Expect.isTrue
+        (continuation.recent
+         |> List.collect _.content
+         |> List.exists (function
+             | MessagePart.ToolResult(_, Returned returned) -> returned.content = [ Referenced reference ]
+             | _ -> false))
+        "the same dispatch receives the admitted referenced outcome"
+
 let ``restart pauses an interrupted model step instead of redispatching it`` () =
     let dir = tmpDir ()
     let inputEvent = input "one" "hello"
@@ -969,6 +1085,54 @@ let ``provider artifact is stored outside Reply and replayed only as view metada
         (Store.tryReadProviderArtifact dir (seq 2L) |> Option.map _.artifact)
         (Some "provider-private")
         "artifact is operational"
+
+    let seenByDifferentBinding = ref []
+
+    let differentModel =
+        { binding =
+            { modelBinding with
+                identity = ModelIdentity "different-model" }
+          respond =
+            fun frame _ ->
+                seenByDifferentBinding.Value <- frame.recent
+                Task.FromResult(response "different" [] None) }
+
+    Loop.drive
+        (env
+            dir
+            differentModel
+            (toolsWith (ResizeArray()) (fun _ -> Task.FromResult(StillUnknown "no evidence")))
+            noOutput)
+        [ input "two" "different binding" ]
+    |> _.Wait()
+
+    Expect.isFalse
+        (seenByDifferentBinding.Value
+         |> List.exists (fun message -> message.artifact = Some "provider-private"))
+        "Runtime never attaches an artifact to a different model lineage"
+
+    let seenByOriginalBinding = ref []
+
+    let originalModel =
+        { binding = modelBinding
+          respond =
+            fun frame _ ->
+                seenByOriginalBinding.Value <- frame.recent
+                Task.FromResult(response "same" [] None) }
+
+    Loop.drive
+        (env
+            dir
+            originalModel
+            (toolsWith (ResizeArray()) (fun _ -> Task.FromResult(StillUnknown "no evidence")))
+            noOutput)
+        [ input "three" "original binding" ]
+    |> _.Wait()
+
+    Expect.isTrue
+        (seenByOriginalBinding.Value
+         |> List.exists (fun message -> message.artifact = Some "provider-private"))
+        "Runtime reattaches the artifact only when the exact lineage is current"
 
 let ``inconclusive effect reconciliation keeps the attempt open and blocks cadence`` () =
     let dir = tmpDir ()
@@ -1541,6 +1705,12 @@ let tests =
                 testCase
                     "model failure is operational and leaves the semantic step due"
                     ``model failure is operational and leaves the semantic step due``
+                testCase
+                    "provider continuation participates in reply admission before semantic commit"
+                    ``provider continuation participates in reply admission before semantic commit``
+                testCase
+                    "provider continuation participates in tool outcome admission"
+                    ``provider continuation participates in tool outcome admission``
                 testCase
                     "restart pauses an interrupted model step instead of redispatching it"
                     ``restart pauses an interrupted model step instead of redispatching it``

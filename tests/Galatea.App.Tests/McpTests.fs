@@ -1263,6 +1263,33 @@ let ``Oversized response admission preserves text and call order in its bounded 
         | None -> failwith "the response handle must resolve"
     | other -> failwithf "the projected response reordered its authored parts: %A" other
 
+let ``Oversized response admission never rewrites provider continuation artifacts`` () =
+    let blobs = blobsIn ()
+    let huge = String.replicate 20000 "x"
+
+    let fits response =
+        Json.serialize response.parts |> String.length <= 2000
+
+    let textOnly = ModelResponse.textOnly huge (Some "provider-native-output")
+
+    Expect.equal
+        (Oversized.admitResponse blobs fits textOnly).Result
+        None
+        "an ordinary native reply is lossless-or-stop because reasoning and phase must round-trip"
+
+    let withTool =
+        ModelResponse.ofParts
+            [ ModelContent(Text huge)
+              ModelToolCall
+                  { tool = ToolName "run"
+                    args = ToolArgs "{}" } ]
+            (Some "provider-native-tool-continuation")
+
+    Expect.equal
+        (Oversized.admitResponse blobs fits withTool).Result
+        None
+        "a provider-native tool trajectory is lossless-or-stop because its exact call id and reasoning cannot be rewritten"
+
 let ``Oversized response admission rejects forged content references before semantic commit`` () =
     let blobs = blobsIn ()
 
@@ -1471,6 +1498,9 @@ let tests =
                 testCase
                     "Oversized response admission preserves text and call order in its bounded view"
                     ``Oversized response admission preserves text and call order in its bounded view``
+                testCase
+                    "Oversized response admission never rewrites provider continuation artifacts"
+                    ``Oversized response admission never rewrites provider continuation artifacts``
                 testCase
                     "Oversized response admission rejects forged content references before semantic commit"
                     ``Oversized response admission rejects forged content references before semantic commit``

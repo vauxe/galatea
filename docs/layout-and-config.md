@@ -268,10 +268,9 @@ provider credentials remain environment-only. Frame fit (I4) and provider
 rejection, credential principals, and artifact lineage (I2) are owned by
 ARCHITECTURE.md.
 
-For `anthropic` and `openai-responses` profiles, `reasoningEffort` optionally
-overrides the provider/model default. On Anthropic it controls output effort
-without enabling a thinking mode. OpenAI Chat profiles do not accept this
-field.
+For every provider profile, `reasoningEffort` optionally overrides the
+provider/model default. On Anthropic it controls output effort without enabling
+a thinking mode.
 
 ## Resource Envelope
 

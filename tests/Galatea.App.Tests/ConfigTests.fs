@@ -67,6 +67,33 @@ let ``Config projects validated provider fields without string sentinels`` () =
         (fun () -> Config.parse """{"model":{"active":""}}""" |> ignore)
         "a present blank active profile must not collapse to absence"
 
+let ``Config accepts a reasoning effort override for every provider interface`` () =
+    let cfg =
+        Config.parse
+            """{"model":{"active":"chat","providers":{
+                 "chat":{"kind":"openai","model":"c","keyEnv":"C","contextWindow":16000,"reasoningEffort":"low"},
+                 "responses":{"kind":"openai-responses","model":"r","keyEnv":"R","contextWindow":16000,"reasoningEffort":"medium"},
+                 "anthropic":{"kind":"anthropic","model":"a","keyEnv":"A","maxTokens":4000,"contextWindow":16000,"reasoningEffort":"high"},
+                 "subscription":{"kind":"openai-chatgpt","model":"s","contextWindow":16000,"reasoningEffort":"xhigh"}}}}"""
+
+    for profile, effort in
+        [ "chat", "low"
+          "responses", "medium"
+          "anthropic", "high"
+          "subscription", "xhigh" ] do
+        Expect.equal
+            cfg.providers.[profile].reasoningEffort
+            (Some effort)
+            (profile + " retains the owner's optional reasoning effort override")
+
+let ``Config rejects a blank reasoning effort`` () =
+    Expect.throws
+        (fun () ->
+            Config.parse
+                """{"model":{"active":"chat","providers":{"chat":{"kind":"openai","model":"m","keyEnv":"K","contextWindow":16000,"reasoningEffort":"   "}}}}"""
+            |> ignore)
+        "a present effort override must be nonblank"
+
 let ``Config.parse requires explicit provider kind so profile names do not select the wire dialect`` () =
     let cfg =
         Config.parse
@@ -747,6 +774,10 @@ let tests =
                 testCase
                     "Config projects validated provider fields without string sentinels"
                     ``Config projects validated provider fields without string sentinels``
+                testCase
+                    "Config accepts a reasoning effort override for every provider interface"
+                    ``Config accepts a reasoning effort override for every provider interface``
+                testCase "Config rejects a blank reasoning effort" ``Config rejects a blank reasoning effort``
                 testCase
                     "Config.parse requires explicit provider kind so profile names do not select the wire dialect"
                     ``Config.parse requires explicit provider kind so profile names do not select the wire dialect``
