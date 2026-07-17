@@ -5,13 +5,15 @@
 {
   "model": {
     // The active provider NAME selects a profile below. Each profile's `kind` selects the provider adapter:
-    //   "openai"           = OpenAI Chat Completions
-    //   "openai-responses" = OpenAI Responses API
+    //   "openai"           = conservative legacy OpenAI-compatible Chat Completions
+    //   "openai-responses" = current OpenAI Responses API
     //   "anthropic"        = Anthropic Messages
-    //   "openai-chatgpt"   = OpenAI Responses wire authenticated by an existing ChatGPT subscription session
+    //   "openai-chatgpt"   = standard Codex Responses wire over an existing ChatGPT subscription session
+    //   "openai-chatgpt-lite" = Codex Responses Lite wire over the same subscription authentication
     // `kind` is required so profile names can describe deployment purpose instead of doubling as adapter names.
     // Key-based adapters accept compatible baseUrl overrides. An override changes only the endpoint: it must implement the
-    // selected kind's request, response, and authentication contract. openai-chatgpt uses the fixed ChatGPT Codex backend.
+    // selected kind's request, response, and authentication contract. Both openai-chatgpt kinds use the fixed ChatGPT
+    // Codex backend.
     // Define as many profiles as you like; exactly one is active.
     "active": "anthropic",
     "providers": {
@@ -31,11 +33,14 @@
       },
       "openai": {
         "kind": "openai",
-        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint.
+        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint. This compatibility path uses
+        // the common legacy request subset (including max_tokens when configured), not OpenAI-only cache extensions.
+        // Use openai-responses for current OpenAI reasoning models.
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
-        "reasoningEffort": "low",
+        // OPTIONAL provider extension. Keep this omitted for strict legacy endpoints.
+        // "reasoningEffort": "low",
         // REQUIRED owner-provisioned input-token limit. Omitting it rejects the configuration.
         "contextWindow": 256000
       },
@@ -49,24 +54,23 @@
         // REQUIRED owner-provisioned input-token limit.
         "contextWindow": 256000
       },
-      // "openai-chatgpt" = the OpenAI Responses wire over an eligible CHATGPT SUBSCRIPTION instead of an API key. There
-      // is NO keyEnv: authenticate by running
+      // The openai-chatgpt kinds use an eligible CHATGPT SUBSCRIPTION instead of an API key. There is NO keyEnv: run
       // `codex login` once (Sign in with ChatGPT), which writes ~/.codex/auth.json; Galatea reuses that session and
-      // atomically writes back token rotations when it refreshes. It never logs in or impersonates — it uses the session
-      // you created, exactly as the codex / claude tool shims run whatever CLI you are logged into. Requests go to
-      // https://chatgpt.com/backend-api/codex.
-      // Note: reusing a ChatGPT subscription in a third-party harness is at your own risk under OpenAI's terms; use only
-      // your OWN plan. To activate, set `active` above to "openai-chatgpt". Galatea and codex share one rotating token in
-      // auth.json; running BOTH actively at once can occasionally desync it and require a re-`codex login`. If you rely on
-      // both concurrently, point one at a dedicated copy via `authFile` (or a separate $CODEX_HOME).
+      // atomically writes back same-principal token rotations when it refreshes. It never performs login or redirects the
+      // credential: requests always go to https://chatgpt.com/backend-api/codex. The selected auth.json has a single-writer
+      // contract while Galatea runs; use a dedicated `authFile` or $CODEX_HOME if Codex may refresh concurrently.
+      // To activate, set `active` above to "openai-chatgpt".
       "openai-chatgpt": {
+        // Use "openai-chatgpt" for the standard Codex Responses request. Change this to "openai-chatgpt-lite" only when
+        // the selected model's current provider metadata requires Responses Lite. Galatea does not infer or retry wires.
         "kind": "openai-chatgpt",
         // A model your ChatGPT plan's Codex backend currently serves. A model the backend does not serve returns an
         // error, not a stub.
         "model": "replace-with-a-chatgpt-codex-model-id",
         // OPTIONAL: override the codex auth.json path (default ~/.codex/auth.json, honoring $CODEX_HOME).
         // "authFile": "/home/you/.codex/auth.json",
-        // OPTIONAL model-dependent reasoning effort, as for openai-responses above.
+        // OPTIONAL model-dependent reasoning effort. "ultra" is sent as "max", matching Codex's provider wire; it does
+        // not enable Codex's separate proactive multi-agent mode.
         "reasoningEffort": "medium",
         // REQUIRED: the ChatGPT Codex backend reports no context window — set your model's input window.
         "contextWindow": 256000
