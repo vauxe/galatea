@@ -77,7 +77,7 @@ Formatting is Fantomas, pinned in `.config/dotnet-tools.json` and configured by 
 Static analysis is the G-Research F# analyzers, run out-of-band by the `fsharp-analyzers` CLI (also pinned in the tool manifest) — they are not the F# compiler and do not run at build time. The analyzer DLLs come from an analyzers-only `PackageReference` on each production project. Run them with the CLI, pointing `--analyzers-path` at the restored package (`~/.nuget/packages/g-research.fsharp.analyzers/*/analyzers/dotnet/fs`); CI does this in the `lint` job. The `lint` job promotes `GRA-STRING-001`/`GRA-STRING-002` (culture-sensitive `String.StartsWith`/`EndsWith`) to blocking errors via `--treat-as-error`; every other finding stays an advisory warning. The `lint` job also runs the Fantomas check.
 
 Provider API keys are read only from environment variables named by `keyEnv`.
-The `openai-chatgpt` provider kind is the non-key auth modality; see
+The `openai-chatgpt` and `openai-chatgpt-lite` provider kinds are the non-key auth modality; see
 [Provider Authority](docs/layout-and-config.md#provider-authority). Project-local
 config is never loaded implicitly; if selected explicitly with `--config`, it
 must still contain only secret names, never raw secrets.
