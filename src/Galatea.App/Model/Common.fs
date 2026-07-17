@@ -72,29 +72,10 @@ module ModelCommon =
              else
                  "")
 
-    let private sameClass (a: MessageRole) (b: MessageRole) =
-        match a, b with
-        | User _, User _ -> true
-        | Agent, Agent -> true
-        | Tool, Tool -> true
-        | _ -> false
-
     let private objectJson kind (json: string) : obj =
         match MachineJson.parseObject kind json with
         | Ok root -> box root
         | Error reason -> invalidArg kind reason
-
-    let private mergeAdjacentMessages (recent: Message list) : Message list =
-        ([], recent)
-        ||> List.fold (fun acc t ->
-            match acc with
-            | prev :: rest when sameClass prev.role t.role && prev.artifact.IsNone && t.artifact.IsNone ->
-                { prev with
-                    content = prev.content @ t.content
-                    source = t.source }
-                :: rest
-            | _ -> t :: acc)
-        |> List.rev
 
     let private repairPairs (recent: Message list) : Message list =
         let allParts = recent |> List.collect (fun t -> t.content)
@@ -191,11 +172,7 @@ module ModelCommon =
             message
 
     let prepare (recent: Message list) : Message list =
-        recent
-        |> repairPairs
-        |> List.map representEmpty
-        |> prefixSenders
-        |> mergeAdjacentMessages
+        recent |> repairPairs |> List.map representEmpty |> prefixSenders
 
     let nativeText (x: string) : obj = box {| ``type`` = "text"; text = x |}
 
@@ -295,70 +272,14 @@ module ModelCommon =
         | Some j -> objectJson "tool schema" j
         | None -> anyObj
 
-    let private isContextOverflow (code: int) (body: string) : bool =
-        (code = 400 || code = 413)
-        && let b = body.ToLowerInvariant() in
-
-           [ "context_length_exceeded"
-             "maximum context length"
-             "context window"
-             "prompt is too long"
-             "input is too long"
-             "reduce the length"
-             "request_too_large" ]
-           |> List.exists b.Contains
-
     // Raised on a 401 so a caller holding a refreshable credential can prepare the next Runtime-owned attempt.
     exception ProviderUnauthorized of string
 
-    // Detect hard usage/quota limits so their provider details can be surfaced more clearly than a generic 429.
-    let private isUsageLimit (body: string) : bool =
-        let b = body.ToLowerInvariant()
-
-        [ "usage_limit_reached"
-          "usage_not_included"
-          "usage limit reached"
-          "insufficient_quota"
-          "quota_exceeded"
-          "quota exceeded"
-          "out of budget"
-          "available balance" ]
-        |> List.exists b.Contains
-
-    // A clearer message for a usage-limit 429: the backend's error.message + plan + a "resets in ~N min" hint when present.
-    let private usageLimitMessage (body: string) : string =
-        let short () =
-            if body.Length > 300 then body.Substring(0, 300) else body
-
-        try
-            use d = JsonDocument.Parse body
-
-            match tryProp d.RootElement "error" with
-            | Some e ->
-                let m = strProp e "message" ""
-                let plan = strProp e "plan_type" ""
-
-                let resets =
-                    match tryProp e "resets_at" with
-                    | Some v when v.ValueKind = JsonValueKind.Number ->
-                        match v.TryGetInt64() with
-                        | true, s ->
-                            let mins =
-                                (DateTimeOffset.FromUnixTimeSeconds s - DateTimeOffset.UtcNow).TotalMinutes in
-
-                            if mins > 0.0 then
-                                sprintf " (resets in ~%.0f min)" mins
-                            else
-                                ""
-                        | _ -> ""
-                    | _ -> ""
-
-                (if m <> "" then m else "usage limit reached")
-                + (if plan <> "" then sprintf " [%s plan]" plan else "")
-                + resets
-            | None -> short ()
-        with _ ->
-            short ()
+    // Authorization and rejection recovery belong to the same HTTP request. Keeping them together prevents a concurrent
+    // credential rotation from making one request recover a different request's bearer.
+    type RequestAuthorization =
+        { headers: (string * string) list
+          onUnauthorized: (unit -> unit) option }
 
     // zstd-compress a UTF-8 string; None if compression fails, so the caller falls back to sending it uncompressed.
     let zstdCompress (s: string) : byte[] option =
@@ -372,7 +293,7 @@ module ModelCommon =
     let private sendOnce
         (maxResponseBytes: int)
         (url: string)
-        (headers: (string * string) list)
+        (authorize: unit -> RequestAuthorization)
         (body: string)
         (compress: bool)
         (ct: Threading.CancellationToken)
@@ -394,10 +315,15 @@ module ModelCommon =
             try
                 use req = new HttpRequestMessage(HttpMethod.Post, url)
 
-                for k, v in headers do
+                req.Content <- content
+
+                // Resolve mutable credential authority at the last application-controlled boundary before external IO.
+                // Body compression and request-content construction deliberately happen before this thunk is evaluated.
+                let authorization = authorize ()
+
+                for k, v in authorization.headers do
                     req.Headers.TryAddWithoutValidation(k, v) |> ignore
 
-                req.Content <- content
                 let! resp = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
 
                 if resp.IsSuccessStatusCode then
@@ -407,16 +333,10 @@ module ModelCommon =
                     let code = int resp.StatusCode
                     resp.Dispose()
 
-                    let usageLimit429 = code = 429 && isUsageLimit body
+                    let message = if body.Length > 300 then body.Substring(0, 300) else body
 
-                    let message =
-                        if usageLimit429 then usageLimitMessage body
-                        elif body.Length > 300 then body.Substring(0, 300)
-                        else body
-
-                    if isContextOverflow code body then
-                        return raise (InvalidOperationException("context window exceeded: " + message))
-                    elif code = 401 then
+                    if code = 401 then
+                        authorization.onUnauthorized |> Option.iter (fun recover -> recover ())
                         return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" message))
                     else
                         return failwithf "provider HTTP %d: %s" code message
@@ -429,14 +349,25 @@ module ModelCommon =
     let readSse
         (maxResponseBytes: int)
         (url: string)
-        (headers: (string * string) list)
+        (authorize: unit -> RequestAuthorization)
         (body: string)
         (compress: bool)
         (onData: string -> bool)
         (ct: Threading.CancellationToken)
         : Task<unit> =
         task {
-            use! resp = sendOnce maxResponseBytes url (("Accept", "text/event-stream") :: headers) body compress ct
+            use! resp =
+                sendOnce
+                    maxResponseBytes
+                    url
+                    (fun () ->
+                        let authorization = authorize ()
+
+                        { authorization with
+                            headers = ("Accept", "text/event-stream") :: authorization.headers })
+                    body
+                    compress
+                    ct
 
             do! HttpBody.readSse maxResponseBytes resp.Content onData ct
         }

@@ -258,6 +258,8 @@ adapter also requires `maxTokens`, while OpenAI adapters allow it to be omitted.
 An active profile must exist, use a supported provider kind, and name the required
 credential source. If its environment key or ChatGPT session is unavailable,
 startup fails; only an absent active provider selects the local stub.
+A `baseUrl` override changes only the endpoint; it must implement the selected
+kind's request, response, and authentication contract.
 `openai-chatgpt` uses subscription authentication against the fixed ChatGPT
 Codex backend, so its `baseUrl`, `keyEnv`, and `maxTokens` fields must be omitted
 entirely; explicit null, empty, or whitespace values are not absence.
@@ -266,9 +268,17 @@ omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empt
 `CODEX_HOME` must be absolute and is normalized before use.
 Startup performs no provider metadata request outside a model attempt. API keys
 are read only from environment variables; ChatGPT credentials come only from
-the selected auth file. A successful token refresh is merged with the current
-credential and atomically persisted back to that file, preserving unrelated
-Codex fields. Frame fit (I4) and provider
+the selected auth file. Each dispatch follows rotations for the fixed
+account/user/workspace principal and stops if the file is removed, malformed, or
+selects another principal. A successful token refresh is merged and atomically
+replaces the file only after rechecking the complete credential that authorized
+it, preserving unrelated Codex fields. Galatea instances serialize refreshes
+with a sibling lock, but Codex does not participate in that lock: the final
+compare and replace are therefore not a cross-process CAS, and an external file
+mutation in that narrow interval can be overwritten. Where strict single-writer
+behavior is required, sign in through Codex under a dedicated `CODEX_HOME`,
+select that `auth.json`, and do not run another Codex process against the same
+credential store while Galatea is using it. Frame fit (I4) and provider
 rejection, credential principals, and artifact lineage (I2) are owned by
 ARCHITECTURE.md.
 

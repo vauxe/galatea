@@ -484,7 +484,9 @@ module OpenAiChat =
                 readSse
                     maxResponseBytes
                     url
-                    headers
+                    (fun () ->
+                        { headers = headers
+                          onUnauthorized = None })
                     body
                     false
                     (fun payload ->
