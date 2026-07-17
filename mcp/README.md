@@ -30,9 +30,15 @@ In-repo servers are standalone stdio JSON-RPC 2.0 processes:
 - complete protocol messages capped at 16 MiB and at most one active tool call.
 
 Galatea can also mount owner-trusted MCP Streamable HTTP endpoints through `url`; responses may be JSON or `text/event-stream`.
-The App applies its configured MCP call deadline and complete-message byte limit
-to both stdio and HTTP transports; an oversized or malformed response fails the
-mount or call rather than entering semantic history as a partial value.
+The App applies its configured MCP call deadline to both transports. The byte
+limit applies to one stdio message, one HTTP JSON body, or the aggregate body of
+one HTTP SSE response; an oversized or malformed response fails the mount or
+call rather than entering semantic history as a partial value.
+On either transport the client answers the base `ping` request, returns a
+JSON-RPC error for unsupported server-initiated methods, and bounds reverse
+requests while keeping them correlated with their originating call.
+If a stateful HTTP server rejects an expired session with 404, that call is not
+replayed; the next owner-initiated call starts a new session first.
 
 Factor the reusable module into a shared library when a second in-repo server needs it.
 
@@ -40,8 +46,9 @@ Factor the reusable module into a shared library when a second in-repo server ne
 
 Wraps the Claude Code CLI as delegable tools:
 
-- `claude`: start a one-shot task and return the answer plus a `session_id: <id>` line.
-- `claude_reply`: continue a prior Claude session by `session_id`.
+- `claude`: start a one-shot task and return the answer plus `session_id` and
+  resolved `cwd` lines.
+- `claude_reply`: continue a prior Claude session using both returned values.
 
 It runs the owner's installed `claude` binary. It does not log in, impersonate, or manage credentials.
 
@@ -50,8 +57,10 @@ Environment:
 - `GALATEA_CLAUDE_BIN`: binary path, default `claude`.
 - `GALATEA_CLAUDE_TIMEOUT_SECONDS`: subprocess timeout, default `600`.
 
-Claude stdout and stderr are each captured under the same 16 MiB bound. An
-overflow or malformed UTF-8 stream fails the tool result as a whole.
+Prompts are written to the CLI's redirected stdin (never argv or the MCP JSON-RPC
+stream) under Galatea's decimal 10 MB piped-input boundary. Claude stdout and stderr
+are each captured under the same 16 MiB bound. An overflow or malformed UTF-8
+stream fails the tool result as a whole.
 
 Example tool access entry:
 

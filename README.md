@@ -35,8 +35,8 @@ Without provider config, the app uses the honest stub model adapter. To use a
 real provider, copy `galatea.config.example.json` to
 `~/.config/galatea/config.json` (or pass its path with `--config`), choose an
 active provider profile, and configure its credential source. API-key profiles
-name an environment variable with `keyEnv`; `openai-chatgpt` reuses a Codex
-login session. Configuration rules, provider requirements, and tool-access
+name an environment variable with `keyEnv`; the `openai-chatgpt` kinds reuse a
+Codex login session. Configuration rules, provider requirements, and tool-access
 entries are specified in
 [docs/layout-and-config.md](docs/layout-and-config.md); configuration stores
 credential references, never secret values.
@@ -85,9 +85,9 @@ Implemented:
   byte limits, per-input byte limits, bounded ingress with backpressure,
   budget-bounded live semantic history, and an explicit per-activation cadence
   pause.
-- Native provider adapters: OpenAI Chat Completions, Anthropic Messages,
-  OpenAI Responses, and OpenAI ChatGPT-over-Responses (ChatGPT subscription
-  via `codex login`, no API key).
+- Native provider adapters: conservative OpenAI-compatible Chat Completions,
+  Anthropic Messages, OpenAI Responses, and OpenAI ChatGPT-over-Responses
+  standard/Lite wires (ChatGPT subscription via `codex login`, no API key).
 
 Deferred:
 

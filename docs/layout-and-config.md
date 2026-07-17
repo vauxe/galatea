@@ -260,31 +260,58 @@ credential source. If its environment key or ChatGPT session is unavailable,
 startup fails; only an absent active provider selects the local stub.
 A `baseUrl` override changes only the endpoint; it must implement the selected
 kind's request, response, and authentication contract.
-`openai-chatgpt` uses subscription authentication against the fixed ChatGPT
-Codex backend, so its `baseUrl`, `keyEnv`, and `maxTokens` fields must be omitted
-entirely; explicit null, empty, or whitespace values are not absence.
+The `openai` kind is the compatibility path for legacy Chat Completions
+endpoints. It sends the common streaming `messages`/`tools` contract and the
+legacy `max_tokens` field when configured, without requiring OpenAI-specific
+cache or stream-usage extensions. Text-only user content uses the legacy string
+shape; native image input opts into content-part arrays. The redundant
+`tool_choice: "auto"` field is omitted because `auto` is already the default when
+tools are present. Use `openai-responses` for the current OpenAI API and
+reasoning models; there is no automatic fallback between the two wires, because
+a second dispatch could spend twice and violate invariant I2.
+`openai-chatgpt` and `openai-chatgpt-lite` use subscription authentication
+against the fixed ChatGPT Codex backend. The first selects Codex's standard
+Responses request; the second selects Responses Lite, where tools and developer
+instructions move into `input` and parallel tool calls are disabled. The owner
+selects this wire explicitly from current provider/model information; Galatea
+does not guess from a model name, fetch a model catalog at startup, or retry on
+the other wire. For both kinds, `baseUrl`, `keyEnv`, and `maxTokens` must be
+omitted entirely; explicit null, empty, or whitespace values are not absence.
 Its optional `authFile` follows the absolute-path rule above. When `authFile` is
 omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empty
 `CODEX_HOME` must be absolute and is normalized before use.
 Startup performs no provider metadata request outside a model attempt. API keys
 are read only from environment variables; ChatGPT credentials come only from
-the selected auth file. Each dispatch follows rotations for the fixed
-account/user/workspace principal and stops if the file is removed, malformed, or
-selects another principal. A successful token refresh is merged and atomically
-replaces the file only after rechecking the complete credential that authorized
-it, preserving unrelated Codex fields. Galatea instances serialize refreshes
-with a sibling lock, but Codex does not participate in that lock: the final
-compare and replace are therefore not a cross-process CAS, and an external file
-mutation in that narrow interval can be overwritten. Where strict single-writer
-behavior is required, sign in through Codex under a dedicated `CODEX_HOME`,
-select that `auth.json`, and do not run another Codex process against the same
-credential store while Galatea is using it. Frame fit (I4) and provider
-rejection, credential principals, and artifact lineage (I2) are owned by
-ARCHITECTURE.md.
+the selected auth file. Startup binds its token snapshot to Codex's optional
+account ID, optional user ID, and workspace class; the routing header is omitted
+when the stored account ID is absent. Refresh is asynchronous: cancellation is
+honored before the token request starts, and the token HTTP exchange has its
+own 20-second deadline. Once an exchange returns a rotation, the short local
+writeback is intentionally uncancellable so the rotated refresh token is not
+lost. A provider 401 never replays the model request. It may refresh and persist
+that request's rejected credential once before bounded diagnostic handling
+finishes the failed call; otherwise the next Runtime-owned attempt refreshes
+before dispatch. A successful same-principal refresh patches the selected file
+by atomic replacement while preserving unrelated Codex fields. If the file no
+longer contains the snapshot being refreshed, the provider stops and requires
+restart after the owner resolves the credential.
+Only the managed ChatGPT authority fields Galatea consumes are interpreted;
+other Codex fields remain opaque and are preserved rather than acquiring a
+second local schema.
+Galatea adds no private lock that Codex would ignore: the selected `auth.json`
+must have one writer while Galatea is running. Use a dedicated `CODEX_HOME` when
+Codex and Galatea would otherwise refresh the same file concurrently. Frame fit
+(I4) and provider rejection, credential principals, and artifact lineage (I2)
+are owned by ARCHITECTURE.md.
 
 For every provider profile, `reasoningEffort` optionally overrides the
 provider/model default. On Anthropic it controls output effort without enabling
-a thinking mode.
+a thinking mode, and the adapter does not opt into prompt caching without an
+owner policy. On the legacy `openai` compatibility path, configure effort only
+when the selected endpoint explicitly supports that extension. For both
+ChatGPT subscription kinds, `ultra` follows Codex's provider wire and is sent as
+`max`; it does not enable Codex's proactive multi-agent mode, and Galatea's
+[`spawn`](#joined-scratch-spawn) remains a joined App effect chosen by the model.
 
 ## Resource Envelope
 
@@ -294,9 +321,9 @@ Every value must be positive.
 
 | field | default | meaning |
 |---|---:|---|
-| `modelTimeoutSec` | 600 | Wall-clock deadline for one provider call, including its response body. |
+| `modelTimeoutSec` | 600 | Wall-clock deadline for one provider call, including its response body. A ChatGPT token exchange already started when this deadline fires may finish under its own 20-second network deadline; a returned rotation then performs short uncancellable local writeback and cannot redispatch the model request. |
 | `mcpTimeoutSec` | 600 | Wall-clock deadline for one MCP protocol call; startup mounting also has a 30-second total handshake deadline. |
-| `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response or MCP HTTP/stdio protocol message. |
+| `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response, MCP stdio message, MCP JSON body, or aggregate MCP SSE response. |
 | `maxIngressBytes` | 16,777,216 | Maximum complete UTF-8 console line or `@image` file. |
 | `maxCadenceSteps` | 128 | Maximum due model/tool actions completed by one loop activation. |
 | `ingressCapacity` | 64 | Accepted console inputs that may wait for the single semantic writer. |
