@@ -9,7 +9,7 @@ module ModelRegistry =
 
     open ModelCommon
 
-    // Where a provider's ChatGPT-subscription credential lives (openai-chatgpt only). `authFile` overrides the default
+    // Where a ChatGPT-subscription provider's credential lives. `authFile` overrides the default
     // ~/.codex/auth.json (honoring $CODEX_HOME). The owner creates this file with `codex login`; Galatea reads it and
     // atomically persists token rotations returned by the credential authority.
     let private codexAuthPath (p: ProviderConfig) : string =
@@ -21,7 +21,8 @@ module ModelRegistry =
     // (auth.json) for the subscription kind. An explicit selection without it rejects startup.
     let private authAvailable (p: ProviderConfig) : bool =
         match p.kind with
-        | OpenAiChatGptKind -> CodexAuth.available (codexAuthPath p)
+        | OpenAiChatGptKind
+        | OpenAiChatGptLiteKind -> CodexAuth.available (codexAuthPath p)
         | _ -> Config.resolveKey p |> Option.isSome
 
     let activeKind (cfg: ModelConfig) : ProviderKind option =
@@ -44,7 +45,8 @@ module ModelRegistry =
         | OpenAiChatKind
         | OpenAiResponsesKind -> "https://api.openai.com/v1"
         | AnthropicKind -> "https://api.anthropic.com"
-        | OpenAiChatGptKind -> OpenAiResponses.chatGptBaseUrl
+        | OpenAiChatGptKind
+        | OpenAiChatGptLiteKind -> OpenAiResponses.chatGptBaseUrl
 
     type ModelReadiness =
         | NoProviderSelected
@@ -77,7 +79,7 @@ module ModelRegistry =
             | Some configured when authAvailable configured -> ProviderReady
             | Some configured ->
                 let why =
-                    if configured.kind = OpenAiChatGptKind then
+                    if configured.kind = OpenAiChatGptKind || configured.kind = OpenAiChatGptLiteKind then
                         "no ChatGPT session found — run `codex login` (or set authFile)"
                     else
                         "its key environment variable is unset"
@@ -173,14 +175,23 @@ module ModelRegistry =
                         p.reasoningEffort
                         reportUsage
                 | None -> invalidOp "active anthropic provider has no maxTokens"
-            | OpenAiChatGptKind ->
-                // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json), refreshing as
-                // needed. A 401 prepares fresh credentials but is surfaced so Runtime owns any later redispatch. Same
-                // Responses wire as OpenAiResponses, pointed at the
-                // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire); an absent
-                // reasoningEffort leaves the selected model's provider default untouched.
+            | OpenAiChatGptKind
+            | OpenAiChatGptLiteKind ->
+                // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json). A 401 may
+                // refresh the rejected request's captured bearer, but always surfaces without model redispatch. The
+                // ChatGPT target shares Responses request semantics but owns its lean Codex stream decoder and fields.
+                // maxTokens is forced to None; absent reasoningEffort leaves the selected model's provider default.
                 match CodexAuth.createSource maxResponseBytes (codexAuthPath p) "galatea" with
                 | Some src ->
-                    OpenAiResponses.createChatGpt p.model maxResponseBytes src blobs p.reasoningEffort reportUsage
-                | None -> invalidOp "active openai-chatgpt credential became unavailable during startup"
+                    if kind = OpenAiChatGptLiteKind then
+                        OpenAiResponses.createChatGptLite
+                            p.model
+                            maxResponseBytes
+                            src
+                            blobs
+                            p.reasoningEffort
+                            reportUsage
+                    else
+                        OpenAiResponses.createChatGpt p.model maxResponseBytes src blobs p.reasoningEffort reportUsage
+                | None -> invalidOp "active ChatGPT subscription credential became unavailable during startup"
         | None -> invalidOp "active provider profile is missing"

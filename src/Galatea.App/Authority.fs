@@ -39,7 +39,8 @@ module Authority =
 
         let baseUrl, keyEnv, maxTokens, authFile =
             match provider.kind with
-            | OpenAiChatGptKind -> None, None, None, provider.authFile
+            | OpenAiChatGptKind
+            | OpenAiChatGptLiteKind -> None, None, None, provider.authFile
             | _ -> provider.baseUrl, provider.keyEnv, provider.maxTokens, None
 
         Canonical.fields

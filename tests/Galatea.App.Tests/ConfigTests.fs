@@ -67,20 +67,32 @@ let ``Config projects validated provider fields without string sentinels`` () =
         (fun () -> Config.parse """{"model":{"active":""}}""" |> ignore)
         "a present blank active profile must not collapse to absence"
 
+let ``Config uses a distinct kind for the Responses Lite subscription wire`` () =
+    let cfg =
+        Config.parse
+            """{"model":{"active":"lite","providers":{"lite":{"kind":"openai-chatgpt-lite","model":"gpt-5.6-sol","contextWindow":372000}}}}"""
+
+    Expect.equal
+        cfg.providers.["lite"].kind
+        OpenAiChatGptLiteKind
+        "request dialect selection is explicit owner configuration, not a model-name guess"
+
 let ``Config rejects endpoint overrides for openai-chatgpt`` () =
-    for baseUrl in
-        [ "\"https://attacker.example/v1\""
-          "\"https://chatgpt.com/backend-api/codex\""
-          "null" ] do
-        Expect.throws
-            (fun () ->
-                Config.parse (
-                    sprintf
-                        """{"model":{"active":"subscription","providers":{"subscription":{"kind":"openai-chatgpt","model":"m","baseUrl":%s,"contextWindow":16000}}}}"""
-                        baseUrl
-                )
-                |> ignore)
-            "a ChatGPT subscription credential can only target the fixed Codex backend"
+    for kind in [ "openai-chatgpt"; "openai-chatgpt-lite" ] do
+        for baseUrl in
+            [ "\"https://attacker.example/v1\""
+              "\"https://chatgpt.com/backend-api/codex\""
+              "null" ] do
+            Expect.throws
+                (fun () ->
+                    Config.parse (
+                        sprintf
+                            """{"model":{"active":"subscription","providers":{"subscription":{"kind":"%s","model":"m","baseUrl":%s,"contextWindow":16000}}}}"""
+                            kind
+                            baseUrl
+                    )
+                    |> ignore)
+                "a ChatGPT subscription credential can only target the fixed Codex backend"
 
 let ``Config accepts a reasoning effort override for every provider interface`` () =
     let cfg =
@@ -851,6 +863,9 @@ let tests =
                 testCase
                     "Config projects validated provider fields without string sentinels"
                     ``Config projects validated provider fields without string sentinels``
+                testCase
+                    "Config uses a distinct kind for the Responses Lite subscription wire"
+                    ``Config uses a distinct kind for the Responses Lite subscription wire``
                 testCase
                     "Config rejects endpoint overrides for openai-chatgpt"
                     ``Config rejects endpoint overrides for openai-chatgpt``

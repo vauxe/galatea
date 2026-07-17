@@ -83,6 +83,15 @@ let ``renderSystem renders the framed system verbatim`` () =
         (fun () -> ModelCommon.validateFrameBlobs (blobsTmp ()) referenced |> _.Result)
         "provider admission must stop when an exact-content handle is not recallable"
 
+    let image =
+        { hash = String.replicate 64 "b"
+          mediaType = "image/png"
+          byteLength = 1L }
+
+    Expect.throws
+        (fun () -> ModelCommon.renderSystem { p with system = [ Image image ] } |> ignore)
+        "a text-only system field must not replace a standing image with a marker"
+
 let ``openAiMessages lays out native multi-message and pairs a ToolCall to its ToolResult by the shell's ToolCallId``
     ()
     =
@@ -395,14 +404,20 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
     // need not know any model's limit)
     Expect.isFalse
         ((OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) None None).Contains
-            "max_completion_tokens")
+            "max_tokens")
         "OpenAI omits the cap when the owner provisioned none"
-    // OpenAI, set → the owner's cap is sent as max_completion_tokens (max_tokens is deprecated and rejected by
-    // reasoning models)
+    // The `openai` kind is the compatibility adapter. Keep its wire on the legacy field shared by old third-party
+    // Chat Completions implementations; current OpenAI reasoning models use the `openai-responses` kind instead.
     Expect.stringContains
         (OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) (Some 4096) None)
-        "\"max_completion_tokens\":4096"
+        "\"max_tokens\":4096"
         "OpenAI sends the owner's cap when set"
+
+    Expect.isFalse
+        ((OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) (Some 4096) None)
+            .Contains
+            "max_completion_tokens")
+        "the compatibility adapter does not require the newer OpenAI-only cap field"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
     let an =
         Anthropic.anthropicBody
@@ -415,7 +430,7 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
 
     Expect.stringContains an "\"max_tokens\":4096" "Anthropic always sends max_tokens"
 
-let ``the Anthropic body uses automatic caching as part of its official request shape`` () =
+let ``the Anthropic body does not opt into prompt caching without owner policy`` () =
     let blobs = blobsTmp ()
 
     let msgs = (Anthropic.anthropicMessages blobs [ userMessage "x" "hi" ]).Result
@@ -426,19 +441,18 @@ let ``the Anthropic body uses automatic caching as part of its official request 
     use document = System.Text.Json.JsonDocument.Parse body
     let root = document.RootElement
 
-    Expect.equal
-        (root.GetProperty("cache_control").GetProperty("type").GetString())
-        "ephemeral"
-        "the Anthropic dialect enables automatic caching at the request level"
+    Expect.isFalse
+        (root.TryGetProperty("cache_control") |> fst)
+        "prompt caching is an optional billed policy, not an implicit transport default"
 
     Expect.equal
         (root.GetProperty("system").GetString())
         "the frame"
-        "automatic caching does not change the system representation"
+        "omitting caching does not change the system representation"
 
     Expect.isFalse
         (root.GetProperty("messages").GetRawText().Contains "cache_control")
-        "automatic caching does not inject explicit block breakpoints"
+        "no hidden cache breakpoint is injected into message content"
 
 let ``the Anthropic body sends effort without choosing a thinking mode`` () =
     let blobs = blobsTmp ()
@@ -498,26 +512,36 @@ let ``Anthropic preserves adjacent tool-result and input messages for the provid
     Expect.stringContains body "tool_result" "the tool result is preserved"
     Expect.stringContains body "and now?" "the following user text is preserved"
 
-let ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame`` () =
+let ``the OpenAI compatibility body omits optional OpenAI-only extensions`` () =
     let blobs = blobsTmp ()
     let msgs = (OpenAiChat.openAiMessages blobs [ userMessage "x" "hi" ]).Result
-    // extract the prompt_cache_key VALUE (whole-body equality would be satisfied by the system message alone, which
-    // embeds the frame — so it would not isolate the key; parse it out and compare the key itself)
-    let keyOf (frame: string) =
-        let body =
-            OpenAiChat.openAiBody "m" frame msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) None None
 
-        use doc = System.Text.Json.JsonDocument.Parse body
-        doc.RootElement.GetProperty("prompt_cache_key").GetString()
+    let legacyCatalog =
+        ToolCatalog.create
+            [ { tool = ToolName "lookup"
+                description = "look up an item"
+                schema = None } ]
 
-    Expect.equal (keyOf "frame A") (keyOf "frame A") "the same frame yields the same cache key (stable across messages)"
+    let body =
+        OpenAiChat.openAiBody "m" "frame" msgs (OpenAiChat.openAiTools legacyCatalog) None None
 
-    Expect.notEqual
-        (keyOf "frame A")
-        (keyOf "frame B")
-        "a different frame yields a different cache key (derived from the frame)"
+    use doc = System.Text.Json.JsonDocument.Parse body
 
-let ``a tool result image renders natively where supported and keeps a hashed handle in every dialect`` () =
+    let fields = doc.RootElement.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
+
+    Expect.equal
+        fields
+        (Set.ofList [ "messages"; "model"; "stream"; "tools" ])
+        "a strict legacy endpoint receives no redundant optional fields"
+
+    let user = doc.RootElement.GetProperty("messages").EnumerateArray() |> Seq.item 1
+
+    Expect.equal
+        (user.GetProperty("content").ValueKind)
+        JsonValueKind.String
+        "a text-only legacy message uses the original string content shape"
+
+let ``tool-result images render natively where supported and stop on a text-only wire`` () =
     let blobs = blobsTmp ()
     let bytes = [| 1uy; 2uy; 3uy |]
     let b = (blobs.put "image/png" bytes).Result
@@ -550,20 +574,10 @@ let ``a tool result image renders natively where supported and keeps a hashed ha
         an
         (sprintf "[image %s image/png %d]" b.hash b.byteLength)
         "Anthropic also keeps the copyable handle so the model can remember the image later"
-    // OpenAI: tool content is a string, but the image marker carries the FULL hash (recallable), not just the media type
-    let oa =
-        OpenAiChat.openAiBody
-            "m"
-            "sys"
-            (OpenAiChat.openAiMessages blobs recent).Result
-            (OpenAiChat.openAiTools (ToolCatalog.create []))
-            None
-            None
 
-    Expect.stringContains
-        oa
-        (sprintf "[image %s image/png %d]" b.hash b.byteLength)
-        "OpenAI tool content keeps a hashed handle (the wire can't carry the image natively)"
+    Expect.throws
+        (fun () -> OpenAiChat.openAiMessages blobs recent |> _.GetAwaiter().GetResult() |> ignore)
+        "Chat Completions tool messages are text-only, so an image result must stop instead of becoming a marker"
 
     let responses =
         OpenAiResponses.responsesBody
@@ -581,6 +595,54 @@ let ``a tool result image renders natively where supported and keeps a hashed ha
         responses
         (sprintf "[image %s image/png %d]" b.hash b.byteLength)
         "Responses also keeps the copyable image handle"
+
+let ``Anthropic preserves native image evidence on an uncertain tool outcome`` () =
+    let blobs = blobsTmp ()
+    let bytes = [| 4uy; 5uy; 6uy |]
+    let evidence = (blobs.put "image/png" bytes).Result
+    let callId = testCallId (0, 1)
+
+    let recent =
+        [ { source = None
+            role = Agent
+            content = [ presentedCall (callId, ToolName "inspect", ToolArgs "{}") ]
+            artifact = None }
+          { source = None
+            role = Tool
+            content =
+              [ presentedResult (
+                    callId,
+                    ToolName "inspect",
+                    Uncertain
+                        { stage = ResponseReceived
+                          code = "ambiguous"
+                          detail = "response may have completed"
+                          evidence = Some evidence }
+                ) ]
+            artifact = None } ]
+
+    let body = Anthropic.anthropicMessages blobs recent |> _.Result |> Json.serialize
+    Expect.stringContains body "\"is_error\":true" "uncertainty remains a failed native tool result"
+    Expect.stringContains body "\"type\":\"image\"" "image evidence remains a native content block"
+    Expect.stringContains body (Convert.ToBase64String bytes) "the evidence bytes reach the model"
+
+let ``ChatGPT continuation strips provider item ids only from the outbound clone`` () =
+    let message =
+        { source = None
+          role = Agent
+          content = [ messageText "kept" ]
+          artifact =
+            Some
+                """[{"id":"msg_provider","type":"message","role":"assistant","content":[{"type":"output_text","text":"kept"}]}]""" }
+
+    let input =
+        OpenAiResponses.chatGptInput (blobsTmp ()) [ message ]
+        |> _.Result
+        |> List.toArray
+        |> Json.serialize
+
+    Expect.isFalse (input.Contains "msg_provider") "store:false ChatGPT replay does not send provider item ids"
+    Expect.stringContains input "\"text\":\"kept\"" "stripping an id does not alter the accepted semantic item"
 
 let ``provider adapters reject an orphaned tool result instead of silently dropping semantic content`` () =
     let blobs = blobsTmp ()
@@ -1210,7 +1272,7 @@ let ``the Responses body uses stateless reasoning defaults and only sends config
     Expect.stringContains
         on
         "\"include\":[\"reasoning.encrypted_content\"]"
-        "encrypted reasoning is requested explicitly — stateless continuation depends on it, not on store:false"
+        "the stateless continuation field is explicit and matches the Codex request contract"
 
     let off =
         OpenAiResponses.responsesBody
@@ -1231,6 +1293,84 @@ let ``the Responses body uses stateless reasoning defaults and only sends config
         off
         "\"include\":[\"reasoning.encrypted_content\"]"
         "encrypted reasoning is requested even when no effort override is configured"
+
+let ``ChatGPT standard and Responses Lite bodies keep their distinct Codex wire contracts`` () =
+    let tools =
+        OpenAiResponses.responsesTools (ToolCatalog.create [ ToolDefinition.create (ToolName "lookup") "lookup" None ])
+
+    let user =
+        box
+            {| ``type`` = "message"
+               role = "user"
+               content =
+                [| box
+                       {| ``type`` = "input_text"
+                          text = "hello" |} |] |}
+
+    let standard =
+        OpenAiResponses.chatGptBody false "cache" "model" "instructions" [ user ] tools (Some "medium")
+
+    use standardDocument = JsonDocument.Parse standard
+    let standardRoot = standardDocument.RootElement
+    Expect.equal (standardRoot.GetProperty("instructions").GetString()) "instructions" "standard instructions"
+    Expect.equal (standardRoot.GetProperty("tools").GetArrayLength()) 1 "standard tools stay top-level"
+    Expect.isTrue (standardRoot.GetProperty("parallel_tool_calls").GetBoolean()) "standard calls may be parallel"
+
+    let developer =
+        box
+            {| ``type`` = "message"
+               role = "developer"
+               content =
+                [| box
+                       {| ``type`` = "input_text"
+                          text = "instructions" |} |] |}
+
+    let lite =
+        OpenAiResponses.chatGptBody true "cache" "model" "" [ developer; user ] tools (Some "medium")
+
+    use liteDocument = JsonDocument.Parse lite
+    let liteRoot = liteDocument.RootElement
+    Expect.isFalse (liteRoot.TryGetProperty("instructions") |> fst) "Lite has no top-level instructions"
+    Expect.isFalse (liteRoot.TryGetProperty("tools") |> fst) "Lite has no top-level tools"
+    Expect.isFalse (liteRoot.GetProperty("parallel_tool_calls").GetBoolean()) "Lite disables parallel calls"
+    Expect.equal (liteRoot.GetProperty("reasoning").GetProperty("context").GetString()) "all_turns" "Lite context"
+
+    let liteInput = liteRoot.GetProperty("input").EnumerateArray() |> Seq.toArray
+    Expect.equal (liteInput.[0].GetProperty("type").GetString()) "additional_tools" "Lite embeds tools first"
+    Expect.equal (liteInput.[0].GetProperty("role").GetString()) "developer" "embedded tool authority"
+    Expect.equal (liteInput.[0].GetProperty("tools").GetArrayLength()) 1 "all tools are embedded"
+    Expect.equal (liteInput.[1].GetProperty("role").GetString()) "developer" "instructions are input"
+
+let ``ChatGPT subscription maps Ultra to Max only on its provider wire`` () =
+    let tools = OpenAiResponses.responsesTools (ToolCatalog.create [])
+
+    let effortOf (body: string) =
+        use document = JsonDocument.Parse body
+        document.RootElement.GetProperty("reasoning").GetProperty("effort").GetString()
+
+    Expect.equal
+        (OpenAiResponses.chatGptBody false "cache" "model" "" [] tools (Some "ultra")
+         |> effortOf)
+        "max"
+        "Codex sends max for Ultra on the standard ChatGPT wire"
+
+    Expect.equal
+        (OpenAiResponses.chatGptBody true "cache" "model" "" [] tools (Some "ultra")
+         |> effortOf)
+        "max"
+        "Codex sends max for Ultra on the Responses Lite wire"
+
+    Expect.equal
+        (OpenAiResponses.chatGptBody false "cache" "model" "" [] tools (Some "medium")
+         |> effortOf)
+        "medium"
+        "ordinary subscription efforts remain unchanged"
+
+    Expect.equal
+        (OpenAiResponses.responsesBody "model" "" [] tools None (Some "ultra")
+         |> effortOf)
+        "ultra"
+        "the API-key Responses wire remains owner- and endpoint-defined"
 
 let ``responsesInput carries an input image as a native input_image plus a copyable handle marker`` () =
     let blobs = blobsTmp ()
@@ -1272,9 +1412,35 @@ let private fakeJwt (exp: int64) (accountId: string) =
 
     sprintf "%s.%s.sig" header payload
 
-let private authJson (accessJwt: string) =
-    let accountId = CodexAuth.accountIdOf accessJwt
+let private fakePrincipalJwt (exp: int64) (accountId: string) (userId: string) =
+    let header = b64url """{"alg":"none","typ":"JWT"}"""
 
+    let payload =
+        b64url (
+            sprintf
+                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":%s,"chatgpt_user_id":%s}}"""
+                exp
+                (JsonSerializer.Serialize accountId)
+                (JsonSerializer.Serialize userId)
+        )
+
+    sprintf "%s.%s.sig" header payload
+
+let private fakeFedRampJwt (exp: int64) (accountId: string) (fedRamp: bool) =
+    let header = b64url """{"alg":"none","typ":"JWT"}"""
+
+    let payload =
+        b64url (
+            sprintf
+                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":%s,"chatgpt_account_is_fedramp":%s}}"""
+                exp
+                (JsonSerializer.Serialize accountId)
+                (if fedRamp then "true" else "false")
+        )
+
+    sprintf "%s.%s.sig" header payload
+
+let private authJson accountId (accessJwt: string) =
     sprintf
         """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt-123","account_id":"%s"},"last_refresh":"2026-01-01T00:00:00Z"}"""
         accessJwt
@@ -1301,1331 +1467,658 @@ let private mkTokens acc rf acct : CodexAuth.Tokens =
     { idToken = acc
       accessToken = acc
       refreshToken = rf
-      accountId = acct
+      accountId = Some acct
       refreshAfter = CodexAuth.expiryOf acc |> Option.map (fun expires -> expires.AddMinutes -5.0) }
 
-let private sourceAuthorization (source: CodexAuth.Source) = source.authorize ()
+let private sourceAuthorization (source: CodexAuth.Source) =
+    source.authorize Threading.CancellationToken.None |> _.GetAwaiter().GetResult()
+
 let private sourceHeaders source = (sourceAuthorization source).headers
 
-let ``CodexAuth decodes the JWT exp and the ChatGPT account id from the access token`` () =
-    let jwt = fakeJwt 1893456000L "acct_ABC" // 2030-01-01
+let private recoverUnauthorized (authorization: ModelCommon.RequestAuthorization) =
+    authorization.onUnauthorized
+    |> Option.defaultWith (fun () -> failtest "expected 401 recovery")
+    |> fun recover -> recover().GetAwaiter().GetResult()
+
+let ``CodexAuth decodes only the access-token expiry needed for refresh scheduling`` () =
+    let jwt = fakeJwt 1893456000L "acct_ABC"
 
     Expect.equal
         (CodexAuth.expiryOf jwt)
         (Some(DateTimeOffset.FromUnixTimeSeconds 1893456000L))
-        "exp decoded from the JWT payload"
+        "the access-token expiry is available for proactive refresh"
 
-    Expect.equal (CodexAuth.accountIdOf jwt) "acct_ABC" "account id decoded from the auth claim"
-    // a non-JWT / malformed token yields no exp and no account id (forcing fallback/rejection) — never throws
-    Expect.equal (CodexAuth.expiryOf "not-a-jwt") None "a malformed token has no exp"
-    Expect.equal (CodexAuth.accountIdOf "not-a-jwt") "" "a malformed token has no account id"
+    Expect.equal (CodexAuth.expiryOf "not-a-jwt") None "malformed tokens are total"
 
-let ``CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.json`` () =
-    let jwt = fakeJwt 1893456000L "acct_ABC"
+    let segments = jwt.Split '.'
 
-    match CodexAuth.parse (authJson jwt) with
-    | Some t ->
-        Expect.equal t.idToken jwt "the raw identity token is retained for Codex-compatible persistence"
-        Expect.equal t.accessToken jwt "access token read from tokens"
-        Expect.equal t.refreshToken "rt-123" "refresh token read from tokens"
-        Expect.equal t.accountId "acct_ABC" "matching file and token account ids define one authority"
-    | None -> failwith "expected a ChatGPT session to parse"
-    // account id falls back to the JWT claim when the file omits it
-    let noAcctJwt = fakeJwt 1893456000L "acct_JWT"
-
-    let noAcct =
-        sprintf
-            """{"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-            noAcctJwt
-            noAcctJwt
+    let nonCanonical =
+        segments[0] + "." + segments[1].Insert(1, "    ") + "." + segments[2]
 
     Expect.equal
-        (CodexAuth.parse noAcct |> Option.map (fun t -> t.accountId))
-        (Some "acct_JWT")
-        "account id derived from the token when the file omits it"
-
-    Expect.isNone
-        (CodexAuth.parse (
-            sprintf
-                """{"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_OTHER"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-                noAcctJwt
-                noAcctJwt
-        ))
-        "conflicting file and token account ids cannot be combined into one credential"
-
-    Expect.isNone
-        (CodexAuth.parse (
-            sprintf
-                """{"tokens":{"access_token":"%s","refresh_token":"rt","account_id":"acct_JWT"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-                noAcctJwt
-        ))
-        "current Codex ChatGPT credentials require an identity token"
-
-    Expect.isNone
-        (CodexAuth.parse (
-            sprintf
-                """{"tokens":{"id_token":"not-a-jwt","access_token":"%s","refresh_token":"rt","account_id":"acct_JWT"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-                noAcctJwt
-        ))
-        "an invalid identity token cannot define a credential principal"
-
-    for conflicting in
-        [ sprintf
-              """{"auth_mode":"apikey","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JWT"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-              noAcctJwt
-              noAcctJwt
-          sprintf
-              """{"OPENAI_API_KEY":"sk-owner","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JWT"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-              noAcctJwt
-              noAcctJwt
-          sprintf
-              """{"auth_mode":"chatgptAuthTokens","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JWT"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-              noAcctJwt
-              noAcctJwt ] do
-        Expect.isNone
-            (CodexAuth.parse conflicting)
-            "residual OAuth tokens cannot override the owner-selected Codex auth mode"
-    // an api-key-only auth.json (no tokens object) is NOT a subscription credential
-    Expect.equal
-        (CodexAuth.parse """{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x"}""")
+        (CodexAuth.expiryOf nonCanonical)
         None
-        "an api-key-only auth.json is not a ChatGPT session"
+        "JWT payloads use canonical unpadded base64url rather than permissive standard Base64"
 
-    Expect.equal (CodexAuth.parse "{ not json") None "malformed auth.json degrades to None, never throws"
+    let duplicateExp =
+        sprintf "%s.%s.sig" (b64url """{"alg":"none","typ":"JWT"}""") (b64url """{"exp":1893456000,"exp":1893456001}""")
 
-let ``CodexAuth.parse rejects malformed identity claim types instead of weakening authority`` () =
-    let jwt payload =
-        b64url """{"alg":"none"}""" + "." + b64url payload + ".sig"
+    Expect.equal (CodexAuth.expiryOf duplicateExp) None "Codex's modeled JWT expiry cannot be ambiguous"
 
-    let malformedPayloads =
-        [ """{"https://api.openai.com/auth":42}"""
-          """{"https://api.openai.com/auth":{"chatgpt_plan_type":42,"chatgpt_account_id":"acct_M"}}"""
-          """{"https://api.openai.com/auth":{"chatgpt_user_id":42,"chatgpt_account_id":"acct_M"}}"""
-          """{"https://api.openai.com/auth":{"chatgpt_account_id":42}}"""
-          """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_M","chatgpt_account_is_fedramp":"true"}}"""
-          """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_M","chatgpt_account_is_fedramp":true,"chatgpt_account_is_fedramp":false}}"""
-          """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_M","chatgpt_user_id":"user_M","chatgpt_plan_type":"business","chatgpt_plan_type":"pro"}}"""
-          """{"email":42,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_M"}}"""
-          """{"https://api.openai.com/profile":{"email":42},"https://api.openai.com/auth":{"chatgpt_account_id":"acct_M"}}""" ]
+    let nonZeroTrailingBits =
+        sprintf "%s.eyJleHAiOjEyfR.sig" (b64url """{"alg":"none","typ":"JWT"}""")
 
-    for payload in malformedPayloads do
-        Expect.isNone
-            (CodexAuth.parse (tokenAuthJson (jwt payload) "rt" "acct_M"))
-            "claim type errors that current Codex rejects cannot degrade into a weaker principal or routing policy"
+    Expect.equal
+        (CodexAuth.expiryOf nonZeroTrailingBits)
+        None
+        "unpadded base64url with non-zero discarded bits is not canonical"
 
-let ``CodexAuth.parse accepts only Codex JWT base64url-no-padding authority`` () =
-    let payload suffix =
-        sprintf """{"x":"%s","https://api.openai.com/auth":{"chatgpt_account_id":"acct_B64"}}""" suffix
+let ``CodexAuth.parse accepts the selected ChatGPT token record and ignores API-key-only auth`` () =
+    let token = fakeJwt (farUnix ()) "acct"
 
-    let standardBase64 (value: string) =
-        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes value)
+    let parsed =
+        CodexAuth.parse (authJson "acct" token)
+        |> Option.defaultWith (fun () -> failtest "expected ChatGPT tokens")
 
-    let paddedPayload =
-        [ ""; "x"; "xx" ]
-        |> List.map (payload >> standardBase64)
-        |> List.find _.EndsWith("=")
-        |> _.Replace('+', '-').Replace('/', '_')
-
-    let standardAlphabetPayload = standardBase64 (payload "😿")
-
-    Expect.isTrue
-        (standardAlphabetPayload.Contains '+' || standardAlphabetPayload.Contains '/')
-        "the fixture exercises the standard alphabet rather than only padding"
-
-    let validPayload = payload "valid" |> b64url
-    let whitespacePayload = validPayload.Insert(2, " ")
-    let header = b64url """{"alg":"none"}"""
-
-    for encoded in [ paddedPayload; standardAlphabetPayload; whitespacePayload ] do
-        let token = header + "." + encoded + ".sig"
-
-        Expect.isNone
-            (CodexAuth.parse (tokenAuthJson token "rt" "acct_B64"))
-            "Codex URL_SAFE_NO_PAD decoding rejects padding, the standard alphabet, and ignored whitespace"
-
-let ``CodexAuth.parse rejects ambiguous credential JSON and non-RFC3339 refresh timestamps`` () =
-    let token = fakeJwt (farUnix ()) "acct_JSON"
-
-    let duplicateToken =
-        sprintf
-            """{"tokens":{"id_token":"%s","access_token":"old","access_token":"%s","refresh_token":"rt","account_id":"acct_JSON"},"last_refresh":"2026-01-01T00:00:00Z"}"""
-            token
-            token
-
-    let duplicateRoot =
-        sprintf
-            """{"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JSON"},"last_refresh":"2026-01-01T00:00:00Z","last_refresh":"2026-01-02T00:00:00Z"}"""
-            token
-            token
-
-    let dateOnly =
-        sprintf
-            """{"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JSON"},"last_refresh":"2026-01-01"}"""
-            token
-            token
-
-    let malformedResidual field value =
-        sprintf
-            """{"auth_mode":"chatgpt","%s":%s,"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_JSON"},"last_refresh":"2026-01-01T00:00:00Z"}"""
-            field
-            value
-            token
-            token
-
-    let malformed =
-        [ duplicateToken
-          duplicateRoot
-          dateOnly
-          malformedResidual "OPENAI_API_KEY" "42"
-          malformedResidual "personal_access_token" "42"
-          malformedResidual "bedrock_api_key" "42"
-          malformedResidual "agent_identity" "42" ]
-
-    for json in malformed do
-        Expect.isNone
-            (CodexAuth.parse json)
-            "Codex serde rejects duplicate fields, non-RFC3339 timestamps, and malformed residual auth fields"
-
-let ``CodexAuth.available and defaultAuthPath honor CODEX_HOME`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    Expect.isFalse (CodexAuth.available path) "no file → not available"
-    File.WriteAllText(path, authJson (fakeJwt 1893456000L "acct_ABC"))
-    Expect.isTrue (CodexAuth.available path) "a ChatGPT session file → available"
-    // defaultAuthPath honors $CODEX_HOME (as codex does), else ~/.codex/auth.json
-    let prev = Environment.GetEnvironmentVariable "CODEX_HOME"
-
-    try
-        Environment.SetEnvironmentVariable("CODEX_HOME", dir)
-        Expect.equal (CodexAuth.defaultAuthPath ()) path "defaultAuthPath uses $CODEX_HOME/auth.json"
-    finally
-        Environment.SetEnvironmentVariable("CODEX_HOME", prev)
-
-let ``CodexAuth.refreshBody carries the first-party client id and the refresh grant`` () =
-    let body = CodexAuth.refreshBody "rt-xyz"
-    Expect.stringContains body "\"grant_type\":\"refresh_token\"" "the refresh grant"
-    Expect.stringContains body "\"refresh_token\":\"rt-xyz\"" "the stored refresh token"
-    Expect.stringContains body "app_EMoamEEZ73f0CkXaXp7hrann" "OpenAI's first-party OAuth client id"
-
-let ``CodexAuth.createSource builds subscription headers and binds reasoning to the stable principal`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let jwt = fakeJwt (farUnix ()) "acct_ABC" // usable exp → no refresh, no network
-    File.WriteAllText(path, authJson jwt)
-    // inject a refresh that fails loudly if reached: a usable token must never trigger a refresh (so this stays offline —
-    // a `usable` regression fails fast here instead of firing a real 20s POST to auth.openai.com)
-    match CodexAuth.createSourceWith (fun _ -> failwith "no refresh expected: the token is usable") path "galatea" with
-    | Some src ->
-        // The binding key is the stable ChatGPT principal, not the rotating access token (so replay survives a refresh).
-        Expect.stringContains
-            src.bindingKey
-            "\"account_id\":\"acct_ABC\""
-            "reasoning binds to the account-scoped principal"
-
-        let hs = sourceHeaders src |> Map.ofList
-        Expect.equal (Map.tryFind "Authorization" hs) (Some("Bearer " + jwt)) "bearer is the ChatGPT access token"
-        Expect.equal (Map.tryFind "chatgpt-account-id" hs) (Some "acct_ABC") "the account id header is sent"
-        Expect.equal (Map.tryFind "originator" hs) (Some "galatea") "an honest originator (not an impersonated client)"
-        // the request fingerprint: a User-Agent + a session id, and NO OpenAI-Beta on the HTTP path
-        Expect.isTrue
-            ((Map.tryFind "User-Agent" hs |> Option.defaultValue "").StartsWith "galatea/")
-            "a name/version User-Agent is sent (a UA-less request would be the main fingerprint anomaly)"
-
-        Expect.isTrue (Map.containsKey "session-id" hs) "a session-id is sent"
-
-        Expect.isFalse
-            (Map.containsKey "OpenAI-Beta" hs)
-            "OpenAI-Beta is NOT sent on the HTTP path (the backend does not require it)"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-    // no ChatGPT session → no source (an explicit selection will be rejected)
-    Expect.isNone
-        (CodexAuth.createSource 4096 (Path.Combine(dir, "absent.json")) "galatea")
-        "a missing auth.json yields no source"
-
-let ``CodexAuth routes a FedRAMP ChatGPT session through the first-party header`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-
-    let jwt =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (
-            sprintf
-                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_F","chatgpt_account_is_fedramp":true}}"""
-                (farUnix ())
-        )
-        + ".sig"
-
-    File.WriteAllText(path, authJson jwt)
-
-    match CodexAuth.createSourceWith (fun _ -> failwith "no refresh expected") path "galatea" with
-    | Some source ->
-        let headers = sourceHeaders source |> Map.ofList
-
-        Expect.equal
-            (Map.tryFind "X-OpenAI-Fedramp" headers)
-            (Some "true")
-            "Codex routes a FedRAMP ChatGPT workspace with X-OpenAI-Fedramp"
-
-        let ordinary = fakeJwt (farUnix () + 1L) "acct_F"
-        File.WriteAllText(path, authJson ordinary)
-        let rotatedHeaders = sourceHeaders source |> Map.ofList
-
-        Expect.isFalse
-            (Map.containsKey "X-OpenAI-Fedramp" rotatedHeaders)
-            "routing follows the current identity token and removes the header after a same-principal rotation"
-    | None -> failwith "expected a source from a valid FedRAMP ChatGPT session"
-
-let ``CodexAuth scopes workspace credentials by user fallback and rejects an unidentifiable workspace user`` () =
-    let dir = tmpDir ()
-
-    let jwt userField user plan =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (
-            sprintf
-                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_SHARED","%s":"%s","chatgpt_plan_type":"%s"}}"""
-                (farUnix ())
-                userField
-                user
-                plan
-        )
-        + ".sig"
-
-    let source name token =
-        let path = Path.Combine(dir, name + ".json")
-        File.WriteAllText(path, tokenAuthJson token "rt" "acct_SHARED")
-
-        CodexAuth.createSourceWith (fun _ -> failwith "no refresh expected") path "galatea"
-        |> Option.get
-
-    let fallbackUser = source "fallback" (jwt "user_id" "user_A" "business")
-    let otherUser = source "other" (jwt "chatgpt_user_id" "user_B" "business")
-    let personal = source "personal" (jwt "chatgpt_user_id" "user_A" "pro")
-
-    Expect.notEqual fallbackUser.bindingKey otherUser.bindingKey "the legacy user_id claim still scopes workspace users"
-
-    Expect.notEqual
-        fallbackUser.bindingKey
-        personal.bindingKey
-        "the same account and user cannot carry reasoning across the workspace/personal boundary"
-
-    let unidentified =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (
-            sprintf
-                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_SHARED","chatgpt_plan_type":"business"}}"""
-                (farUnix ())
-        )
-        + ".sig"
+    Expect.equal parsed.accessToken token "the selected bearer is retained"
+    Expect.equal parsed.accountId (Some "acct") "the account binding is retained"
 
     Expect.isNone
-        (CodexAuth.parse (tokenAuthJson unidentified "rt" "acct_SHARED"))
-        "a shared workspace without a user id cannot define a safe credential principal"
+        (CodexAuth.parse (authJson "acct" "not-a-jwt"))
+        "Codex rejects a managed session whose id_token is not a JWT"
 
-let ``CodexAuth fences a ChatGPT source when login switches users inside a shared workspace`` () =
-    let dir = tmpDir ()
-    let pathA = Path.Combine(dir, "a.json")
-    let pathB = Path.Combine(dir, "b.json")
+    let malformedClaim =
+        sprintf
+            "%s.%s.sig"
+            (b64url """{"alg":"none","typ":"JWT"}""")
+            (b64url """{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":"yes"}}""")
 
-    let jwt user expires =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (
-            sprintf
-                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_SHARED","chatgpt_user_id":"%s","chatgpt_plan_type":"business"}}"""
-                expires
-                user
-        )
-        + ".sig"
+    Expect.isNone
+        (CodexAuth.parse (authJson "acct" malformedClaim))
+        "Codex rejects a JWT whose modeled routing claims have the wrong JSON type"
 
-    let write path token =
-        File.WriteAllText(path, tokenAuthJson token "rt" "acct_SHARED")
-
-    let nearA = jwt "user_A" (nearUnix ())
-    let farB = jwt "user_B" (farUnix ())
-    write pathA nearA
-    write pathB farB
-
-    let calls = ref 0
-    let freshA = jwt "user_A" (farUnix () + 1L)
-
-    let refreshA (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-
-        Task.FromResult(
-            CodexAuth.Refreshed
-                { idToken = freshA
-                  accessToken = freshA
-                  refreshToken = "rt-next"
-                  accountId = "acct_SHARED"
-                  refreshAfter = CodexAuth.expiryOf freshA |> Option.map (fun expires -> expires.AddMinutes -5.0) }
-        )
-
-    let sourceA = CodexAuth.createSourceWith refreshA pathA "galatea" |> Option.get
-
-    let sourceB =
-        CodexAuth.createSourceWith (fun _ -> failwith "no refresh expected") pathB "galatea"
-        |> Option.get
-
-    Expect.notEqual
-        sourceA.bindingKey
-        sourceB.bindingKey
-        "two users in one workspace are different credential principals for reasoning replay"
-
-    // A peer login changes the file to another user in the same workspace. The old source must stop: refreshing A here
-    // would overwrite B's owner-selected login and dispatch outside the immutable model binding.
-    write pathA farB
-    let switched = File.ReadAllText pathA
-
-    let error =
-        try
-            sourceHeaders sourceA |> ignore
-            None
-        with ModelCommon.ProviderUnauthorized detail ->
-            Some detail
-
-    Expect.isSome error "a user switch fences the old source"
-    Expect.stringContains error.Value "principal changed" "the failure identifies the authority change"
-    Expect.equal calls.Value 0 "the old user's refresh token is never spent after the owner changes login"
-    Expect.equal (File.ReadAllText pathA) switched "the new user's credential file is left byte-for-byte intact"
-
-let ``CodexAuth does not overwrite a principal switch that races an in-flight refresh`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-
-    let jwt user expires =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (
-            sprintf
-                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_SHARED","chatgpt_user_id":"%s","chatgpt_plan_type":"business"}}"""
-                expires
-                user
-        )
-        + ".sig"
-
-    let write token refreshToken =
-        File.WriteAllText(path, tokenAuthJson token refreshToken "acct_SHARED")
-
-    let nearA = jwt "user_A" (nearUnix ())
-    let farA = jwt "user_A" (farUnix ())
-    let farB = jwt "user_B" (farUnix () + 1L)
-    write nearA "rt-A"
-    let calls = ref 0
-
-    let refreshA (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        write farB "rt-B" // owner switches login while the token request is in flight
-
-        Task.FromResult(
-            CodexAuth.Refreshed
-                { idToken = farA
-                  accessToken = farA
-                  refreshToken = "rt-A-next"
-                  accountId = "acct_SHARED"
-                  refreshAfter = CodexAuth.expiryOf farA |> Option.map (fun expires -> expires.AddMinutes -5.0) }
-        )
-
-    let source = CodexAuth.createSourceWith refreshA path "galatea" |> Option.get
-
-    Expect.throws
-        (fun () -> sourceHeaders source |> ignore)
-        "a principal switch after refresh starts still fences the old source"
-
-    Expect.equal calls.Value 1 "the race begins only after the refresh was authorized"
-    Expect.stringContains (File.ReadAllText path) "rt-B" "the new user's refresh token survives the race"
-    Expect.isFalse (File.ReadAllText(path).Contains "rt-A-next") "the stale source never overwrites the new login"
-
-let ``CodexAuth.parse requires last_refresh and follows its fallback when access token carries no exp`` () =
-    let noExpJwt =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_NE"}}"""
-        + ".sig"
-
-    let json = tokenAuthJson noExpJwt "rt" "acct_NE"
+    let claimlessToken =
+        sprintf "%s.%s.sig" (b64url """{"alg":"none","typ":"JWT"}""") (b64url (sprintf """{"exp":%d}""" (farUnix ())))
 
     Expect.isSome
-        (CodexAuth.parse json)
-        "a session with a no-exp access token still parses (so `available` opens the gate)"
+        (CodexAuth.parse (authJson "acct" claimlessToken))
+        "a valid personal token may omit the optional ChatGPT auth claim"
 
-    let withoutLastRefresh =
+    Expect.isNone
+        (CodexAuth.parse """{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}""")
+        "an API-key login is not subscription authority"
+
+    Expect.isNone
+        (CodexAuth.parse ((authJson "acct" token).Replace("\"chatgpt\"", "\"headers\"")))
+        "a different Codex authentication mode cannot borrow stored token fields"
+
+    Expect.isNone
+        (CodexAuth.parse """{"tokens":{"id_token":"a","access_token":"b","refresh_token":"c","account_id":"d"}}""")
+        "Codex does not expose token-backed auth without last_refresh"
+
+    Expect.isNone
+        (CodexAuth.parse ((authJson "acct" token).Replace("00:00:00Z", "00:00:00")))
+        "Codex last_refresh requires the explicit RFC 3339 offset used by DateTime<Utc>"
+
+    let mismatched =
         sprintf
-            """{"tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt","account_id":"acct_NE"}}"""
-            noExpJwt
-            noExpJwt
+            """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":%s,"refresh_token":"r","account_id":"other"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+            (JsonSerializer.Serialize token)
+            (JsonSerializer.Serialize token)
+
+    let selected =
+        CodexAuth.parse mismatched
+        |> Option.defaultWith (fun () -> failtest "the stored routing account is authoritative")
+
+    Expect.equal selected.accountId (Some "other") "JWT claims cannot replace the owner-selected routing account"
+
+    let missingAccount =
+        sprintf
+            """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":%s,"refresh_token":"r"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+            (JsonSerializer.Serialize token)
+            (JsonSerializer.Serialize token)
+
+    let accountless =
+        CodexAuth.parse missingAccount
+        |> Option.defaultWith (fun () -> failtest "Codex accepts a managed personal session without a routing account")
+
+    Expect.equal accountless.accountId None "a routing account is never invented from a JWT claim"
+
+    let duplicateMode =
+        (authJson "acct" token)
+            .Replace("{\"auth_mode\":\"chatgpt\"", "{\"auth_mode\":\"apikey\",\"auth_mode\":\"chatgpt\"")
+
+    Expect.isNone (CodexAuth.parse duplicateMode) "Codex's modeled auth mode cannot be ambiguous"
+
+    let duplicateAccount =
+        (authJson "acct" token).Replace("\"account_id\":\"acct\"", "\"account_id\":\"other\",\"account_id\":\"acct\"")
+
+    Expect.isNone (CodexAuth.parse duplicateAccount) "Codex's modeled routing account cannot be ambiguous"
+
+    let duplicateClaimToken =
+        sprintf
+            "%s.%s.sig"
+            (b64url """{"alg":"none","typ":"JWT"}""")
+            (b64url
+                """{"https://api.openai.com/auth":null,"https://api.openai.com/auth":{"chatgpt_account_id":"acct"}}""")
 
     Expect.isNone
-        (CodexAuth.parse withoutLastRefresh)
-        "Codex cannot expose a managed ChatGPT bearer when last_refresh is absent"
+        (CodexAuth.parse (authJson "acct" duplicateClaimToken))
+        "Codex's modeled identity claim cannot be ambiguous"
 
-    let refreshAfter = CodexAuth.parse json |> Option.bind _.refreshAfter |> Option.get
+let ``CodexAuth.parse follows Codex managed-auth mode selection`` () =
+    let token = fakeJwt (farUnix ()) "acct"
+    let managed = tokenAuthJson token "refresh" "acct"
 
-    Expect.isTrue
-        (refreshAfter > DateTimeOffset.UtcNow.AddDays 7.9
-         && refreshAfter < DateTimeOffset.UtcNow.AddDays 8.1)
-        "without exp, Codex refreshes eight days after last_refresh"
+    Expect.isSome (CodexAuth.parse managed) "absent mode with no competing credential resolves to managed ChatGPT"
 
-let ``CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token`` () =
-    let jwt = fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_R"
-    let oldJwt = fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 50000L) "acct_R"
+    Expect.isNone
+        (CodexAuth.parse (managed.TrimEnd('}') + ",\"OPENAI_API_KEY\":\"sk-selected\"}"))
+        "an absent mode resolves to the selected API key before residual ChatGPT tokens"
 
-    let current = mkTokens oldJwt "rt-old" "acct_R"
+    Expect.isNone
+        (CodexAuth.parse (managed.TrimEnd('}') + ",\"personal_access_token\":\"pat-selected\"}"))
+        "an absent mode resolves to a selected personal access token before residual ChatGPT tokens"
 
-    match
+    Expect.isNone
+        (CodexAuth.parse (managed.TrimEnd('}') + ",\"bedrock_api_key\":{\"secret\":\"selected\"}}"))
+        "an absent mode resolves to selected Bedrock credentials before residual ChatGPT tokens"
+
+    Expect.isNone
+        (CodexAuth.parse (managed.TrimEnd('}') + ",\"auth_mode\":\"chatgptAuthTokens\"}"))
+        "externally supplied ChatGPT tokens are not managed or persisted by Galatea"
+
+let ``CodexAuth rejects control characters before credentials can become HTTP headers`` () =
+    let idToken = fakeJwt (farUnix ()) "acct"
+    let unsafeAccess = "token\r\nx-injected: yes"
+
+    let json =
+        sprintf
+            """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":%s,"refresh_token":"r","account_id":"acct"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+            (JsonSerializer.Serialize idToken)
+            (JsonSerializer.Serialize unsafeAccess)
+
+    Expect.isNone (CodexAuth.parse json) "a bearer must be a visible-ASCII header value"
+
+let ``CodexAuth refresh request and optional response patch match Codex`` () =
+    let body = CodexAuth.refreshBody "refresh-secret"
+    Expect.stringContains body "\"grant_type\":\"refresh_token\"" "refresh grant"
+    Expect.stringContains body "\"refresh_token\":\"refresh-secret\"" "selected refresh token"
+    Expect.stringContains body "app_EMoamEEZ73f0CkXaXp7hrann" "first-party OAuth client id"
+
+    let currentToken = fakeJwt (farUnix ()) "acct"
+    let current = mkTokens currentToken "refresh-old" "acct"
+    let rotated = fakeJwt (farUnix () + 60L) "acct"
+
+    let patched =
+        CodexAuth.parseRefreshResponse (sprintf """{"access_token":%s}""" (JsonSerializer.Serialize rotated)) current
+        |> Option.defaultWith (fun () -> failtest "expected an optional token patch")
+
+    Expect.equal patched.accessToken rotated "a returned field rotates"
+    Expect.equal patched.idToken current.idToken "an omitted field remains"
+    Expect.equal patched.refreshToken "refresh-old" "an omitted refresh token is not discarded"
+
+    let otherPrincipalToken = fakeJwt (farUnix () + 120L) "other"
+
+    let opaquePatch =
         CodexAuth.parseRefreshResponse
-            (sprintf """{"id_token":"%s","access_token":"%s","refresh_token":"rt-new"}""" jwt jwt)
+            (sprintf
+                """{"id_token":%s,"access_token":%s}"""
+                (JsonSerializer.Serialize otherPrincipalToken)
+                (JsonSerializer.Serialize otherPrincipalToken))
             current
-    with
-    | Some t ->
-        Expect.equal t.idToken jwt "the rotated identity token is read"
-        Expect.equal t.accessToken jwt "the new access token is read"
-        Expect.equal t.refreshToken "rt-new" "the rotated refresh token is read"
-        Expect.equal t.accountId "acct_R" "the account id is decoded from the new access token"
-    | None -> failwith "expected a parsed token"
+        |> Option.defaultWith (fun () -> failtest "JWT routing claims are not refresh-response authority")
 
-    match CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s"}""" jwt) current with
-    | Some t ->
-        Expect.equal t.idToken current.idToken "an omitted identity token preserves the current one"
-        Expect.equal t.refreshToken current.refreshToken "an omitted refresh token preserves the submitted one"
-    | None -> failwith "expected an access-token rotation"
+    Expect.equal opaquePatch.accountId (Some "acct") "refresh preserves the selected stored routing account"
 
-    match CodexAuth.parseRefreshResponse """{"refresh_token":"rt-only"}""" current with
-    | Some t ->
-        Expect.equal t.accessToken current.accessToken "a refresh-only rotation preserves the current access token"
-        Expect.equal t.idToken current.idToken "a refresh-only rotation preserves the current identity token"
-        Expect.equal t.refreshToken "rt-only" "the rotated refresh token is adopted before the old one can be reused"
+    let emptyPatch =
+        CodexAuth.parseRefreshResponse "{}" current
+        |> Option.defaultWith (fun () -> failtest "a successful empty patch still advances refresh state")
 
-        Expect.equal
-            t.refreshAfter
-            current.refreshAfter
-            "the existing access-token exp still takes precedence after a refresh-token-only rotation"
-    | None -> failwith "expected a partial refresh-token rotation"
-
-    match CodexAuth.parseRefreshResponse (sprintf """{"id_token":"%s"}""" jwt) current with
-    | Some t ->
-        Expect.equal t.idToken jwt "an identity-only rotation is retained"
-        Expect.equal t.accessToken current.accessToken "an identity-only rotation preserves the access token"
-        Expect.equal t.refreshToken current.refreshToken "an identity-only rotation preserves the refresh token"
-    | None -> failwith "expected a partial identity-token rotation"
-
-    Expect.isNone (CodexAuth.parseRefreshResponse "{}" current) "a success with no token fields is not a rotation"
-    Expect.isNone (CodexAuth.parseRefreshResponse "{ not json" current) "malformed response → None"
+    Expect.equal emptyPatch.accessToken current.accessToken "an empty successful patch keeps the current token"
 
     Expect.isNone
-        (CodexAuth.parseRefreshResponse """{"access_token":42,"refresh_token":"rt-malformed"}""" current)
-        "a malformed optional token rejects the whole rotation instead of partially committing it"
+        (CodexAuth.parseRefreshResponse
+            (sprintf
+                """{"access_token":%s,"access_token":%s}"""
+                (JsonSerializer.Serialize currentToken)
+                (JsonSerializer.Serialize rotated))
+            current)
+        "Codex's modeled refresh fields cannot be ambiguous"
 
-    Expect.isNone
-        (CodexAuth.parseRefreshResponse """{"access_token":" ","refresh_token":"rt-malformed"}""" current)
-        "a present-but-blank token rejects the whole rotation instead of masquerading as omission"
+let ``CodexAuth refresh classification fences only rejected refresh authority`` () =
+    let token = fakeJwt (farUnix ()) "acct"
+    let current = mkTokens token "refresh" "acct"
 
-    Expect.isNone
-        (CodexAuth.parseRefreshResponse (sprintf """{"id_token":"not-a-jwt","access_token":"%s"}""" jwt) current)
-        "an invalid identity token makes the refresh response uncommittable"
+    match CodexAuth.classifyRefreshResponse 200 "{}" current with
+    | CodexAuth.Refreshed _ -> ()
+    | outcome -> failtestf "a valid optional patch is successful, got %A" outcome
 
-    let otherAccount =
-        fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_OTHER"
-
-    Expect.isNone
-        (CodexAuth.parseRefreshResponse (sprintf """{"id_token":"%s","access_token":"%s"}""" otherAccount jwt) current)
-        "identity and access tokens for different accounts may not cross the source binding"
-    // a fresh access token without an exp claim → Codex's last_refresh + 8 day fallback
-    let noExpJwt =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_R"}}"""
-        + ".sig"
-
-    match
-        CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s","refresh_token":"rt"}""" noExpJwt) current
-    with
-    | Some t ->
-        Expect.isTrue
-            (t.refreshAfter
-             |> Option.exists (fun refreshAfter -> refreshAfter > DateTimeOffset.UtcNow.AddDays 7.9))
-            "a no-exp refreshed token uses the eight-day fallback"
-    | None -> failwith "expected a parsed token"
-
-let ``CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects`` () =
-    let current = mkTokens (fakeJwt (farUnix ()) "acct") "rt" "acct"
-
-    match CodexAuth.classifyRefreshResponse 200 """{"refresh_token":"rt-next"}""" current with
-    | CodexAuth.Refreshed tokens ->
-        Expect.equal tokens.accessToken current.accessToken "partial success preserves the access token"
-        Expect.equal tokens.refreshToken "rt-next" "partial success adopts the rotated refresh token"
-    | outcome -> failtestf "a valid partial rotation must be committed, got %A" outcome
-
-    match
-        CodexAuth.classifyRefreshResponse
-            400
-            """{"error":{"code":"temporarily_unavailable","message":"try again"}}"""
-            current
-    with
+    match CodexAuth.classifyRefreshResponse 500 "{}" current with
     | CodexAuth.TransientFailure _ -> ()
-    | outcome -> failtestf "an unknown 400 must remain retryable, got %A" outcome
+    | outcome -> failtestf "server failure remains retryable, got %A" outcome
 
-    for body in
-        [ """{"error":{"code":"refresh_token_expired"}}"""
-          """{"error":"refresh_token_reused"}"""
-          """{"code":"refresh_token_invalidated"}""" ] do
-        match CodexAuth.classifyRefreshResponse 400 body current with
-        | CodexAuth.PermanentFailure _ -> ()
-        | outcome -> failtestf "an explicit refresh-token rejection must be fenced, got %A" outcome
+    match CodexAuth.classifyRefreshResponse 400 """{"error":{"code":"refresh_token_reused"}}""" current with
+    | CodexAuth.PermanentFailure reason -> Expect.stringContains reason "codex login" "the recovery is actionable"
+    | outcome -> failtestf "rejected refresh authority must be fenced, got %A" outcome
 
-    match CodexAuth.classifyRefreshResponse 401 "{}" current with
-    | CodexAuth.PermanentFailure _ -> ()
-    | outcome -> failtestf "an unauthorized token refresh must be fenced, got %A" outcome
+let ``CodexAuth.writeBack patches tokens atomically and preserves unrelated fields and permissions`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let initialToken = fakeJwt (farUnix ()) "acct"
 
-let ``CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let oldIdentity = fakeJwt (farUnix ()) "acct_X"
-    let newIdentity = fakeJwt (farUnix () + 1L) "acct_X"
+    let original =
+        (authJson "acct" initialToken).TrimEnd('}') + ""","other":{"keep":1}}"""
 
-    File.WriteAllText(
-        path,
-        (sprintf
-            """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"%s","access_token":"old","refresh_token":"rt-old","account_id":"acct_X"},"last_refresh":"2020-01-01T00:00:00Z"}"""
-            oldIdentity)
-    )
-
-    let expected = CodexAuth.parse (File.ReadAllText path) |> Option.get
-
-    Expect.isTrue
-        (CodexAuth.writeBack
-            path
-            expected
-            { idToken = newIdentity
-              accessToken = "new-access"
-              refreshToken = "rt-new"
-              accountId = "acct_X"
-              refreshAfter = None })
-        "the unchanged credential is replaced"
-
-    use doc = JsonDocument.Parse(File.ReadAllText path)
-    let root = doc.RootElement
-    Expect.equal (root.GetProperty("auth_mode").GetString()) "chatgpt" "auth_mode preserved"
-
-    Expect.equal
-        (root.GetProperty("OPENAI_API_KEY").GetString())
-        "sk-legacy"
-        "the legacy API key codex stored is preserved (not dropped)"
-
-    let tk = root.GetProperty "tokens"
-    Expect.equal (tk.GetProperty("access_token").GetString()) "new-access" "access token updated"
-
-    Expect.equal
-        (tk.GetProperty("refresh_token").GetString())
-        "rt-new"
-        "refresh token updated (rotation persisted so codex stays in sync)"
-
-    Expect.equal
-        (tk.GetProperty("id_token").GetString())
-        newIdentity
-        "the refreshed identity token is persisted with the access and refresh tokens"
-
-    Expect.equal (tk.GetProperty("account_id").GetString()) "acct_X" "account id preserved"
-    Expect.isEmpty (Directory.GetFiles(dir, "*.tmp")) "the atomic write leaves no temp file behind"
+    File.WriteAllText(path, original)
 
     if not (OperatingSystem.IsWindows()) then
-        let leaked =
-            File.GetUnixFileMode path
-            &&& (UnixFileMode.GroupRead
-                 ||| UnixFileMode.GroupWrite
-                 ||| UnixFileMode.GroupExecute
-                 ||| UnixFileMode.OtherRead
-                 ||| UnixFileMode.OtherWrite
-                 ||| UnixFileMode.OtherExecute)
+        File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
 
-        Expect.equal
-            leaked
-            UnixFileMode.None
-            "the credential file is owner-only (no group/other bits) — the secret is never world-readable"
+    let expected = CodexAuth.parse original |> Option.get
+    let refreshedToken = fakeJwt (farUnix () + 120L) "acct"
+    let refreshed = mkTokens refreshedToken "refresh-new" "acct"
 
-let ``CodexAuth.createSource follows owner-selected same-principal rotations while the binding key stays stable`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let jwtOld = fakeJwt (nearUnix ()) "acct_STABLE"
+    Expect.isTrue (CodexAuth.writeBack path expected refreshed) "the owner-selected snapshot is patched"
 
-    File.WriteAllText(path, tokenAuthJson jwtOld "rt-old" "acct_STABLE")
-    // inject a refresh that fails loudly if reached: adoption of a fresh on-disk token must NOT trigger a refresh (offline)
-    match
-        CodexAuth.createSourceWith
-            (fun _ -> failwith "no refresh expected: a fresh on-disk token should be adopted")
-            path
-            "galatea"
-    with
-    | Some src ->
-        // simulate codex refreshing the file to a fresh token BEFORE the first header build — the near-expiry in-memory
-        // token must NOT be used; the fresher on-disk token is adopted, with NO network call (the far exp is usable)
-        let jwtNew = fakeJwt (farUnix ()) "acct_STABLE"
-
-        File.WriteAllText(path, tokenAuthJson jwtNew "rt-new" "acct_STABLE")
-
-        let bearer () =
-            sourceHeaders src
-            |> List.tryFind (fun (k, _) -> k = "Authorization")
-            |> Option.map snd
-
-        Expect.equal
-            (bearer ())
-            (Some("Bearer " + jwtNew))
-            "per-call authorization adopts the fresher on-disk token instead of a creation-time snapshot"
-        // The owner changes the same principal again. Authority is checked on every dispatch, so the next request follows
-        // that rotation even though the in-memory token is still usable.
-        let jwtThird = fakeJwt (farUnix ()) "acct_STABLE"
-
-        File.WriteAllText(path, tokenAuthJson jwtThird "rt-3" "acct_STABLE")
-
-        Expect.equal
-            (bearer ())
-            (Some("Bearer " + jwtThird))
-            "each dispatch follows the current owner-selected credential"
-
-        Expect.stringContains
-            src.bindingKey
-            "\"account_id\":\"acct_STABLE\""
-            "the reasoning binding key stays on the stable principal across the token swap"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth.createSource fences a different on-disk account before refresh or dispatch`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_A"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-old" "acct_A")
-
-    let calls = ref 0
-    let refreshed = fakeJwt (farUnix ()) "acct_A"
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.Refreshed(mkTokens refreshed "rt-new" "acct_A"))
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        let other = fakeJwt (farUnix ()) "acct_B"
-
-        File.WriteAllText(path, tokenAuthJson other "rt-other" "acct_B")
-
-        let error =
-            try
-                sourceHeaders src |> ignore
-                None
-            with ModelCommon.ProviderUnauthorized detail ->
-                Some detail
-
-        Expect.isSome error "a different account invalidates the source"
-        Expect.stringContains error.Value "principal changed" "the failure identifies the immutable binding change"
-
-        Expect.stringContains
-            src.bindingKey
-            "\"account_id\":\"acct_A\""
-            "the reasoning binding stays aligned with the header principal"
-
-        Expect.equal calls.Value 0 "the old account is neither refreshed nor dispatched"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth refuses a refresh response for a different account before building headers`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_A"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-A" "acct_A")
-
-    let calls = ref 0
-    let other = fakeJwt (farUnix ()) "acct_B"
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.Refreshed(mkTokens other "rt-B" "acct_B"))
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        let error =
-            try
-                sourceHeaders src |> ignore
-                None
-            with ModelCommon.ProviderUnauthorized detail ->
-                Some detail
-
-        Expect.isSome error "a refresh may not rotate the immutable credential principal"
-        Expect.stringContains error.Value "different principal" "the authentication failure names the causal mismatch"
-
-        Expect.stringContains
-            src.bindingKey
-            "\"account_id\":\"acct_A\""
-            "the source remains bound to its initial principal"
-
-        Expect.throws
-            (fun () -> sourceHeaders src |> ignore)
-            "the rejected refresh token remains fenced until same-principal credentials appear"
-
-        Expect.equal calls.Value 1 "the mismatched refresh token is not retried"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)`` () =
-    // a 3-part token whose middle segment base64-decodes to VALID JSON that isn't an object — TryGetProperty would throw on
-    // it, so jwtPayload must reject non-objects and the two decoders must degrade to None/"" (→ refresh / reject), not throw
-    let arrJwt = b64url """{"alg":"none"}""" + "." + b64url "[1,2,3]" + ".sig"
-    let numJwt = b64url """{"alg":"none"}""" + "." + b64url "42" + ".sig"
-
-    for jwt in [ arrJwt; numJwt ] do
-        Expect.equal (CodexAuth.expiryOf jwt) None "a non-object JWT payload yields no exp (never throws)"
-        Expect.equal (CodexAuth.accountIdOf jwt) "" "a non-object JWT payload yields no account id (never throws)"
-    // an out-of-range exp (beyond DateTimeOffset's valid range) degrades to None (forcing last_refresh fallback), never throws
-    let hugeExpJwt =
-        b64url """{"alg":"none"}""" + "." + b64url """{"exp":99999999999999}""" + ".sig"
-
-    Expect.equal (CodexAuth.expiryOf hugeExpJwt) None "an out-of-range exp is total: None, not an exception"
-
-    let hollowJwt =
-        "."
-        + b64url (
-            sprintf """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_HOLLOW"}}""" (farUnix ())
-        )
-        + "."
-
-    Expect.equal (CodexAuth.expiryOf hollowJwt) None "a JWT requires non-empty header and signature segments"
-    Expect.equal (CodexAuth.accountIdOf hollowJwt) "" "claims from a structurally invalid JWT are not trusted"
-
-let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cross-process lock (a single refresh)``
-    ()
-    =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_X"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_X")
-
-    let calls = ref 0
-    let fresh = fakeJwt (farUnix ()) "acct_X"
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        System.Threading.Thread.Sleep 50 // widen the window so a missing lock would let both refresh
-        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
-    // two INDEPENDENT sources (separate in-process gates) over the same file — only the .lock + re-read-under-lock can
-    // collapse them to a single refresh; the loser re-reads the winner's written token and adopts it.
-    let srcA = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
-    let srcB = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
-
-    let bearerOf (s: CodexAuth.Source) =
-        sourceHeaders s
-        |> List.tryFind (fun (k, _) -> k = "Authorization")
-        |> Option.map snd
-
-    let results =
-        [| async { return bearerOf srcA }; async { return bearerOf srcB } |]
-        |> Async.Parallel
-        |> Async.RunSynchronously
+    use document = JsonDocument.Parse(File.ReadAllText path)
 
     Expect.equal
-        calls.Value
+        (document.RootElement.GetProperty("other").GetProperty("keep").GetInt32())
         1
-        "two sources sharing one auth.json refresh only ONCE — the cross-process lock serializes them and the loser adopts the written token (no double-spend)"
+        "unknown Codex fields survive"
 
-    Expect.isTrue
-        (results |> Array.forall (fun r -> r = Some("Bearer " + fresh)))
-        "both sources end up on the single refreshed token"
+    Expect.equal (CodexAuth.parse (File.ReadAllText path) |> Option.get).accessToken refreshedToken "rotation persists"
 
-let ``CodexAuth.createSourceWith fails closed when the refresh lock is unavailable without stalling`` () =
-    if OperatingSystem.IsWindows() then
-        () // POSIX dir-permission trick only
-    else
-        let dir = tmpDir ()
-        let path = Path.Combine(dir, "auth.json")
-        let stale = fakeJwt (nearUnix ()) "acct_X"
+    Expect.isEmpty
+        (Directory.GetFiles(Path.GetDirectoryName path, "*.tmp"))
+        "a credential-bearing temporary file is never left behind"
 
-        File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_X")
-
-        let fresh = fakeJwt (farUnix ()) "acct_X"
-
-        let calls = ref 0
-
-        let fakeRefresh (_: CodexAuth.Tokens) =
-            System.Threading.Interlocked.Increment calls |> ignore
-            Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
-
-        match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-        | Some src ->
-            // make the directory unwritable so the .lock file cannot be created → acquireLock must bail IMMEDIATELY on the
-            // permanent error (not spin toward the ~30s backstop). Without coordination/persistence, refresh must not run.
-            File.SetUnixFileMode(dir, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
-
-            try
-                // root ignores directory-mode denial, so writes still succeed — the permanent-error branch can't be
-                // exercised; probe it and skip the assertions rather than pass vacuously.
-                let deniedWrites =
-                    try
-                        File.WriteAllText(Path.Combine(dir, ".probe"), "x")
-                        File.Delete(Path.Combine(dir, ".probe"))
-                        false
-                    with _ ->
-                        true
-
-                if deniedWrites then
-                    let sw = Diagnostics.Stopwatch.StartNew()
-
-                    let error =
-                        try
-                            sourceHeaders src |> ignore
-                            None
-                        with ModelCommon.ProviderUnauthorized detail ->
-                            Some detail
-
-                    sw.Stop()
-
-                    Expect.isTrue
-                        (sw.Elapsed.TotalSeconds < 10.0)
-                        (sprintf
-                            "acquireLock bailed fast on the permanent error (took %.1fs, far under the 30s backstop)"
-                            sw.Elapsed.TotalSeconds)
-
-                    Expect.isSome error "an uncoordinated refresh is refused"
-
-                    Expect.equal
-                        calls.Value
-                        0
-                        "the refresh token is not spent when its rotation cannot be persisted safely"
-                else
-                    skiptest "directory permissions do not deny writes in this process"
-            finally
-                File.SetUnixFileMode(dir, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
-        | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth keeps a transient refresh failure retryable without fencing the credential`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt" "acct")
-
-    let calls = ref 0
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.TransientFailure "network blip") // a retryable failure (network/5xx/429)
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        let firstAuthorization = sourceAuthorization src
-
-        let firstBearer =
-            firstAuthorization.headers
-            |> List.find (fun (name, _) -> name = "Authorization")
-            |> snd
-
-        firstAuthorization.onUnauthorized |> Option.iter (fun recover -> recover ())
-
-        let laterBearer =
-            sourceHeaders src |> List.find (fun (name, _) -> name = "Authorization") |> snd
-
-        Expect.equal calls.Value 3 "Codex-style transient failures remain retryable at the later Runtime-owned attempt"
-
-        Expect.equal firstBearer ("Bearer " + stale) "a proactive transient failure retains the current credential"
-        Expect.equal laterBearer firstBearer "a later transient failure still does not invent or brick a credential"
-    | None -> failwith "expected a source"
-
-let ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error``
-    ()
-    =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct" // near expiry → a refresh is needed, and the access token is not usable
-
-    File.WriteAllText(path, tokenAuthJson stale "rt" "acct")
-
-    let calls = ref 0
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.PermanentFailure "refresh_token_invalidated") // the authority explicitly revoked it
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        // the first header build needs a refresh → it fails PERMANENTLY → the token is marked dead and (being unusable) the
-        // source surfaces an ACTIONABLE error rather than emitting a bearer that can only 401
-        let msg =
-            try
-                sourceHeaders src |> ignore
-                ""
-            with ModelCommon.ProviderUnauthorized m ->
-                m
-
-        Expect.stringContains
-            msg
-            "codex login"
-            "a permanently-dead session surfaces an actionable re-login error (not a silent 401)"
-
-        Expect.throws
-            (fun () -> sourceHeaders src |> ignore)
-            "a later attempt remains fenced without re-POSTing the known-dead refresh token"
+    if not (OperatingSystem.IsWindows()) then
+        let exposed =
+            UnixFileMode.GroupRead
+            ||| UnixFileMode.GroupWrite
+            ||| UnixFileMode.GroupExecute
+            ||| UnixFileMode.OtherRead
+            ||| UnixFileMode.OtherWrite
+            ||| UnixFileMode.OtherExecute
 
         Expect.equal
-            calls.Value
-            1
-            "the dead refresh token is POSTed once, then never again (no hammering auth.openai.com with a revoked token)"
-    | None -> failwith "expected a source"
+            (File.GetUnixFileMode(path) &&& exposed)
+            (enum<UnixFileMode> 0)
+            "atomic persistence does not widen Codex credential permissions"
 
-let ``CodexAuth.parse rejects an account-less session (an empty account id could only 401)`` () =
-    // access + refresh present, but NO account_id file field AND no chatgpt_account_id claim in the JWT
-    let noAcctJwt =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (sprintf """{"exp":%d}""" (farUnix ()))
-        + ".sig"
+    let malformedPath = Path.Combine(tmpDir (), "malformed-auth.json")
 
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
+    let malformedPrefix =
+        Text.Encoding.UTF8.GetBytes(original.TrimEnd('}') + ",\"otherText\":\"")
+
+    let malformedBytes =
+        Array.concat [ malformedPrefix; [| 0xffuy |]; Text.Encoding.UTF8.GetBytes "\"}" ]
+
+    File.WriteAllBytes(malformedPath, malformedBytes)
+
+    Expect.isFalse
+        (CodexAuth.writeBack malformedPath expected refreshed)
+        "a non-UTF-8 Codex file is rejected instead of rewriting a replacement character"
+
+    Expect.sequenceEqual
+        (File.ReadAllBytes malformedPath)
+        malformedBytes
+        "malformed unrelated fields are never silently transcoded during credential writeback"
+
+let ``CodexAuth source emits stable Codex backend headers for one principal`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let token = fakeJwt (farUnix ()) "acct"
+    File.WriteAllText(path, authJson "acct" token)
+
+    let refreshUnexpected _ _ : Task<CodexAuth.RefreshOutcome> =
+        failtest "a usable token must not refresh"
+
+    let source =
+        CodexAuth.createSourceWith refreshUnexpected path "galatea"
+        |> Option.defaultWith (fun () -> failtest "expected source")
+
+    let headers = sourceHeaders source |> Map.ofList
+    Expect.equal headers["Authorization"] ("Bearer " + token) "bearer"
+    Expect.equal headers["chatgpt-account-id"] "acct" "account"
+    Expect.equal headers["originator"] "galatea" "the client identifies itself honestly"
+    Expect.equal headers["session-id"] source.sessionId "session id"
+    Expect.equal headers["thread-id"] source.sessionId "thread id is stable"
+    Expect.equal headers["x-client-request-id"] source.sessionId "Codex correlates the stable thread id"
+    Expect.isFalse (String.IsNullOrWhiteSpace source.bindingKey) "the model binding has a stable principal"
+
+let ``CodexAuth source accepts an accountless personal session without inventing a routing header`` () =
+    let path = Path.Combine(tmpDir (), "accountless-auth.json")
+    let header = b64url """{"alg":"none","typ":"JWT"}"""
+
+    let payload =
+        b64url (
+            sprintf
+                """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_user_id":"user-123"}}"""
+                (farUnix ())
+        )
+
+    let token = sprintf "%s.%s.sig" header payload
 
     File.WriteAllText(
         path,
         sprintf
-            """{"auth_mode":"chatgpt","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt"},"last_refresh":"2030-01-01T00:00:00Z"}"""
-            noAcctJwt
-            noAcctJwt
+            """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":%s,"refresh_token":"refresh"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+            (JsonSerializer.Serialize token)
+            (JsonSerializer.Serialize token)
     )
 
-    Expect.isNone
-        (CodexAuth.parse (File.ReadAllText path))
-        "no resolvable account id → not a usable session (would send an empty chatgpt-account-id)"
+    let source =
+        CodexAuth.createSourceWith (fun _ _ -> failtest "a usable token must not refresh") path "galatea"
+        |> Option.defaultWith (fun () -> failtest "expected Codex's accountless personal session to be accepted")
 
-    Expect.isFalse (CodexAuth.available path) "an invalid session is unavailable to provider resolution"
+    let headers = sourceHeaders source |> Map.ofList
+    Expect.isFalse (headers.ContainsKey "chatgpt-account-id") "an absent routing account omits the optional header"
+    Expect.isFalse (String.IsNullOrWhiteSpace source.bindingKey) "the available user identity still binds the source"
 
-let ``CodexAuth.createSourceWith refreshes and persists the owner-selected same-principal token`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_X" // near expiry → a refresh is needed on the first header build
+let ``CodexAuth principal binding has an unambiguous structural encoding`` () =
+    let source accountId userId =
+        let path = Path.Combine(tmpDir (), Guid.NewGuid().ToString "N" + ".json")
+        let token = fakePrincipalJwt (farUnix ()) accountId userId
+        File.WriteAllText(path, tokenAuthJson token "refresh" accountId)
 
-    File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_X")
+        CodexAuth.createSourceWith (fun _ _ -> failtest "a usable token must not refresh") path "galatea"
+        |> Option.defaultWith (fun () -> failtest "expected a managed ChatGPT source")
 
-    let called = Collections.Generic.List<string>()
-    let fresh = fakeJwt (farUnix ()) "acct_X"
+    let left = source "a|b" "c"
+    let right = source "a" "b|c"
 
-    let fakeRefresh (tokens: CodexAuth.Tokens) =
-        called.Add tokens.refreshToken
-        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
+    Expect.notEqual
+        left.bindingKey
+        right.bindingKey
+        "different account/user tuples cannot collide through delimiter characters"
 
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        // Codex rotates the same principal before dispatch. The file is the authority source, so its refresh token wins
-        // over the creation-time snapshot and is the one whose result may be persisted.
-        File.WriteAllText(path, tokenAuthJson stale "rt-owner" "acct_X")
+let ``CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let stale = fakeFedRampJwt (nearUnix ()) "acct" false
+    let fresh = fakeFedRampJwt (farUnix ()) "acct" true
+    File.WriteAllText(path, tokenAuthJson stale "refresh-old" "acct")
+    let calls = ref 0
 
-        let bearer =
-            sourceHeaders src
-            |> List.tryFind (fun (k, _) -> k = "Authorization")
-            |> Option.map snd
+    let fakeRefresh (submitted: CodexAuth.Tokens) (ct: Threading.CancellationToken) =
+        task {
+            ct.ThrowIfCancellationRequested()
+            calls.Value <- calls.Value + 1
+            Expect.equal submitted.accessToken stale "the selected snapshot authorizes refresh"
+            return CodexAuth.Refreshed(mkTokens fresh "refresh-new" "acct")
+        }
 
-        Expect.sequenceEqual
-            (List.ofSeq called)
-            [ "rt-owner" ]
-            "refresh uses the current owner-selected token, not the creation-time snapshot"
+    let source = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
+    let headers = sourceHeaders source |> Map.ofList
+    Expect.equal headers["Authorization"] ("Bearer " + fresh) "the refreshed bearer authorizes the request"
+    Expect.equal headers["X-OpenAI-Fedramp"] "true" "mutable routing headers come from the refreshed token"
+    Expect.equal calls.Value 1 "one source serializes its refresh"
+    Expect.equal (CodexAuth.parse (File.ReadAllText path) |> Option.get).accessToken fresh "rotation persists"
+    Expect.isFalse (File.Exists(path + ".lock")) "Galatea does not invent a lock Codex ignores"
 
-        Expect.equal bearer (Some("Bearer " + fresh)) "the refreshed access token is adopted for the request"
-        use doc = JsonDocument.Parse(File.ReadAllText path)
-        let tk = doc.RootElement.GetProperty "tokens"
+let ``CodexAuth atomic refresh preserves an owner-selected auth file symlink`` () =
+    if not (OperatingSystem.IsWindows()) then
+        let directory = tmpDir ()
+        let target = Path.Combine(directory, "auth-target.json")
+        let link = Path.Combine(directory, "auth.json")
+        let stale = fakeJwt (nearUnix ()) "acct"
+        let fresh = fakeJwt (farUnix ()) "acct"
+        File.WriteAllText(target, tokenAuthJson stale "refresh-old" "acct")
+        File.CreateSymbolicLink(link, target) |> ignore
+
+        let refresh _ _ =
+            Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "refresh-new" "acct"))
+
+        let source = CodexAuth.createSourceWith refresh link "galatea" |> Option.get
+        sourceHeaders source |> ignore
+
+        Expect.isNotNull
+            (File.ResolveLinkTarget(link, false))
+            "atomic credential replacement targets the linked file, not the symlink entry"
 
         Expect.equal
-            (tk.GetProperty("access_token").GetString())
+            (CodexAuth.parse (File.ReadAllText target) |> Option.get).accessToken
             fresh
-            "the fresh access token is persisted back (so codex/next start see it)"
+            "the linked credential target receives the rotation"
 
-        Expect.equal (tk.GetProperty("refresh_token").GetString()) "rt-A" "the rotated refresh token is persisted"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fails (surfaces a real 401, never throws or bricks)``
-    ()
-    =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_X"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_X")
-
-    let fakeRefreshFails (_: CodexAuth.Tokens) =
-        Task.FromResult(CodexAuth.TransientFailure "network")
-
-    match CodexAuth.createSourceWith fakeRefreshFails path "galatea" with
-    | Some src ->
-        let bearer =
-            sourceHeaders src
-            |> List.tryFind (fun (k, _) -> k = "Authorization")
-            |> Option.map snd
-
-        Expect.equal
-            bearer
-            (Some("Bearer " + stale))
-            "a transient refresh failure keeps the stale token so the call surfaces a real 401 — it never throws and never fabricates a session"
-    | None -> failwith "expected a source from a valid ChatGPT session"
-
-let ``CodexAuth.createSourceWith backfills the account id from the prior token when a refresh omits it`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_KEEP"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_KEEP")
-    // the refreshed access token carries NO account-id claim, and the refreshed Tokens has accountId="" — the source must
-    // backfill from the prior token so the chatgpt-account-id header is never emitted empty
-    let freshNoAcct =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url (sprintf """{"exp":%d}""" (farUnix ()))
-        + ".sig"
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        Task.FromResult(CodexAuth.Refreshed(mkTokens freshNoAcct "rt-A" ""))
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        let hs = sourceHeaders src |> Map.ofList
-
-        Expect.equal
-            (Map.tryFind "chatgpt-account-id" hs)
-            (Some "acct_KEEP")
-            "the account id is backfilled from the prior token when the refresh omits it"
-
-        Expect.equal
-            (Map.tryFind "Authorization" hs)
-            (Some("Bearer " + freshNoAcct))
-            "the refreshed access token is still adopted"
-    | None -> failwith "expected a source"
-
-let ``CodexAuth.createSourceWith collapses concurrent header builds on one source to a single refresh`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_X"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-mem" "acct_X")
-
-    let calls = ref 0
-    let fresh = fakeJwt (farUnix ()) "acct_X"
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        System.Threading.Thread.Sleep 50 // widen the window so a non-serialized impl would double-refresh
-        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        // 8 concurrent header builds on ONE source collapse to a single refresh (gate + lock + re-read together); the
-        // cross-process case is proved separately by the two-sources test above.
-        let bearers =
-            Array.Parallel.init 8 (fun _ ->
-                sourceHeaders src
-                |> List.tryFind (fun (k, _) -> k = "Authorization")
-                |> Option.map snd)
-
-        Expect.equal calls.Value 1 "8 concurrent header builds trigger exactly one refresh"
-
-        Expect.isTrue
-            (bearers |> Array.forall (fun r -> r = Some("Bearer " + fresh)))
-            "every concurrent call receives the single refreshed token"
-    | None -> failwith "expected a source"
-
-let ``CodexAuth unauthorized recovery uses the exact persisted no-exp credential snapshot`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let stale = fakeJwt (nearUnix ()) "acct_NE"
-
-    let noExp =
-        b64url """{"alg":"none"}"""
-        + "."
-        + b64url """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_NE"}}"""
-        + ".sig"
-
-    File.WriteAllText(path, tokenAuthJson stale "rt-old" "acct_NE")
+let ``CodexAuth 401 recovery persists a rotation without redispatching the model request`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let rejected = fakeJwt (farUnix ()) "acct"
+    let fresh = fakeJwt (farUnix () + 120L) "acct"
+    File.WriteAllText(path, tokenAuthJson rejected "refresh-old" "acct")
     let calls = ref 0
 
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        let call = System.Threading.Interlocked.Increment calls
-
-        if call = 1 then
-            Task.FromResult(
-                CodexAuth.Refreshed
-                    { idToken = noExp
-                      accessToken = noExp
-                      refreshToken = "rt-next"
-                      accountId = "acct_NE"
-                      refreshAfter = Some(DateTimeOffset.UtcNow.AddDays 8.0) }
-            )
-        else
-            Task.FromResult(CodexAuth.TransientFailure "network blip")
+    let fakeRefresh _ _ =
+        calls.Value <- calls.Value + 1
+        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "refresh-new" "acct"))
 
     let source = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
-    let authorization = sourceAuthorization source
-    authorization.onUnauthorized |> Option.iter (fun recover -> recover ())
+    let first = sourceAuthorization source
 
-    Expect.equal
-        calls.Value
-        2
-        "401 recovery recognizes the exact post-write snapshot even when last_refresh, not exp, sets its refresh time"
+    recoverUnauthorized first
 
-let ``CodexAuth unauthorized recovery is correlated to the rejected request credential`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let first = fakeJwt (farUnix ()) "acct_RC"
-    let ownerRotation = fakeJwt (farUnix () + 1L) "acct_RC"
-    let refreshed = fakeJwt (farUnix () + 2L) "acct_RC"
-    File.WriteAllText(path, tokenAuthJson first "rt-first" "acct_RC")
+    Expect.equal calls.Value 1 "401 recovery performs one credential exchange"
 
-    let submitted = ResizeArray<string>()
-
-    let fakeRefresh (tokens: CodexAuth.Tokens) =
-        submitted.Add tokens.accessToken
-        Task.FromResult(CodexAuth.Refreshed(mkTokens refreshed "rt-refreshed" "acct_RC"))
-
-    let source = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
-    let firstRequest = sourceAuthorization source
-
-    File.WriteAllText(path, tokenAuthJson ownerRotation "rt-owner" "acct_RC")
-    let ownerRequest = sourceAuthorization source
-
-    firstRequest.onUnauthorized |> Option.iter (fun recover -> recover ())
-    Expect.isEmpty submitted "a late 401 cannot refresh the newer credential selected by another request"
-
-    ownerRequest.onUnauthorized |> Option.iter (fun recover -> recover ())
-
-    Expect.sequenceEqual
-        (List.ofSeq submitted)
-        [ ownerRotation ]
-        "the request that actually used the owner-selected credential may refresh exactly that credential"
-
-let ``CodexAuth.writeBack refuses absent, malformed, or concurrently changed credential files`` () =
-    let dir = tmpDir ()
-    let identity = fakeJwt (farUnix ()) "acct"
-    let expected = mkTokens identity "rt-old" "acct"
-    let refreshed = mkTokens identity "rt-new" "acct"
-    let absent = Path.Combine(dir, "absent.json")
-
-    Expect.isFalse
-        (CodexAuth.writeBack absent expected refreshed)
-        "logout cannot be undone by recreating the credential file"
-
-    let malformed = Path.Combine(dir, "bad.json")
-    let original = "{ not json — codex mid-write"
-    File.WriteAllText(malformed, original)
-
-    Expect.isFalse
-        (CodexAuth.writeBack malformed expected refreshed)
-        "an unparseable owner credential cannot authorize persistence"
-
-    Expect.equal (File.ReadAllText malformed) original "the malformed file is left byte-for-byte intact"
-
-    let changed = Path.Combine(dir, "changed.json")
-    File.WriteAllText(changed, tokenAuthJson identity "rt-owner" "acct")
-
-    Expect.isFalse
-        (CodexAuth.writeBack changed expected refreshed)
-        "a different on-disk refresh token defeats the compare-before-replace"
-
-    Expect.stringContains (File.ReadAllText changed) "rt-owner" "the owner-selected token survives"
-
-    Expect.isEmpty (Directory.GetFiles(dir, "*.tmp")) "no orphaned temp files after either path"
-
-let ``CodexAuth.writeBack keeps an existing account_id when the new tokens carry none`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let identity = fakeJwt (farUnix ()) "acct_KEEP"
-    File.WriteAllText(path, tokenAuthJson identity "rt" "acct_KEEP")
-    let expected = CodexAuth.parse (File.ReadAllText path) |> Option.get
-
-    Expect.isTrue
-        (CodexAuth.writeBack
+    let restarted =
+        CodexAuth.createSourceWith
+            (fun _ _ -> failtest "the persisted rotation must survive source reconstruction")
             path
-            expected
-            { expected with
-                accessToken = "new"
-                refreshToken = "rt2"
-                accountId = "" })
-        "the matching credential is updated"
+            "galatea"
+        |> Option.get
 
-    use doc = JsonDocument.Parse(File.ReadAllText path)
-    let tk = doc.RootElement.GetProperty "tokens"
+    let second = sourceAuthorization restarted
+    Expect.equal calls.Value 1 "source reconstruction does not repeat a successful refresh"
 
     Expect.equal
-        (tk.GetProperty("account_id").GetString())
-        "acct_KEEP"
-        "an empty new account id does not erase the existing one"
+        (second.headers |> Map.ofList |> Map.find "Authorization")
+        ("Bearer " + fresh)
+        "the later attempt uses the accepted rotation"
 
-    Expect.equal (tk.GetProperty("access_token").GetString()) "new" "the access token is still updated"
+let ``CodexAuth writeback compares persisted credentials, not a derived refresh schedule`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let idToken = fakeJwt (farUnix ()) "acct"
 
-let ``CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty`` () =
-    let prev = Environment.GetEnvironmentVariable "CODEX_HOME"
-    let expectedTail = Path.Combine(".codex", "auth.json")
+    File.WriteAllText(
+        path,
+        sprintf
+            """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":"opaque-old","refresh_token":"refresh-old","account_id":"acct"},"last_refresh":"2020-01-01T00:00:00Z"}"""
+            (JsonSerializer.Serialize idToken)
+    )
+
+    let calls = ref 0
+
+    let fakeRefresh (submitted: CodexAuth.Tokens) _ =
+        calls.Value <- calls.Value + 1
+
+        Task.FromResult(
+            CodexAuth.Refreshed
+                { submitted with
+                    accessToken = sprintf "opaque-%d" calls.Value
+                    refreshToken = sprintf "refresh-%d" calls.Value
+                    // For an opaque access token Codex derives this schedule from last_refresh. It is runtime state,
+                    // not part of the credential snapshot persisted in auth.json.
+                    refreshAfter = Some(DateTimeOffset.UtcNow.AddDays 8.0) }
+        )
+
+    let source = CodexAuth.createSourceWith fakeRefresh path "galatea" |> Option.get
+    let first = sourceAuthorization source
+
+    Expect.equal
+        (first.headers |> Map.ofList |> Map.find "Authorization")
+        "Bearer opaque-1"
+        "the stale opaque token refreshes"
+
+    recoverUnauthorized first
+
+    let second = sourceAuthorization source
+
+    Expect.equal calls.Value 2 "a later Runtime-owned attempt can refresh the same persisted principal again"
+
+    Expect.equal
+        (second.headers |> Map.ofList |> Map.find "Authorization")
+        "Bearer opaque-2"
+        "derived refresh timing cannot make the unchanged token snapshot look externally modified"
+
+let ``CodexAuth source cancellation stops an uncompleted refresh without mutating auth.json`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let stale = fakeJwt (nearUnix ()) "acct"
+    File.WriteAllText(path, tokenAuthJson stale "refresh-old" "acct")
+    let before = File.ReadAllText path
+
+    let waitForCancellation _ (ct: Threading.CancellationToken) =
+        task {
+            do! Task.Delay(Threading.Timeout.Infinite, ct)
+            return CodexAuth.TransientFailure "unreachable"
+        }
+
+    let source =
+        CodexAuth.createSourceWith waitForCancellation path "galatea" |> Option.get
+
+    use cts = new Threading.CancellationTokenSource()
+    let authorization = source.authorize cts.Token
+    cts.Cancel()
 
     try
-        Environment.SetEnvironmentVariable("CODEX_HOME", null)
-        Expect.isTrue ((CodexAuth.defaultAuthPath ()).EndsWith expectedTail) "unset CODEX_HOME → ~/.codex/auth.json"
-        Environment.SetEnvironmentVariable("CODEX_HOME", "")
-        Expect.isTrue ((CodexAuth.defaultAuthPath ()).EndsWith expectedTail) "empty CODEX_HOME → ~/.codex/auth.json"
-    finally
-        Environment.SetEnvironmentVariable("CODEX_HOME", prev)
+        authorization.GetAwaiter().GetResult() |> ignore
+        failtest "cancellation before the refresh completes must stop authorization"
+    with :? OperationCanceledException ->
+        ()
 
-let ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots`` () =
-    let prev = Environment.GetEnvironmentVariable "CODEX_HOME"
-    let root = Path.Combine(tmpDir (), "nested", "..", "codex-home")
+    Expect.equal (File.ReadAllText path) before "a cancelled attempt performs no credential write"
+
+let ``CodexAuth commits a successful token rotation before honoring model-attempt cancellation`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let stale = fakeJwt (nearUnix ()) "acct"
+    let fresh = fakeJwt (farUnix ()) "acct"
+    File.WriteAllText(path, tokenAuthJson stale "refresh-old" "acct")
+    use cts = new Threading.CancellationTokenSource()
+
+    let rotate _ _ =
+        cts.Cancel()
+        Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "refresh-new" "acct"))
+
+    let source = CodexAuth.createSourceWith rotate path "galatea" |> Option.get
+    let authorization = source.authorize cts.Token |> _.GetAwaiter().GetResult()
+
+    Expect.equal
+        (authorization.headers |> Map.ofList |> Map.find "Authorization")
+        ("Bearer " + fresh)
+        "the accepted rotation becomes the current credential"
+
+    Expect.equal
+        (CodexAuth.parse (File.ReadAllText path) |> Option.get).refreshToken
+        "refresh-new"
+        "a rotated refresh token is durable before the cancelled model dispatch can return"
+
+    Expect.isTrue cts.IsCancellationRequested "the request layer still sees cancellation and cannot dispatch model IO"
+
+let ``CodexAuth transient refresh stays retryable while permanent rejection is cached`` () =
+    let transientPath = Path.Combine(tmpDir (), "transient.json")
+    let stale = fakeJwt (nearUnix ()) "acct"
+    File.WriteAllText(transientPath, tokenAuthJson stale "refresh-old" "acct")
+    let transientCalls = ref 0
+
+    let transient _ _ =
+        transientCalls.Value <- transientCalls.Value + 1
+        Task.FromResult(CodexAuth.TransientFailure "network")
+
+    let transientSource =
+        CodexAuth.createSourceWith transient transientPath "galatea" |> Option.get
+
+    Expect.equal
+        (sourceHeaders transientSource |> Map.ofList |> Map.find "Authorization")
+        ("Bearer " + stale)
+        "stale token may still work"
+
+    sourceHeaders transientSource |> ignore
+    Expect.equal transientCalls.Value 2 "transient refresh can be retried by a later attempt"
+
+    let permanentPath = Path.Combine(tmpDir (), "permanent.json")
+    File.WriteAllText(permanentPath, tokenAuthJson stale "refresh-old" "acct")
+    let permanentCalls = ref 0
+
+    let permanent _ _ =
+        permanentCalls.Value <- permanentCalls.Value + 1
+        Task.FromResult(CodexAuth.PermanentFailure "revoked")
+
+    let permanentSource =
+        CodexAuth.createSourceWith permanent permanentPath "galatea" |> Option.get
+
+    for _ in 1..2 do
+        Expect.throwsT<ModelCommon.ProviderUnauthorized>
+            (fun () -> sourceHeaders permanentSource |> ignore)
+            "rejected refresh authority remains fenced"
+
+    Expect.equal permanentCalls.Value 1 "a permanent rejection is not reposted"
+
+let ``CodexAuth source never redispatches a bearer it observed the provider reject`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let rejected = fakeJwt (farUnix ()) "acct"
+    File.WriteAllText(path, tokenAuthJson rejected "refresh" "acct")
+    let refreshCalls = ref 0
+
+    let unavailable submitted _ =
+        refreshCalls.Value <- refreshCalls.Value + 1
+
+        if refreshCalls.Value = 1 then
+            Task.FromResult(CodexAuth.Refreshed submitted)
+        else
+            Task.FromResult(CodexAuth.TransientFailure "refresh service unavailable")
+
+    let source = CodexAuth.createSourceWith unavailable path "galatea" |> Option.get
+    let first = sourceAuthorization source
+    recoverUnauthorized first
+
+    Expect.throwsT<ModelCommon.ProviderUnauthorized>
+        (fun () -> sourceHeaders source |> ignore)
+        "a failed forced refresh stops before another provider dispatch"
+
+    Expect.equal
+        refreshCalls.Value
+        2
+        "an unchanged successful patch stays fenced and a later Runtime-owned attempt tries refresh again"
+
+let ``CodexAuth refuses a refresh that changes the bound principal`` () =
+    let path = Path.Combine(tmpDir (), "auth.json")
+    let initial = fakeJwt (nearUnix ()) "acct-A"
+    let other = fakeJwt (farUnix ()) "acct-B"
+    File.WriteAllText(path, tokenAuthJson initial "refresh-A" "acct-A")
+    let before = File.ReadAllText path
+
+    let switchesPrincipal _ _ =
+        Task.FromResult(CodexAuth.Refreshed(mkTokens other "refresh-B" "acct-B"))
+
+    let source =
+        CodexAuth.createSourceWith switchesPrincipal path "galatea" |> Option.get
+
+    Expect.throwsT<ModelCommon.ProviderUnauthorized>
+        (fun () -> sourceHeaders source |> ignore)
+        "refresh cannot cross the immutable model binding"
+
+    Expect.equal (File.ReadAllText path) before "the different principal is never persisted"
+
+let ``CodexAuth.defaultAuthPath honors an absolute CODEX_HOME`` () =
+    let previous = Environment.GetEnvironmentVariable "CODEX_HOME"
+    let root = tmpDir ()
 
     try
         Environment.SetEnvironmentVariable("CODEX_HOME", root)
+        Expect.equal (CodexAuth.defaultAuthPath ()) (Path.Combine(root, "auth.json")) "explicit root"
 
-        Expect.equal
-            (CodexAuth.defaultAuthPath ())
-            (Path.Combine(Path.GetFullPath root, "auth.json"))
-            "an absolute environment override is normalized"
+        Environment.SetEnvironmentVariable("CODEX_HOME", "relative")
 
-        for relative in [ "codex-home"; "."; "   " ] do
-            Environment.SetEnvironmentVariable("CODEX_HOME", relative)
-
-            Expect.throws
-                (fun () -> CodexAuth.defaultAuthPath () |> ignore)
-                "a non-empty CODEX_HOME must never select credentials through the process working directory"
+        Expect.throwsT<FormatException>
+            (fun () -> CodexAuth.defaultAuthPath () |> ignore)
+            "relative credential roots are ambiguous"
     finally
-        Environment.SetEnvironmentVariable("CODEX_HOME", prev)
-
-let ``CodexAuth request recovery respects logout and resumes only from a new matching login`` () =
-    let dir = tmpDir ()
-    let path = Path.Combine(dir, "auth.json")
-    let initial = fakeJwt (farUnix ()) "acct"
-    File.WriteAllText(path, tokenAuthJson initial "R0" "acct")
-    let calls = ref 0
-
-    let fakeRefresh (_: CodexAuth.Tokens) =
-        System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.Refreshed(mkTokens initial "R-new" "acct"))
-
-    match CodexAuth.createSourceWith fakeRefresh path "galatea" with
-    | Some src ->
-        let dispatched = sourceAuthorization src
-        File.Delete path // owner logs out while the source is alive
-        dispatched.onUnauthorized |> Option.iter (fun recover -> recover ())
-
-        Expect.equal calls.Value 0 "logout prevents refresh of the removed credential"
-        Expect.isFalse (File.Exists path) "the stale source never recreates auth.json"
-
-        Expect.throws
-            (fun () -> sourceHeaders src |> ignore)
-            "dispatch remains fenced while the owner credential is absent"
-
-        let relogin = fakeJwt (farUnix () + 1L) "acct"
-        File.WriteAllText(path, tokenAuthJson relogin "R-login" "acct")
-
-        let bearer =
-            sourceHeaders src |> List.find (fun (name, _) -> name = "Authorization") |> snd
-
-        Expect.equal bearer ("Bearer " + relogin) "a new owner-selected login for the same principal resumes dispatch"
-    | None -> failwith "expected a source"
+        Environment.SetEnvironmentVariable("CODEX_HOME", previous)
 
 let ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
     ()
     =
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
-    File.WriteAllText(path, authJson (fakeJwt 1893456000L "acct_ABC")) // far-future exp → a valid, non-expired session
+    File.WriteAllText(path, authJson "acct_ABC" (fakeJwt 1893456000L "acct_ABC")) // far-future exp → a valid, non-expired session
 
     let cfg =
         Config.parse (
@@ -2664,26 +2157,29 @@ let ``fromConfig rejects openai-chatgpt with no codex session`` () =
         (fun () -> modelFromConfig blobs ignore cfg |> ignore)
         "an explicit subscription selection cannot silently become the stub"
 
-let ``fromConfig constructs keyless openai-chatgpt from the codex session`` () =
+let ``fromConfig constructs each explicit ChatGPT subscription wire from the Codex session`` () =
     let blobs = FileBlobStore.create (tmpDir ())
     let path = Path.Combine(tmpDir (), "auth.json")
-    File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_from_file"))
+    File.WriteAllText(path, authJson "acct_from_file" (fakeJwt (farUnix ()) "acct_from_file"))
 
-    let cfg =
-        Config.parse (
-            sprintf
-                """{"model":{"active":"sub","providers":{"sub":{"kind":"openai-chatgpt","model":"gpt-5.5","contextWindow":256000,"authFile":%s}}}}"""
-                (JsonSerializer.Serialize path)
-        )
+    for kind, modelId in [ "openai-chatgpt", "standard"; "openai-chatgpt-lite", "lite" ] do
+        let cfg =
+            Config.parse (
+                sprintf
+                    """{"model":{"active":"sub","providers":{"sub":{"kind":"%s","model":"%s","contextWindow":256000,"authFile":%s}}}}"""
+                    kind
+                    modelId
+                    (JsonSerializer.Serialize path)
+            )
 
-    let model = modelFromConfig blobs ignore cfg
-    Expect.equal model.binding.provider "openai-chatgpt" "the keyless subscription provider is constructed"
-    Expect.equal model.binding.identity (ModelIdentity "gpt-5.5") "the selected model is bound"
+        let model = modelFromConfig blobs ignore cfg
+        Expect.equal model.binding.provider kind "the selected subscription wire is bound explicitly"
+        Expect.equal model.binding.identity (ModelIdentity modelId) "the selected model is bound"
 
 let ``fromConfig cannot redirect a ChatGPT subscription credential`` () =
     let blobs = FileBlobStore.create (tmpDir ())
     let path = Path.Combine(tmpDir (), "auth.json")
-    File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_from_file"))
+    File.WriteAllText(path, authJson "acct_from_file" (fakeJwt (farUnix ()) "acct_from_file"))
 
     let provider =
         { kind = OpenAiChatGptKind
@@ -2706,120 +2202,13 @@ let ``fromConfig cannot redirect a ChatGPT subscription credential`` () =
         "https://chatgpt.com/backend-api/codex"
         "the subscription credential target is fixed at the runtime boundary"
 
+
 let tests =
     testList
         "Galatea.App.ProviderAdapterTests"
         [ testList
               "unit"
               [ testCase
-                    "CodexAuth decodes the JWT exp and the ChatGPT account id from the access token"
-                    ``CodexAuth decodes the JWT exp and the ChatGPT account id from the access token``
-                testCase
-                    "CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.json"
-                    ``CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.json``
-                testCase
-                    "CodexAuth.parse rejects malformed identity claim types instead of weakening authority"
-                    ``CodexAuth.parse rejects malformed identity claim types instead of weakening authority``
-                testCase
-                    "CodexAuth.parse accepts only Codex JWT base64url-no-padding authority"
-                    ``CodexAuth.parse accepts only Codex JWT base64url-no-padding authority``
-                testCase
-                    "CodexAuth.parse rejects ambiguous credential JSON and non-RFC3339 refresh timestamps"
-                    ``CodexAuth.parse rejects ambiguous credential JSON and non-RFC3339 refresh timestamps``
-                testCase
-                    "CodexAuth.available and defaultAuthPath honor CODEX_HOME"
-                    ``CodexAuth.available and defaultAuthPath honor CODEX_HOME``
-                testCase
-                    "CodexAuth.refreshBody carries the first-party client id and the refresh grant"
-                    ``CodexAuth.refreshBody carries the first-party client id and the refresh grant``
-                testCase
-                    "CodexAuth.createSource builds subscription headers and binds reasoning to the stable principal"
-                    ``CodexAuth.createSource builds subscription headers and binds reasoning to the stable principal``
-                testCase
-                    "CodexAuth routes a FedRAMP ChatGPT session through the first-party header"
-                    ``CodexAuth routes a FedRAMP ChatGPT session through the first-party header``
-                testCase
-                    "CodexAuth scopes workspace credentials by user fallback and rejects an unidentifiable workspace user"
-                    ``CodexAuth scopes workspace credentials by user fallback and rejects an unidentifiable workspace user``
-                testCase
-                    "CodexAuth fences a ChatGPT source when login switches users inside a shared workspace"
-                    ``CodexAuth fences a ChatGPT source when login switches users inside a shared workspace``
-                testCase
-                    "CodexAuth does not overwrite a principal switch that races an in-flight refresh"
-                    ``CodexAuth does not overwrite a principal switch that races an in-flight refresh``
-                testCase
-                    "CodexAuth.parse requires last_refresh and follows its fallback when access token carries no exp"
-                    ``CodexAuth.parse requires last_refresh and follows its fallback when access token carries no exp``
-                testCase
-                    "CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token"
-                    ``CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token``
-                testCase
-                    "CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects"
-                    ``CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects``
-                testCase
-                    "CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp"
-                    ``CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp``
-                testCase
-                    "CodexAuth.createSource follows owner-selected same-principal rotations while the binding key stays stable"
-                    ``CodexAuth.createSource follows owner-selected same-principal rotations while the binding key stays stable``
-                testCase
-                    "CodexAuth.createSource fences a different on-disk account before refresh or dispatch"
-                    ``CodexAuth.createSource fences a different on-disk account before refresh or dispatch``
-                testCase
-                    "CodexAuth refuses a refresh response for a different account before building headers"
-                    ``CodexAuth refuses a refresh response for a different account before building headers``
-                testCase
-                    "CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)"
-                    ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no exp, no account id, no throw)``
-                testCase
-                    "CodexAuth: two sources sharing one auth.json serialize refresh via the cross-process lock (a single refresh)"
-                    ``CodexAuth: two sources sharing one auth.json serialize refresh via the cross-process lock (a single refresh)``
-                testCase
-                    "CodexAuth.createSourceWith fails closed when the refresh lock is unavailable without stalling"
-                    ``CodexAuth.createSourceWith fails closed when the refresh lock is unavailable without stalling``
-                testCase
-                    "CodexAuth.parse rejects an account-less session (an empty account id could only 401)"
-                    ``CodexAuth.parse rejects an account-less session (an empty account id could only 401)``
-                testCase
-                    "CodexAuth.createSourceWith refreshes and persists the owner-selected same-principal token"
-                    ``CodexAuth.createSourceWith refreshes and persists the owner-selected same-principal token``
-                testCase
-                    "CodexAuth.createSourceWith keeps the stale token when a needed refresh fails (surfaces a real 401, never throws or bricks)"
-                    ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fails (surfaces a real 401, never throws or bricks)``
-                testCase
-                    "CodexAuth.createSourceWith backfills the account id from the prior token when a refresh omits it"
-                    ``CodexAuth.createSourceWith backfills the account id from the prior token when a refresh omits it``
-                testCase
-                    "CodexAuth.createSourceWith collapses concurrent header builds on one source to a single refresh"
-                    ``CodexAuth.createSourceWith collapses concurrent header builds on one source to a single refresh``
-                testCase
-                    "CodexAuth unauthorized recovery uses the exact persisted no-exp credential snapshot"
-                    ``CodexAuth unauthorized recovery uses the exact persisted no-exp credential snapshot``
-                testCase
-                    "CodexAuth unauthorized recovery is correlated to the rejected request credential"
-                    ``CodexAuth unauthorized recovery is correlated to the rejected request credential``
-                testCase
-                    "CodexAuth.writeBack refuses absent, malformed, or concurrently changed credential files"
-                    ``CodexAuth.writeBack refuses absent, malformed, or concurrently changed credential files``
-                testCase
-                    "CodexAuth.writeBack keeps an existing account_id when the new tokens carry none"
-                    ``CodexAuth.writeBack keeps an existing account_id when the new tokens carry none``
-                testCase
-                    "CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty"
-                    ``CodexAuth.defaultAuthPath falls back to ~/.codex/auth.json when CODEX_HOME is unset or empty``
-                testCase
-                    "CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots"
-                    ``CodexAuth.defaultAuthPath normalizes absolute CODEX_HOME and rejects relative roots``
-                testCase
-                    "CodexAuth request recovery respects logout and resumes only from a new matching login"
-                    ``CodexAuth request recovery respects logout and resumes only from a new matching login``
-                testCase
-                    "CodexAuth keeps a transient refresh failure retryable without fencing the credential"
-                    ``CodexAuth keeps a transient refresh failure retryable without fencing the credential``
-                testCase
-                    "CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error"
-                    ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and surfaces an actionable re-login error``
-                testCase
                     "renderSystem renders the framed system verbatim"
                     ``renderSystem renders the framed system verbatim``
                 testCase
@@ -2850,8 +2239,8 @@ let tests =
                     "max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it"
                     ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when set; Anthropic always sends it``
                 testCase
-                    "the Anthropic body uses automatic caching as part of its official request shape"
-                    ``the Anthropic body uses automatic caching as part of its official request shape``
+                    "the Anthropic body does not opt into prompt caching without owner policy"
+                    ``the Anthropic body does not opt into prompt caching without owner policy``
                 testCase
                     "the Anthropic body sends effort without choosing a thinking mode"
                     ``the Anthropic body sends effort without choosing a thinking mode``
@@ -2859,11 +2248,17 @@ let tests =
                     "Anthropic preserves adjacent tool-result and input messages for the provider to combine"
                     ``Anthropic preserves adjacent tool-result and input messages for the provider to combine``
                 testCase
-                    "the OpenAI body carries a stable prompt_cache_key derived from the standing frame"
-                    ``the OpenAI body carries a stable prompt_cache_key derived from the standing frame``
+                    "the OpenAI compatibility body omits optional OpenAI-only extensions"
+                    ``the OpenAI compatibility body omits optional OpenAI-only extensions``
                 testCase
-                    "a tool result image renders natively where supported and keeps a hashed handle in every dialect"
-                    ``a tool result image renders natively where supported and keeps a hashed handle in every dialect``
+                    "tool-result images render natively where supported and stop on a text-only wire"
+                    ``tool-result images render natively where supported and stop on a text-only wire``
+                testCase
+                    "Anthropic preserves native image evidence on an uncertain tool outcome"
+                    ``Anthropic preserves native image evidence on an uncertain tool outcome``
+                testCase
+                    "ChatGPT continuation strips provider item ids only from the outbound clone"
+                    ``ChatGPT continuation strips provider item ids only from the outbound clone``
                 testCase
                     "provider adapters reject an orphaned tool result instead of silently dropping semantic content"
                     ``provider adapters reject an orphaned tool result instead of silently dropping semantic content``
@@ -2898,17 +2293,20 @@ let tests =
                     "stub model echoes honestly and never pretends to be a provider"
                     ``stub model echoes honestly and never pretends to be a provider``
                 testCase
+                    "fromConfig rejects an active provider whose credential is unavailable"
+                    ``fromConfig rejects an active provider whose credential is unavailable``
+                testCase
                     "extractResponses projects semantics and preserves the complete Responses output for continuation"
                     ``extractResponses projects semantics and preserves the complete Responses output for continuation``
-                testCase
-                    "responsesInput replays complete output items and uses the provider call id for tool results"
-                    ``responsesInput replays complete output items and uses the provider call id for tool results``
                 testCase
                     "extractResponses rejects a function call without a usable provider call id"
                     ``extractResponses rejects a function call without a usable provider call id``
                 testCase
                     "extractResponses rejects duplicate provider call ids"
                     ``extractResponses rejects duplicate provider call ids``
+                testCase
+                    "responsesInput replays complete output items and uses the provider call id for tool results"
+                    ``responsesInput replays complete output items and uses the provider call id for tool results``
                 testCase
                     "responsesInput rejects continuation artifacts that diverge from accepted semantics"
                     ``responsesInput rejects continuation artifacts that diverge from accepted semantics``
@@ -2931,20 +2329,83 @@ let tests =
                     "the Responses body uses stateless reasoning defaults and only sends configured effort"
                     ``the Responses body uses stateless reasoning defaults and only sends configured effort``
                 testCase
+                    "ChatGPT standard and Responses Lite bodies keep their distinct Codex wire contracts"
+                    ``ChatGPT standard and Responses Lite bodies keep their distinct Codex wire contracts``
+                testCase
+                    "ChatGPT subscription maps Ultra to Max only on its provider wire"
+                    ``ChatGPT subscription maps Ultra to Max only on its provider wire``
+                testCase
                     "responsesInput carries an input image as a native input_image plus a copyable handle marker"
                     ``responsesInput carries an input image as a native input_image plus a copyable handle marker``
                 testCase
-                    "fromConfig rejects an active provider whose credential is unavailable"
-                    ``fromConfig rejects an active provider whose credential is unavailable``
+                    "CodexAuth decodes only the access-token expiry needed for refresh scheduling"
+                    ``CodexAuth decodes only the access-token expiry needed for refresh scheduling``
+                testCase
+                    "CodexAuth.parse accepts the selected ChatGPT token record and ignores API-key-only auth"
+                    ``CodexAuth.parse accepts the selected ChatGPT token record and ignores API-key-only auth``
+                testCase
+                    "CodexAuth.parse follows Codex managed-auth mode selection"
+                    ``CodexAuth.parse follows Codex managed-auth mode selection``
+                testCase
+                    "CodexAuth rejects control characters before credentials can become HTTP headers"
+                    ``CodexAuth rejects control characters before credentials can become HTTP headers``
+                testCase
+                    "CodexAuth refresh request and optional response patch match Codex"
+                    ``CodexAuth refresh request and optional response patch match Codex``
+                testCase
+                    "CodexAuth refresh classification fences only rejected refresh authority"
+                    ``CodexAuth refresh classification fences only rejected refresh authority``
+                testCase
+                    "CodexAuth.writeBack patches tokens atomically and preserves unrelated fields and permissions"
+                    ``CodexAuth.writeBack patches tokens atomically and preserves unrelated fields and permissions``
+                testCase
+                    "CodexAuth source emits stable Codex backend headers for one principal"
+                    ``CodexAuth source emits stable Codex backend headers for one principal``
+                testCase
+                    "CodexAuth source accepts an accountless personal session without inventing a routing header"
+                    ``CodexAuth source accepts an accountless personal session without inventing a routing header``
+                testCase
+                    "CodexAuth principal binding has an unambiguous structural encoding"
+                    ``CodexAuth principal binding has an unambiguous structural encoding``
+                testCase
+                    "CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol"
+                    ``CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol``
+                testCase
+                    "CodexAuth atomic refresh preserves an owner-selected auth file symlink"
+                    ``CodexAuth atomic refresh preserves an owner-selected auth file symlink``
+                testCase
+                    "CodexAuth 401 recovery persists a rotation without redispatching the model request"
+                    ``CodexAuth 401 recovery persists a rotation without redispatching the model request``
+                testCase
+                    "CodexAuth writeback compares persisted credentials, not a derived refresh schedule"
+                    ``CodexAuth writeback compares persisted credentials, not a derived refresh schedule``
+                testCase
+                    "CodexAuth source cancellation stops an uncompleted refresh without mutating auth.json"
+                    ``CodexAuth source cancellation stops an uncompleted refresh without mutating auth.json``
+                testCase
+                    "CodexAuth commits a successful token rotation before honoring model-attempt cancellation"
+                    ``CodexAuth commits a successful token rotation before honoring model-attempt cancellation``
+                testCase
+                    "CodexAuth transient refresh stays retryable while permanent rejection is cached"
+                    ``CodexAuth transient refresh stays retryable while permanent rejection is cached``
+                testCase
+                    "CodexAuth source never redispatches a bearer it observed the provider reject"
+                    ``CodexAuth source never redispatches a bearer it observed the provider reject``
+                testCase
+                    "CodexAuth refuses a refresh that changes the bound principal"
+                    ``CodexAuth refuses a refresh that changes the bound principal``
+                testCase
+                    "CodexAuth.defaultAuthPath honors an absolute CODEX_HOME"
+                    ``CodexAuth.defaultAuthPath honors an absolute CODEX_HOME``
+                testCase
+                    "resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)"
+                    ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``
                 testCase
                     "fromConfig rejects openai-chatgpt with no codex session"
                     ``fromConfig rejects openai-chatgpt with no codex session``
                 testCase
-                    "fromConfig constructs keyless openai-chatgpt from the codex session"
-                    ``fromConfig constructs keyless openai-chatgpt from the codex session``
+                    "fromConfig constructs each explicit ChatGPT subscription wire from the Codex session"
+                    ``fromConfig constructs each explicit ChatGPT subscription wire from the Codex session``
                 testCase
                     "fromConfig cannot redirect a ChatGPT subscription credential"
-                    ``fromConfig cannot redirect a ChatGPT subscription credential``
-                testCase
-                    "resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)"
-                    ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)`` ] ]
+                    ``fromConfig cannot redirect a ChatGPT subscription credential`` ] ]
