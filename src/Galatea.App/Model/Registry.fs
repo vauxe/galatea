@@ -43,7 +43,7 @@ module ModelRegistry =
         | OpenAiChatKind
         | OpenAiResponsesKind -> "https://api.openai.com/v1"
         | AnthropicKind -> "https://api.anthropic.com"
-        | OpenAiChatGptKind -> "https://chatgpt.com/backend-api/codex"
+        | OpenAiChatGptKind -> OpenAiResponses.chatGptBaseUrl
 
     type ModelReadiness =
         | NoProviderSelected
@@ -130,7 +130,9 @@ module ModelRegistry =
         match Config.activeProvider cfg with
         | Some p ->
             let kind = p.kind
-            let baseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl kind)
+
+            let configuredBaseUrl () =
+                p.baseUrl |> Option.defaultValue (defaultBaseUrl kind)
 
             let requireKey () =
                 Config.resolveKey p
@@ -140,7 +142,7 @@ module ModelRegistry =
             | OpenAiChatKind ->
                 OpenAiChat.create
                     p.model
-                    baseUrl
+                    (configuredBaseUrl ())
                     (requireKey ())
                     maxResponseBytes
                     blobs
@@ -150,7 +152,7 @@ module ModelRegistry =
             | OpenAiResponsesKind ->
                 OpenAiResponses.create
                     p.model
-                    baseUrl
+                    (configuredBaseUrl ())
                     (requireKey ())
                     maxResponseBytes
                     blobs
@@ -162,7 +164,7 @@ module ModelRegistry =
                 | Some mt ->
                     Anthropic.create
                         p.model
-                        baseUrl
+                        (configuredBaseUrl ())
                         (requireKey ())
                         maxResponseBytes
                         blobs
@@ -178,18 +180,6 @@ module ModelRegistry =
                 // reasoningEffort leaves the selected model's provider default untouched.
                 match CodexAuth.createSource maxResponseBytes (codexAuthPath p) "galatea" with
                 | Some src ->
-                    OpenAiResponses.createWithAuth
-                        "openai-chatgpt"
-                        p.model
-                        baseUrl
-                        maxResponseBytes
-                        src.headers
-                        src.bindingKey
-                        src.sessionId
-                        src.onUnauthorized
-                        blobs
-                        None
-                        p.reasoningEffort
-                        reportUsage
+                    OpenAiResponses.createChatGpt p.model maxResponseBytes src blobs p.reasoningEffort reportUsage
                 | None -> invalidOp "active openai-chatgpt credential became unavailable during startup"
         | None -> invalidOp "active provider profile is missing"

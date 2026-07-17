@@ -255,16 +255,18 @@ incur its cost; attempt binding and pause behavior are invariant I2 in
 Provider resolution reads only local configuration and credential presence.
 Every external provider profile must set `contextWindow`; the current Anthropic
 adapter also requires `maxTokens`, while OpenAI adapters allow it to be omitted.
-An active profile must exist, use a supported wire kind, and name the required
+An active profile must exist, use a supported provider kind, and name the required
 credential source. If its environment key or ChatGPT session is unavailable,
 startup fails; only an absent active provider selects the local stub.
-`openai-chatgpt` uses subscription authentication, so its `keyEnv` field must be
-omitted entirely; explicit null, empty, or whitespace values are not absence.
+`openai-chatgpt` uses subscription authentication against the fixed ChatGPT
+Codex backend, so its `baseUrl`, `keyEnv`, and `maxTokens` fields must be omitted
+entirely; explicit null, empty, or whitespace values are not absence.
 Its optional `authFile` follows the absolute-path rule above. When `authFile` is
 omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empty
 `CODEX_HOME` must be absolute and is normalized before use.
-Startup performs no provider metadata request outside a model attempt, and raw
-provider credentials remain environment-only. Frame fit (I4) and provider
+Startup performs no provider metadata request outside a model attempt. API keys
+are read only from environment variables; ChatGPT credentials come only from
+the selected auth file. Frame fit (I4) and provider
 rejection, credential principals, and artifact lineage (I2) are owned by
 ARCHITECTURE.md.
 

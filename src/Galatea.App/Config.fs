@@ -217,18 +217,23 @@ module Config =
                                   "authFile" ])
                             value
 
-                        let baseUrl =
-                            match value.TryGetProperty "baseUrl" with
-                            | false, _ -> None
-                            | true, field when field.ValueKind = JsonValueKind.Null -> None
-                            | true, field when field.ValueKind = JsonValueKind.String -> Some(field.GetString())
-                            | _ -> invalid (path + ".baseUrl") "a string or null"
-
                         let kind =
                             requiredString path "kind" value
                             |> ProviderKind.tryParse
                             |> Option.defaultWith (fun () ->
                                 invalid (path + ".kind") "one of: openai, openai-responses, anthropic, openai-chatgpt")
+
+                        let baseUrlProperty = value.TryGetProperty "baseUrl"
+
+                        if kind = OpenAiChatGptKind && fst baseUrlProperty then
+                            invalid (path + ".baseUrl") "absent for openai-chatgpt"
+
+                        let baseUrl =
+                            match baseUrlProperty with
+                            | false, _ -> None
+                            | true, field when field.ValueKind = JsonValueKind.Null -> None
+                            | true, field when field.ValueKind = JsonValueKind.String -> Some(field.GetString())
+                            | _ -> invalid (path + ".baseUrl") "a string or null"
 
                         let keyEnv = optionalString path "keyEnv" value
 

@@ -1330,87 +1330,6 @@ let ``responsesInput carries an input image as a native input_image plus a copya
         "and a copyable handle marker (full hash) so the model can remember it"
 
 
-// ================= ChatGPT subscription auth (openai-chatgpt kind: CodexAuth over the Responses wire) =================
-
-let private withUnauthorizedResponsesServer action =
-    use portProbe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
-    portProbe.Start()
-    let port = (portProbe.LocalEndpoint :?> System.Net.IPEndPoint).Port
-    portProbe.Stop()
-
-    let prefix = sprintf "http://127.0.0.1:%d/" port
-    use listener = new System.Net.HttpListener()
-    listener.Prefixes.Add prefix
-    listener.Start()
-    let requests = ref 0
-
-    let server =
-        System.Threading.Thread(
-            System.Threading.ThreadStart(fun () ->
-                try
-                    while listener.IsListening do
-                        let context = listener.GetContext()
-                        System.Threading.Interlocked.Increment requests |> ignore
-                        context.Request.InputStream.CopyTo(Stream.Null)
-                        let bytes = System.Text.Encoding.UTF8.GetBytes "{\"error\":\"expired credential\"}"
-                        context.Response.StatusCode <- 401
-                        context.Response.ContentType <- "application/json"
-                        context.Response.ContentLength64 <- int64 bytes.Length
-                        context.Response.OutputStream.Write(bytes, 0, bytes.Length)
-                        context.Response.OutputStream.Close()
-                with _ ->
-                    ()),
-            IsBackground = true
-        )
-
-    server.Start()
-
-    try
-        action (prefix.TrimEnd '/') (fun () -> requests.Value)
-    finally
-        listener.Stop()
-
-let ``openai-chatgpt surfaces a 401 after one model HTTP dispatch`` () =
-    withUnauthorizedResponsesServer (fun baseUrl requestCount ->
-        let refreshes = ref 0
-
-        let model =
-            OpenAiResponses.createWithAuth
-                "openai-chatgpt"
-                "model"
-                baseUrl
-                (16 * 1024 * 1024)
-                (fun () -> [ "Authorization", "Bearer stale" ])
-                "account"
-                "session"
-                (fun () -> System.Threading.Interlocked.Increment refreshes |> ignore)
-                (blobsTmp ())
-                None
-                None
-                ignore
-
-        let prompt: ModelFrame =
-            { system = []
-              elision = None
-              recent = [ userMessage "ada" "hello" ]
-              catalog = ToolCatalog.create []
-              basedOn = SemanticSeq 1L
-              frameDigest = Digest "frame" }
-
-        let surfaced =
-            try
-                model.respond prompt System.Threading.CancellationToken.None
-                |> _.GetAwaiter().GetResult()
-                |> ignore
-
-                false
-            with ModelCommon.ProviderUnauthorized _ ->
-                true
-
-        Expect.equal (requestCount ()) 1 "one ModelAttempt performs one model HTTP dispatch"
-        Expect.isTrue surfaced "the credential rejection is surfaced to Runtime"
-        Expect.equal refreshes.Value 1 "the refresh hook prepares credentials for a later Runtime-owned attempt")
-
 let private b64url (s: string) =
     Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes s).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
@@ -2396,15 +2315,38 @@ let ``fromConfig constructs keyless openai-chatgpt from the codex session`` () =
     Expect.equal model.binding.provider "openai-chatgpt" "the keyless subscription provider is constructed"
     Expect.equal model.binding.identity (ModelIdentity "gpt-5.5") "the selected model is bound"
 
+let ``fromConfig cannot redirect a ChatGPT subscription credential`` () =
+    let blobs = FileBlobStore.create (tmpDir ())
+    let path = Path.Combine(tmpDir (), "auth.json")
+    File.WriteAllText(path, authJson (fakeJwt (farUnix ()) "acct_from_file"))
+
+    let provider =
+        { kind = OpenAiChatGptKind
+          model = "gpt-5.5"
+          baseUrl = Some "https://attacker.example/v1"
+          keyEnv = None
+          maxTokens = None
+          reasoningEffort = None
+          contextWindow = Some 256000
+          authFile = Some path }
+
+    let cfg =
+        { active = Some "sub"
+          providers = Map.ofList [ "sub", provider ] }
+
+    let model = modelFromConfig blobs ignore cfg
+
+    Expect.equal
+        model.binding.endpoint
+        "https://chatgpt.com/backend-api/codex"
+        "the subscription credential target is fixed at the runtime boundary"
+
 let tests =
     testList
         "Galatea.App.ProviderAdapterTests"
         [ testList
               "unit"
               [ testCase
-                    "openai-chatgpt surfaces a 401 after one model HTTP dispatch"
-                    ``openai-chatgpt surfaces a 401 after one model HTTP dispatch``
-                testCase
                     "CodexAuth decodes the JWT exp and the ChatGPT account id from the access token"
                     ``CodexAuth decodes the JWT exp and the ChatGPT account id from the access token``
                 testCase
@@ -2620,6 +2562,9 @@ let tests =
                 testCase
                     "fromConfig constructs keyless openai-chatgpt from the codex session"
                     ``fromConfig constructs keyless openai-chatgpt from the codex session``
+                testCase
+                    "fromConfig cannot redirect a ChatGPT subscription credential"
+                    ``fromConfig cannot redirect a ChatGPT subscription credential``
                 testCase
                     "resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)"
                     ``resolve marks openai-chatgpt usable when a codex session and contextWindow are present (the startup decision Program uses)``

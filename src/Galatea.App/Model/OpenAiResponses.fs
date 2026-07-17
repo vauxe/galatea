@@ -9,6 +9,9 @@ module OpenAiResponses =
 
     open ModelCommon
 
+    [<Literal>]
+    let chatGptBaseUrl = "https://chatgpt.com/backend-api/codex"
+
     let private responsesContent (blobs: BlobStore) (content: ContentPart list) : Task<obj[]> =
         task {
             let! chunks =
@@ -887,35 +890,24 @@ module OpenAiResponses =
             reasoningEffort
             reportUsage
 
-    // As `create`, but authenticated by a caller-supplied dynamic header set (evaluated per call) under an explicit wire
-    // dialect, a STABLE binding key, a per-session `promptCacheKey`, and an `onUnauthorized` refresh hook. Used by the
-    // openai-chatgpt provider kind, whose ChatGPT-subscription access token rotates (so the per-call headers change) while
-    // its account id — the binding key — stays fixed; the session id keys cache routing; onUnauthorized prepares the next
-    // explicitly authorized attempt after a surfaced 401.
-    let createWithAuth
-        (dialect: string)
+    let createChatGpt
         (model: string)
-        (baseUrl: string)
         (maxResponseBytes: int)
-        (authHeaders: unit -> (string * string) list)
-        (bindingKey: string)
-        (promptCacheKey: string)
-        (onUnauthorized: unit -> unit)
+        (source: CodexAuth.Source)
         (blobs: BlobStore)
-        (maxTokens: int option)
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
         : ModelClient =
         makeModel
-            dialect
+            "openai-chatgpt"
             model
-            baseUrl
+            chatGptBaseUrl
             maxResponseBytes
-            authHeaders
-            bindingKey
-            (Some promptCacheKey)
-            (Some onUnauthorized)
+            source.headers
+            source.bindingKey
+            (Some source.sessionId)
+            (Some source.onUnauthorized)
             blobs
-            maxTokens
+            None
             reasoningEffort
             reportUsage
