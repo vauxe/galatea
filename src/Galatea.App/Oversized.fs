@@ -130,6 +130,8 @@ module Oversized =
 
             if fits response then
                 return Some response
+            elif response.artifact.IsSome then
+                return None
             else
                 let totalPreview =
                     response.parts

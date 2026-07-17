@@ -153,6 +153,13 @@ strictly above every legal budget, so overflow cannot compare equal to the
 largest budget. This is a provider-independent fit metric, not a token
 estimate; `contextWindow × 3` only selects its heuristic envelope.
 
+Provider continuation payloads persist with separate digest and UTF-16 length
+metadata. Runtime scans that payload-free metadata newest-first and materializes only
+compatible payloads whose aggregate raw length fits the frame envelope. The
+first compatible payload outside the envelope remains a length-only cutoff;
+Core charges it while selecting the newest complete-group suffix, so bounded
+reading cannot turn a required continuation into an artifact-free message.
+
 The progress reserve charges the canonical minimal lossless content handle,
 maximum semantic/elision coordinates, and maximum bounded `Principal`, then
 admits the larger of the independently meaningful input and reply frontiers.

@@ -9,9 +9,22 @@ open Microsoft.Data.Sqlite
 
 module Store =
 
-    type private StoredProviderArtifact =
-        { artifactDigest: Digest
-          artifact: string }
+    type ProviderArtifactWindow =
+        { availableNewestFirst: ProviderArtifact list
+          cutoff: (SemanticSeq * int64) option }
+
+    type private ProviderArtifactMetadata =
+        { replySeq: SemanticSeq
+          basedOn: SemanticSeq
+          frameDigest: Digest
+          model: ModelIdentity
+          provider: string
+          endpoint: string
+          credentialPrincipal: string
+          authorityRevision: AuthorityRevision
+          catalogRevision: CatalogRevision
+          artifactDigest: Digest
+          artifactUnits: int64 }
 
     type private StoredModelAttempt =
         { frameDigest: Digest
@@ -218,7 +231,9 @@ module Store =
             CREATE INDEX deliveries_pending ON deliveries(seq) WHERE status='Pending';
             CREATE TABLE provider_artifacts (
                 reply_seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
-                artifact_json TEXT NOT NULL
+                artifact_digest TEXT NOT NULL CHECK (length(trim(artifact_digest)) > 0),
+                artifact_units INTEGER NOT NULL CHECK (artifact_units >= 0 AND artifact_units <= 2147483647),
+                artifact TEXT NOT NULL
             );
             CREATE TABLE genesis (
                 id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
@@ -310,6 +325,14 @@ module Store =
 
         if deliveryColumns <> expectedDeliveryColumns then
             failwith "state.sqlite uses an unsupported development delivery schema; choose a new store"
+
+        let artifactColumns = columnNames connection "provider_artifacts"
+
+        let expectedArtifactColumns =
+            set [ "reply_seq"; "artifact_digest"; "artifact_units"; "artifact" ]
+
+        if artifactColumns <> expectedArtifactColumns then
+            failwith "state.sqlite uses an unsupported development provider-artifact schema; choose a new store"
 
         let identity = readStoreIdentity connection
         let presentIndexes = indexDefinitions connection
@@ -1368,6 +1391,11 @@ module Store =
             | Some _ -> failwithf "model attempt %s is not open" attemptId
             | None -> failwithf "unknown model attempt %s" attemptId
 
+        artifact
+        |> Option.iter (fun value ->
+            if value.Length > attempt.budgetCodeUnits then
+                invalidOp "provider artifact exceeds the frame budget recorded by its model attempt")
+
         requireNoBlockingEffect connection transaction
 
         use catalogCommand = connection.CreateCommand()
@@ -1404,15 +1432,18 @@ module Store =
 
         match artifact with
         | Some value ->
-            let record: StoredProviderArtifact =
-                { artifactDigest = Digest(digest value)
-                  artifact = value }
+            let artifactDigest = Digest(digest value)
 
             use command = connection.CreateCommand()
             command.Transaction <- transaction
-            command.CommandText <- "INSERT INTO provider_artifacts(reply_seq, artifact_json) VALUES (@seq, @artifact);"
+
+            command.CommandText <-
+                "INSERT INTO provider_artifacts(reply_seq, artifact_digest, artifact_units, artifact) VALUES (@seq, @digest, @units, @artifact);"
+
             parameter command "@seq" (sequenceValue sequence)
-            parameter command "@artifact" (Json.serialize record)
+            parameter command "@digest" (digestValue artifactDigest)
+            parameter command "@units" value.Length
+            parameter command "@artifact" value
             command.ExecuteNonQuery() |> ignore
         | None -> ()
 
@@ -1832,14 +1863,15 @@ module Store =
         | EffectAttemptProgress.Open ->
             failwithf "effect attempt %s has no semantic outcome to close" (callIdText callId)
 
-    let private parseProviderArtifact
+    let private parseProviderArtifactMetadata
         storedId
         storedBasedOn
         storedStatus
         storedError
         storedReplySequence
         attemptJson
-        artifactJson
+        artifactDigest
+        artifactUnits
         =
         let attempt =
             parseModelAttempt storedId storedBasedOn storedStatus storedError (Some storedReplySequence) attemptJson
@@ -1849,10 +1881,11 @@ module Store =
         | _ ->
             failwithf "provider artifact at reply %d has no accepted model lineage" (sequenceValue storedReplySequence)
 
-        let stored = Json.deserialize<StoredProviderArtifact> artifactJson
+        if artifactUnits < 0L || artifactUnits > int64 Int32.MaxValue then
+            failwith "provider artifact has invalid UTF-16 length metadata"
 
-        if stored.artifactDigest <> Digest(digest stored.artifact) then
-            failwith "provider artifact digest mismatch"
+        if String.IsNullOrWhiteSpace artifactDigest then
+            failwith "provider artifact has a blank digest"
 
         { replySeq = storedReplySequence
           basedOn = attempt.basedOn
@@ -1863,34 +1896,80 @@ module Store =
           credentialPrincipal = attempt.binding.credentialPrincipal
           authorityRevision = attempt.binding.authorityRevision
           catalogRevision = attempt.toolActivation.catalogRevision
-          artifactDigest = stored.artifactDigest
-          artifact = stored.artifact }
+          artifactDigest = Digest artifactDigest
+          artifactUnits = artifactUnits }
 
-    let private readProviderArtifactRow (reader: SqliteDataReader) =
+    let private readProviderArtifactMetadataRow (reader: SqliteDataReader) =
         if
-            reader.IsDBNull 1
+            reader.IsDBNull 0
+            || reader.IsDBNull 1
             || reader.IsDBNull 2
             || reader.IsDBNull 3
-            || reader.IsDBNull 5
+            || reader.IsDBNull 4
             || reader.IsDBNull 6
+            || reader.IsDBNull 7
         then
             failwith "provider artifact has no model attempt"
 
-        parseProviderArtifact
-            (reader.GetString 1)
-            (reader.GetInt64 2)
-            (reader.GetString 3)
-            (if reader.IsDBNull 4 then None else Some(reader.GetString 4))
-            (SemanticSeq(reader.GetInt64 5))
-            (reader.GetString 6)
+        parseProviderArtifactMetadata
+            (reader.GetString 2)
+            (reader.GetInt64 3)
+            (reader.GetString 4)
+            (if reader.IsDBNull 5 then None else Some(reader.GetString 5))
+            (SemanticSeq(reader.GetInt64 6))
+            (reader.GetString 7)
             (reader.GetString 0)
+            (reader.GetInt64 1)
+
+    let private materializeProviderArtifact (metadata: ProviderArtifactMetadata) (artifact: string) : ProviderArtifact =
+        if int64 artifact.Length <> metadata.artifactUnits then
+            failwith "provider artifact UTF-16 length mismatch"
+
+        if metadata.artifactDigest <> Digest(digest artifact) then
+            failwith "provider artifact digest mismatch"
+
+        { replySeq = metadata.replySeq
+          basedOn = metadata.basedOn
+          frameDigest = metadata.frameDigest
+          model = metadata.model
+          provider = metadata.provider
+          endpoint = metadata.endpoint
+          credentialPrincipal = metadata.credentialPrincipal
+          authorityRevision = metadata.authorityRevision
+          catalogRevision = metadata.catalogRevision
+          artifactDigest = metadata.artifactDigest
+          artifact = artifact }
+
+    let private readProviderArtifactRow (reader: SqliteDataReader) =
+        let metadata = readProviderArtifactMetadataRow reader
+
+        if reader.IsDBNull 8 then
+            failwith "provider artifact payload is missing"
+
+        materializeProviderArtifact metadata (reader.GetString 8)
+
+    let private readProviderArtifactPayload (connection: SqliteConnection) metadata =
+        use command = connection.CreateCommand()
+        // SQLite substr counts Unicode scalars. A valid payload has at most artifactUnits scalars because the persisted
+        // bound counts UTF-16 units, so artifactUnits + 1 cannot truncate valid data and bounds a corrupt row before it
+        // becomes a managed string.
+        command.CommandText <-
+            "SELECT substr(artifact, 1, artifact_units + 1) FROM provider_artifacts WHERE reply_seq=@seq;"
+
+        parameter command "@seq" (sequenceValue metadata.replySeq)
+        use reader = command.ExecuteReader()
+
+        if not (reader.Read()) || reader.IsDBNull 0 then
+            failwithf "provider artifact payload at reply %d is missing" (sequenceValue metadata.replySeq)
+
+        materializeProviderArtifact metadata (reader.GetString 0)
 
     let tryReadProviderArtifact (dir: string) (replySeq: SemanticSeq) : ProviderArtifact option =
         use connection = openConnection dir
         use command = connection.CreateCommand()
 
         command.CommandText <-
-            "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
+            "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
 
         parameter command "@seq" (sequenceValue replySeq)
         use reader = command.ExecuteReader()
@@ -1900,31 +1979,65 @@ module Store =
         else
             Some(readProviderArtifactRow reader)
 
-    let private readProviderArtifactsFromOption (dir: string) (first: SemanticSeq option) : ProviderArtifact list =
+    // Read payload-free lineage and length metadata before touching payloads. A frame can retain only a newest complete-group
+    // suffix, so the first compatible artifact that crosses the aggregate envelope is an exact cutoff: Core charges its
+    // recorded length, and neither that group nor an older one can be rendered without the unavailable payload.
+    let readProviderArtifactWindow
+        (dir: string)
+        (first: SemanticSeq)
+        (maxArtifactUnits: int64)
+        (binding: ModelBinding)
+        (providerAuthorityRevision: AuthorityRevision)
+        (catalogRevision: CatalogRevision)
+        : ProviderArtifactWindow =
+        let (SemanticSeq firstSequence) = first
+
+        if firstSequence < 1L then
+            invalidArg (nameof first) "the first provider artifact sequence must be positive"
+
+        if maxArtifactUnits < 0L || maxArtifactUnits > int64 Int32.MaxValue then
+            invalidArg (nameof maxArtifactUnits) "the provider artifact aggregate budget is outside the frame envelope"
+
         use connection = openConnection dir
-        use command = connection.CreateCommand()
 
-        command.CommandText <-
-            match first with
-            | Some sequence ->
-                parameter command "@first" (sequenceValue sequence)
-                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq;"
-            | None ->
-                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq;"
+        let compatible (artifact: ProviderArtifactMetadata) =
+            artifact.model = binding.identity
+            && artifact.provider = binding.provider
+            && artifact.endpoint = binding.endpoint
+            && artifact.credentialPrincipal = binding.credentialPrincipal
+            && artifact.authorityRevision = providerAuthorityRevision
+            && artifact.catalogRevision = catalogRevision
 
-        use reader = command.ExecuteReader()
-        let artifacts = ResizeArray<ProviderArtifact>()
+        let selected, cutoff =
+            use command = connection.CreateCommand()
 
-        while reader.Read() do
-            artifacts.Add(readProviderArtifactRow reader)
+            command.CommandText <-
+                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq DESC;"
 
-        List.ofSeq artifacts
+            parameter command "@first" firstSequence
+            use reader = command.ExecuteReader()
 
-    let readProviderArtifacts (dir: string) : ProviderArtifact list =
-        readProviderArtifactsFromOption dir None
+            let rec scan remaining selectedReversed =
+                if not (reader.Read()) then
+                    List.rev selectedReversed, None
+                else
+                    let artifact = readProviderArtifactMetadataRow reader
 
-    let readProviderArtifactsFrom (dir: string) (first: SemanticSeq) : ProviderArtifact list =
-        readProviderArtifactsFromOption dir (Some first)
+                    if not (compatible artifact) then
+                        scan remaining selectedReversed
+                    else
+                        // Empty artifacts still occupy a map entry and have non-zero canonical frame charge.
+                        let chargedUnits = max 1L artifact.artifactUnits
+
+                        if chargedUnits > remaining then
+                            List.rev selectedReversed, Some(artifact.replySeq, artifact.artifactUnits)
+                        else
+                            scan (remaining - chargedUnits) (artifact :: selectedReversed)
+
+            scan maxArtifactUnits []
+
+        { availableNewestFirst = selected |> List.map (readProviderArtifactPayload connection)
+          cutoff = cutoff }
 
     let readProviderArtifactsBefore (dir: string) (before: SemanticSeq option) (limit: int) =
         if limit < 1 || limit > 256 then
@@ -1942,9 +2055,9 @@ module Store =
             match before with
             | Some sequence ->
                 parameter command "@before" (sequenceValue sequence)
-                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq < @before ORDER BY p.reply_seq DESC LIMIT @limit;"
+                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq < @before ORDER BY p.reply_seq DESC LIMIT @limit;"
             | None ->
-                "SELECT p.artifact_json, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq DESC LIMIT @limit;"
+                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq DESC LIMIT @limit;"
 
         parameter command "@limit" limit
         use reader = command.ExecuteReader()

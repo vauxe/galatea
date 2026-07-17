@@ -90,7 +90,7 @@ module Assemble =
                   decimalLength (int64 index)
                   outcomeCharge outcome ]
 
-    let messageCharge message =
+    let private messageChargeWithArtifactUnits artifactUnits message =
         let sourceCharge =
             message.source
             |> Option.map (fun (SemanticSeq sequence) -> decimalLength sequence)
@@ -104,10 +104,13 @@ module Assemble =
 
         let contentCharge = message.content |> Seq.map messagePartCharge |> sumCharge
 
-        let artifactCharge =
-            message.artifact |> Option.map (String.length >> int64) |> optionalCharge
+        let artifactCharge = artifactUnits |> optionalCharge
 
         fieldsCharge [ sourceCharge; roleCharge; contentCharge; artifactCharge ]
+
+    let messageCharge message =
+        message
+        |> messageChargeWithArtifactUnits (message.artifact |> Option.map (String.length >> int64))
 
     let messagesCharge messages =
         messages |> Seq.map messageCharge |> sumCharge
@@ -205,15 +208,46 @@ module Assemble =
               recentCharge: int64
               catalogCharge: int64 }
 
-    type FitProbe =
+    // Runtime can materialize only the newest artifact payloads that fit the frame's aggregate envelope. The first
+    // payload outside that window remains as a length-only cutoff: Core charges it exactly while choosing a complete
+    // suffix, but can never render a frame that would require an unavailable payload.
+    type ArtifactWindow =
         private
-            { budgetCodeUnits: int64
-              systemCharge: int64
-              catalogCharge: int64
-              semanticHead: SemanticSeq
-              baseAppendCapacity: int64 option
-              baseEndsInReplyGroup: bool
-              mandatoryFits: bool }
+            { materialized: Map<SemanticSeq, string>
+              cutoff: (SemanticSeq * int64) option }
+
+    module ArtifactWindow =
+
+        let empty =
+            { materialized = Map.empty
+              cutoff = None }
+
+        let ofMap materialized =
+            { materialized = materialized
+              cutoff = None }
+
+        let withCutoff source codeUnits window =
+            let (SemanticSeq sequence) = source
+
+            if sequence < 1L then
+                invalidArg (nameof source) "an artifact cutoff source must be positive"
+
+            if codeUnits < 0L || codeUnits > int64 System.Int32.MaxValue then
+                invalidArg (nameof codeUnits) "artifact cutoff code units are outside the supported frame envelope"
+
+            if Map.containsKey source window.materialized then
+                invalidArg (nameof source) "an artifact cutoff cannot also be materialized"
+
+            { window with
+                cutoff = Some(source, codeUnits) }
+
+        let add source artifact window =
+            match window.cutoff with
+            | Some(cutoffSource, _) when cutoffSource = source ->
+                invalidArg (nameof source) "an artifact cutoff cannot also be materialized"
+            | _ ->
+                { window with
+                    materialized = Map.add source artifact window.materialized }
 
     // The canonical Event -> Message projection is also used by App's standing-frame admission proof. Keeping one
     // projector prevents that proof from drifting from assembly.
@@ -493,90 +527,69 @@ module Assemble =
           basedOn = draft.semanticHead
           frameDigest = digestFrame draft.systemParts draft.elisionCut draft.messages draft.toolCatalog }
 
-    let oldestSource (draft: FrameDraft) =
-        match draft.messages |> List.choose _.source with
+    let oldestProjectedSource (projection: FrameProjection) =
+        match projection.messages |> List.choose _.source with
         | [] -> None
         | sources -> Some(List.min sources)
 
-    let withArtifacts (budget: FrameBudget) (artifacts: Map<SemanticSeq, string>) (draft: FrameDraft) =
-        let artifactsAlreadyAbsent =
-            Map.isEmpty artifacts
-            && (draft.messages |> List.forall (fun message -> message.artifact.IsNone))
+    let private attachArtifacts artifacts (messages: Message list) =
+        messages
+        |> List.map (fun message ->
+            { message with
+                artifact = message.source |> Option.bind (fun source -> Map.tryFind source artifacts) })
 
-        if artifactsAlreadyAbsent then
-            draft
-        else
-            let selected =
-                draft.messages
-                |> List.map (fun message ->
-                    match message.source with
-                    | Some sequence ->
-                        { message with
-                            artifact = Map.tryFind sequence artifacts }
-                    | None -> message)
+    let private withProjectedGroups semanticHead (groups: SemanticGroup array) (projection: FrameProjection) =
+        let messages = groups |> Array.toList |> List.collect _.messages
 
-            let enrichedCharge =
-                frameChargeFrom draft.systemCharge (messagesCharge selected) draft.catalogCharge
+        let baseElisionCut, baseSystemCharge =
+            match Array.tryHead groups with
+            | Some firstGroup when firstGroup.first > SemanticSeq 1L ->
+                let cut, framedSystemCharge = elisionBefore projection.systemCharge firstGroup.first
+                Some cut, framedSystemCharge
+            | Some _
+            | None -> None, projection.systemCharge
 
-            if enrichedCharge <= int64 (max 0 budget.codeUnits) then
-                { draft with messages = selected }
-            else
-                // Provider artifacts are operational continuation aids, not semantic authority. If they do not fit the
-                // admitted semantic view, omit them.
-                { draft with
-                    messages = selected |> List.map (fun message -> { message with artifact = None }) }
+        { projection with
+            groups = groups
+            messages = messages
+            semanticHead = semanticHead
+            baseElisionCut = baseElisionCut
+            baseSystemCharge = baseSystemCharge
+            recentCharge = messagesCharge messages }
 
-    let private appendCapacity budgetCodeUnits systemCharge recentCharge catalogChargeValue =
-        let used = frameChargeFrom systemCharge recentCharge catalogChargeValue
+    let private projectionWithArtifacts (artifacts: ArtifactWindow) (projection: FrameProjection) =
+        artifacts.cutoff
+        |> Option.iter (fun (source, _) ->
+            match projection.messages |> List.filter (fun message -> message.source = Some source) with
+            | [ { role = Agent } ] -> ()
+            | [] -> invalidOp "artifact cutoff is outside the prepared semantic projection"
+            | _ -> invalidOp "artifact cutoff does not identify exactly one model reply")
 
-        // used ≤ budget < the saturation sentinel, so the difference below is exact arithmetic.
-        if used > budgetCodeUnits then
-            None
-        else
-            Some(budgetCodeUnits - used)
+        let groups =
+            projection.groups
+            |> Array.map (fun group ->
+                let messages = attachArtifacts artifacts.materialized group.messages
 
-    let prepareFit (budget: FrameBudget) (projection: FrameProjection) =
-        let budgetCodeUnits = int64 (max 0 budget.codeUnits)
-        let mandatory = frameChargeFrom projection.systemCharge 0 projection.catalogCharge
-        let mutable bestCapacity = None
-        let mutable baseEndsInReplyGroup = false
+                let charge =
+                    messages
+                    |> Seq.map (fun message ->
+                        match artifacts.cutoff, message.source with
+                        | Some(cutoffSource, codeUnits), Some source when source = cutoffSource ->
+                            if message.artifact.IsSome then
+                                invalidOp "artifact cutoff payload was also materialized"
 
-        let consider systemCharge recentCharge =
-            match appendCapacity budgetCodeUnits systemCharge recentCharge projection.catalogCharge with
-            | None -> ()
-            | Some capacity ->
-                bestCapacity <-
-                    Some(
-                        match bestCapacity with
-                        | None -> capacity
-                        | Some current -> max current capacity
-                    )
+                            messageChargeWithArtifactUnits (Some codeUnits) message
+                        | _ -> messageCharge message)
+                    |> sumCharge
 
-        if mandatory <= budgetCodeUnits then
-            consider projection.baseSystemCharge projection.recentCharge
+                { group with
+                    messages = messages
+                    charge = charge })
 
-            let mutable index = projection.groups.Length - 1
-            let mutable suffixCharge = 0L
+        let projected = withProjectedGroups projection.semanticHead groups projection
 
-            while index > 0 do
-                let group = projection.groups.[index]
-                suffixCharge <- addCharge suffixCharge group.charge
-                let _, framedSystemCharge = elisionBefore projection.systemCharge group.first
-
-                consider framedSystemCharge suffixCharge
-                index <- index - 1
-
-            baseEndsInReplyGroup <-
-                projection.groups.Length > 0
-                && projection.groups.[projection.groups.Length - 1].replyLed
-
-        { budgetCodeUnits = budgetCodeUnits
-          systemCharge = projection.systemCharge
-          catalogCharge = projection.catalogCharge
-          semanticHead = projection.semanticHead
-          baseAppendCapacity = bestCapacity
-          baseEndsInReplyGroup = baseEndsInReplyGroup
-          mandatoryFits = mandatory <= budgetCodeUnits }
+        { projected with
+            recentCharge = groups |> Seq.map _.charge |> sumCharge }
 
     let private leadingToolResultCount events =
         let rec count total =
@@ -586,47 +599,34 @@ module Assemble =
 
         count 0 events
 
-    let fits (probe: FitProbe) (extra: Event list) =
-        if not probe.mandatoryFits then
-            false
-        else
-            let (SemanticSeq head) = probe.semanticHead
-            let allExtraGroups = projectGroupsFrom (head + 1L) extra
-            let extraCharge = allExtraGroups |> Seq.map _.charge |> sumCharge
+    let private appendEvents (projection: FrameProjection) extra =
+        match extra with
+        | [] -> projection
+        | _ ->
+            let (SemanticSeq head) = projection.semanticHead
+            let extraGroups = projectGroupsFrom (head + 1L) extra
 
-            let fitsFromBase =
-                probe.baseAppendCapacity
-                |> Option.exists (fun capacity -> extraCharge <= capacity)
+            let groups =
+                match List.rev (Array.toList projection.groups) with
+                | newest :: olderReversed when newest.replyLed ->
+                    let leadingCount = leadingToolResultCount extra
 
-            if fitsFromBase then
-                true
-            else
-                let candidateGroups =
-                    if probe.baseEndsInReplyGroup then
-                        allExtraGroups |> List.skip (leadingToolResultCount extra)
+                    if leadingCount = 0 then
+                        Array.append projection.groups (List.toArray extraGroups)
                     else
-                        allExtraGroups
+                        let leading, remaining = List.splitAt leadingCount extraGroups
+                        let leadingMessages = leading |> List.collect _.messages
+                        let mergedMessages = newest.messages @ leadingMessages
 
-                let groups = List.toArray candidateGroups
-                let mutable index = groups.Length - 1
-                let mutable suffixCharge = 0L
-                let mutable found = false
+                        let merged =
+                            { newest with
+                                messages = mergedMessages
+                                charge = messagesCharge mergedMessages }
 
-                while index >= 0 && not found do
-                    let group = groups.[index]
-                    suffixCharge <- addCharge suffixCharge group.charge
-                    let (SemanticSeq firstKept) = group.first
+                        List.rev olderReversed @ (merged :: remaining) |> List.toArray
+                | _ -> Array.append projection.groups (List.toArray extraGroups)
 
-                    if firstKept > 1L then
-                        let _, framedSystemCharge = elisionBefore probe.systemCharge group.first
-
-                        found <-
-                            frameChargeFrom framedSystemCharge suffixCharge probe.catalogCharge
-                            <= probe.budgetCodeUnits
-
-                    index <- index - 1
-
-                found
+            withProjectedGroups (SemanticSeq(head + int64 extra.Length)) groups projection
 
     let draftPrepared (budget: FrameBudget) (projection: FrameProjection) : Result<FrameDraft, FrameOverflow> =
         let budgetCodeUnits = int64 (max 0 budget.codeUnits)
@@ -686,6 +686,20 @@ module Assemble =
                     Error
                         { budgetCodeUnits = budgetCodeUnits
                           requiredCodeUnits = minimumClosed |> Option.defaultValue aboveMaximumBudget }
+
+    let draftPreparedWithArtifacts budget artifacts projection =
+        let drafted =
+            projection |> projectionWithArtifacts artifacts |> draftPrepared budget
+
+        match drafted, artifacts.cutoff with
+        | Ok draft, Some(source, _) when draft.messages |> List.exists (fun message -> message.source = Some source) ->
+            invalidOp "artifact cutoff was not outside the fitted semantic suffix"
+        | _ -> drafted
+
+    let fitsAppendedWithArtifacts budget artifacts projection extra =
+        appendEvents projection extra
+        |> draftPreparedWithArtifacts budget artifacts
+        |> Result.isOk
 
     let draft budget genesis standing catalog events =
         prepareEvents budget genesis standing catalog events

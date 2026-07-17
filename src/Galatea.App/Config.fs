@@ -292,8 +292,6 @@ module Config =
                 match provider.kind with
                 | AnthropicKind when provider.maxTokens.IsNone ->
                     invalid (path + ".maxTokens") "a positive integer for anthropic"
-                | OpenAiChatKind when provider.reasoningEffort.IsSome ->
-                    invalid (path + ".reasoningEffort") "absent for openai"
                 | _ -> ()
 
             match active, Map.isEmpty providers with

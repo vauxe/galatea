@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
@@ -32,38 +31,169 @@ module Anthropic =
             | Returned returned -> return box (Format.partsText returned.content)
         }
 
-    let anthropicMessages (blobs: BlobStore) (binding: string) (recent: Message list) : Task<obj list> =
+    type private AnthropicPart =
+        | AnthropicText of string
+        | AnthropicCall of id: string * name: string * arguments: string
+
+    let private requiredString kind field (block: JsonElement) =
+        match tryProp block field with
+        | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+        | _ -> invalidOp (sprintf "Anthropic %s block missing %s" kind field)
+
+    let private requiredNonBlank kind field block =
+        let value = requiredString kind field block
+
+        if String.IsNullOrWhiteSpace value then
+            invalidOp (sprintf "Anthropic %s block missing %s" kind field)
+        else
+            value
+
+    let private requireDirectCaller (block: JsonElement) =
+        match tryProp block "caller" with
+        | None -> ()
+        | Some caller when caller.ValueKind = JsonValueKind.Null -> ()
+        | Some caller when caller.ValueKind = JsonValueKind.Object && strProp caller "type" "" = "direct" -> ()
+        | _ -> invalidOp "Anthropic tool_use caller must be direct"
+
+    let private artifactBlocks (message: Message) : JsonElement[] option =
+        match message.artifact with
+        | None -> None
+        | Some artifact ->
+            try
+                use doc = JsonDocument.Parse artifact
+
+                if doc.RootElement.ValueKind = JsonValueKind.Array then
+                    Some [| for block in doc.RootElement.EnumerateArray() -> block.Clone() |]
+                else
+                    invalidOp "Anthropic continuation artifact must be a content array"
+            with :? JsonException ->
+                invalidOp "Anthropic continuation artifact is malformed"
+
+    let private anthropicParts (blocks: seq<JsonElement>) =
+        let parts =
+            [ for block in blocks do
+                  match strProp block "type" "" with
+                  | "text" ->
+                      let text = requiredString "text" "text" block
+
+                      if text <> "" then
+                          yield AnthropicText text
+                  | "tool_use" ->
+                      requireDirectCaller block
+
+                      let input =
+                          match tryProp block "input" with
+                          | Some value when value.ValueKind = JsonValueKind.Object -> value.GetRawText()
+                          | _ -> invalidOp "Anthropic tool_use block missing input"
+
+                      yield
+                          AnthropicCall(
+                              requiredNonBlank "tool_use" "id" block,
+                              requiredNonBlank "tool_use" "name" block,
+                              input
+                          )
+                  | "thinking" ->
+                      requiredString "thinking" "thinking" block |> ignore
+                      requiredNonBlank "thinking" "signature" block |> ignore
+                  | "redacted_thinking" -> requiredNonBlank "redacted_thinking" "data" block |> ignore
+                  | kind -> invalidOp ("unsupported Anthropic content block type: " + kind) ]
+
+        let callIds =
+            parts
+            |> List.choose (function
+                | AnthropicCall(id, _, _) -> Some id
+                | AnthropicText _ -> None)
+
+        if callIds.Length <> (callIds |> Set.ofList |> Set.count) then
+            invalidOp "Anthropic output contains duplicate tool_use ids"
+
+        parts
+
+    let private acceptedParts content =
+        [ for part in content do
+              match part with
+              | MessagePart.Content(Text text) when text <> "" -> yield AnthropicText text
+              | MessagePart.Content(Text _) -> ()
+              | MessagePart.Content(Referenced reference) -> yield AnthropicText(ContentRef.render reference)
+              | MessagePart.Content(Image _) -> invalidOp "Anthropic cannot represent an assistant-authored image"
+              | MessagePart.ToolCall call ->
+                  let (ToolName name) = call.contract.name
+                  let (ToolArgs args) = call.args
+                  yield AnthropicCall("", name, args)
+              | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result" ]
+
+    let private semanticPart =
+        function
+        | AnthropicText text -> AnthropicText text
+        | AnthropicCall(_, name, arguments) -> AnthropicCall("", name, arguments)
+
+    let anthropicMessages (blobs: BlobStore) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
             let entries = Collections.Generic.List<string * obj[]>()
+            let callIds = Collections.Generic.Dictionary<ToolCallId, string>()
 
             for t in prepare recent do
                 match t.role with
                 | Agent ->
                     let blocks = Collections.Generic.List<obj>()
+                    let semanticCalls = callsOf t.content
 
-                    for artifact in replayArtifact binding t do
-                        blocks.Add artifact
+                    match artifactBlocks t with
+                    | Some wireBlocks ->
+                        let nativeParts = anthropicParts wireBlocks
 
-                    for part in t.content do
-                        match part with
-                        | MessagePart.Content content ->
-                            let! rendered = partOf content
+                        let nativeCalls =
+                            nativeParts
+                            |> List.choose (function
+                                | AnthropicCall(id, name, arguments) -> Some(id, name, arguments)
+                                | AnthropicText _ -> None)
 
-                            for block in rendered do
-                                blocks.Add block
-                        | MessagePart.ToolCall call ->
-                            let (ToolName name) = call.contract.name
-                            let (ToolArgs args) = call.args
+                        if semanticCalls.Length <> nativeCalls.Length then
+                            invalidOp "Anthropic continuation does not match the accepted tool calls"
 
-                            blocks.Add(
-                                box
-                                    {| ``type`` = "tool_use"
-                                       id = wireId call.id
-                                       name = name
-                                       input = argsObj args |}
-                            )
-                        | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
+                        for (semanticId, expectedName, expectedArgs), (providerId, name, args) in
+                            List.zip semanticCalls nativeCalls do
+                            if name <> expectedName || args <> expectedArgs then
+                                invalidOp "Anthropic continuation does not match the accepted tool call"
+
+                            callIds.Add(semanticId, providerId)
+
+                        let expected = acceptedParts t.content
+                        let actual = nativeParts |> List.map semanticPart
+
+                        let explicitEmpty =
+                            expected = [ AnthropicText "(empty reply)" ] && List.isEmpty actual
+
+                        if not explicitEmpty && expected <> actual then
+                            invalidOp "Anthropic continuation does not match the accepted Agent content"
+
+                        for block in wireBlocks do
+                            blocks.Add(box block)
+
+                        if explicitEmpty then
+                            blocks.Add(nativeText "(empty reply)")
+                    | None ->
+                        for part in t.content do
+                            match part with
+                            | MessagePart.Content content ->
+                                let! rendered = partOf content
+
+                                for block in rendered do
+                                    blocks.Add block
+                            | MessagePart.ToolCall call ->
+                                let (ToolName name) = call.contract.name
+                                let (ToolArgs args) = call.args
+
+                                blocks.Add(
+                                    box
+                                        {| ``type`` = "tool_use"
+                                           id = wireId call.id
+                                           name = name
+                                           caller = {| ``type`` = "direct" |}
+                                           input = argsObj args |}
+                                )
+                            | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
 
                     entries.Add("assistant", blocks.ToArray())
                 | Tool ->
@@ -72,12 +202,28 @@ module Anthropic =
                     for id, o in resultsOf t.content do
                         let! content = anthropicToolResultContent blobs o
 
-                        trs.Add(
-                            box
-                                {| ``type`` = "tool_result"
-                                   tool_use_id = wireId id
-                                   content = content |}
-                        )
+                        let toolUseId =
+                            match callIds.TryGetValue id with
+                            | true, value -> value
+                            | _ -> wireId id
+
+                        match o with
+                        | Returned _ ->
+                            trs.Add(
+                                box
+                                    {| ``type`` = "tool_result"
+                                       tool_use_id = toolUseId
+                                       content = content |}
+                            )
+                        | Refused _
+                        | Uncertain _ ->
+                            trs.Add(
+                                box
+                                    {| ``type`` = "tool_result"
+                                       tool_use_id = toolUseId
+                                       content = content
+                                       is_error = true |}
+                            )
 
                     entries.Add("user", trs.ToArray())
                 | User _ ->
@@ -114,6 +260,367 @@ module Anthropic =
                    input_schema = schemaObj s |})
         |> List.toArray
 
+    type private AnthropicBlock =
+        | TextBlock of source: JsonElement * fragments: string list
+        | ToolUseBlock of source: JsonElement * initialInput: string option * fragments: string list
+        | ThinkingBlock of source: JsonElement * thinking: string list * signature: string option
+        | RedactedThinkingBlock of source: JsonElement
+
+    type private AnthropicStop =
+        | ResponseStop of termination: ModelTermination * expectsToolUse: bool option
+        | RefusalStop of detail: string
+
+    type private AnthropicUsage =
+        { input: int
+          output: int
+          cacheRead: int
+          cacheWrite: int }
+
+    type private AnthropicStream =
+        { started: bool
+          nextIndex: int
+          current: (int * AnthropicBlock) option
+          blocks: obj list
+          sawMessageDelta: bool
+          stop: AnthropicStop option
+          stopped: bool
+          usage: AnthropicUsage }
+
+    let private fragments value = if value = "" then [] else [ value ]
+
+    let private completed fragments =
+        fragments |> List.rev |> String.concat ""
+
+    let private startBlock (block: JsonElement) =
+        let source = block.Clone()
+
+        match strProp block "type" "" with
+        | "text" -> TextBlock(source, fragments (requiredString "text" "text" block))
+        | "tool_use" ->
+            requireDirectCaller block
+
+            let initialInput =
+                match tryProp block "input" with
+                | Some input when
+                    input.ValueKind = JsonValueKind.Object
+                    && (input.EnumerateObject() |> Seq.isEmpty)
+                    ->
+                    None
+                | Some input when input.ValueKind = JsonValueKind.Object -> Some(input.GetRawText())
+                | _ -> invalidOp "Anthropic tool_use block missing input"
+
+            requiredNonBlank "tool_use" "id" block |> ignore
+            requiredNonBlank "tool_use" "name" block |> ignore
+            ToolUseBlock(source, initialInput, [])
+        | "thinking" ->
+            let signature = requiredString "thinking" "signature" block
+
+            ThinkingBlock(
+                source,
+                fragments (requiredString "thinking" "thinking" block),
+                if String.IsNullOrWhiteSpace signature then
+                    None
+                else
+                    Some signature
+            )
+        | "redacted_thinking" ->
+            requiredNonBlank "redacted_thinking" "data" block |> ignore
+            RedactedThinkingBlock source
+        | kind -> invalidOp ("unsupported Anthropic content block type: " + kind)
+
+    let private appendFragment value fragments =
+        if value = "" then fragments else value :: fragments
+
+    let private applyDelta block (delta: JsonElement) =
+        match block, strProp delta "type" "" with
+        | TextBlock(source, text), "text_delta" ->
+            TextBlock(source, appendFragment (requiredString "text_delta" "text" delta) text)
+        | ToolUseBlock(source, initialInput, input), "input_json_delta" ->
+            ToolUseBlock(
+                source,
+                initialInput,
+                appendFragment (requiredString "input_json_delta" "partial_json" delta) input
+            )
+        | ThinkingBlock(source, thinking, None), "thinking_delta" ->
+            ThinkingBlock(source, appendFragment (requiredString "thinking_delta" "thinking" delta) thinking, None)
+        | ThinkingBlock(source, thinking, None), "signature_delta" ->
+            let signature = requiredString "signature_delta" "signature" delta
+
+            if String.IsNullOrWhiteSpace signature then
+                invalidOp "Anthropic signature_delta was empty"
+
+            ThinkingBlock(source, thinking, Some signature)
+        | _ -> invalidOp "Anthropic content delta does not match its started block"
+
+    let private replaceBlockFields (source: JsonElement) replacements =
+        let block = Collections.Generic.Dictionary<string, obj>()
+
+        for field in source.EnumerateObject() do
+            block.Add(field.Name, box (field.Value.Clone()))
+
+        for name, value in replacements do
+            block.[name] <- value
+
+        box block
+
+    let private finishBlock =
+        function
+        | TextBlock(source, text) -> replaceBlockFields source [ "text", box (completed text) ]
+        | ToolUseBlock(source, initialInput, input) ->
+            let streamed = completed input
+
+            let arguments =
+                match initialInput, streamed with
+                | None, "" -> "{}"
+                | None, value -> value
+                | Some value, "" -> value
+                | Some initial, value ->
+                    use initialDocument = JsonDocument.Parse initial
+                    use streamedDocument = JsonDocument.Parse value
+
+                    if JsonElement.DeepEquals(initialDocument.RootElement, streamedDocument.RootElement) then
+                        value
+                    else
+                        invalidOp "Anthropic tool_use initial input contradicted its streamed deltas"
+
+            replaceBlockFields source [ "input", argsObj arguments ]
+        | ThinkingBlock(source, thinking, signature) ->
+            let signature =
+                signature
+                |> Option.defaultWith (fun () -> invalidOp "Anthropic thinking block missing signature")
+
+            replaceBlockFields source [ "thinking", box (completed thinking); "signature", box signature ]
+        | RedactedThinkingBlock source -> box source
+
+    let private eventIndex (root: JsonElement) =
+        match tryProp root "index" with
+        | Some value when value.ValueKind = JsonValueKind.Number ->
+            match value.TryGetInt32() with
+            | true, index when index >= 0 -> index
+            | _ -> invalidOp "Anthropic stream event has an invalid content block index"
+        | _ -> invalidOp "Anthropic stream event is missing a content block index"
+
+    let private usageValue name current (usage: JsonElement) =
+        match tryProp usage name with
+        | Some value when value.ValueKind = JsonValueKind.Number -> intProp usage name
+        | Some value when value.ValueKind = JsonValueKind.Null -> current
+        | Some _ -> invalidOp ("Anthropic usage field is malformed: " + name)
+        | None -> current
+
+    let private absentOrNull field (element: JsonElement) =
+        match tryProp element field with
+        | None -> true
+        | Some value -> value.ValueKind = JsonValueKind.Null
+
+    let private requireNoStopDetail field (delta: JsonElement) =
+        if not (absentOrNull field delta) then
+            invalidOp ("Anthropic " + field + " contradicted stop_reason")
+
+    let private refusalDetail (delta: JsonElement) =
+        match tryProp delta "stop_details" with
+        | None -> "Anthropic response was refused"
+        | Some details when details.ValueKind = JsonValueKind.Null -> "Anthropic response was refused"
+        | Some details when details.ValueKind = JsonValueKind.Object ->
+            if strProp details "type" "" <> "refusal" then
+                invalidOp "Anthropic refusal stop_details type was malformed"
+
+            let optionalString field =
+                match tryProp details field with
+                | None -> None
+                | Some value when value.ValueKind = JsonValueKind.Null -> None
+                | Some value when value.ValueKind = JsonValueKind.String -> Some(value.GetString())
+                | Some _ -> invalidOp ("Anthropic refusal stop_details " + field + " was malformed")
+
+            let category = optionalString "category"
+            let explanation = optionalString "explanation"
+
+            [ category |> Option.map (fun value -> "category=" + value); explanation ]
+            |> List.choose id
+            |> function
+                | [] -> "Anthropic response was refused"
+                | details -> "Anthropic response was refused: " + String.concat "; " details
+        | Some _ -> invalidOp "Anthropic refusal stop_details was malformed"
+
+    let private streamTermination (delta: JsonElement) =
+        function
+        | "end_turn" ->
+            requireNoStopDetail "stop_sequence" delta
+            requireNoStopDetail "stop_details" delta
+            ResponseStop(ModelTermination.Complete, Some false)
+        | "stop_sequence" ->
+            match tryProp delta "stop_sequence" with
+            | Some value when
+                value.ValueKind = JsonValueKind.String
+                && not (String.IsNullOrWhiteSpace(value.GetString()))
+                ->
+                ()
+            | _ -> invalidOp "Anthropic stop_sequence reason was missing its stop sequence"
+
+            requireNoStopDetail "stop_details" delta
+            ResponseStop(ModelTermination.Complete, Some false)
+        | "tool_use" ->
+            requireNoStopDetail "stop_sequence" delta
+            requireNoStopDetail "stop_details" delta
+            ResponseStop(ModelTermination.Complete, Some true)
+        | "refusal" ->
+            requireNoStopDetail "stop_sequence" delta
+            RefusalStop(refusalDetail delta)
+        | "max_tokens"
+        | "model_context_window_exceeded" ->
+            requireNoStopDetail "stop_sequence" delta
+            requireNoStopDetail "stop_details" delta
+            ResponseStop(ModelTermination.OutputLimit, None)
+        | "pause_turn" -> invalidOp "Anthropic pause_turn requires unsupported server-tool continuation"
+        | reason -> invalidOp ("unsupported Anthropic stop_reason: " + reason)
+
+    let private updateStream state (root: JsonElement) =
+        let requireStreaming () =
+            if not state.started || state.stopped then
+                invalidOp "Anthropic content event occurred outside an open message"
+
+        match strProp root "type" "" with
+        | "message_start" ->
+            if state.started then
+                invalidOp "Anthropic stream started more than one message"
+
+            let message =
+                match tryProp root "message" with
+                | Some value when value.ValueKind = JsonValueKind.Object -> value
+                | _ -> invalidOp "Anthropic message_start is missing its message"
+
+            requiredNonBlank "message" "id" message |> ignore
+
+            if requiredString "message" "role" message <> "assistant" then
+                invalidOp "Anthropic streamed message role must be assistant"
+
+            match tryProp message "content" with
+            | Some content when content.ValueKind = JsonValueKind.Array && content.GetArrayLength() = 0 -> ()
+            | _ -> invalidOp "Anthropic message_start content must be empty"
+
+            for field in [ "stop_reason"; "stop_sequence"; "stop_details" ] do
+                if not (absentOrNull field message) then
+                    invalidOp ("Anthropic message_start " + field + " must be null")
+
+            let usage =
+                match tryProp message "usage" with
+                | Some value when value.ValueKind = JsonValueKind.Object ->
+                    { input = usageValue "input_tokens" state.usage.input value
+                      output = usageValue "output_tokens" state.usage.output value
+                      cacheRead = usageValue "cache_read_input_tokens" state.usage.cacheRead value
+                      cacheWrite = usageValue "cache_creation_input_tokens" state.usage.cacheWrite value }
+                | _ -> state.usage
+
+            { state with
+                started = true
+                usage = usage }
+        | "content_block_start" ->
+            requireStreaming ()
+
+            if state.current.IsSome || state.sawMessageDelta then
+                invalidOp "Anthropic content block started outside the content phase"
+
+            let index = eventIndex root
+
+            if index <> state.nextIndex then
+                invalidOp "Anthropic content block indexes must be contiguous"
+
+            let block =
+                match tryProp root "content_block" with
+                | Some value when value.ValueKind = JsonValueKind.Object -> startBlock value
+                | _ -> invalidOp "Anthropic content_block_start is missing its block"
+
+            { state with
+                current = Some(index, block) }
+        | "content_block_delta" ->
+            requireStreaming ()
+            let index = eventIndex root
+
+            let block =
+                match state.current with
+                | Some(currentIndex, block) when currentIndex = index -> block
+                | _ -> invalidOp "Anthropic content delta has no matching started block"
+
+            let delta =
+                match tryProp root "delta" with
+                | Some value when value.ValueKind = JsonValueKind.Object -> value
+                | _ -> invalidOp "Anthropic content_block_delta is missing its delta"
+
+            { state with
+                current = Some(index, applyDelta block delta) }
+        | "content_block_stop" ->
+            requireStreaming ()
+            let index = eventIndex root
+
+            let block =
+                match state.current with
+                | Some(currentIndex, block) when currentIndex = index -> block
+                | _ -> invalidOp "Anthropic content block stop has no matching started block"
+
+            { state with
+                nextIndex = state.nextIndex + 1
+                current = None
+                blocks = finishBlock block :: state.blocks }
+        | "message_delta" ->
+            requireStreaming ()
+
+            if state.current.IsSome then
+                invalidOp "Anthropic message_delta arrived before the content block stopped"
+
+            let delta =
+                match tryProp root "delta" with
+                | Some value when value.ValueKind = JsonValueKind.Object -> value
+                | _ -> invalidOp "Anthropic message_delta is missing its delta"
+
+            let stop =
+                match tryProp delta "stop_reason" with
+                | Some value when value.ValueKind = JsonValueKind.String ->
+                    if state.stop.IsSome then
+                        invalidOp "Anthropic stream reported more than one stop reason"
+
+                    Some(streamTermination delta (value.GetString()))
+                | Some value when value.ValueKind = JsonValueKind.Null ->
+                    requireNoStopDetail "stop_sequence" delta
+                    requireNoStopDetail "stop_details" delta
+                    state.stop
+                | None ->
+                    requireNoStopDetail "stop_sequence" delta
+                    requireNoStopDetail "stop_details" delta
+                    state.stop
+                | _ -> invalidOp "Anthropic stop_reason is malformed"
+
+            let usage =
+                match tryProp root "usage" with
+                | Some value when value.ValueKind = JsonValueKind.Object ->
+                    { input = usageValue "input_tokens" state.usage.input value
+                      output = usageValue "output_tokens" state.usage.output value
+                      cacheRead = usageValue "cache_read_input_tokens" state.usage.cacheRead value
+                      cacheWrite = usageValue "cache_creation_input_tokens" state.usage.cacheWrite value }
+                | _ -> state.usage
+
+            { state with
+                sawMessageDelta = true
+                stop = stop
+                usage = usage }
+        | "message_stop" ->
+            requireStreaming ()
+
+            if state.current.IsSome then
+                invalidOp "Anthropic message stopped with an open content block"
+
+            if not state.sawMessageDelta || state.stop.IsNone then
+                invalidOp "Anthropic message stopped without a stop reason"
+
+            { state with stopped = true }
+        | "error" ->
+            let why =
+                match tryProp root "error" |> Option.bind (fun error -> tryProp error "message") with
+                | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+                | _ -> "stream error"
+
+            invalidOp ("Anthropic stream failed: " + why)
+        | "ping" -> state
+        | _ -> state
+
     let anthropicStreamReply
         (maxResponseBytes: int)
         (reportUsage: string -> unit)
@@ -123,99 +630,23 @@ module Anthropic =
         (ct: Threading.CancellationToken)
         : Task<ModelResponse> =
         task {
-            let mutable usageIn, usageOut = 0, 0
-            let mutable cacheRead, cacheWrite = 0, 0
-            let mutable completed = false
-            let mutable sawMessageDelta = false
-            let mutable termination = None
-            let mutable failure = None
-
-            // kind, tool name, accumulated text/args, thinking signature. The provider's tool_use `id` is deliberately
-            // not kept: wire ids are never taken from the provider.
-            let contentBlocks =
-                Collections.Generic.SortedDictionary<int, string * string * StringBuilder * string ref>()
-
-            let ensure idx kind name =
-                match contentBlocks.TryGetValue idx with
-                | true, e -> e
-                | _ ->
-                    let e = kind, name, StringBuilder(), ref "" in
-                    contentBlocks.[idx] <- e
-                    e
+            let mutable stream =
+                { started = false
+                  nextIndex = 0
+                  current = None
+                  blocks = []
+                  sawMessageDelta = false
+                  stop = None
+                  stopped = false
+                  usage =
+                    { input = 0
+                      output = 0
+                      cacheRead = 0
+                      cacheWrite = 0 } }
 
             let onData (payload: string) =
                 use d = JsonDocument.Parse payload
-                let root = d.RootElement
-
-                let idx =
-                    match tryProp root "index" with
-                    | Some v when v.ValueKind = JsonValueKind.Number -> v.GetInt32()
-                    | _ -> 0
-
-                match strProp root "type" "" with
-                | "message_start" ->
-                    match tryProp root "message" |> Option.bind (fun m -> tryProp m "usage") with
-                    | Some u ->
-                        usageIn <- intProp u "input_tokens"
-                        cacheRead <- intProp u "cache_read_input_tokens"
-                        cacheWrite <- intProp u "cache_creation_input_tokens"
-                    | None -> ()
-                | "message_delta" ->
-                    sawMessageDelta <- true
-
-                    match tryProp root "usage" with
-                    | Some u -> usageOut <- intProp u "output_tokens"
-                    | None -> ()
-
-                    match tryProp root "delta" |> Option.bind (fun dl -> tryProp dl "stop_reason") with
-                    | Some sr when sr.ValueKind = JsonValueKind.String ->
-                        match sr.GetString() with
-                        | "end_turn"
-                        | "tool_use"
-                        | "stop_sequence" -> termination <- Some ModelTermination.Complete
-                        // Both cut the reply short mid-generation: the output cap and the context window.
-                        | "max_tokens"
-                        | "model_context_window_exceeded" -> termination <- Some ModelTermination.OutputLimit
-                        | "refusal" -> failure <- Some "the model declined this request (classifier refusal)"
-                        | reason -> failure <- Some("unsupported Anthropic stop_reason: " + reason)
-                    | _ -> ()
-                | "content_block_start" ->
-                    match tryProp root "content_block" with
-                    | Some cb ->
-                        let _, _, acc, _ = ensure idx (strProp cb "type" "") (strProp cb "name" "")
-
-                        if strProp cb "type" "" = "tool_use" && strProp cb "name" "" = "" then
-                            failure <- Some "anthropic tool_use block missing name"
-
-                        if strProp cb "type" "" = "redacted_thinking" then
-                            acc.Append(strProp cb "data" "") |> ignore
-                    | None -> ()
-                | "content_block_delta" ->
-                    match tryProp root "delta" with
-                    | Some delta ->
-                        // A delta without a prior content_block_start ensures an entry with kind "", which fails the
-                        // kind checks below and is skipped by the final projection.
-                        let kind, _, acc, sg = ensure idx "" ""
-
-                        match strProp delta "type" "" with
-                        | "text_delta" when kind = "text" -> acc.Append(strProp delta "text" "") |> ignore
-                        | "text_delta" -> failure <- Some "anthropic text delta without text block"
-                        | "thinking_delta" -> acc.Append(strProp delta "thinking" "") |> ignore
-                        | "input_json_delta" when kind = "tool_use" ->
-                            acc.Append(strProp delta "partial_json" "") |> ignore
-                        | "input_json_delta" -> failure <- Some "anthropic tool args delta without tool_use block"
-                        | "signature_delta" -> sg.Value <- sg.Value + strProp delta "signature" ""
-                        | _ -> ()
-                    | None -> ()
-                | "message_stop" -> completed <- true
-                | "error" ->
-                    let why =
-                        match tryProp root "error" |> Option.bind (fun e -> tryProp e "message") with
-                        | Some m when m.ValueKind = JsonValueKind.String -> m.GetString()
-                        | _ -> "stream error"
-
-                    failure <- Some why
-                | _ -> ()
+                stream <- updateStream stream d.RootElement
 
             do!
                 readSse
@@ -226,98 +657,65 @@ module Anthropic =
                     false
                     (fun payload ->
                         onData payload
-                        not completed && failure.IsNone)
+                        not stream.stopped)
                     ct
 
-            match failure with
-            | Some why -> return failwithf "anthropic stream failed: %s" why
-            | None when not completed -> return failwith "anthropic stream ended before message_stop"
-            | None when not sawMessageDelta -> return failwith "anthropic stream ended before message_delta"
-            | None when termination.IsNone -> return failwith "anthropic stream ended without a stop_reason"
-            | None ->
-                if usageIn > 0 || usageOut > 0 || cacheRead > 0 || cacheWrite > 0 then
-                    reportUsage (formatUsage usageIn usageOut cacheRead cacheWrite)
+            if not stream.stopped then
+                failwith "anthropic stream ended before message_stop"
 
-                let parts =
-                    [ for kv in contentBlocks do
-                          let k, n, acc, _ = kv.Value in
+            let usage = stream.usage
 
-                          match k with
-                          | "text" when acc.Length > 0 -> yield ModelContent(Text(acc.ToString()))
-                          | "tool_use" when n <> "" ->
-                              yield
-                                  ModelToolCall
-                                      { tool = ToolName n
-                                        args = ToolArgs(let a = acc.ToString() in if a = "" then "{}" else a) }
-                          | _ -> () ]
+            if
+                usage.input > 0
+                || usage.output > 0
+                || usage.cacheRead > 0
+                || usage.cacheWrite > 0
+            then
+                reportUsage (formatUsage usage.input usage.output usage.cacheRead usage.cacheWrite)
 
-                let thinkingEntries =
-                    [ for kv in contentBlocks do
-                          let k, _, acc, sg = kv.Value
+            let termination, expectedToolUse, completedBlocks =
+                match stream.stop with
+                | Some(RefusalStop detail) -> invalidOp detail
+                | Some(ResponseStop(termination, expectedToolUse)) ->
+                    termination, expectedToolUse, stream.blocks |> List.rev |> List.toArray
+                | None -> invalidOp "the Anthropic stop reason was checked above"
 
-                          match k with
-                          | "thinking" ->
-                              yield
-                                  sprintf
-                                      "{\"type\":\"thinking\",\"thinking\":%s,\"signature\":%s}"
-                                      (JsonSerializer.Serialize(acc.ToString()))
-                                      (JsonSerializer.Serialize sg.Value)
-                          | "redacted_thinking" ->
-                              yield
-                                  sprintf
-                                      "{\"type\":\"redacted_thinking\",\"data\":%s}"
-                                      (JsonSerializer.Serialize(acc.ToString()))
-                          | _ -> () ]
+            let artifact =
+                if completedBlocks.Length = 0 then
+                    None
+                else
+                    Some(Json.serialize completedBlocks)
 
-                return
-                    { parts = parts
-                      artifact =
-                        match thinkingEntries with
-                        | [] -> None
-                        | xs -> Some("[" + String.concat "," xs + "]")
-                      termination = termination.Value }
+            let parts =
+                match artifact with
+                | None -> []
+                | Some content ->
+                    use doc = JsonDocument.Parse content
+
+                    anthropicParts (doc.RootElement.EnumerateArray())
+                    |> List.map (function
+                        | AnthropicText text -> ModelContent(Text text)
+                        | AnthropicCall(_, name, arguments) ->
+                            ModelToolCall
+                                { tool = ToolName name
+                                  args = ToolArgs arguments })
+
+            let hasToolUse =
+                parts
+                |> List.exists (function
+                    | ModelToolCall _ -> true
+                    | ModelContent _ -> false)
+
+            match expectedToolUse with
+            | Some expected when expected <> hasToolUse ->
+                invalidOp "Anthropic stop_reason did not agree with client tool_use blocks"
+            | _ -> ()
+
+            return
+                { parts = parts
+                  artifact = artifact
+                  termination = termination }
         }
-
-    let private cacheLastContentBlock (msgs: obj list) : obj list =
-        match List.rev msgs with
-        | last :: rest ->
-            let augmented =
-                try
-                    use d = JsonDocument.Parse(Json.serialize last)
-                    let root = d.RootElement
-                    let content = arrProp root "content" |> List.toArray
-
-                    if content.Length = 0 then
-                        last
-                    else
-                        let i = content.Length - 1
-
-                        let contentBlocks =
-                            content
-                            |> Array.mapi (fun j (el: JsonElement) ->
-                                if j <> i then
-                                    box (el.Clone())
-                                else
-                                    match strProp el "type" "" with
-                                    | "thinking"
-                                    | "redacted_thinking" -> box (el.Clone())
-                                    | _ ->
-                                        let m = Collections.Generic.Dictionary<string, obj>()
-
-                                        for p in el.EnumerateObject() do
-                                            m.[p.Name] <- box (p.Value.Clone())
-
-                                        m.["cache_control"] <- box {| ``type`` = "ephemeral" |}
-                                        box m)
-
-                        box
-                            {| role = strProp root "role" ""
-                               content = contentBlocks |}
-                with _ ->
-                    last
-
-            List.rev (augmented :: rest)
-        | [] -> msgs
 
     let anthropicBody
         (model: string)
@@ -325,26 +723,18 @@ module Anthropic =
         (msgs: obj list)
         (tools: obj[])
         (maxTokens: int)
-        (cacheSystem: bool)
+        (automaticCaching: bool)
         (reasoningEffort: string option)
         : string =
-        let msgs = if cacheSystem then cacheLastContentBlock msgs else msgs
-
-        let systemVal: obj =
-            if cacheSystem then
-                box
-                    [| box
-                           {| ``type`` = "text"
-                              text = system
-                              cache_control = {| ``type`` = "ephemeral" |} |} |]
-            else
-                box system
-
         [ "model", box model
           "max_tokens", box maxTokens
           "stream", box true
           "messages", box (List.toArray msgs) ]
-        @ (if system <> "" then [ "system", systemVal ] else [])
+        @ (if system <> "" then [ "system", box system ] else [])
+        @ (if automaticCaching then
+               [ "cache_control", box {| ``type`` = "ephemeral" |} ]
+           else
+               [])
         @ (match reasoningEffort with
            | Some effort -> [ "output_config", box {| effort = effort |} ]
            | None -> [])
@@ -376,15 +766,14 @@ module Anthropic =
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
         : ModelClient =
-        let cacheSystem = isOfficialAnthropic baseUrl
-        let artifact = artifactBinding "anthropic" model baseUrl key
+        let automaticCaching = isOfficialAnthropic baseUrl
 
         { binding = modelBinding "anthropic" model baseUrl key
           respond =
             fun prompt ct ->
                 task {
                     do! validateFrameBlobs blobs prompt
-                    let! msgs = anthropicMessages blobs artifact prompt.recent
+                    let! msgs = anthropicMessages blobs prompt.recent
 
                     let body =
                         anthropicBody
@@ -393,7 +782,7 @@ module Anthropic =
                             msgs
                             (anthropicTools prompt.catalog)
                             maxTokens
-                            cacheSystem
+                            automaticCaching
                             reasoningEffort
 
                     let! reply =
@@ -405,5 +794,5 @@ module Anthropic =
                             body
                             ct
 
-                    return envelopeArtifact artifact reply
+                    return reply
                 } }
