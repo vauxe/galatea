@@ -65,13 +65,13 @@ module CodexAuth =
         sprintf "galatea/%s (%s %s; %s)" ver os release arch // e.g. "galatea/1.0.0.0 (linux 6.6.0.0; x64)"
 
     type Tokens =
-        { idToken: string option
+        { idToken: string
           accessToken: string
           refreshToken: string
           accountId: string
-          expiresAt: DateTimeOffset }
+          refreshAfter: DateTimeOffset option }
 
-    // Permanent token rejection stops retries; transport/server failures back off; success adopts rotated credentials.
+    // Permanent token rejection stops retries; transport/server failures retain current auth; success adopts rotations.
     type RefreshOutcome =
         | Refreshed of Tokens
         | PermanentFailure of string
@@ -96,8 +96,28 @@ module CodexAuth =
 
         Path.Combine(home, "auth.json")
 
-    // base64url (a JWT segment) → bytes. Tolerant of missing padding and of standard base64.
+    // This is deliberately stricter than Serde's modeled-field duplicate check: an unknown auth/JWT extension may become
+    // authority-bearing after a schema update, so no duplicate name is allowed to acquire parser-dependent meaning.
+    let private hasUniqueProperties (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Object then
+            false
+        else
+            let names = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+            value.EnumerateObject() |> Seq.forall (fun property -> names.Add property.Name)
+
+    // Decode exactly the URL_SAFE_NO_PAD form used by Codex. Reject padding, standard-base64 characters, ignored
+    // whitespace, and non-canonical trailing bits before any JWT claim can become credential authority.
     let private base64UrlDecode (segment: string) : byte[] =
+        let isAlphabet value =
+            (value >= 'A' && value <= 'Z')
+            || (value >= 'a' && value <= 'z')
+            || (value >= '0' && value <= '9')
+            || value = '-'
+            || value = '_'
+
+        if segment.Length % 4 = 1 || segment |> Seq.exists (isAlphabet >> not) then
+            invalidArg (nameof segment) "JWT segments must use canonical base64url without padding."
+
         let normalized = segment.Replace('-', '+').Replace('_', '/')
 
         let padded =
@@ -106,7 +126,15 @@ module CodexAuth =
             | 3 -> normalized + "="
             | _ -> normalized
 
-        Convert.FromBase64String padded
+        let decoded = Convert.FromBase64String padded
+
+        let canonical =
+            Convert.ToBase64String(decoded).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+
+        if canonical <> segment then
+            invalidArg (nameof segment) "JWT segments must use canonical base64url without padding."
+
+        decoded
 
     // Parse a JWT payload (the middle segment) to a JSON OBJECT, or None if it isn't a well-formed 3-part JWT whose payload
     // is an object. Requiring an object keeps expiryOf/accountIdOf TOTAL: JsonElement.TryGetProperty throws on a non-object,
@@ -119,7 +147,7 @@ module CodexAuth =
                 use doc = JsonDocument.Parse(base64UrlDecode payload)
                 let root = doc.RootElement
 
-                if root.ValueKind = JsonValueKind.Object then
+                if root.ValueKind = JsonValueKind.Object && hasUniqueProperties root then
                     Some(root.Clone())
                 else
                     None
@@ -127,8 +155,8 @@ module CodexAuth =
         with _ ->
             None
 
-    // The access-token JWT's `exp` (unix seconds) as an absolute time. None when absent/unparseable/out-of-range → treated
-    // as expired (so a garbage exp forces a refresh, never throws — FromUnixTimeSeconds throws outside its valid range).
+    // The access-token JWT's `exp` (unix seconds) as an absolute time. None when absent/unparseable/out-of-range; callers
+    // then use Codex's persisted last_refresh fallback. FromUnixTimeSeconds errors never escape this boundary.
     let expiryOf (accessToken: string) : DateTimeOffset option =
         jwtPayload accessToken
         |> Option.bind (fun payload -> ModelCommon.tryProp payload "exp")
@@ -146,47 +174,307 @@ module CodexAuth =
                     None // FromUnixTimeSeconds throws out of range
             | _ -> None)
 
-    // The ChatGPT account id from the access-token JWT (auth."chatgpt_account_id"). "" when absent (tryProp/strProp guard
+    let private refreshWindow = TimeSpan.FromMinutes 5.0
+    let private noExpiryRefreshInterval = TimeSpan.FromDays 8.0
+
+    let private timestamp (value: JsonElement option) =
+        value
+        |> Option.bind (fun item ->
+            if item.ValueKind <> JsonValueKind.String then
+                None
+            else
+                let text = item.GetString()
+
+                let hasTime = text.Length >= 20 && (text[10] = 'T' || text[10] = 't')
+
+                let hasOffset =
+                    text.EndsWith("Z", StringComparison.OrdinalIgnoreCase)
+                    || (text.Length >= 25
+                        && (text[text.Length - 6] = '+' || text[text.Length - 6] = '-')
+                        && text[text.Length - 3] = ':')
+
+                match hasTime && hasOffset, item.TryGetDateTimeOffset() with
+                | true, (true, parsed) -> Some parsed
+                | _ -> None)
+
+    // Codex refreshes five minutes before a JWT exp. If exp is unavailable, it uses the persisted last_refresh and an
+    // eight-day interval. Managed ChatGPT credentials without last_refresh are rejected by parse, as Codex cannot expose
+    // their bearer through get_token_data either.
+    let private refreshAfterOf accessToken (lastRefresh: DateTimeOffset option) =
+        match expiryOf accessToken with
+        | Some expires -> Some(expires.Subtract refreshWindow)
+        | None ->
+            lastRefresh
+            |> Option.map (fun refreshed -> refreshed.Add noExpiryRefreshInterval)
+
+    // The ChatGPT account id from a token JWT (auth."chatgpt_account_id"). "" when absent (tryProp/strProp guard
     // non-object claims for us, so this stays total).
-    let accountIdOf (accessToken: string) : string =
-        jwtPayload accessToken
+    let accountIdOf (token: string) : string =
+        jwtPayload token
         |> Option.bind (fun payload -> ModelCommon.tryProp payload authClaim)
+        |> Option.filter hasUniqueProperties
         |> Option.map (fun claim -> ModelCommon.strProp claim "chatgpt_account_id" "")
         |> Option.defaultValue ""
 
-    // Read the tokens from an auth.json string. None unless a ChatGPT session (tokens.access_token + tokens.refresh_token)
-    // is present — an api-key-only auth.json is not a subscription credential.
+    // The outer option reports whether the JSON type is valid; the inner option is the nullable/missing field. This mirrors
+    // serde's Option<T> boundary in Codex: absence and null are None, while a present value of the wrong type rejects the JWT.
+    let private optionalString (owner: JsonElement) field : string option option =
+        match ModelCommon.tryProp owner field with
+        | None -> Some None
+        | Some value when value.ValueKind = JsonValueKind.Null -> Some None
+        | Some value when value.ValueKind = JsonValueKind.String -> Some(value.GetString() |> Option.ofObj)
+        | Some _ -> None
+
+    let private optionalObject (owner: JsonElement) field : JsonElement option option =
+        match ModelCommon.tryProp owner field with
+        | None -> Some None
+        | Some value when value.ValueKind = JsonValueKind.Null -> Some None
+        | Some value when value.ValueKind = JsonValueKind.Object -> Some(Some value)
+        | Some _ -> None
+
+    let private defaultFalseBool (owner: JsonElement) field : bool option =
+        match ModelCommon.tryProp owner field with
+        | None -> Some false
+        | Some value when value.ValueKind = JsonValueKind.True -> Some true
+        | Some value when value.ValueKind = JsonValueKind.False -> Some false
+        | Some _ -> None
+
+    let private requiredString (owner: JsonElement) field =
+        match optionalString owner field with
+        | Some(Some _) -> true
+        | _ -> false
+
+    let private requiredBool (owner: JsonElement) field =
+        match ModelCommon.tryProp owner field with
+        | Some value when value.ValueKind = JsonValueKind.True || value.ValueKind = JsonValueKind.False -> true
+        | _ -> false
+
+    let private optionalObjectMatches (owner: JsonElement) field predicate =
+        match ModelCommon.tryProp owner field with
+        | None -> true
+        | Some value when value.ValueKind = JsonValueKind.Null -> true
+        | Some value when value.ValueKind = JsonValueKind.Object -> predicate value
+        | Some _ -> false
+
+    let private tokenObjectShapeIsValid (tokens: JsonElement) =
+        hasUniqueProperties tokens
+        && requiredString tokens "id_token"
+        && requiredString tokens "access_token"
+        && requiredString tokens "refresh_token"
+        && (optionalString tokens "account_id" |> Option.isSome)
+
+    let private bedrockShapeIsValid (bedrock: JsonElement) =
+        hasUniqueProperties bedrock
+        && requiredString bedrock "api_key"
+        && requiredString bedrock "region"
+
+    let private agentIdentityRecordShapeIsValid (record: JsonElement) =
+        hasUniqueProperties record
+        && requiredString record "agent_runtime_id"
+        && requiredString record "agent_private_key"
+        && requiredString record "account_id"
+        && requiredString record "chatgpt_user_id"
+        && (optionalString record "email" |> Option.isSome)
+        && requiredString record "plan_type"
+        && requiredBool record "chatgpt_account_is_fedramp"
+        && (optionalString record "task_id" |> Option.isSome)
+
+    let private authModes =
+        set
+            [ "apikey"
+              "chatgpt"
+              "chatgptAuthTokens"
+              "headers"
+              "agentIdentity"
+              "personalAccessToken"
+              "bedrockApiKey" ]
+
+    let private authJsonShapeIsValid (root: JsonElement) =
+        let authModeIsValid =
+            match optionalString root "auth_mode" with
+            | Some None -> true
+            | Some(Some mode) -> authModes.Contains mode
+            | None -> false
+
+        let lastRefreshIsValid =
+            match ModelCommon.tryProp root "last_refresh" with
+            | None -> true
+            | Some value when value.ValueKind = JsonValueKind.Null -> true
+            | Some value -> timestamp (Some value) |> Option.isSome
+
+        let agentIdentityIsValid =
+            match ModelCommon.tryProp root "agent_identity" with
+            | None -> true
+            | Some value when value.ValueKind = JsonValueKind.Null || value.ValueKind = JsonValueKind.String -> true
+            | Some value when value.ValueKind = JsonValueKind.Object -> agentIdentityRecordShapeIsValid value
+            | Some _ -> false
+
+        hasUniqueProperties root
+        && authModeIsValid
+        && (optionalString root "OPENAI_API_KEY" |> Option.isSome)
+        && optionalObjectMatches root "tokens" tokenObjectShapeIsValid
+        && lastRefreshIsValid
+        && agentIdentityIsValid
+        && (optionalString root "personal_access_token" |> Option.isSome)
+        && optionalObjectMatches root "bedrock_api_key" bedrockShapeIsValid
+
+    let private workspacePlans =
+        set
+            [ "team"
+              "self_serve_business_usage_based"
+              "business"
+              "enterprise_cbp_usage_based"
+              "enterprise"
+              "hc"
+              "education"
+              "edu" ]
+
+    type private ChatGptIdentity =
+        { userId: string option
+          isWorkspace: bool
+          isFedRamp: bool }
+
+    let private identityOf (idToken: string) : ChatGptIdentity option =
+        jwtPayload idToken
+        |> Option.bind (fun payload ->
+            match
+                optionalString payload "email",
+                optionalObject payload "https://api.openai.com/profile",
+                optionalObject payload authClaim
+            with
+            | Some _, Some profile, Some auth ->
+                let profileIsValid =
+                    profile
+                    |> Option.forall (fun value ->
+                        hasUniqueProperties value && (optionalString value "email" |> Option.isSome))
+
+                match profileIsValid, auth with
+                | false, _ -> None
+                | true, None ->
+                    Some
+                        { userId = None
+                          isWorkspace = false
+                          isFedRamp = false }
+                | true, Some claim when hasUniqueProperties claim ->
+                    match
+                        optionalString claim "chatgpt_plan_type",
+                        optionalString claim "chatgpt_user_id",
+                        optionalString claim "user_id",
+                        optionalString claim "chatgpt_account_id",
+                        defaultFalseBool claim "chatgpt_account_is_fedramp"
+                    with
+                    | Some plan, Some chatGptUser, Some fallbackUser, Some _, Some isFedRamp ->
+                        Some
+                            { userId = chatGptUser |> Option.orElse fallbackUser
+                              isWorkspace =
+                                plan |> Option.map _.ToLowerInvariant() |> Option.exists workspacePlans.Contains
+                              isFedRamp = isFedRamp }
+                    | _ -> None
+                | true, Some _ -> None
+            | _ -> None)
+
+    type private ChatGptPrincipal =
+        { accountId: string
+          userId: string option
+          isWorkspace: bool }
+
+    let private principalOf (tokens: Tokens) : ChatGptPrincipal option =
+        identityOf tokens.idToken
+        |> Option.bind (fun identity ->
+            if
+                String.IsNullOrWhiteSpace tokens.accountId
+                || (identity.isWorkspace
+                    && (identity.userId |> Option.forall String.IsNullOrWhiteSpace))
+            then
+                None
+            else
+                Some
+                    { accountId = tokens.accountId
+                      userId = identity.userId
+                      isWorkspace = identity.isWorkspace })
+
+    let private isFedRampAccount (tokens: Tokens) : bool =
+        identityOf tokens.idToken |> Option.exists _.isFedRamp
+
+    let private principalKey (principal: ChatGptPrincipal) =
+        JsonSerializer.Serialize
+            {| account_id = principal.accountId
+               chatgpt_user_id = principal.userId |> Option.defaultValue ""
+               is_workspace = principal.isWorkspace |}
+
+    // Match Codex AuthDotJson.resolved_mode for the one file-backed mode Galatea can safely refresh. An explicit mode wins;
+    // without one, the newer credential forms and OPENAI_API_KEY take precedence over any residual OAuth tokens.
+    let private isManagedChatGpt (root: JsonElement) =
+        let present name =
+            ModelCommon.tryProp root name
+            |> Option.exists (fun value -> value.ValueKind <> JsonValueKind.Null)
+
+        let inferred () =
+            not (
+                present "personal_access_token"
+                || present "bedrock_api_key"
+                || present "OPENAI_API_KEY"
+            )
+
+        match ModelCommon.tryProp root "auth_mode" with
+        | None -> inferred ()
+        | Some value when value.ValueKind = JsonValueKind.Null -> inferred ()
+        | Some value when value.ValueKind = JsonValueKind.String -> value.GetString() = "chatgpt"
+        | Some _ -> false
+
+    // Read the tokens from an auth.json string. None unless a complete managed ChatGPT session is present — an api-key-only
+    // auth.json and incomplete token snapshots are not subscription credentials.
     let parse (json: string) : Tokens option =
         try
             use doc = JsonDocument.Parse json
+            let lastRefresh = ModelCommon.tryProp doc.RootElement "last_refresh" |> timestamp
 
-            match ModelCommon.tryProp doc.RootElement "tokens" with
-            | Some tokenObject ->
-                let stringProperty name = ModelCommon.strProp tokenObject name ""
-                let idToken = stringProperty "id_token"
-                let accessToken = stringProperty "access_token"
-                let refreshToken = stringProperty "refresh_token"
+            match
+                authJsonShapeIsValid doc.RootElement,
+                isManagedChatGpt doc.RootElement,
+                lastRefresh,
+                ModelCommon.tryProp doc.RootElement "tokens"
+            with
+            | true, true, Some lastRefresh, Some tokenObject ->
+                match
+                    optionalString tokenObject "id_token",
+                    optionalString tokenObject "access_token",
+                    optionalString tokenObject "refresh_token",
+                    optionalString tokenObject "account_id"
+                with
+                | Some(Some idToken), Some(Some accessToken), Some(Some refreshToken), Some storedAccount ->
+                    let accountIds =
+                        [ storedAccount |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                          accountIdOf accessToken
+                          |> Option.ofObj
+                          |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                          accountIdOf idToken
+                          |> Option.ofObj
+                          |> Option.filter (String.IsNullOrWhiteSpace >> not) ]
+                        |> List.choose id
+                        |> List.distinct
 
-                let accountId =
-                    let storedAccountId = stringProperty "account_id"
-
-                    if storedAccountId <> "" then
-                        storedAccountId
-                    else
-                        accountIdOf accessToken
-                // Require access + refresh + a resolvable account id. Without the account id the request could only fail at
-                // the backend (an empty `chatgpt-account-id` header), so treat an account-less file as no usable session;
-                // an explicit provider selection then rejects startup rather than emitting a request that cannot succeed.
-                if accessToken = "" || refreshToken = "" || accountId = "" then
-                    None
-                else
-                    Some
-                        { idToken = if idToken = "" then None else Some idToken
-                          accessToken = accessToken
-                          refreshToken = refreshToken
-                          accountId = accountId
-                          expiresAt = expiryOf accessToken |> Option.defaultValue DateTimeOffset.MinValue }
-            | None -> None
+                    match accountIds with
+                    | [ accountId ] ->
+                        let tokens =
+                            { idToken = idToken
+                              accessToken = accessToken
+                              refreshToken = refreshToken
+                              accountId = accountId
+                              refreshAfter = refreshAfterOf accessToken (Some lastRefresh) }
+                        // Current Codex managed credentials require last_refresh plus a valid identity token. A workspace credential
+                        // without a user id cannot define the account + user binding needed to isolate reasoning and refresh authority.
+                        if
+                            String.IsNullOrWhiteSpace accessToken
+                            || String.IsNullOrWhiteSpace refreshToken
+                            || principalOf tokens |> Option.isNone
+                        then
+                            None
+                        else
+                            Some tokens
+                    | _ -> None
+                | _ -> None
+            | _ -> None
         with _ ->
             None
 
@@ -211,11 +499,14 @@ module CodexAuth =
     // Parse the token endpoint's refresh response. Codex models all three returned tokens as optional and persists only
     // the fields the authority rotated, so merge a non-empty patch over the current credential. This matters most for a
     // refresh-token-only response: discarding that rotation would cause the next attempt to reuse the old token. A body
-    // with no token fields is not a usable rotation. Expiry comes from a new access-token JWT, or (the response carries no
-    // expires_in) a conservative ~55 min fallback; when access_token is omitted, its existing expiry is preserved.
+    // with no token fields is not a usable rotation. A successful refresh resets Codex's last_refresh fallback; an access
+    // token exp still takes precedence when present.
     let parseRefreshResponse (json: string) (current: Tokens) : Tokens option =
         try
             use doc = JsonDocument.Parse json
+
+            if not (hasUniqueProperties doc.RootElement) then
+                invalidOp "token endpoint returned duplicate fields"
 
             let optionalString name =
                 match ModelCommon.tryProp doc.RootElement name with
@@ -240,13 +531,13 @@ module CodexAuth =
             then
                 None
             else
-                let idToken = rotatedIdToken |> Option.orElse current.idToken
+                let idToken = rotatedIdToken |> Option.defaultValue current.idToken
                 let accessToken = rotatedAccessToken |> Option.defaultValue current.accessToken
                 let refreshToken = rotatedRefreshToken |> Option.defaultValue current.refreshToken
                 let accessAccountId = accountIdOf accessToken
-                let identityAccountId = idToken |> Option.map accountIdOf |> Option.defaultValue ""
+                let identityAccountId = accountIdOf idToken
 
-                if rotatedIdToken |> Option.exists (jwtPayload >> Option.isNone) then
+                if identityOf idToken |> Option.isNone then
                     None
                 elif
                     (rotatedIdToken.IsSome || rotatedAccessToken.IsSome)
@@ -256,6 +547,8 @@ module CodexAuth =
                 then
                     None
                 else
+                    let refreshedAt = DateTimeOffset.UtcNow
+
                     Some
                         { idToken = idToken
                           accessToken = accessToken
@@ -264,12 +557,7 @@ module CodexAuth =
                             if accessAccountId <> "" then accessAccountId
                             elif identityAccountId <> "" then identityAccountId
                             else current.accountId
-                          expiresAt =
-                            match rotatedAccessToken with
-                            | Some _ ->
-                                expiryOf accessToken
-                                |> Option.defaultValue (DateTimeOffset.UtcNow.AddMinutes 55.0)
-                            | None -> current.expiresAt }
+                          refreshAfter = refreshAfterOf accessToken (Some refreshedAt) }
         with _ ->
             None
 
@@ -327,49 +615,24 @@ module CodexAuth =
             | _ -> return TransientFailure "network error contacting the token endpoint"
         }
 
-    // Persist refreshed tokens back into auth.json, PRESERVING every other field codex wrote (auth_mode, OPENAI_API_KEY,
-    // account_id, ...), so a later Galatea start or a codex reload can pick up the complete rotation (this does NOT guarantee
-    // codex stays in sync if it refreshed concurrently — see createSourceWith). Best-effort; a failure is swallowed (the
-    // in-memory tokens still drive this run — see createSource). The temp is created OWNER-ONLY (0600) AT
-    // OPEN, so the secret is never on disk world-readable even briefly, then atomically renamed over the target; the temp
-    // name is unique so a second instance sharing ~/.codex/auth.json can't corrupt the file mid-write. On Windows the mode
-    // is not applied (the profile-directory ACL governs).
-    let writeBack (path: string) (refreshed: Tokens) : unit =
+    // Persist a refresh only if auth.json still contains the credential that authorized it. Changes observed before the
+    // final compare are rejected and every unrelated Codex field is preserved. The temp is owner-only (0600) from open and
+    // atomically replaces the target after that check. Codex does not share Galatea's lock, so compare + replace cannot be a
+    // cross-process CAS; the remaining interval is documented with the provider-authority contract.
+    let writeBack (path: string) (expected: Tokens) (refreshed: Tokens) : bool =
         try
-            // Start from the CURRENT file so codex's other fields survive. If the file exists but does not parse as a JSON
-            // object (a transient partial read, or codex mid-write), ABORT rather than overwrite it with a stripped-down
-            // object — dropping auth_mode / OPENAI_API_KEY / id_token would break codex. Only a genuinely absent file
-            // starts from an empty object.
-            let rootOpt =
-                if File.Exists path then
-                    match
-                        try
-                            JsonNode.Parse(File.ReadAllText path)
-                        with _ ->
-                            null
-                    with
-                    | :? JsonObject as root -> Some root
-                    | _ -> None // present but unparseable → do not clobber
-                else
-                    Some(JsonObject())
+            let original = File.ReadAllText path
 
-            match rootOpt with
-            | None -> () // leave the file as-is; the in-memory token drives this run
-            | Some root ->
+            match parse original, JsonNode.Parse original with
+            | Some actual, (:? JsonObject as root) when actual = expected ->
                 let tokens =
                     match root["tokens"] with
                     | :? JsonObject as tokenObject -> tokenObject
-                    | _ ->
-                        let tokenObject = JsonObject()
-                        root["tokens"] <- tokenObject
-                        tokenObject
+                    | _ -> invalidOp "auth.json tokens changed before refresh persistence"
 
                 tokens["access_token"] <- JsonValue.Create refreshed.accessToken
                 tokens["refresh_token"] <- JsonValue.Create refreshed.refreshToken
-
-                match refreshed.idToken with
-                | Some idToken when idToken <> "" -> tokens["id_token"] <- JsonValue.Create idToken
-                | _ -> ()
+                tokens["id_token"] <- JsonValue.Create refreshed.idToken
 
                 if refreshed.accountId <> "" then
                     tokens["account_id"] <- JsonValue.Create refreshed.accountId
@@ -391,7 +654,13 @@ module CodexAuth =
                         fs.Flush true // fsync the data before the rename, so a crash can't leave a truncated credential file
 
                     writeTemp ()
-                    AtomicFile.replace tmp path
+                    // Codex does not share Galatea's sibling lock. This last portable conflict check narrows, but cannot
+                    // eliminate, the non-cooperative interval before replace.
+                    if File.ReadAllText(path) = original then
+                        AtomicFile.replace tmp path
+                        true
+                    else
+                        false
                 finally
                     // on a write/rename failure the temp (holding a live credential) must not be left orphaned
                     if File.Exists tmp then
@@ -399,31 +668,16 @@ module CodexAuth =
                             File.Delete tmp
                         with _ ->
                             ()
+            | _ -> false
         with _ ->
-            ()
+            false
 
-    // A refreshing header source for the openai-chatgpt provider: `headers` is evaluated per model call, `bindingKey` is
-    // the STABLE account id (so reasoning replay is not invalidated by a rotating access token).
+    // A refreshing authorization source for the openai-chatgpt provider: `authorize` is evaluated per model call, while
+    // `bindingKey` fixes the account + user + workspace class (so rotations preserve reasoning but login switches do not).
     type Source =
-        { headers: unit -> (string * string) list
+        { authorize: unit -> ModelCommon.RequestAuthorization
           bindingKey: string
-          sessionId: string // the per-source id sent as `session-id`; also used as the prompt_cache_key routing key
-          onUnauthorized: unit -> unit } // a model-call 401 prepares credentials for a later Runtime-owned attempt
-
-    let private refreshWindow = TimeSpan.FromMinutes 5.0
-
-    // Per-source refresh-failure state (see refreshAndAdopt). `Clear` = no active failure. `Rejected` binds a terminal
-    // authentication error to the refresh token that caused it, so that token is never POSTed again and no request can
-    // cross the source's immutable account principal. A same-account token written by a fresh `codex login` or peer
-    // refresh clears it. `Backoff (notBefore, n)` = `n` consecutive transient failures; do not retry before `notBefore`.
-    type private RefreshGate =
-        | Clear
-        | Rejected of refreshToken: string * detail: string
-        | Backoff of DateTimeOffset * int
-
-    // Exponential backoff for consecutive transient refresh failures: 2s, 4s, 8s, … capped at 2 min (`n` is the count).
-    let private transientBackoff (n: int) : TimeSpan =
-        TimeSpan.FromSeconds(min 120.0 (2.0 * 2.0 ** float (max 0 (n - 1))))
+          sessionId: string } // the per-source id sent as `session-id`; also used as the prompt_cache_key routing key
 
     // refreshFn keeps refresh success, rotation, and failure testable without network IO.
     let createSourceWith
@@ -435,74 +689,48 @@ module CodexAuth =
         | None -> None
         | Some initial ->
             let gate = obj ()
-            let mutable current = initial
-            let mutable refreshGate = Clear // failure-recovery state — see RefreshGate / refreshAndAdopt
+            let principal = principalOf initial |> Option.get
+            let mutable permanentFailure: (Tokens * string) option = None
+            let mutable forceRefresh: Tokens option = None
             // A stable per-source id sent as the `session-id` header — a normal request-correlation id.
             let sessionId = Guid.NewGuid().ToString "N"
 
             let usable (tokens: Tokens) =
-                tokens.expiresAt - DateTimeOffset.UtcNow > refreshWindow
+                tokens.refreshAfter
+                |> Option.forall (fun refreshAfter -> DateTimeOffset.UtcNow < refreshAfter)
 
-            let sameAccount (tokens: Tokens) = tokens.accountId = initial.accountId
-            // Refresh only the current in-memory token. Falling back to an older disk token after a failed writeBack can
-            // reuse a revoked rotation; a newer same-account disk credential is adopted before this path instead.
-            let refreshAndAdopt () =
-                let now = DateTimeOffset.UtcNow
+            let samePrincipal tokens = principalOf tokens = Some principal
 
-                let blocked =
-                    match refreshGate with
-                    | Rejected(rt, _) -> rt = current.refreshToken
-                    | Backoff(until, _) -> now < until // still within the transient backoff window
-                    | Clear -> false
+            let principalChanged =
+                "the ChatGPT credential principal changed; rebuild the model binding before dispatching another request"
 
-                if blocked then
-                    current
-                else
-                    match (refreshFn current).Result with
-                    | Refreshed refreshed ->
-                        let accountId =
-                            if refreshed.accountId = "" then
-                                current.accountId
-                            else
-                                refreshed.accountId
+            let credentialUnavailable =
+                "the ChatGPT credential is no longer available; run `codex login` and rebuild the model binding"
 
-                        if accountId <> initial.accountId then
-                            refreshGate <-
-                                Rejected(
-                                    current.refreshToken,
-                                    "the ChatGPT token refresh returned credentials for a different account; refusing to cross the model binding — run `codex login` to sign in again"
-                                )
+            let readBound () =
+                match read path with
+                | Some disk when samePrincipal disk -> Ok disk
+                | Some _ -> Error principalChanged
+                | None -> Error credentialUnavailable
 
-                            current
-                        else
-                            refreshGate <- Clear
+            let followDisk disk =
+                match permanentFailure with
+                | Some(rejected, _) when rejected <> disk -> permanentFailure <- None
+                | _ -> ()
 
-                            let accepted = { refreshed with accountId = accountId }
+                match forceRefresh with
+                | Some rejected when rejected <> disk -> forceRefresh <- None
+                | _ -> ()
 
-                            current <- accepted
-                            writeBack path accepted
-                            current
-                    | PermanentFailure detail ->
-                        let actionable =
-                            if detail.IndexOf("codex login", StringComparison.OrdinalIgnoreCase) >= 0 then
-                                detail
-                            elif String.IsNullOrWhiteSpace detail then
-                                "the ChatGPT session's refresh token was rejected — run `codex login` to sign in again"
-                            else
-                                detail + " — run `codex login` to sign in again"
+                disk
 
-                        refreshGate <- Rejected(current.refreshToken, actionable)
-                        current
-                    | TransientFailure _ ->
-                        let failureCount =
-                            match refreshGate with
-                            | Backoff(_, previousCount) -> previousCount + 1
-                            | _ -> 1
+            let failureFor disk =
+                match permanentFailure with
+                | Some(rejected, detail) when rejected = disk -> Some detail
+                | _ -> None
 
-                        refreshGate <- Backoff(now.Add(transientBackoff failureCount), failureCount)
-                        current // keep the stale token; the call surfaces the real 401 until the backoff elapses
-            // The sibling lock serializes Galatea instances only; codex does not honor it. Retry lock contention, but fail
-            // immediately for missing or inaccessible paths.
+            // The sibling lock coordinates Galatea instances. A strict single-writer deployment gives Galatea a dedicated
+            // CODEX_HOME; an ordinary Codex process does not honor this lock (see the provider-authority documentation).
             let acquireLock () : FileStream option =
                 let lockPath = path + ".lock"
 
@@ -522,82 +750,144 @@ module CodexAuth =
                     | _ -> None
 
                 tryAcquire 300 // ~30s backstop under genuine contention; the holder keeps it for one refresh, so a peer normally waits ~1s
-            // Adopt a usable on-disk token for the same account if codex (or a peer) already refreshed it — so we don't
-            // spend a refresh needlessly and don't mix this source's reasoning binding with another ChatGPT account.
-            let adoptFreshDisk () =
-                match read path with
-                | Some disk when usable disk && sameAccount disk ->
-                    current <- disk
-                    refreshGate <- Clear
-                    true // a newer same-account credential clears any Rejected/Backoff
-                | _ -> false
 
-            let adoptNewerDisk () =
-                match read path with
-                | Some disk when sameAccount disk && disk.expiresAt > current.expiresAt ->
-                    current <- disk
-                    refreshGate <- Clear
-                    true
-                | _ -> false
+            let concurrentRefreshChanged =
+                "the ChatGPT credential changed while refresh was in flight; retry with the owner-selected credential"
 
-            let ensure () : Tokens =
-                // Refresh is synchronously serialized because a model call cannot proceed without a valid credential.
-                lock gate (fun () ->
-                    let refreshIfNeeded () =
-                        if usable current then
-                            current
-                        elif adoptFreshDisk () then
-                            current
+            let persistenceFailed =
+                "the refreshed ChatGPT credential could not be persisted safely; run `codex login` and rebuild the model binding"
+
+            let actionable detail =
+                if String.IsNullOrWhiteSpace detail then
+                    "the ChatGPT session's refresh token was rejected — run `codex login` to sign in again"
+                elif detail.IndexOf("codex login", StringComparison.OrdinalIgnoreCase) >= 0 then
+                    detail
+                else
+                    detail + " — run `codex login` to sign in again"
+
+            let reject submitted detail =
+                let message = actionable detail
+                permanentFailure <- Some(submitted, message)
+                Error message
+
+            let followConcurrent latest =
+                let selected = followDisk latest
+
+                if usable selected then
+                    Ok selected
+                else
+                    Error concurrentRefreshChanged
+
+            // The caller holds both the source gate and the Galatea file lock. Any file change observed after the exchange
+            // wins. A successful response is usable only after it is durably persisted for the next process/session.
+            let refreshAndPersist (expected: Tokens) =
+                let outcome = (refreshFn expected).Result
+
+                match readBound () with
+                | Error detail -> Error detail
+                | Ok latest when latest <> expected -> followConcurrent latest
+                | Ok _ ->
+                    match outcome with
+                    | Refreshed refreshed ->
+                        let accountId =
+                            if refreshed.accountId = "" then
+                                expected.accountId
+                            else
+                                refreshed.accountId
+
+                        let accepted = { refreshed with accountId = accountId }
+
+                        if not (samePrincipal accepted) then
+                            reject
+                                expected
+                                "the ChatGPT token refresh returned credentials for a different principal; refusing to cross the model binding"
+                        elif writeBack path expected accepted then
+                            match readBound () with
+                            | Error detail -> Error detail
+                            | Ok persisted ->
+                                permanentFailure <- None
+                                forceRefresh <- None
+                                Ok(followDisk persisted)
                         else
-                            match acquireLock () with
-                            | Some lockFile ->
-                                use _lock = lockFile
-                                // Re-read under the lock: a peer may have just refreshed; adopt instead of double-spending.
-                                if adoptFreshDisk () then current else refreshAndAdopt ()
-                            | None -> refreshAndAdopt ()
+                            match readBound () with
+                            | Error detail -> Error detail
+                            | Ok latest when latest <> expected -> followConcurrent latest
+                            | Ok _ -> reject expected persistenceFailed
+                    | PermanentFailure detail -> reject expected detail
+                    | TransientFailure _ -> Ok expected // match Codex: retain the current auth and let the model call decide
 
-                    match refreshGate with
-                    | Rejected _ when adoptNewerDisk () -> refreshIfNeeded ()
-                    | Rejected _ -> current
-                    | Clear
-                    | Backoff _ -> refreshIfNeeded ())
-            // On 401, adopt only a strictly newer same-account disk credential; otherwise refresh the in-memory token.
-            // This keeps credential rotation monotonic when writeBack has left disk behind.
-            let refreshNow () =
+            let dispatchCredential () : Result<Tokens, string> =
                 lock gate (fun () ->
-                    if not (adoptNewerDisk ()) then
+                    let selected =
+                        match readBound () with
+                        | Error detail -> Error detail
+                        | Ok disk ->
+                            let disk = followDisk disk
+
+                            match failureFor disk with
+                            | Some detail -> Error detail
+                            | None when usable disk && forceRefresh <> Some disk -> Ok disk
+                            | None ->
+                                match acquireLock () with
+                                | None -> Error credentialUnavailable
+                                | Some lockFile ->
+                                    use _lock = lockFile
+
+                                    match readBound () with
+                                    | Error detail -> Error detail
+                                    | Ok latest ->
+                                        let latest = followDisk latest
+
+                                        match failureFor latest with
+                                        | Some detail -> Error detail
+                                        | None when usable latest && forceRefresh <> Some latest -> Ok latest
+                                        | None -> refreshAndPersist latest
+
+                    selected)
+            // On 401, a peer/owner rotation wins. Otherwise refresh exactly the credential that produced the rejection.
+            let recover rejected () =
+                lock gate (fun () ->
+                    match readBound () with
+                    | Ok disk when followDisk disk = rejected ->
+                        forceRefresh <- Some rejected
+
                         match acquireLock () with
+                        | None -> ()
                         | Some lockFile ->
                             use _lock = lockFile
 
-                            if not (adoptNewerDisk ()) then
-                                refreshAndAdopt () |> ignore
-                        | None -> refreshAndAdopt () |> ignore)
+                            match readBound () with
+                            | Ok latest when followDisk latest = rejected && (failureFor latest |> Option.isNone) ->
+                                refreshAndPersist latest |> ignore
+                            | _ -> ()
+                    | _ -> ())
             // The request headers: bearer + account id + own-name originator + User-Agent + session/request ids. No
             // `OpenAI-Beta` — the ChatGPT Codex backend streams the /responses SSE without it (verified), so we don't send
             // a header we don't need.
-            let headers () =
-                let tokens = ensure ()
-                // A terminal refresh rejection means there is no credential we may honestly dispatch: either the refresh
-                // token was repudiated or the response changed account principal. A same-account peer/codex login is
-                // adopted by ensure() and clears the gate before this check.
-                match refreshGate with
-                | Rejected(rejectedToken, detail) when rejectedToken = tokens.refreshToken ->
-                    raise (ModelCommon.ProviderUnauthorized detail)
-                | _ -> ()
+            let authorize () =
+                let tokens =
+                    match dispatchCredential () with
+                    | Ok tokens -> tokens
+                    | Error detail -> raise (ModelCommon.ProviderUnauthorized detail)
 
-                [ "Authorization", "Bearer " + tokens.accessToken
-                  "chatgpt-account-id", tokens.accountId
-                  "originator", originator
-                  "User-Agent", userAgent
-                  "session-id", sessionId
-                  "x-client-request-id", Guid.NewGuid().ToString "N" ]
+                let authorization: ModelCommon.RequestAuthorization =
+                    { headers =
+                        [ "Authorization", "Bearer " + tokens.accessToken
+                          "chatgpt-account-id", tokens.accountId
+                          if isFedRampAccount tokens then
+                              "X-OpenAI-Fedramp", "true"
+                          "originator", originator
+                          "User-Agent", userAgent
+                          "session-id", sessionId
+                          "x-client-request-id", Guid.NewGuid().ToString "N" ]
+                      onUnauthorized = Some(recover tokens) }
+
+                authorization
 
             Some
-                { headers = headers
-                  bindingKey = initial.accountId
-                  sessionId = sessionId
-                  onUnauthorized = refreshNow }
+                { authorize = authorize
+                  bindingKey = principalKey principal
+                  sessionId = sessionId }
 
     let createSource (maxResponseBytes: int) (path: string) (originator: string) : Source option =
         createSourceWith (refresh maxResponseBytes) path originator

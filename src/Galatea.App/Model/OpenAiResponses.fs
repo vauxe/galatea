@@ -419,8 +419,8 @@ module OpenAiResponses =
           "store", box false
           "stream", box true
           // Stateless continuation requires every reasoning item to return with encrypted_content
-          // (requireReasoningContinuation rejects the replay otherwise), so request it explicitly on every call;
-          // store:false alone is not documented to imply it.
+          // (requireReasoningContinuation rejects the replay otherwise). Responses now returns it by default with
+          // store:false; keeping the accepted explicit include also matches the first-party Codex request contract.
           "include", box [| "reasoning.encrypted_content" |]
           "prompt_cache_key", box cacheKey ]
         @ (if instructions <> "" then
@@ -496,7 +496,7 @@ module OpenAiResponses =
         (reportUsage: string -> unit)
         (allowNullTerminalOutput: bool)
         (url: string)
-        (headers: (string * string) list)
+        (authorize: unit -> RequestAuthorization)
         (body: string)
         (compress: bool)
         (ct: System.Threading.CancellationToken)
@@ -780,7 +780,7 @@ module OpenAiResponses =
                 readSse
                     maxResponseBytes
                     url
-                    headers
+                    authorize
                     body
                     compress
                     (fun payload ->
@@ -799,21 +799,20 @@ module OpenAiResponses =
 
     // The Responses respond loop, parameterized by its auth. `bindingKey` is immutable for the client's lifetime and
     // supplies the credential principal recorded by Runtime. Runtime alone attaches continuation artifacts whose full
-    // model/provider/endpoint/credential/authority/catalog lineage matches this client. `authHeaders` may still refresh
-    // an access token within that stable principal before each ChatGPT-subscription dispatch.
+    // model/provider/endpoint/credential/authority/catalog lineage matches this client. `authorize` may still refresh an
+    // access token within that stable principal before each ChatGPT-subscription dispatch.
     // `promptCacheKey`: None → derive a stable key from the frame (api-key path); Some k → use k as the cache-routing key
-    // (the openai-chatgpt path passes its per-session id, so parallel instances route independently). `onUnauthorized`
-    // may prepare fresh credentials after a 401, but the rejection is still surfaced; a later model dispatch requires a
-    // new Runtime-owned attempt.
+    // (the openai-chatgpt path passes its per-session id, so parallel instances route independently). A request-scoped
+    // authorization may prepare fresh credentials after its own 401, but the rejection is still surfaced; a later model
+    // dispatch requires a new Runtime-owned attempt.
     let private makeModel
         (dialect: string)
         (model: string)
         (baseUrl: string)
         (maxResponseBytes: int)
-        (authHeaders: unit -> (string * string) list)
+        (authorize: unit -> RequestAuthorization)
         (bindingKey: string)
         (promptCacheKey: string option)
-        (onUnauthorized: (unit -> unit) option)
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
@@ -841,29 +840,19 @@ module OpenAiResponses =
                     // api.openai.com Responses path sends plain JSON.
                     let compress = dialect = "openai-chatgpt"
                     let url = baseUrl.TrimEnd '/' + "/responses"
-                    // authHeaders () performs any needed pre-dispatch refresh. This send is deliberately single-shot:
-                    // credential rejection belongs to this model attempt and cannot authorize another model dispatch.
-                    let send () =
+                    // Authentication is resolved inside sendOnce after body compression, at the last application-controlled
+                    // boundary before SendAsync. This send is deliberately single-shot: credential rejection belongs to this
+                    // model attempt and cannot authorize another model dispatch.
+                    return!
                         responsesStreamReply
                             maxResponseBytes
                             reportUsage
                             (dialect = "openai-chatgpt")
                             url
-                            (authHeaders ())
+                            authorize
                             body
                             compress
                             ct
-
-                    let! reply =
-                        task {
-                            try
-                                return! send ()
-                            with ProviderUnauthorized _ as error when onUnauthorized.IsSome ->
-                                onUnauthorized.Value() // prepare credentials for a later Runtime-owned attempt
-                                return raise error
-                        }
-
-                    return reply
                 } }
 
     let create
@@ -881,9 +870,10 @@ module OpenAiResponses =
             model
             baseUrl
             maxResponseBytes
-            (fun () -> [ "Authorization", "Bearer " + key ])
+            (fun () ->
+                { headers = [ "Authorization", "Bearer " + key ]
+                  onUnauthorized = None })
             key
-            None
             None
             blobs
             maxTokens
@@ -903,10 +893,9 @@ module OpenAiResponses =
             model
             chatGptBaseUrl
             maxResponseBytes
-            source.headers
+            source.authorize
             source.bindingKey
             (Some source.sessionId)
-            (Some source.onUnauthorized)
             blobs
             None
             reasoningEffort

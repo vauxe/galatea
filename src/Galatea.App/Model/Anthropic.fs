@@ -230,23 +230,10 @@ module Anthropic =
                     let! parts = contentOf t.content |> List.map partOf |> List.toArray |> Task.WhenAll
                     entries.Add("user", Array.concat parts)
 
-            // A Tool entry always immediately follows its Agent reply (Core projection), so within a merged
-            // user-role group tool results already lead in natural order.
-            let groups =
-                ([], List.ofSeq entries)
-                ||> List.fold (fun acc (role, content) ->
-                    match acc with
-                    | (pr, items) :: rest when pr = role -> (pr, content :: items) :: rest
-                    | _ -> (role, [ content ]) :: acc)
-                |> List.rev
-                |> List.map (fun (role, items) -> role, List.rev items)
-
             return
-                groups
-                |> List.map (fun (role, items) ->
-                    box
-                        {| role = role
-                           content = Array.concat items |})
+                entries
+                |> Seq.map (fun (role, content) -> box {| role = role; content = content |})
+                |> List.ofSeq
         }
 
     let anthropicTools (catalog: ToolCatalogView) : obj[] =
@@ -652,7 +639,9 @@ module Anthropic =
                 readSse
                     maxResponseBytes
                     url
-                    headers
+                    (fun () ->
+                        { headers = headers
+                          onUnauthorized = None })
                     body
                     false
                     (fun payload ->
@@ -723,18 +712,14 @@ module Anthropic =
         (msgs: obj list)
         (tools: obj[])
         (maxTokens: int)
-        (automaticCaching: bool)
         (reasoningEffort: string option)
         : string =
         [ "model", box model
           "max_tokens", box maxTokens
           "stream", box true
-          "messages", box (List.toArray msgs) ]
+          "messages", box (List.toArray msgs)
+          "cache_control", box {| ``type`` = "ephemeral" |} ]
         @ (if system <> "" then [ "system", box system ] else [])
-        @ (if automaticCaching then
-               [ "cache_control", box {| ``type`` = "ephemeral" |} ]
-           else
-               [])
         @ (match reasoningEffort with
            | Some effort -> [ "output_config", box {| effort = effort |} ]
            | None -> [])
@@ -742,19 +727,8 @@ module Anthropic =
         |> Map.ofList
         |> Json.serialize
 
-    let isOfficialAnthropic (baseUrl: string) : bool =
-        match Uri.TryCreate(baseUrl, UriKind.Absolute) with
-        | true, u ->
-            u.Host.EndsWith(".anthropic.com", StringComparison.OrdinalIgnoreCase)
-            || u.Host.Equals("anthropic.com", StringComparison.OrdinalIgnoreCase)
-        | _ -> false
-
-    let anthropicAuth (baseUrl: string) (key: string) : (string * string) list =
-        [ if isOfficialAnthropic baseUrl then
-              "x-api-key", key
-          else
-              "Authorization", "Bearer " + key
-          "anthropic-version", "2023-06-01" ]
+    let anthropicAuth (key: string) : (string * string) list =
+        [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
 
     let create
         (model: string)
@@ -766,8 +740,6 @@ module Anthropic =
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
         : ModelClient =
-        let automaticCaching = isOfficialAnthropic baseUrl
-
         { binding = modelBinding "anthropic" model baseUrl key
           respond =
             fun prompt ct ->
@@ -782,7 +754,6 @@ module Anthropic =
                             msgs
                             (anthropicTools prompt.catalog)
                             maxTokens
-                            automaticCaching
                             reasoningEffort
 
                     let! reply =
@@ -790,7 +761,7 @@ module Anthropic =
                             maxResponseBytes
                             reportUsage
                             (baseUrl.TrimEnd '/' + "/v1/messages")
-                            (anthropicAuth baseUrl key)
+                            (anthropicAuth key)
                             body
                             ct
 

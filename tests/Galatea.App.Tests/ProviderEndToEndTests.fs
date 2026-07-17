@@ -904,7 +904,13 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
         Expect.equal response.termination ModelTermination.Complete "the stop reason reported completion"
         Expect.equal usage.Value "in=11 out=7" "nullable cumulative fields retain prior usage totals"
-        Expect.stringContains (requests |> Seq.exactlyOne) "\"max_tokens\":512" "the native request body crossed HTTP")
+        let request = requests |> Seq.exactlyOne
+        Expect.stringContains request "\"max_tokens\":512" "the native request body crossed HTTP"
+
+        Expect.stringContains
+            request
+            "\"cache_control\":{\"type\":\"ephemeral\"}"
+            "an endpoint selected for the Anthropic dialect receives the same official request shape at every base URL")
 
 let ``Anthropic preserves native continuation blocks with direct tool attribution`` () =
     withServer [ 200, anthropicThinkingTool ] (fun baseUrl _ ->
@@ -1192,6 +1198,26 @@ let ``a transient provider failure does not redispatch an unproven-idempotent re
 
         Expect.equal requests.Count 1 "the adapter must not redispatch without provider idempotency proof")
 
+let ``provider HTTP errors preserve status and bounded provider details without guessing semantics`` () =
+    for status, body in
+        [ 400, "{\"error\":{\"message\":\"context window is mentioned but this is provider-defined\"}}"
+          429, "{\"error\":{\"message\":\"limit\",\"plan_type\":\"pro\",\"resets_at\":0}}" ] do
+        withServer [ status, body ] (fun baseUrl _ ->
+            let model =
+                OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+
+            let error =
+                try
+                    run model |> ignore
+                    failtest "a rejected provider request cannot produce a model response"
+                with error ->
+                    error
+
+            Expect.equal
+                error.Message
+                (sprintf "provider HTTP %d: %s" status body)
+                "the common HTTP boundary reports facts without applying one provider's error taxonomy to another")
+
 let ``key rotation after client construction cannot split authority attempt and dispatch lineage`` () =
     let keyEnv = "GALATEA_E2E_ROTATING_KEY"
     let previous = Environment.GetEnvironmentVariable keyEnv
@@ -1398,7 +1424,10 @@ let tests =
                     ``provider SSE fails when the configured HTTP byte budget is crossed``
                 testCase
                     "a transient provider failure does not redispatch an unproven-idempotent request"
-                    ``a transient provider failure does not redispatch an unproven-idempotent request`` ]
+                    ``a transient provider failure does not redispatch an unproven-idempotent request``
+                testCase
+                    "provider HTTP errors preserve status and bounded provider details without guessing semantics"
+                    ``provider HTTP errors preserve status and bounded provider details without guessing semantics`` ]
           testList
               "e2e"
               [ testCase
