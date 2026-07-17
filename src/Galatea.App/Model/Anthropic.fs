@@ -12,23 +12,24 @@ module Anthropic =
 
     let private anthropicToolResultContent (blobs: BlobStore) (o: ToolOutcome) : Task<obj> =
         task {
-            match o with
-            | Refused(refusal: ToolRefusal) -> return box ("refused — " + ToolOutcome.refusalText refusal)
-            | Uncertain _ -> return box (ModelCommon.outcomeWireText o)
-            | Returned returned when
-                returned.content
+            let content = ToolOutcome.project o
+
+            if
+                content
                 |> List.exists (function
                     | Image _ -> true
-                    | _ -> false)
-                ->
+                    | Text _
+                    | Referenced _ -> false)
+            then
                 let! chunks =
-                    returned.content
+                    content
                     |> List.map (partContent nativeText (anthropicImg blobs))
                     |> List.toArray
                     |> Task.WhenAll
 
                 return box (Array.concat chunks)
-            | Returned returned -> return box (Format.partsText returned.content)
+            else
+                return box (Format.partsText content)
         }
 
     type private AnthropicPart =
@@ -639,9 +640,10 @@ module Anthropic =
                 readSse
                     maxResponseBytes
                     url
-                    (fun () ->
-                        { headers = headers
-                          onUnauthorized = None })
+                    (fun _ ->
+                        Task.FromResult
+                            { headers = headers
+                              onUnauthorized = None })
                     body
                     false
                     (fun payload ->
@@ -717,8 +719,7 @@ module Anthropic =
         [ "model", box model
           "max_tokens", box maxTokens
           "stream", box true
-          "messages", box (List.toArray msgs)
-          "cache_control", box {| ``type`` = "ephemeral" |} ]
+          "messages", box (List.toArray msgs) ]
         @ (if system <> "" then [ "system", box system ] else [])
         @ (match reasoningEffort with
            | Some effort -> [ "output_config", box {| effort = effort |} ]

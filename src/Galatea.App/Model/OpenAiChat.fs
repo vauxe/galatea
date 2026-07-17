@@ -173,6 +173,17 @@ module OpenAiChat =
                         |> out.Add
                 | Tool ->
                     for id, o in resultsOf t.content do
+                        let outcome = ToolOutcome.project o
+
+                        if
+                            outcome
+                            |> List.exists (function
+                                | Image _ -> true
+                                | Text _
+                                | Referenced _ -> false)
+                        then
+                            invalidOp "OpenAI Chat tool messages cannot represent an image result"
+
                         let providerId =
                             match callIds.TryGetValue id with
                             | true, value -> value
@@ -182,20 +193,31 @@ module OpenAiChat =
                             box
                                 {| role = "tool"
                                    tool_call_id = providerId
-                                   content = outcomeWireText o |}
+                                   content = Format.partsText outcome |}
                         )
                 | User _ ->
-                    let! parts =
-                        contentOf t.content
-                        |> List.map (partContent nativeText (openAiImg blobs))
-                        |> List.toArray
-                        |> Task.WhenAll
+                    let semanticContent = contentOf t.content
 
-                    out.Add(
-                        box
-                            {| role = "user"
-                               content = Array.concat parts |}
-                    )
+                    let! content =
+                        if
+                            semanticContent
+                            |> List.exists (function
+                                | Image _ -> true
+                                | _ -> false)
+                        then
+                            task {
+                                let! parts =
+                                    semanticContent
+                                    |> List.map (partContent nativeText (openAiImg blobs))
+                                    |> List.toArray
+                                    |> Task.WhenAll
+
+                                return box (Array.concat parts)
+                            }
+                        else
+                            Task.FromResult(box (textOf t.content))
+
+                    out.Add(box {| role = "user"; content = content |})
 
             return List.ofSeq out
         }
@@ -228,22 +250,16 @@ module OpenAiChat =
                  box {| role = "system"; content = system |} :: msgs)
             |> List.toArray
 
-        [ "model", box model
-          "messages", box messages
-          "stream", box true
-          "stream_options", box {| include_usage = true |}
-          "prompt_cache_key", box (cacheKeyOf system) ]
-        // max_completion_tokens is the current cap field; `max_tokens` is deprecated and rejected by reasoning models.
+        [ "model", box model; "messages", box messages; "stream", box true ]
+        // `openai` is the compatibility path for older Chat Completions servers. Current OpenAI models use the
+        // `openai-responses` path, so keep this request on the smaller legacy contract shared by third-party endpoints.
         @ (match maxTokens with
-           | Some n -> [ "max_completion_tokens", box n ]
+           | Some n -> [ "max_tokens", box n ]
            | None -> [])
         @ (match reasoningEffort with
            | Some effort -> [ "reasoning_effort", box effort ]
            | None -> [])
-        @ (if tools.Length > 0 then
-               [ "tools", box tools; "tool_choice", box "auto" ]
-           else
-               [])
+        @ (if tools.Length > 0 then [ "tools", box tools ] else [])
         |> Map.ofList
         |> Json.serialize
 
@@ -484,9 +500,10 @@ module OpenAiChat =
                 readSse
                     maxResponseBytes
                     url
-                    (fun () ->
-                        { headers = headers
-                          onUnauthorized = None })
+                    (fun _ ->
+                        Task.FromResult
+                            { headers = headers
+                              onUnauthorized = None })
                     body
                     false
                     (fun payload ->
