@@ -266,7 +266,9 @@ omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empt
 `CODEX_HOME` must be absolute and is normalized before use.
 Startup performs no provider metadata request outside a model attempt. API keys
 are read only from environment variables; ChatGPT credentials come only from
-the selected auth file. Frame fit (I4) and provider
+the selected auth file. A successful token refresh is merged with the current
+credential and atomically persisted back to that file, preserving unrelated
+Codex fields. Frame fit (I4) and provider
 rejection, credential principals, and artifact lineage (I2) are owned by
 ARCHITECTURE.md.
 
