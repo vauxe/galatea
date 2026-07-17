@@ -65,7 +65,8 @@ module CodexAuth =
         sprintf "galatea/%s (%s %s; %s)" ver os release arch // e.g. "galatea/1.0.0.0 (linux 6.6.0.0; x64)"
 
     type Tokens =
-        { accessToken: string
+        { idToken: string option
+          accessToken: string
           refreshToken: string
           accountId: string
           expiresAt: DateTimeOffset }
@@ -114,7 +115,7 @@ module CodexAuth =
     let private jwtPayload (jwt: string) : JsonElement option =
         try
             match jwt.Split '.' with
-            | [| _; payload; _ |] ->
+            | [| header; payload; signature |] when header <> "" && payload <> "" && signature <> "" ->
                 use doc = JsonDocument.Parse(base64UrlDecode payload)
                 let root = doc.RootElement
 
@@ -162,6 +163,7 @@ module CodexAuth =
             match ModelCommon.tryProp doc.RootElement "tokens" with
             | Some tokenObject ->
                 let stringProperty name = ModelCommon.strProp tokenObject name ""
+                let idToken = stringProperty "id_token"
                 let accessToken = stringProperty "access_token"
                 let refreshToken = stringProperty "refresh_token"
 
@@ -179,7 +181,8 @@ module CodexAuth =
                     None
                 else
                     Some
-                        { accessToken = accessToken
+                        { idToken = if idToken = "" then None else Some idToken
+                          accessToken = accessToken
                           refreshToken = refreshToken
                           accountId = accountId
                           expiresAt = expiryOf accessToken |> Option.defaultValue DateTimeOffset.MinValue }
@@ -205,81 +208,129 @@ module CodexAuth =
                grant_type = "refresh_token"
                refresh_token = refreshToken |}
 
-    // Parse the token endpoint's refresh response. Pure (no I/O) so its branches are unit-testable: an empty/absent
-    // access_token → None; a response omitting refresh_token keeps the one we sent (rotation is optional per response);
-    // expiry from the new access-token JWT, or (codex's response carries no expires_in) a conservative ~55 min fallback.
-    let parseRefreshResponse (json: string) (fallbackRefresh: string) : Tokens option =
+    // Parse the token endpoint's refresh response. Codex models all three returned tokens as optional and persists only
+    // the fields the authority rotated, so merge a non-empty patch over the current credential. This matters most for a
+    // refresh-token-only response: discarding that rotation would cause the next attempt to reuse the old token. A body
+    // with no token fields is not a usable rotation. Expiry comes from a new access-token JWT, or (the response carries no
+    // expires_in) a conservative ~55 min fallback; when access_token is omitted, its existing expiry is preserved.
+    let parseRefreshResponse (json: string) (current: Tokens) : Tokens option =
         try
             use doc = JsonDocument.Parse json
 
-            let stringProperty name =
-                ModelCommon.strProp doc.RootElement name ""
+            let optionalString name =
+                match ModelCommon.tryProp doc.RootElement name with
+                | None -> None
+                | Some value when value.ValueKind = JsonValueKind.Null -> None
+                | Some value when value.ValueKind = JsonValueKind.String ->
+                    let text = value.GetString()
 
-            let accessToken = stringProperty "access_token"
+                    if String.IsNullOrWhiteSpace text then
+                        invalidOp ("token endpoint returned a blank " + name)
+                    else
+                        Some text
+                | Some _ -> invalidOp ("token endpoint returned a malformed " + name)
 
-            if accessToken = "" then
+            let rotatedIdToken = optionalString "id_token"
+            let rotatedAccessToken = optionalString "access_token"
+            let rotatedRefreshToken = optionalString "refresh_token"
+
+            if
+                [ rotatedIdToken; rotatedAccessToken; rotatedRefreshToken ]
+                |> List.forall Option.isNone
+            then
                 None
             else
-                let rotatedRefreshToken = stringProperty "refresh_token"
+                let idToken = rotatedIdToken |> Option.orElse current.idToken
+                let accessToken = rotatedAccessToken |> Option.defaultValue current.accessToken
+                let refreshToken = rotatedRefreshToken |> Option.defaultValue current.refreshToken
+                let accessAccountId = accountIdOf accessToken
+                let identityAccountId = idToken |> Option.map accountIdOf |> Option.defaultValue ""
 
-                Some
-                    { accessToken = accessToken
-                      refreshToken =
-                        if rotatedRefreshToken <> "" then
-                            rotatedRefreshToken
-                        else
-                            fallbackRefresh
-                      accountId = accountIdOf accessToken
-                      expiresAt =
-                        expiryOf accessToken
-                        |> Option.defaultValue (DateTimeOffset.UtcNow.AddMinutes 55.0) }
+                if rotatedIdToken |> Option.exists (jwtPayload >> Option.isNone) then
+                    None
+                elif
+                    (rotatedIdToken.IsSome || rotatedAccessToken.IsSome)
+                    && accessAccountId <> ""
+                    && identityAccountId <> ""
+                    && accessAccountId <> identityAccountId
+                then
+                    None
+                else
+                    Some
+                        { idToken = idToken
+                          accessToken = accessToken
+                          refreshToken = refreshToken
+                          accountId =
+                            if accessAccountId <> "" then accessAccountId
+                            elif identityAccountId <> "" then identityAccountId
+                            else current.accountId
+                          expiresAt =
+                            match rotatedAccessToken with
+                            | Some _ ->
+                                expiryOf accessToken
+                                |> Option.defaultValue (DateTimeOffset.UtcNow.AddMinutes 55.0)
+                            | None -> current.expiresAt }
         with _ ->
             None
 
-    // Pure response classification keeps the refresh recovery policy directly testable.
-    let classifyRefreshResponse (status: int) (body: string) (fallbackRefresh: string) : RefreshOutcome =
+    let private refreshErrorCode (body: string) : string option =
+        try
+            use doc = JsonDocument.Parse body
+
+            let codeFrom (value: JsonElement) =
+                match value.ValueKind with
+                | JsonValueKind.Object ->
+                    ModelCommon.tryProp value "code"
+                    |> Option.bind (fun code ->
+                        if code.ValueKind = JsonValueKind.String then
+                            code.GetString() |> Option.ofObj
+                        else
+                            None)
+                | JsonValueKind.String -> value.GetString() |> Option.ofObj
+                | _ -> None
+
+            ModelCommon.tryProp doc.RootElement "error"
+            |> Option.bind codeFrom
+            |> Option.orElseWith (fun () -> ModelCommon.tryProp doc.RootElement "code" |> Option.bind codeFrom)
+        with _ ->
+            None
+
+    // Pure response classification keeps the refresh recovery policy directly testable. Match Codex's authority boundary:
+    // only an explicit refresh-token repudiation (or a 401) fences the credential; every unknown failure remains retryable.
+    let classifyRefreshResponse (status: int) (body: string) (current: Tokens) : RefreshOutcome =
         if status >= 200 && status < 300 then
-            match parseRefreshResponse body fallbackRefresh with
+            match parseRefreshResponse body current with
             | Some tokens -> Refreshed tokens
             | None -> TransientFailure(sprintf "token endpoint returned HTTP %d with an unparseable body" status)
-        elif status = 429 || status >= 500 || status >= 300 && status < 400 then
-            TransientFailure(sprintf "token endpoint returned HTTP %d" status)
         else
-            let normalizedBody = body.ToLowerInvariant()
+            let tokenWasRejected =
+                [ "refresh_token_expired"; "refresh_token_reused"; "refresh_token_invalidated" ]
+                |> List.contains (refreshErrorCode body |> Option.defaultValue "" |> _.ToLowerInvariant())
 
-            let tokenWasInvalidated =
-                [ "invalid_grant"
-                  "refresh_token_expired"
-                  "refresh_token_reused"
-                  "refresh_token_invalidated" ]
-                |> List.exists normalizedBody.Contains
-
-            if tokenWasInvalidated then
+            if status = 401 || tokenWasRejected then
                 PermanentFailure "the ChatGPT session's refresh token was rejected — run `codex login` to sign in again"
             else
-                PermanentFailure(sprintf "the token endpoint rejected the refresh with HTTP %d" status)
+                TransientFailure(sprintf "token endpoint returned HTTP %d" status)
 
     // Network failures and rejected redirects are transient; authHttp never forwards the refresh token through a redirect.
-    let refresh (maxResponseBytes: int) (refreshToken: string) : Task<RefreshOutcome> =
+    let refresh (maxResponseBytes: int) (current: Tokens) : Task<RefreshOutcome> =
         task {
             try
                 use req = new HttpRequestMessage(HttpMethod.Post, tokenUrl)
-                req.Content <- new StringContent(refreshBody refreshToken, Encoding.UTF8, "application/json")
+                req.Content <- new StringContent(refreshBody current.refreshToken, Encoding.UTF8, "application/json")
                 use cts = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 20.0)
                 use! resp = authHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 let! txt = HttpBody.readUtf8 maxResponseBytes resp.Content cts.Token
-                return classifyRefreshResponse (int resp.StatusCode) txt refreshToken
+                return classifyRefreshResponse (int resp.StatusCode) txt current
             with
             | :? InvalidDataException as error -> return TransientFailure error.Message
             | _ -> return TransientFailure "network error contacting the token endpoint"
         }
 
     // Persist refreshed tokens back into auth.json, PRESERVING every other field codex wrote (auth_mode, OPENAI_API_KEY,
-    // account_id, ...), so a later Galatea start or a codex reload can pick up the rotation (this does NOT guarantee codex
-    // stays in sync if it refreshed concurrently — see createSourceWith). NOTE: `id_token` is intentionally left as codex
-    // wrote it — Galatea does not parse the refresh response's id_token; the access_token is the bearer, so calls are
-    // unaffected, though codex may display a slightly stale plan/account until its own next refresh. Best-effort; a failure is
-    // swallowed (the in-memory tokens still drive this run — see createSource). The temp is created OWNER-ONLY (0600) AT
+    // account_id, ...), so a later Galatea start or a codex reload can pick up the complete rotation (this does NOT guarantee
+    // codex stays in sync if it refreshed concurrently — see createSourceWith). Best-effort; a failure is swallowed (the
+    // in-memory tokens still drive this run — see createSource). The temp is created OWNER-ONLY (0600) AT
     // OPEN, so the secret is never on disk world-readable even briefly, then atomically renamed over the target; the temp
     // name is unique so a second instance sharing ~/.codex/auth.json can't corrupt the file mid-write. On Windows the mode
     // is not applied (the profile-directory ACL governs).
@@ -315,6 +366,10 @@ module CodexAuth =
 
                 tokens["access_token"] <- JsonValue.Create refreshed.accessToken
                 tokens["refresh_token"] <- JsonValue.Create refreshed.refreshToken
+
+                match refreshed.idToken with
+                | Some idToken when idToken <> "" -> tokens["id_token"] <- JsonValue.Create idToken
+                | _ -> ()
 
                 if refreshed.accountId <> "" then
                     tokens["account_id"] <- JsonValue.Create refreshed.accountId
@@ -353,7 +408,7 @@ module CodexAuth =
         { headers: unit -> (string * string) list
           bindingKey: string
           sessionId: string // the per-source id sent as `session-id`; also used as the prompt_cache_key routing key
-          onUnauthorized: unit -> unit } // called on a model-call 401: reload-then-refresh so the retry uses a fresh token
+          onUnauthorized: unit -> unit } // a model-call 401 prepares credentials for a later Runtime-owned attempt
 
     let private refreshWindow = TimeSpan.FromMinutes 5.0
 
@@ -372,7 +427,7 @@ module CodexAuth =
 
     // refreshFn keeps refresh success, rotation, and failure testable without network IO.
     let createSourceWith
-        (refreshFn: string -> Task<RefreshOutcome>)
+        (refreshFn: Tokens -> Task<RefreshOutcome>)
         (path: string)
         (originator: string)
         : Source option =
@@ -403,7 +458,7 @@ module CodexAuth =
                 if blocked then
                     current
                 else
-                    match (refreshFn current.refreshToken).Result with
+                    match (refreshFn current).Result with
                     | Refreshed refreshed ->
                         let accountId =
                             if refreshed.accountId = "" then

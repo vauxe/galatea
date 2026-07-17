@@ -50,9 +50,10 @@
       },
       // "openai-chatgpt" = the OpenAI Responses wire over an eligible CHATGPT SUBSCRIPTION instead of an API key. There
       // is NO keyEnv: authenticate by running
-      // `codex login` once (Sign in with ChatGPT), which writes ~/.codex/auth.json; Galatea READS that session and
-      // refreshes the token itself. It never logs in or impersonates — it reuses the session you created, exactly as the
-      // codex / claude tool shims run whatever CLI you are logged into. Requests go to https://chatgpt.com/backend-api/codex.
+      // `codex login` once (Sign in with ChatGPT), which writes ~/.codex/auth.json; Galatea reuses that session and
+      // atomically writes back token rotations when it refreshes. It never logs in or impersonates — it uses the session
+      // you created, exactly as the codex / claude tool shims run whatever CLI you are logged into. Requests go to
+      // https://chatgpt.com/backend-api/codex.
       // Note: reusing a ChatGPT subscription in a third-party harness is at your own risk under OpenAI's terms; use only
       // your OWN plan. To activate, set `active` above to "openai-chatgpt". Galatea and codex share one rotating token in
       // auth.json; running BOTH actively at once can occasionally desync it and require a re-`codex login`. If you rely on

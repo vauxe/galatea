@@ -1332,7 +1332,8 @@ let private fakeJwt (exp: int64) (accountId: string) =
 
 let private authJson (accessJwt: string) =
     sprintf
-        """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"x","access_token":"%s","refresh_token":"rt-123","account_id":"acct_from_file"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+        """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"%s","access_token":"%s","refresh_token":"rt-123","account_id":"acct_from_file"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+        accessJwt
         accessJwt
 
 // Relative expiries (NOT an absolute year) so no test silently starts hitting the real network once a fixed date passes.
@@ -1343,7 +1344,8 @@ let private nearUnix () =
     DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 120L // inside the 5-min window → not usable
 
 let private mkTokens acc rf acct : CodexAuth.Tokens =
-    { accessToken = acc
+    { idToken = None
+      accessToken = acc
       refreshToken = rf
       accountId = acct
       expiresAt = DateTimeOffset.UtcNow.AddHours 1.0 }
@@ -1366,6 +1368,7 @@ let ``CodexAuth.parse reads a ChatGPT session and ignores an api-key-only auth.j
 
     match CodexAuth.parse (authJson jwt) with
     | Some t ->
+        Expect.equal t.idToken (Some jwt) "the raw identity token is retained for Codex-compatible persistence"
         Expect.equal t.accessToken jwt "access token read from tokens"
         Expect.equal t.refreshToken "rt-123" "refresh token read from tokens"
         Expect.equal t.accountId "acct_from_file" "account id prefers the file field when present"
@@ -1459,28 +1462,68 @@ let ``CodexAuth.parse tolerates a ChatGPT session whose access token carries no 
         (Some DateTimeOffset.MinValue)
         "no exp → MinValue, i.e. treated as expired so the next call refreshes"
 
-let ``CodexAuth.parseRefreshResponse covers its branches (valid, refresh fallback, empty access, malformed, no-exp expiry)``
-    ()
-    =
+let ``CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token`` () =
     let jwt = fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_R"
+    let oldJwt = fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 50000L) "acct_R"
+
+    let current =
+        { mkTokens oldJwt "rt-old" "acct_R" with
+            idToken = Some oldJwt }
 
     match
-        CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s","refresh_token":"rt-new"}""" jwt) "rt-old"
+        CodexAuth.parseRefreshResponse
+            (sprintf """{"id_token":"%s","access_token":"%s","refresh_token":"rt-new"}""" jwt jwt)
+            current
     with
     | Some t ->
+        Expect.equal t.idToken (Some jwt) "the rotated identity token is read"
         Expect.equal t.accessToken jwt "the new access token is read"
         Expect.equal t.refreshToken "rt-new" "the rotated refresh token is read"
         Expect.equal t.accountId "acct_R" "the account id is decoded from the new access token"
     | None -> failwith "expected a parsed token"
-    // a response that omits refresh_token keeps the one we sent (rotation is optional per response)
-    Expect.equal
-        (CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s"}""" jwt) "rt-fallback"
-         |> Option.map (fun t -> t.refreshToken))
-        (Some "rt-fallback")
-        "an omitted refresh_token falls back to the sent token"
-    // an empty / absent access token is a failed refresh (never fabricate a session)
-    Expect.isNone (CodexAuth.parseRefreshResponse """{"refresh_token":"rt"}""" "rt-old") "no access token → None"
-    Expect.isNone (CodexAuth.parseRefreshResponse "{ not json" "rt-old") "malformed response → None"
+
+    match CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s"}""" jwt) current with
+    | Some t ->
+        Expect.equal t.idToken current.idToken "an omitted identity token preserves the current one"
+        Expect.equal t.refreshToken current.refreshToken "an omitted refresh token preserves the submitted one"
+    | None -> failwith "expected an access-token rotation"
+
+    match CodexAuth.parseRefreshResponse """{"refresh_token":"rt-only"}""" current with
+    | Some t ->
+        Expect.equal t.accessToken current.accessToken "a refresh-only rotation preserves the current access token"
+        Expect.equal t.idToken current.idToken "a refresh-only rotation preserves the current identity token"
+        Expect.equal t.refreshToken "rt-only" "the rotated refresh token is adopted before the old one can be reused"
+        Expect.equal t.expiresAt current.expiresAt "an omitted access token cannot invent a new expiry"
+    | None -> failwith "expected a partial refresh-token rotation"
+
+    match CodexAuth.parseRefreshResponse (sprintf """{"id_token":"%s"}""" jwt) current with
+    | Some t ->
+        Expect.equal t.idToken (Some jwt) "an identity-only rotation is retained"
+        Expect.equal t.accessToken current.accessToken "an identity-only rotation preserves the access token"
+        Expect.equal t.refreshToken current.refreshToken "an identity-only rotation preserves the refresh token"
+    | None -> failwith "expected a partial identity-token rotation"
+
+    Expect.isNone (CodexAuth.parseRefreshResponse "{}" current) "a success with no token fields is not a rotation"
+    Expect.isNone (CodexAuth.parseRefreshResponse "{ not json" current) "malformed response → None"
+
+    Expect.isNone
+        (CodexAuth.parseRefreshResponse """{"access_token":42,"refresh_token":"rt-malformed"}""" current)
+        "a malformed optional token rejects the whole rotation instead of partially committing it"
+
+    Expect.isNone
+        (CodexAuth.parseRefreshResponse """{"access_token":" ","refresh_token":"rt-malformed"}""" current)
+        "a present-but-blank token rejects the whole rotation instead of masquerading as omission"
+
+    Expect.isNone
+        (CodexAuth.parseRefreshResponse (sprintf """{"id_token":"not-a-jwt","access_token":"%s"}""" jwt) current)
+        "an invalid identity token makes the refresh response uncommittable"
+
+    let otherAccount =
+        fakeJwt (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 100000L) "acct_OTHER"
+
+    Expect.isNone
+        (CodexAuth.parseRefreshResponse (sprintf """{"id_token":"%s","access_token":"%s"}""" otherAccount jwt) current)
+        "identity and access tokens for different accounts may not cross the source binding"
     // a fresh access token without an exp claim → the conservative ~55 min fallback expiry
     let noExpJwt =
         b64url """{"alg":"none"}"""
@@ -1488,25 +1531,62 @@ let ``CodexAuth.parseRefreshResponse covers its branches (valid, refresh fallbac
         + b64url """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_R"}}"""
         + ".sig"
 
-    match CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s","refresh_token":"rt"}""" noExpJwt) "rt" with
+    match
+        CodexAuth.parseRefreshResponse (sprintf """{"access_token":"%s","refresh_token":"rt"}""" noExpJwt) current
+    with
     | Some t ->
         Expect.isTrue
             (t.expiresAt > DateTimeOffset.UtcNow.AddMinutes 50.0)
             "a no-exp refreshed token gets the ~55 min fallback expiry"
     | None -> failwith "expected a parsed token"
 
+let ``CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects`` () =
+    let current = mkTokens (fakeJwt (farUnix ()) "acct") "rt" "acct"
+
+    match CodexAuth.classifyRefreshResponse 200 """{"refresh_token":"rt-next"}""" current with
+    | CodexAuth.Refreshed tokens ->
+        Expect.equal tokens.accessToken current.accessToken "partial success preserves the access token"
+        Expect.equal tokens.refreshToken "rt-next" "partial success adopts the rotated refresh token"
+    | outcome -> failtestf "a valid partial rotation must be committed, got %A" outcome
+
+    match
+        CodexAuth.classifyRefreshResponse
+            400
+            """{"error":{"code":"temporarily_unavailable","message":"try again"}}"""
+            current
+    with
+    | CodexAuth.TransientFailure _ -> ()
+    | outcome -> failtestf "an unknown 400 must remain retryable, got %A" outcome
+
+    for body in
+        [ """{"error":{"code":"refresh_token_expired"}}"""
+          """{"error":"refresh_token_reused"}"""
+          """{"code":"refresh_token_invalidated"}""" ] do
+        match CodexAuth.classifyRefreshResponse 400 body current with
+        | CodexAuth.PermanentFailure _ -> ()
+        | outcome -> failtestf "an explicit refresh-token rejection must be fenced, got %A" outcome
+
+    match CodexAuth.classifyRefreshResponse 401 "{}" current with
+    | CodexAuth.PermanentFailure _ -> ()
+    | outcome -> failtestf "an unauthorized token refresh must be fenced, got %A" outcome
+
 let ``CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp`` () =
     let dir = tmpDir ()
     let path = Path.Combine(dir, "auth.json")
+    let oldIdentity = fakeJwt (farUnix ()) "acct_X"
+    let newIdentity = fakeJwt (farUnix () + 1L) "acct_X"
 
     File.WriteAllText(
         path,
-        """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"idt","access_token":"old","refresh_token":"rt-old","account_id":"acct_X"},"last_refresh":"2020-01-01T00:00:00Z"}"""
+        (sprintf
+            """{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-legacy","tokens":{"id_token":"%s","access_token":"old","refresh_token":"rt-old","account_id":"acct_X"},"last_refresh":"2020-01-01T00:00:00Z"}"""
+            oldIdentity)
     )
 
     CodexAuth.writeBack
         path
-        { accessToken = "new-access"
+        { idToken = Some newIdentity
+          accessToken = "new-access"
           refreshToken = "rt-new"
           accountId = "acct_X"
           expiresAt = DateTimeOffset.UtcNow }
@@ -1528,7 +1608,11 @@ let ``CodexAuth.writeBack updates the tokens, preserves every other field, is ow
         "rt-new"
         "refresh token updated (rotation persisted so codex stays in sync)"
 
-    Expect.equal (tk.GetProperty("id_token").GetString()) "idt" "other token fields (id_token) preserved"
+    Expect.equal
+        (tk.GetProperty("id_token").GetString())
+        newIdentity
+        "the refreshed identity token is persisted with the access and refresh tokens"
+
     Expect.equal (tk.GetProperty("account_id").GetString()) "acct_X" "account id preserved"
     Expect.isEmpty (Directory.GetFiles(dir, "*.tmp")) "the atomic write leaves no temp file behind"
 
@@ -1617,7 +1701,7 @@ let ``CodexAuth.createSource does not adopt a fresher on-disk token from a diffe
     let calls = ref 0
     let refreshed = fakeJwt (farUnix ()) "acct_A"
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         Task.FromResult(CodexAuth.Refreshed(mkTokens refreshed "rt-new" "acct_A"))
 
@@ -1650,7 +1734,7 @@ let ``CodexAuth refuses a refresh response for a different account before buildi
     let calls = ref 0
     let other = fakeJwt (farUnix ()) "acct_B"
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         Task.FromResult(CodexAuth.Refreshed(mkTokens other "rt-B" "acct_B"))
 
@@ -1689,6 +1773,16 @@ let ``CodexAuth JWT decode is total on a non-object payload (array/scalar → no
 
     Expect.equal (CodexAuth.expiryOf hugeExpJwt) None "an out-of-range exp is total: None, not an exception"
 
+    let hollowJwt =
+        "."
+        + b64url (
+            sprintf """{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_HOLLOW"}}""" (farUnix ())
+        )
+        + "."
+
+    Expect.equal (CodexAuth.expiryOf hollowJwt) None "a JWT requires non-empty header and signature segments"
+    Expect.equal (CodexAuth.accountIdOf hollowJwt) "" "claims from a structurally invalid JWT are not trusted"
+
 let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cross-process lock (a single refresh)``
     ()
     =
@@ -1704,7 +1798,7 @@ let ``CodexAuth: two sources sharing one auth.json serialize refresh via the cro
     let calls = ref 0
     let fresh = fakeJwt (farUnix ()) "acct_X"
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         System.Threading.Thread.Sleep 50 // widen the window so a missing lock would let both refresh
         Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
@@ -1749,7 +1843,7 @@ let ``CodexAuth.createSourceWith bails the lock fast on a permanent error and re
 
         let fresh = fakeJwt (farUnix ()) "acct_X"
 
-        let fakeRefresh (_: string) =
+        let fakeRefresh (_: CodexAuth.Tokens) =
             Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
 
         match CodexAuth.createSourceWith fakeRefresh path "galatea" with
@@ -1807,7 +1901,7 @@ let ``CodexAuth backs off a TRANSIENT refresh failure (does not re-hit the token
 
     let calls = ref 0
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         Task.FromResult(CodexAuth.TransientFailure "network blip") // a retryable failure (network/5xx/429)
 
@@ -1836,9 +1930,9 @@ let ``CodexAuth marks a PERMANENT refresh failure dead (stops re-POSTing) and su
 
     let calls = ref 0
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
-        Task.FromResult(CodexAuth.PermanentFailure "invalid_grant") // the refresh token is repudiated (revoked / re-logged-in elsewhere)
+        Task.FromResult(CodexAuth.PermanentFailure "refresh_token_invalidated") // the authority explicitly revoked it
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
     | Some src ->
@@ -1903,8 +1997,8 @@ let ``CodexAuth.createSourceWith refreshes with the IN-MEMORY token, adopts + pe
     let called = Collections.Generic.List<string>()
     let fresh = fakeJwt (farUnix ()) "acct_X"
 
-    let fakeRefresh (rt: string) =
-        called.Add rt
+    let fakeRefresh (tokens: CodexAuth.Tokens) =
+        called.Add tokens.refreshToken
         Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
@@ -1950,7 +2044,7 @@ let ``CodexAuth.createSourceWith keeps the stale token when a needed refresh fai
         sprintf """{"tokens":{"access_token":"%s","refresh_token":"rt-mem","account_id":"acct_X"}}""" stale
     )
 
-    let fakeRefreshFails (_: string) =
+    let fakeRefreshFails (_: CodexAuth.Tokens) =
         Task.FromResult(CodexAuth.TransientFailure "network")
 
     match CodexAuth.createSourceWith fakeRefreshFails path "galatea" with
@@ -1983,7 +2077,7 @@ let ``CodexAuth.createSourceWith backfills the account id from the prior token w
         + b64url (sprintf """{"exp":%d}""" (farUnix ()))
         + ".sig"
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         Task.FromResult(CodexAuth.Refreshed(mkTokens freshNoAcct "rt-A" ""))
 
     match CodexAuth.createSourceWith fakeRefresh path "galatea" with
@@ -2014,7 +2108,7 @@ let ``CodexAuth.createSourceWith collapses concurrent header builds on one sourc
     let calls = ref 0
     let fresh = fakeJwt (farUnix ()) "acct_X"
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         System.Threading.Thread.Sleep 50 // widen the window so a non-serialized impl would double-refresh
         Task.FromResult(CodexAuth.Refreshed(mkTokens fresh "rt-A" "acct_X"))
@@ -2138,13 +2232,14 @@ let ``CodexAuth.onUnauthorized never adopts an OLDER on-disk token (anti-brick o
     write a0
     let calls = ref 0
 
-    let fakeRefresh (_: string) =
+    let fakeRefresh (_: CodexAuth.Tokens) =
         System.Threading.Interlocked.Increment calls |> ignore
         let exp = far + 1000000L * int64 calls.Value // each refresh yields a STRICTLY later expiry, as real tokens do
 
         Task.FromResult(
             CodexAuth.Refreshed(
-                { accessToken = fakeJwt exp "acct"
+                { idToken = None
+                  accessToken = fakeJwt exp "acct"
                   refreshToken = "R-new"
                   accountId = "acct"
                   expiresAt = DateTimeOffset.FromUnixTimeSeconds exp }
@@ -2287,8 +2382,11 @@ let tests =
                     "CodexAuth.parse tolerates a ChatGPT session whose access token carries no exp (available, but treated as expired)"
                     ``CodexAuth.parse tolerates a ChatGPT session whose access token carries no exp (available, but treated as expired)``
                 testCase
-                    "CodexAuth.parseRefreshResponse covers its branches (valid, refresh fallback, empty access, malformed, no-exp expiry)"
-                    ``CodexAuth.parseRefreshResponse covers its branches (valid, refresh fallback, empty access, malformed, no-exp expiry)``
+                    "CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token"
+                    ``CodexAuth.parseRefreshResponse merges partial rotations without reusing an old refresh token``
+                testCase
+                    "CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects"
+                    ``CodexAuth.classifyRefreshResponse only fences credentials that the token authority rejects``
                 testCase
                     "CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp"
                     ``CodexAuth.writeBack updates the tokens, preserves every other field, is owner-only, and leaves no temp``

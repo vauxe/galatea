@@ -10,7 +10,8 @@ module ModelRegistry =
     open ModelCommon
 
     // Where a provider's ChatGPT-subscription credential lives (openai-chatgpt only). `authFile` overrides the default
-    // ~/.codex/auth.json (honoring $CODEX_HOME). The owner creates this file with `codex login`; Galatea only reads it.
+    // ~/.codex/auth.json (honoring $CODEX_HOME). The owner creates this file with `codex login`; Galatea reads it and
+    // atomically persists token rotations returned by the credential authority.
     let private codexAuthPath (p: ProviderConfig) : string =
         match p.authFile with
         | Some path -> path
