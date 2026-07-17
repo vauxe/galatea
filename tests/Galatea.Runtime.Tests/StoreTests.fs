@@ -180,6 +180,11 @@ let ``the only development schema separates semantic and operational records`` (
         (set [ "seq"; "ts"; "event_json" ])
         "semantic history stores one authoritative event representation"
 
+    Expect.equal
+        (tableColumns dir "provider_artifacts")
+        (set [ "reply_seq"; "artifact_digest"; "artifact_units"; "artifact" ])
+        "artifact size and digest are bounded metadata rather than hidden inside the payload"
+
     let indexes = indexNames dir
     Expect.contains indexes "model_attempts_one_open" "the single-open-attempt invariant has a relational constraint"
 
@@ -206,7 +211,7 @@ let ``schema validation requires the complete current index shape`` () =
 
     Expect.throws
         (fun () -> Store.init mirroredSnapshot)
-        "schema version 1 does not hide an incompatible mirrored snapshot layout"
+        "the current schema does not hide an incompatible mirrored snapshot layout"
 
     let unsupportedVersion = tmpDir ()
     executeSql unsupportedVersion "UPDATE metadata SET value='2' WHERE key='schema_version';"
@@ -223,6 +228,13 @@ let ``schema validation requires the complete current index shape`` () =
     Expect.throws
         (fun () -> Store.init missingPerformanceIndex)
         "the performance-only index is still part of the current schema shape"
+
+    let hiddenArtifactMetadata = tmpDir ()
+    executeSql hiddenArtifactMetadata "ALTER TABLE provider_artifacts RENAME COLUMN artifact_units TO artifact_size;"
+
+    Expect.throws
+        (fun () -> Store.init hiddenArtifactMetadata)
+        "artifact payload bounds are part of the current schema shape"
 
     let malformedInvariant = tmpDir ()
 
@@ -502,9 +514,10 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
     let parts = [ ReplyPart.Content(Text "hello") ]
     let reply = Reply parts
     let state2 = accepted state1 reply
+    let providerArtifact = "provider-🧠-private"
 
     let sequence =
-        Store.acceptModelReply dir attempt.id 1001L parts state2 (Some "provider-private")
+        Store.acceptModelReply dir attempt.id 1001L parts state2 (Some providerArtifact)
 
     Expect.equal sequence (seq 2L) "reply commits next"
 
@@ -519,8 +532,8 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
 
     Expect.equal
         (Store.tryReadProviderArtifact dir (seq 2L) |> Option.map _.artifact)
-        (Some "provider-private")
-        "artifact is operational"
+        (Some providerArtifact)
+        "artifact is operational and keeps its exact UTF-16 representation"
 
     Expect.sequenceEqual
         (Store.readProviderArtifactsBefore dir None 1 |> List.map _.replySeq)
@@ -530,6 +543,126 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
     Expect.isEmpty (Store.readProviderArtifactsBefore dir (Some(seq 2L)) 1) "the artifact page cursor is exclusive"
 
     Expect.equal (Store.pendingDeliveries dir |> List.map _.sequence) [ seq 2L ] "delivery is owed after commit"
+
+let ``provider artifact cannot exceed its recorded attempt budget`` () =
+    let dir = tmpDir ()
+    let event = input "one" "hello"
+    let state1 = accepted State.initial (semanticInput event)
+    Store.commitInput dir 1000L event event.content state1 |> ignore
+
+    let attempt =
+        { modelAttempt "model-1" state1.head with
+            budgetCodeUnits = 4 }
+
+    Store.openModelAttempt dir attempt
+    let parts = [ ReplyPart.Content(Text "ok") ]
+    let state2 = accepted state1 (Reply parts)
+
+    Expect.throws
+        (fun () ->
+            Store.acceptModelReply dir attempt.id 1001L parts state2 (Some "12345")
+            |> ignore)
+        "Store is the final artifact-size fence even for a direct model client"
+
+    Expect.equal
+        (Store.readSemanticBefore dir None 2 |> List.map (_.record.sequence))
+        [ seq 1L ]
+        "the oversized reply rolls back"
+
+    Expect.equal
+        (modelAttemptRecords dir |> List.exactlyOne |> _.progress)
+        ModelAttemptProgress.Open
+        "the attempt remains due"
+
+    Expect.isNone (Store.tryReadProviderArtifact dir (seq 2L)) "no oversized artifact is persisted"
+
+let ``provider artifact continuation scan is bounded newest-first`` () =
+    let dir = tmpDir ()
+    let artifactSize = 512
+    let artifact = String('x', artifactSize)
+
+    let _, newestFirst =
+        ((State.initial, []), [ 1..32 ])
+        ||> List.fold (fun (state, replies) index ->
+            let inputEvent = input (sprintf "input-%d" index) "go"
+            let inputState = accepted state (semanticInput inputEvent)
+
+            Store.commitInput dir (int64 (index * 2)) inputEvent inputEvent.content inputState
+            |> ignore
+
+            let attempt =
+                { modelAttempt (sprintf "model-%d" index) inputState.head with
+                    budgetCodeUnits = artifactSize }
+
+            Store.openModelAttempt dir attempt
+            let parts = [ ReplyPart.Content(Text "ok") ]
+            let replyState = accepted inputState (Reply parts)
+
+            let reply =
+                Store.acceptModelReply dir attempt.id (int64 (index * 2 + 1)) parts replyState (Some artifact)
+
+            replyState, reply :: replies)
+
+    let newest = List.head newestFirst
+    let boundary = List.item 1 newestFirst
+    let (SemanticSeq boundaryValue) = boundary
+
+    // The immediately adjacent over-budget payload must remain unread; its metadata alone establishes the cutoff.
+    executeSql
+        dir
+        (sprintf "UPDATE provider_artifacts SET artifact='corrupt-boundary' WHERE reply_seq=%d;" boundaryValue)
+
+    let bounded =
+        Store.readProviderArtifactWindow
+            dir
+            (seq 1L)
+            (int64 artifactSize)
+            modelBinding
+            modelBinding.authorityRevision
+            catalog.revision
+
+    Expect.sequenceEqual
+        (bounded.availableNewestFirst |> List.map _.replySeq)
+        [ newest ]
+        "only artifacts inside the aggregate budget are materialized"
+
+    Expect.equal
+        bounded.cutoff
+        (Some(boundary, int64 artifactSize))
+        "the first unmaterialized artifact remains an explicit semantic cutoff"
+
+    // Restore the boundary, then make the newest lineage incompatible and its payload invalid. Metadata filtering must
+    // skip it without reading the payload or consuming the compatible-artifact budget.
+    let (SemanticSeq newestValue) = newest
+    let third = List.item 2 newestFirst
+
+    executeSql dir (sprintf "UPDATE provider_artifacts SET artifact='%s' WHERE reply_seq=%d;" artifact boundaryValue)
+
+    executeSql
+        dir
+        (sprintf "UPDATE provider_artifacts SET artifact='corrupt-incompatible' WHERE reply_seq=%d;" newestValue)
+
+    executeSql
+        dir
+        (sprintf
+            "UPDATE model_attempts SET attempt_json=json_set(attempt_json, '$.provider', 'other-provider') WHERE reply_seq=%d;"
+            newestValue)
+
+    let afterFilter =
+        Store.readProviderArtifactWindow
+            dir
+            (seq 1L)
+            (int64 artifactSize)
+            modelBinding
+            modelBinding.authorityRevision
+            catalog.revision
+
+    Expect.sequenceEqual
+        (afterFilter.availableNewestFirst |> List.map _.replySeq)
+        [ boundary ]
+        "incompatible artifact metadata does not consume budget or materialize its payload"
+
+    Expect.equal afterFilter.cutoff (Some(third, int64 artifactSize)) "the next compatible artifact is the cutoff"
 
 let ``model attempt opens only for the current due head`` () =
     let attempt basedOn =
@@ -1383,6 +1516,12 @@ let tests =
                 testCase
                     "model reply closes its attempt and binds artifact and delivery atomically"
                     ``model reply closes its attempt and binds artifact and delivery atomically``
+                testCase
+                    "provider artifact cannot exceed its recorded attempt budget"
+                    ``provider artifact cannot exceed its recorded attempt budget``
+                testCase
+                    "provider artifact continuation scan is bounded newest-first"
+                    ``provider artifact continuation scan is bounded newest-first``
                 testCase
                     "model attempt opens only for the current due head"
                     ``model attempt opens only for the current due head``

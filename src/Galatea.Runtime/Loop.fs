@@ -91,47 +91,45 @@ module Loop =
     let private deliverPending env =
         Store.pendingDeliveries env.storeDir |> deliver env
 
-    let private compatibleArtifacts env (binding: ModelBinding) catalog (draft: Assemble.FrameDraft) =
-        let visibleArtifacts =
-            match Assemble.oldestSource draft with
-            | None -> []
-            | Some source -> Store.readProviderArtifactsFrom env.storeDir source
+    let private compatibleArtifacts env (binding: ModelBinding) catalog budget projection =
+        match Assemble.oldestProjectedSource projection with
+        | None -> Assemble.ArtifactWindow.empty
+        | Some source ->
+            let stored =
+                Store.readProviderArtifactWindow
+                    env.storeDir
+                    source
+                    (int64 (max 0 budget.codeUnits))
+                    binding
+                    env.providerAuthorityRevision
+                    catalog.revision
 
-        visibleArtifacts
-        |> List.choose (fun artifact ->
-            if
-                artifact.model = binding.identity
-                && artifact.provider = binding.provider
-                && artifact.endpoint = binding.endpoint
-                && artifact.credentialPrincipal = binding.credentialPrincipal
-                && artifact.authorityRevision = env.providerAuthorityRevision
-                && artifact.catalogRevision = catalog.revision
-            then
-                Some(artifact.replySeq, artifact.artifact)
-            else
-                None)
-        |> Map.ofList
+            let available =
+                stored.availableNewestFirst
+                |> List.map (fun artifact -> artifact.replySeq, artifact.artifact)
+                |> Map.ofList
+                |> Assemble.ArtifactWindow.ofMap
+
+            match stored.cutoff with
+            | Some(source, codeUnits) -> available |> Assemble.ArtifactWindow.withCutoff source codeUnits
+            | None -> available
 
     let private prepareFrame env live standing =
         let catalog = env.tools.catalog
         Assemble.prepareWindow env.genesis standing catalog live.history
 
-    let private assemble env binding budget projection =
-        let catalog = env.tools.catalog
-
-        match Assemble.draftPrepared budget projection with
+    let private assemble budget artifacts projection =
+        match Assemble.draftPreparedWithArtifacts budget artifacts projection with
         | Error overflow -> Overflow overflow
-        | Ok draft ->
-            let artifacts = compatibleArtifacts env binding catalog draft
-            Fit(draft |> Assemble.withArtifacts budget artifacts |> Assemble.finalize)
-
-    let private fitCandidatesFrom budget projection =
-        let probe = Assemble.prepareFit budget projection
-        fun extra -> Assemble.fits probe extra
+        | Ok draft -> Fit(Assemble.finalize draft)
 
     let private fitCandidatesWith env live standing =
         match prepareFrame env live standing with
-        | Ok projection -> fitCandidatesFrom env.budget projection
+        | Ok projection ->
+            let artifacts =
+                compatibleArtifacts env env.model.binding env.tools.catalog env.budget projection
+
+            Assemble.fitsAppendedWithArtifacts env.budget artifacts projection
         | Error _ -> fun _ -> false
 
     let private fitCandidates env live =
@@ -199,9 +197,11 @@ module Loop =
                 match prepareFrame env live standing with
                 | Error overflow -> Error overflow
                 | Ok projection ->
-                    match assemble env binding budget projection with
+                    let artifacts = compatibleArtifacts env binding env.tools.catalog budget projection
+
+                    match assemble budget artifacts projection with
                     | Overflow overflow -> Error overflow
-                    | Fit frame -> Ok(projection, frame)
+                    | Fit frame -> Ok(projection, artifacts, frame)
 
             match prepared with
             | Error overflow ->
@@ -210,7 +210,7 @@ module Loop =
                 return
                     { live with
                         block = OperationalBlock.ModelPaused }
-            | Ok(projection, frame) ->
+            | Ok(projection, artifacts, frame) ->
                 let attempt = openModelAttempt env binding budget frame
 
                 let! committed =
@@ -239,8 +239,6 @@ module Loop =
 
                             let replySequence = SemanticSeq(sequenceValue live.semanticState.head + 1L)
 
-                            let fitsCandidate = fitCandidatesFrom budget projection
-
                             let fitsReply candidate =
                                 match validateResponse frame candidate with
                                 | Error _ -> false
@@ -249,7 +247,17 @@ module Loop =
                                         ReplyPart.calls replySequence parts
                                         |> List.map (fun call -> ToolResolved(call.id, env.outcomeReservation))
 
-                                    fitsCandidate (Reply parts :: placeholders)
+                                    let candidateArtifacts =
+                                        match candidate.artifact with
+                                        | Some artifact ->
+                                            artifacts |> Assemble.ArtifactWindow.add replySequence artifact
+                                        | None -> artifacts
+
+                                    Assemble.fitsAppendedWithArtifacts
+                                        budget
+                                        candidateArtifacts
+                                        projection
+                                        (Reply parts :: placeholders)
                                 | Ok _ -> false
 
                             let! admitted = env.admitResponse fitsReply raw

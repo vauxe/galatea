@@ -150,8 +150,11 @@ let tests =
                                 match prepare budget genesis standing emptyCatalog history with
                                 | Error _ -> false
                                 | Ok projection ->
-                                    let prepared = Assemble.prepareFit budget projection
-                                    Assemble.fits prepared extra
+                                    Assemble.fitsAppendedWithArtifacts
+                                        budget
+                                        Assemble.ArtifactWindow.empty
+                                        projection
+                                        extra
 
                             let expected =
                                 Assemble.draft budget genesis standing emptyCatalog (history @ extra)
@@ -171,8 +174,48 @@ let tests =
                             match prepare budget emptyGenesis emptyStanding emptyCatalog history with
                             | Error _ -> false
                             | Ok projection ->
-                                let prepared = Assemble.prepareFit budget projection
-                                Assemble.fits prepared extra
+                                Assemble.fitsAppendedWithArtifacts
+                                    budget
+                                    Assemble.ArtifactWindow.empty
+                                    projection
+                                    extra
 
                         actual = (Assemble.draft budget emptyGenesis emptyStanding emptyCatalog events
-                                  |> Result.isOk)) ] ]
+                                  |> Result.isOk))
+
+                testPropertyWithConfig
+                    fsConfig
+                    "a length-only artifact cutoff is equivalent to its materialized payload"
+                    (fun (NonNegativeInt cutoffSizeSeed) (NonNegativeInt newestSizeSeed) ->
+                        let cutoffArtifact = String.replicate (cutoffSizeSeed % 1000) "c"
+                        let newestArtifact = String.replicate (newestSizeSeed % 1000) "n"
+
+                        let events =
+                            [ fitInput "go"
+                              Reply [ fitCall "work" ]
+                              fitResult 2L 0 "done"
+                              fitInput "again"
+                              fitReply "new reply" ]
+
+                        let projection =
+                            prepare { codeUnits = 10000 } emptyGenesis emptyStanding emptyCatalog events
+                            |> Result.defaultWith (fun overflow -> failtestf "projection should fit: %A" overflow)
+
+                        let chargedLength (value: string) = max 1 value.Length
+
+                        let shrunkBudget =
+                            { codeUnits = chargedLength cutoffArtifact + chargedLength newestArtifact - 1 }
+
+                        let materialized =
+                            Map.ofList [ SemanticSeq 2L, cutoffArtifact; SemanticSeq 5L, newestArtifact ]
+                            |> Assemble.ArtifactWindow.ofMap
+
+                        let bounded =
+                            Map.ofList [ SemanticSeq 5L, newestArtifact ]
+                            |> Assemble.ArtifactWindow.ofMap
+                            |> Assemble.ArtifactWindow.withCutoff (SemanticSeq 2L) (int64 cutoffArtifact.Length)
+
+                        Assemble.draftPreparedWithArtifacts shrunkBudget bounded projection = Assemble.draftPreparedWithArtifacts
+                            shrunkBudget
+                            materialized
+                            projection) ] ]

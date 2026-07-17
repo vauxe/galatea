@@ -138,7 +138,15 @@ module ModelRegistry =
 
             match kind with
             | OpenAiChatKind ->
-                OpenAiChat.create p.model baseUrl (requireKey ()) maxResponseBytes blobs p.maxTokens reportUsage
+                OpenAiChat.create
+                    p.model
+                    baseUrl
+                    (requireKey ())
+                    maxResponseBytes
+                    blobs
+                    p.maxTokens
+                    p.reasoningEffort
+                    reportUsage
             | OpenAiResponsesKind ->
                 OpenAiResponses.create
                     p.model
@@ -166,12 +174,10 @@ module ModelRegistry =
                 // No API key: authenticate from the owner's `codex login` session (~/.codex/auth.json), refreshing as
                 // needed. A 401 prepares fresh credentials but is surfaced so Runtime owns any later redispatch. Same
                 // Responses wire as OpenAiResponses, pointed at the
-                // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire). Reasoning
-                // defaults to the HIGHEST effort ("xhigh") unless the owner set one — these are reasoning models.
+                // ChatGPT Codex backend. maxTokens is forced to None (no `max_output_tokens` cap on the wire); an absent
+                // reasoningEffort leaves the selected model's provider default untouched.
                 match CodexAuth.createSource maxResponseBytes (codexAuthPath p) "galatea" with
                 | Some src ->
-                    let effort = p.reasoningEffort |> Option.orElse (Some "xhigh")
-
                     OpenAiResponses.createWithAuth
                         "openai-chatgpt"
                         p.model
@@ -183,7 +189,7 @@ module ModelRegistry =
                         src.onUnauthorized
                         blobs
                         None
-                        effort
+                        p.reasoningEffort
                         reportUsage
                 | None -> invalidOp "active openai-chatgpt credential became unavailable during startup"
         | None -> invalidOp "active provider profile is missing"
