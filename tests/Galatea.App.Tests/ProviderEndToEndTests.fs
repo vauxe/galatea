@@ -725,50 +725,6 @@ let ``OpenAI Responses projects terminal message content in authored order`` () 
             "answerrefusal"
             "all supported terminal message parts retain their authored order")
 
-let ``ChatGPT subscription scopes its null terminal output compatibility`` () =
-    let item =
-        """{"id":"rs_subscription","type":"reasoning","status":null,"summary":[],"encrypted_content":"ENC_SUBSCRIPTION"}"""
-
-    let wire =
-        responsesCreated "resp_subscription"
-        + sse
-            """{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_subscription","type":"reasoning","status":null,"summary":[]}}"""
-        + sse (sprintf """{"type":"response.output_item.done","output_index":0,"item":%s}""" item)
-        + sse
-            """{"type":"response.completed","response":{"id":"resp_subscription","status":"completed","output":null}}"""
-
-    withServer [ 200, wire ] (fun baseUrl _ ->
-        let model =
-            OpenAiResponses.createWithAuth
-                "openai-chatgpt"
-                "model"
-                baseUrl
-                responseLimit
-                (fun () -> [ "Authorization", "Bearer subscription" ])
-                "account"
-                "session"
-                ignore
-                (blobsIn ())
-                None
-                None
-                ignore
-
-        let response = run model
-        Expect.equal response.parts [] "opaque reasoning does not become invented visible content"
-
-        Expect.isTrue
-            (response.artifact
-             |> Option.exists (fun artifact -> artifact.Contains "ENC_SUBSCRIPTION"))
-            "the item.done snapshot remains stateless continuation when the subscription terminal output is null")
-
-    withServer [ 200, wire ] (fun baseUrl _ ->
-        let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
-
-        Expect.throws
-            (fun () -> run model |> ignore)
-            "the official API path requires the documented terminal output array")
-
 let ``OpenAI Responses treats terminal output as authoritative without redundant finalizers`` () =
     withServer [ 200, incompleteResponsesStream "terminal value" ] (fun baseUrl _ ->
         let model =
@@ -903,159 +859,6 @@ let ``OpenAI Responses preserves the authoritative terminal item instead of an i
 
         Expect.stringContains artifact "\"phase\":\"final_answer\"" "terminal-only phase metadata is preserved"
         Expect.stringContains artifact "\"logprobs\":[]" "terminal-only optional output fields are preserved")
-
-let ``ChatGPT null terminal fallback requires complete, identity-stable item snapshots`` () =
-    let item id text =
-        sprintf
-            """{"id":%s,"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":%s,"annotations":[]}]}"""
-            (jsonString id)
-            (jsonString text)
-
-    let added id =
-        sse (
-            sprintf
-                """{"type":"response.output_item.added","output_index":0,"item":{"id":%s,"type":"message","status":"in_progress","role":"assistant","content":[]}}"""
-                (jsonString id)
-        )
-
-    let doneAt index value =
-        sse (sprintf """{"type":"response.output_item.done","output_index":%d,"item":%s}""" index value)
-
-    let terminal responseId =
-        sse (
-            sprintf
-                """{"type":"response.completed","response":{"id":%s,"status":"completed","output":null}}"""
-                (jsonString responseId)
-        )
-
-    let incompleteActivity =
-        responsesCreated "resp_incomplete_activity"
-        + added "msg_incomplete"
-        + sse
-            """{"type":"response.output_text.delta","item_id":"msg_incomplete","output_index":0,"content_index":0,"delta":"partial"}"""
-        + terminal "resp_incomplete_activity"
-
-    let duplicateDone =
-        let value = item "msg_duplicate_done" "done"
-
-        responsesCreated "resp_duplicate_done"
-        + added "msg_duplicate_done"
-        + doneAt 0 value
-        + doneAt 0 value
-        + terminal "resp_duplicate_done"
-
-    let changedIdentity =
-        responsesCreated "resp_changed_identity"
-        + added "msg_original"
-        + doneAt 0 (item "msg_changed" "done")
-        + terminal "resp_changed_identity"
-
-    let sparseDone =
-        responsesCreated "resp_sparse"
-        + doneAt 1 (item "msg_sparse" "done")
-        + terminal "resp_sparse"
-
-    let malformedDone =
-        responsesCreated "resp_malformed_done"
-        + sse """{"type":"response.output_item.done","output_index":0}"""
-        + terminal "resp_malformed_done"
-
-    let droppedPhase =
-        responsesCreated "resp_dropped_phase"
-        + sse
-            """{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_phase","type":"message","status":"in_progress","role":"assistant","phase":"commentary","content":[]}}"""
-        + doneAt 0 (item "msg_phase" "done")
-        + terminal "resp_dropped_phase"
-
-    let droppedDirectCaller =
-        responsesCreated "resp_dropped_direct_caller"
-        + sse
-            """{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_direct","type":"function_call","status":"in_progress","call_id":"call_direct","name":"run","arguments":"","caller":{"type":"direct"}}}"""
-        + doneAt
-            0
-            """{"type":"function_call","status":"completed","call_id":"call_direct","name":"run","arguments":"{}"}"""
-        + terminal "resp_dropped_direct_caller"
-
-    let changedFunctionName =
-        responsesCreated "resp_changed_function_name"
-        + sse
-            """{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_name","type":"function_call","status":"in_progress","call_id":"call_name","name":"remember","arguments":""}}"""
-        + doneAt
-            0
-            """{"id":"fc_name","type":"function_call","status":"completed","call_id":"call_name","name":"wake","arguments":"{\"at\":123}"}"""
-        + terminal "resp_changed_function_name"
-
-    for name, wire in
-        [ "unfinished output activity", incompleteActivity
-          "duplicate done index", duplicateDone
-          "changed item identity", changedIdentity
-          "sparse done indexes", sparseDone
-          "malformed done snapshot", malformedDone
-          "dropped message phase", droppedPhase
-          "dropped direct caller and item id", droppedDirectCaller
-          "changed function name", changedFunctionName ] do
-        withServer [ 200, wire ] (fun baseUrl _ ->
-            let model =
-                OpenAiResponses.createWithAuth
-                    "openai-chatgpt"
-                    "model"
-                    baseUrl
-                    responseLimit
-                    (fun () -> [ "Authorization", "Bearer subscription" ])
-                    "account"
-                    "session"
-                    ignore
-                    (blobsIn ())
-                    None
-                    None
-                    ignore
-
-            Expect.throws
-                (fun () -> run model |> ignore)
-                ("ChatGPT null output cannot erase incomplete fallback state: " + name))
-
-let ``changed ChatGPT fallback function identity commits no Reply or tool effect`` () =
-    let wire =
-        responsesCreated "resp_changed_effect_name"
-        + sse
-            """{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_effect_name","type":"function_call","status":"in_progress","call_id":"call_effect_name","name":"remember","arguments":""}}"""
-        + sse
-            """{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_effect_name","type":"function_call","status":"completed","call_id":"call_effect_name","name":"wake","arguments":"{\"at\":123}"}}"""
-        + sse
-            """{"type":"response.completed","response":{"id":"resp_changed_effect_name","status":"completed","output":null}}"""
-
-    let createModel baseUrl blobs =
-        OpenAiResponses.createWithAuth
-            "openai-chatgpt"
-            "model"
-            baseUrl
-            responseLimit
-            (fun () -> [ "Authorization", "Bearer subscription" ])
-            "account"
-            "session"
-            ignore
-            blobs
-            None
-            None
-            ignore,
-        AuthorityRevision "provider-e2e-authority",
-        "provider-e2e-authority"
-
-    withWiredChatUsing createModel [ 200, wire ] (fun dir memory delivered requests _ live ->
-        Expect.equal requests.Count 1 "the malformed fallback is rejected in its original model attempt"
-        Expect.isEmpty (memory.readAll().Result) "the changed function identity executes no memory effect"
-        Expect.isEmpty (Store.readWakes dir) "the changed function identity executes no wake effect"
-        Expect.isEmpty delivered "the malformed fallback delivers no output"
-        Expect.equal live.block OperationalBlock.ModelPaused "the still-due model step is paused"
-
-        Expect.equal
-            (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
-            [ Input(Principal "tester", [ Text "remember this" ]) ]
-            "the malformed fallback commits no Reply"
-
-        match (modelAttemptRecords dir |> List.exactlyOne).progress with
-        | ModelAttemptProgress.Failed _ -> ()
-        | progress -> failwithf "expected an operational model failure, got %A" progress)
 
 let ``OpenAI Responses rejects unsupported terminal function attribution`` () =
     let _, namespaced =
@@ -1537,9 +1340,6 @@ let tests =
                     "OpenAI Responses projects terminal message content in authored order"
                     ``OpenAI Responses projects terminal message content in authored order``
                 testCase
-                    "ChatGPT subscription scopes its null terminal output compatibility"
-                    ``ChatGPT subscription scopes its null terminal output compatibility``
-                testCase
                     "OpenAI Responses treats terminal output as authoritative without redundant finalizers"
                     ``OpenAI Responses treats terminal output as authoritative without redundant finalizers``
                 testCase
@@ -1548,12 +1348,6 @@ let tests =
                 testCase
                     "OpenAI Responses preserves the authoritative terminal item instead of an intermediate snapshot"
                     ``OpenAI Responses preserves the authoritative terminal item instead of an intermediate snapshot``
-                testCase
-                    "ChatGPT null terminal fallback requires complete, identity-stable item snapshots"
-                    ``ChatGPT null terminal fallback requires complete, identity-stable item snapshots``
-                testCase
-                    "changed ChatGPT fallback function identity commits no Reply or tool effect"
-                    ``changed ChatGPT fallback function identity commits no Reply or tool effect``
                 testCase
                     "OpenAI Responses rejects unsupported terminal function attribution"
                     ``OpenAI Responses rejects unsupported terminal function attribution``

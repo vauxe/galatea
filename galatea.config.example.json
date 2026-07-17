@@ -4,15 +4,14 @@
 // Comments and trailing commas are allowed. Config stores environment-variable names in keyEnv, never secrets.
 {
   "model": {
-    // The active provider NAME selects a profile below. Each profile's `kind` selects the native wire dialect:
+    // The active provider NAME selects a profile below. Each profile's `kind` selects the provider adapter:
     //   "openai"           = OpenAI Chat Completions
     //   "openai-responses" = OpenAI Responses API
     //   "anthropic"        = Anthropic Messages
     //   "openai-chatgpt"   = OpenAI Responses wire authenticated by an existing ChatGPT subscription session
-    // `kind` is required so profile names can describe deployment purpose (work, local gateway, fast, reasoning, etc.)
-    // instead of doubling as protocol names.
-    // Each speaks any compatible baseUrl (incl. self-hosted / gateways). Define as many profiles as you like; exactly
-    // one is active.
+    // `kind` is required so profile names can describe deployment purpose instead of doubling as adapter names.
+    // Key-based adapters accept compatible baseUrl overrides; openai-chatgpt uses the fixed ChatGPT Codex backend.
+    // Define as many profiles as you like; exactly one is active.
     "active": "anthropic",
     "providers": {
       "anthropic": {
@@ -63,7 +62,6 @@
         // A model your ChatGPT plan's Codex backend currently serves. A model the backend does not serve returns an
         // error, not a stub.
         "model": "replace-with-a-chatgpt-codex-model-id",
-        "baseUrl": null, // null = https://chatgpt.com/backend-api/codex
         // OPTIONAL: override the codex auth.json path (default ~/.codex/auth.json, honoring $CODEX_HOME).
         // "authFile": "/home/you/.codex/auth.json",
         // OPTIONAL model-dependent reasoning effort, as for openai-responses above.
