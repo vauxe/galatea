@@ -70,13 +70,13 @@ let private recursingModel: ModelClient =
 
 // Build the spawn runtime children receive, containing only spawn beyond their own inward built-ins. The child's
 // surface itself comes from the one Wiring assembly, exactly as production wiring passes it.
-let private spawnWith (model: ModelClient) : ToolRuntime =
+let private spawnWithModelSession (modelSession: unit -> ModelRegistry.ModelSession) : ToolRuntime =
     let blobs = blobsIn ()
     let budget = { codeUnits = 8000 }
 
     let rec spawnEntry depth =
         Spawn.entry
-            { model = model
+            { modelSession = modelSession
               blobs = blobs
               clock = clock
               budget = budget
@@ -92,6 +92,11 @@ let private spawnWith (model: ModelClient) : ToolRuntime =
                 Wiring.childTools blobs budget toolAuthority (fun () -> Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
 
     ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry 0 ])
+
+let private spawnWithSession (modelSession: unit -> ModelClient) =
+    spawnWithModelSession (fun () -> new ModelRegistry.ModelSession(modelSession (), ignore))
+
+let private spawnWith (model: ModelClient) = spawnWithSession (fun () -> model)
 
 let ``joined spawn runs a child to rest on the brief and returns its expressed result`` () =
     let tools = spawnWith echoModel
@@ -124,6 +129,28 @@ let ``spawn passes the context handed to it into the child's brief`` () =
     with
     | Returned returned -> Expect.stringContains (Format.partsText returned.content) "plover" "should contain"
     | Refused refusal -> failwith (refusalText refusal)
+
+let ``each spawned instance gets its own model transport session`` () =
+    let sessions = ref 0
+    let closed = ref 0
+
+    let tools =
+        spawnWithModelSession (fun () ->
+            sessions.Value <- sessions.Value + 1
+            new ModelRegistry.ModelSession(echoModel, fun () -> closed.Value <- closed.Value + 1))
+
+    for task in [ "first"; "second" ] do
+        match
+            callTool
+                tools
+                (ToolName "spawn")
+                (ToolArgs(sprintf "{\"task\":%s}" (System.Text.Json.JsonSerializer.Serialize task)))
+        with
+        | Returned _ -> ()
+        | Refused refusal -> failwith (refusalText refusal)
+
+    Expect.equal sessions.Value 2 "parent and sibling children cannot share provider continuation state"
+    Expect.equal closed.Value 2 "each child closes its transport session before returning"
 
 let ``spawned child furnishes its own pinned memory on the next model call`` () =
     let calls = ref 0
@@ -216,6 +243,9 @@ let tests =
                 testCase
                     "spawn passes the context handed to it into the child's brief"
                     ``spawn passes the context handed to it into the child's brief``
+                testCase
+                    "each spawned instance gets its own model transport session"
+                    ``each spawned instance gets its own model transport session``
                 testCase
                     "spawned child furnishes its own pinned memory on the next model call"
                     ``spawned child furnishes its own pinned memory on the next model call``

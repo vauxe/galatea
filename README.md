@@ -87,7 +87,9 @@ Implemented:
   pause.
 - Native provider adapters: conservative OpenAI-compatible Chat Completions,
   Anthropic Messages, OpenAI Responses, and OpenAI ChatGPT-over-Responses
-  standard/Lite wires (ChatGPT subscription via `codex login`, no API key).
+  standard/Lite wires (ChatGPT subscription via `codex login`, no API key),
+  with Codex-aligned WebSocket v2 reuse and pre-dispatch HTTP fallback for the
+  subscription wires.
 
 Deferred:
 

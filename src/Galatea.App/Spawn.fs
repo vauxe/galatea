@@ -18,7 +18,7 @@ module Spawn =
     let private maxDepth = 3
 
     type Dependencies =
-        { model: ModelClient
+        { modelSession: unit -> ModelRegistry.ModelSession
           blobs: BlobStore
           clock: Clock
           budget: FrameBudget
@@ -62,6 +62,8 @@ module Spawn =
             do! Task.Yield()
             let captured = Collections.Generic.List<string>()
             let gate = obj ()
+            use modelSession = dependencies.modelSession ()
+            let model = modelSession.Model
 
             try
                 Store.init childDir
@@ -89,7 +91,7 @@ module Spawn =
 
                 let env: LoopEnv =
                     { storeDir = childDir
-                      model = dependencies.model
+                      model = model
                       tools = tools
                       output = output
                       clock = dependencies.clock
@@ -135,8 +137,9 @@ module Spawn =
                     else
                         result
             finally
-                // Returning from runChild proves both the child loop and local cleanup completed. Cleanup failure is
-                // deliberately not hidden; the parent Runtime records the effect as uncertain and retains its barrier.
+                // Returning from runChild proves the child loop and owned filesystem cleanup completed. A timed-out model
+                // call retains its transport lease until it observes cancellation; session disposal never races that lease
+                // or makes the parent effect wait for uncooperative provider work.
                 if Directory.Exists childDir then
                     Directory.Delete(childDir, true)
         }

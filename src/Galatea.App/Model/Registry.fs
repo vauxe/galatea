@@ -66,6 +66,17 @@ module ModelRegistry =
 
         member this.canUseProvider = this.readiness = ProviderReady
 
+    // App-owned transport lifetime. Runtime continues to consume the smaller ModelClient contract.
+    type ModelSession(model: ModelClient, close: unit -> unit) =
+        let mutable disposed = 0
+
+        member _.Model = model
+
+        interface IDisposable with
+            member _.Dispose() =
+                if Threading.Interlocked.Exchange(&disposed, 1) = 0 then
+                    close ()
+
     // Config validated the effective owner configuration once at the parse boundary (profile membership,
     // contextWindow, per-kind fields). Resolution adds only what parsing cannot see: whether the selected
     // credential is resolvable in this environment right now.
@@ -124,56 +135,72 @@ module ModelRegistry =
                 { model.binding with
                     authorityRevision = revision } }
 
-    let fromResolvedConfig
+    let authorizeSession (revision: AuthorityRevision) (session: ModelSession) =
+        new ModelSession(authorize revision session.Model, fun () -> (session :> IDisposable).Dispose())
+
+    // Capture provider authority once, then create transport-local clients. Spawned instances must not share a
+    // ChatGPT response-id/turn-state chain, while all sessions remain bound to the same authenticated principal.
+    let sessionFactoryFromResolvedConfig
         (maxResponseBytes: int)
+        (maxCallDuration: TimeSpan)
         (blobs: BlobStore)
         (reportUsage: string -> unit)
         (cfg: ModelConfig)
-        : ModelClient =
+        : unit -> ModelSession =
         match Config.activeProvider cfg with
         | Some p ->
             let kind = p.kind
 
-            let configuredBaseUrl () =
-                p.baseUrl |> Option.defaultValue (defaultBaseUrl kind)
+            let configuredBaseUrl = p.baseUrl |> Option.defaultValue (defaultBaseUrl kind)
 
             let requireKey () =
                 Config.resolveKey p
                 |> Option.defaultWith (fun () -> invalidOp "active provider credential became unavailable")
 
+            let statelessSessionFactory model () = new ModelSession(model, ignore)
+
             match kind with
             | OpenAiChatKind ->
+                let key = requireKey ()
+
                 OpenAiChat.create
                     p.model
-                    (configuredBaseUrl ())
-                    (requireKey ())
+                    configuredBaseUrl
+                    key
                     maxResponseBytes
                     blobs
                     p.maxTokens
                     p.reasoningEffort
                     reportUsage
+                |> statelessSessionFactory
             | OpenAiResponsesKind ->
+                let key = requireKey ()
+
                 OpenAiResponses.create
                     p.model
-                    (configuredBaseUrl ())
-                    (requireKey ())
+                    configuredBaseUrl
+                    key
                     maxResponseBytes
                     blobs
                     p.maxTokens
                     p.reasoningEffort
                     reportUsage
+                |> statelessSessionFactory
             | AnthropicKind ->
                 match p.maxTokens with
                 | Some mt ->
+                    let key = requireKey ()
+
                     Anthropic.create
                         p.model
-                        (configuredBaseUrl ())
-                        (requireKey ())
+                        configuredBaseUrl
+                        key
                         maxResponseBytes
                         blobs
                         mt
                         p.reasoningEffort
                         reportUsage
+                    |> statelessSessionFactory
                 | None -> invalidOp "active anthropic provider has no maxTokens"
             | OpenAiChatGptKind
             | OpenAiChatGptLiteKind ->
@@ -183,15 +210,29 @@ module ModelRegistry =
                 // maxTokens is forced to None; absent reasoningEffort leaves the selected model's provider default.
                 match CodexAuth.createSource maxResponseBytes (codexAuthPath p) "galatea" with
                 | Some src ->
-                    if kind = OpenAiChatGptLiteKind then
-                        OpenAiResponses.createChatGptLite
-                            p.model
-                            maxResponseBytes
-                            src
-                            blobs
-                            p.reasoningEffort
-                            reportUsage
-                    else
-                        OpenAiResponses.createChatGpt p.model maxResponseBytes src blobs p.reasoningEffort reportUsage
+                    fun () ->
+                        let session = src.newSession ()
+
+                        let model, close =
+                            if kind = OpenAiChatGptLiteKind then
+                                OpenAiResponses.createChatGptLiteSession
+                                    p.model
+                                    maxResponseBytes
+                                    maxCallDuration
+                                    session
+                                    blobs
+                                    p.reasoningEffort
+                                    reportUsage
+                            else
+                                OpenAiResponses.createChatGptSession
+                                    p.model
+                                    maxResponseBytes
+                                    maxCallDuration
+                                    session
+                                    blobs
+                                    p.reasoningEffort
+                                    reportUsage
+
+                        new ModelSession(model, close)
                 | None -> invalidOp "active ChatGPT subscription credential became unavailable during startup"
         | None -> invalidOp "active provider profile is missing"

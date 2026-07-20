@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.IO
 open System.Net
 open System.Net.Sockets
+open System.Net.WebSockets
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -329,7 +330,7 @@ let private anthropicSignedThinking messageId lateDelta =
 
 let private withCapturedServer
     (script: (int * string) list)
-    (action: string -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> unit)
+    (action: string -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> unit)
     =
     let prefix = sprintf "http://localhost:%d/" (freePort ())
     use listener = new HttpListener()
@@ -337,6 +338,7 @@ let private withCapturedServer
     listener.Start()
     let requests = ConcurrentQueue<string>()
     let authorizations = ConcurrentQueue<string>()
+    let turnStates = ConcurrentQueue<string>()
     let responses = ConcurrentQueue<int * string> script
 
     let thread =
@@ -350,6 +352,12 @@ let private withCapturedServer
 
                         authorizations.Enqueue(
                             context.Request.Headers["Authorization"]
+                            |> Option.ofObj
+                            |> Option.defaultValue ""
+                        )
+
+                        turnStates.Enqueue(
+                            context.Request.Headers["x-codex-turn-state"]
                             |> Option.ofObj
                             |> Option.defaultValue ""
                         )
@@ -378,12 +386,113 @@ let private withCapturedServer
     thread.Start()
 
     try
-        action (prefix.TrimEnd '/') requests authorizations
+        action (prefix.TrimEnd '/') requests authorizations turnStates
     finally
         listener.Stop()
 
 let private withServer (script: (int * string) list) (action: string -> ConcurrentQueue<string> -> unit) =
-    withCapturedServer script (fun baseUrl requests _ -> action baseUrl requests)
+    withCapturedServer script (fun baseUrl requests _ _ -> action baseUrl requests)
+
+let private receiveWebSocketText (socket: WebSocket) =
+    try
+        use message = new MemoryStream()
+        let buffer = Array.zeroCreate<byte> 1024
+        let mutable complete = false
+        let mutable closed = false
+
+        while not complete && not closed do
+            let part =
+                socket.ReceiveAsync(ArraySegment<byte>(buffer), CancellationToken.None)
+                |> _.GetAwaiter().GetResult()
+
+            match part.MessageType with
+            | WebSocketMessageType.Text ->
+                message.Write(buffer, 0, part.Count)
+                complete <- part.EndOfMessage
+            | WebSocketMessageType.Close -> closed <- true
+            | _ -> failwith "expected a text WebSocket request"
+
+        if closed then
+            None
+        else
+            Some(Encoding.UTF8.GetString(message.ToArray()))
+    with :? WebSocketException ->
+        None
+
+let private sendWebSocketText (socket: WebSocket) (payload: string) =
+    let bytes = Encoding.UTF8.GetBytes payload
+
+    socket.SendAsync(ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None)
+    |> _.GetAwaiter().GetResult()
+
+let private withWebSocketServer
+    (script: string list list)
+    (action: string -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> ConcurrentQueue<string> -> unit)
+    =
+    let prefix = sprintf "http://localhost:%d/" (freePort ())
+    use listener = new HttpListener()
+    listener.Prefixes.Add prefix
+    listener.Start()
+    let requests = ConcurrentQueue<string>()
+    let betaHeaders = ConcurrentQueue<string>()
+    let authorizations = ConcurrentQueue<string>()
+    let serverError: exn option ref = ref None
+
+    let thread =
+        Thread(
+            ThreadStart(fun () ->
+                try
+                    let context = listener.GetContext()
+
+                    betaHeaders.Enqueue(
+                        context.Request.Headers["OpenAI-Beta"] |> Option.ofObj |> Option.defaultValue ""
+                    )
+
+                    authorizations.Enqueue(
+                        context.Request.Headers["Authorization"]
+                        |> Option.ofObj
+                        |> Option.defaultValue ""
+                    )
+
+                    let webSocket = context.AcceptWebSocketAsync(null).GetAwaiter().GetResult()
+                    use socket = webSocket.WebSocket
+                    let mutable receiving = true
+
+                    for response in script do
+                        if receiving then
+                            match receiveWebSocketText socket with
+                            | Some request ->
+                                requests.Enqueue request
+
+                                for event in response do
+                                    sendWebSocketText socket event
+                            | None -> receiving <- false
+                with error ->
+                    serverError.Value <- Some error),
+            IsBackground = true
+        )
+
+    thread.Start()
+
+    try
+        action (prefix.TrimEnd '/') requests betaHeaders authorizations
+    finally
+        listener.Stop()
+        thread.Join(TimeSpan.FromSeconds 5.0) |> ignore
+
+    match serverError.Value with
+    | Some error -> raise error
+    | None -> ()
+
+let private codexWebSocketBody input =
+    sprintf
+        """{"model":"gpt-5","instructions":"be exact","input":%s,"store":false,"stream":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"session","tool_choice":"auto","parallel_tool_calls":true}"""
+        input
+
+let private subscriptionAuthorize _ : Task<ModelCommon.RequestAuthorization> =
+    Task.FromResult
+        { headers = [ "Authorization", "Bearer subscription" ]
+          onUnauthorized = None }
 
 let private prompt =
     { system = [ Text "be concise" ]
@@ -404,7 +513,7 @@ let private runWith (frame: ModelFrame) (model: ModelClient) : ModelResponse =
     model.respond frame CancellationToken.None |> _.GetAwaiter().GetResult()
 
 let private withWiredChatUsing createModel script assertion =
-    withCapturedServer script (fun baseUrl requests authorizations ->
+    withCapturedServer script (fun baseUrl requests authorizations _ ->
         let dir = tmpDir ()
         Store.init dir
 
@@ -429,7 +538,7 @@ let private withWiredChatUsing createModel script assertion =
             Wiring.buildTools
                 { blobs = blobs
                   memory = memory
-                  spawnModel = model
+                  spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
                   clock = clock
                   budget = { codeUnits = 16000 }
                   genesis = { constitution = [ Text "be exact" ] }
@@ -525,7 +634,8 @@ let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
                         keyEnv
                 )
 
-            let response = modelFromConfig (blobsIn ()) ignore cfg |> run
+            use modelSession = modelSessionFromConfig (blobsIn ()) ignore cfg
+            let response = run modelSession.Model
             Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
             Expect.isEmpty (responseCalls response) "no tool call was emitted"
             Expect.equal response.artifact None "Chat reasoning is not replayable on this wire and is not persisted"
@@ -559,7 +669,8 @@ let ``OpenAI Chat sends the configured reasoning effort`` () =
                         keyEnv
                 )
 
-            let model = modelFromConfig (blobsIn ()) ignore cfg
+            use modelSession = modelSessionFromConfig (blobsIn ()) ignore cfg
+            let model = modelSession.Model
             run model |> ignore
 
             use request = JsonDocument.Parse(requests |> Seq.exactlyOne)
@@ -744,6 +855,404 @@ let ``ChatGPT subscription accepts the lean Codex Responses stream`` () =
             |> Option.defaultWith (fun () -> failtest "expected a continuation artifact")
 
         Expect.stringContains artifact "call_lean" "the exact lean output items remain replayable")
+
+let ``ChatGPT WebSocket decodes metadata headers and sends only the completed suffix`` () =
+    let firstItem =
+        """{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]}"""
+
+    let secondItem =
+        """{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]}"""
+
+    let thirdItem =
+        """{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"output_text","text":"third"}]}"""
+
+    let events turnState responseId item =
+        [ match turnState with
+          | Some value ->
+              yield
+                  sprintf
+                      """{"type":"response.metadata","headers":{"X-CODEX-TURN-STATE":[[%s]],"x-codex-turn-state":"later-turn-state"}}"""
+                      (jsonString value)
+          | None -> ()
+          yield sprintf """{"type":"response.created","response":{"id":%s}}""" (jsonString responseId)
+          yield sprintf """{"type":"response.output_item.done","item":%s}""" item
+          yield sprintf """{"type":"response.completed","response":{"id":%s,"end_turn":true}}""" (jsonString responseId) ]
+
+    withWebSocketServer
+        [ events (Some "turn-state-1") "resp_1" firstItem
+          events None "resp_2" secondItem
+          events None "resp_3" thirdItem ]
+        (fun baseUrl requests beta auth ->
+            let firstBody =
+                codexWebSocketBody "[{\"type\":\"message\",\"role\":\"user\",\"content\":[]}]"
+
+            let secondBody =
+                codexWebSocketBody
+                    """[{"type":"message","role":"user","content":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]"""
+
+            let thirdBody =
+                codexWebSocketBody
+                    """[{"type":"message","role":"user","content":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"new turn"}]}]"""
+
+            let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+
+            let run turn body =
+                OpenAiResponses.chatGptWebSocketReply
+                    state
+                    turn
+                    false
+                    responseLimit
+                    ignore
+                    (baseUrl + "/responses")
+                    subscriptionAuthorize
+                    body
+                    timeout.Token
+                |> _.GetAwaiter().GetResult()
+                |> Option.defaultWith (fun () -> failtest "the local endpoint completed the WebSocket handshake")
+
+            Expect.equal
+                (run (Some(SemanticSeq 1L)) firstBody |> responseText)
+                "first"
+                "the first WebSocket response is accepted"
+
+            Expect.equal
+                (run None secondBody |> responseText)
+                "second"
+                "a tool continuation whose retained frame has no User keeps the current turn"
+
+            Expect.equal
+                (run (Some(SemanticSeq 2L)) thirdBody |> responseText)
+                "third"
+                "the connection remains reusable for a new user turn"
+
+            Expect.equal
+                (beta |> Seq.exactlyOne)
+                "responses_websockets=2026-02-06"
+                "the current Codex beta is negotiated"
+
+            Expect.equal
+                (auth |> Seq.exactlyOne)
+                "Bearer subscription"
+                "the subscription bearer is attached to the handshake"
+
+            let sent = requests |> Seq.toArray
+            Expect.equal sent.Length 3 "all logical requests use one upgraded connection"
+            use firstRequest = JsonDocument.Parse sent.[0]
+            use secondRequest = JsonDocument.Parse sent.[1]
+            use thirdRequest = JsonDocument.Parse sent.[2]
+
+            Expect.isFalse
+                (firstRequest.RootElement.TryGetProperty("previous_response_id") |> fst)
+                "the first request is full"
+
+            Expect.equal
+                (secondRequest.RootElement.GetProperty("previous_response_id").GetString())
+                "resp_1"
+                "the second request links the cached response"
+
+            Expect.equal
+                (secondRequest.RootElement.GetProperty("client_metadata").GetProperty("x-codex-turn-state").GetString())
+                "turn-state-1"
+                "the same logical turn replays the backend's serialized header value"
+
+            let delta = secondRequest.RootElement.GetProperty("input")
+            Expect.equal (delta.GetArrayLength()) 1 "only the new suffix crosses the reused connection"
+
+            Expect.equal
+                (delta.EnumerateArray() |> Seq.exactlyOne |> _.GetRawText())
+                """{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}"""
+                "the suffix is exact"
+
+            Expect.equal
+                (thirdRequest.RootElement.GetProperty("previous_response_id").GetString())
+                "resp_2"
+                "response-id compression can continue across user turns"
+
+            Expect.isFalse
+                (thirdRequest.RootElement.GetProperty("client_metadata").TryGetProperty("x-codex-turn-state")
+                 |> fst)
+                "backend turn state is cleared for a new user turn")
+
+let ``ChatGPT session cancellation stops an idle WebSocket before its lease is released`` () =
+    let events =
+        [ """{"type":"response.created","response":{"id":"resp_1"}}"""
+          """{"type":"response.completed","response":{"id":"resp_1","end_turn":true}}""" ]
+
+    // The unused second response keeps the server waiting for another request, so the receive pump is known active.
+    withWebSocketServer [ events; [] ] (fun baseUrl requests _ _ ->
+        let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+        OpenAiResponses.chatGptWebSocketReply
+            state
+            (Some(SemanticSeq 1L))
+            false
+            responseLimit
+            ignore
+            (baseUrl + "/responses")
+            subscriptionAuthorize
+            (codexWebSocketBody "[]")
+            CancellationToken.None
+        |> _.GetAwaiter().GetResult()
+        |> Option.defaultWith (fun () -> failtest "the local endpoint completed the WebSocket handshake")
+        |> ignore
+
+        let connection =
+            state.connection
+            |> Option.defaultWith (fun () -> failtest "the completed request keeps its reusable connection")
+
+        state.gate.Wait()
+
+        try
+            OpenAiResponses.closeChatGptSessionState state
+
+            Expect.isTrue
+                (connection.pump.Wait(TimeSpan.FromSeconds 2.0))
+                "session cancellation owns the receive pump even while final disposal waits for the lease"
+        finally
+            state.gate.Release() |> ignore
+
+        Expect.equal requests.Count 1 "session close never creates another inference request")
+
+let ``ChatGPT HTTP replays turn state only within the current user turn`` () =
+    let events turnState responseId text =
+        (match turnState with
+         | Some value ->
+             sse (sprintf """{"type":"response.metadata","headers":{"x-codex-turn-state":%s}}""" (jsonString value))
+         | None -> "")
+        + sse (
+            sprintf
+                """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}}"""
+                (jsonString text)
+        )
+        + sse (sprintf """{"type":"response.completed","response":{"id":%s,"end_turn":true}}""" (jsonString responseId))
+
+    withCapturedServer
+        [ 200, events (Some "turn-http-1") "resp_http_1" "first"
+          200, events None "resp_http_2" "second"
+          200, events None "resp_http_3" "third" ]
+        (fun baseUrl _ _ turnStates ->
+            let state = OpenAiResponses.createChatGptSessionState None
+
+            let run turn =
+                OpenAiResponses.chatGptHttpReply
+                    state
+                    turn
+                    responseLimit
+                    ignore
+                    (baseUrl + "/responses")
+                    subscriptionAuthorize
+                    "{}"
+                    false
+                    CancellationToken.None
+                |> _.GetAwaiter().GetResult()
+                |> responseText
+
+            Expect.equal (run (Some(SemanticSeq 1L))) "first" "the first HTTP response is accepted"
+            Expect.equal (run None) "second" "an elided continuation keeps the current turn"
+            Expect.equal (run (Some(SemanticSeq 2L))) "third" "a new user turn is accepted"
+
+            Expect.sequenceEqual
+                turnStates
+                [ ""; "turn-http-1"; "" ]
+                "the sticky-routing token is replayed only inside the turn that produced it")
+
+let ``ChatGPT WebSocket stops when 401 credential recovery fails`` () =
+    withCapturedServer [ 401, "{}" ] (fun baseUrl _ _ _ ->
+        let authorizationCalls = ref 0
+        let recoveryFailed = ref false
+
+        let authorize _ : Task<ModelCommon.RequestAuthorization> =
+            authorizationCalls.Value <- authorizationCalls.Value + 1
+
+            if recoveryFailed.Value then
+                Task.FromException<ModelCommon.RequestAuthorization>(
+                    ModelCommon.ProviderUnauthorized "credential recovery already failed"
+                )
+            else
+                Task.FromResult
+                    { headers = [ "Authorization", "Bearer rejected" ]
+                      onUnauthorized =
+                        Some (function
+                            | ModelCommon.RecoverRejection ->
+                                recoveryFailed.Value <- true
+                                Task.FromResult None
+                            | ModelCommon.RecordRejection ->
+                                failtest "the first rejected handshake must be offered recovery") }
+
+        let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+        Expect.throwsT<ModelCommon.ProviderUnauthorized>
+            (fun () ->
+                OpenAiResponses.chatGptWebSocketReply
+                    state
+                    (Some(SemanticSeq 1L))
+                    false
+                    responseLimit
+                    ignore
+                    (baseUrl + "/responses")
+                    authorize
+                    (codexWebSocketBody "[]")
+                    CancellationToken.None
+                |> _.GetAwaiter().GetResult()
+                |> ignore)
+            "failed credential recovery ends the current model attempt"
+
+        Expect.isTrue recoveryFailed.Value "the rejected captured bearer is offered one recovery"
+        Expect.equal authorizationCalls.Value 1 "the same attempt cannot authorize and refresh a second time")
+
+let ``ChatGPT WebSocket records a replacement bearer rejected by its retry`` () =
+    withCapturedServer [ 401, "{}"; 401, "{}" ] (fun baseUrl requests _ _ ->
+        let recovered = ref false
+        let replacementRejected = ref false
+
+        let replacement: ModelCommon.RequestAuthorization =
+            { headers = [ "Authorization", "Bearer replacement" ]
+              onUnauthorized =
+                Some (function
+                    | ModelCommon.RecordRejection ->
+                        replacementRejected.Value <- true
+                        Task.FromResult None
+                    | ModelCommon.RecoverRejection ->
+                        failtest "the retry's rejected bearer must not trigger a second recovery") }
+
+        let authorize _ =
+            Task.FromResult<ModelCommon.RequestAuthorization>
+                { headers = [ "Authorization", "Bearer rejected" ]
+                  onUnauthorized =
+                    Some (function
+                        | ModelCommon.RecoverRejection ->
+                            recovered.Value <- true
+                            Task.FromResult(Some replacement)
+                        | ModelCommon.RecordRejection ->
+                            failtest "the first rejected bearer must be recovered before it is retried") }
+
+        let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+        Expect.throwsT<ModelCommon.ProviderUnauthorized>
+            (fun () ->
+                OpenAiResponses.chatGptWebSocketReply
+                    state
+                    (Some(SemanticSeq 1L))
+                    false
+                    responseLimit
+                    ignore
+                    (baseUrl + "/responses")
+                    authorize
+                    (codexWebSocketBody "[]")
+                    CancellationToken.None
+                |> _.GetAwaiter().GetResult()
+                |> ignore)
+            "the second rejected handshake ends the current attempt"
+
+        Expect.isTrue recovered.Value "the original bearer is recovered once"
+        Expect.isTrue replacementRejected.Value "the retry's rejected bearer is fenced for the next Runtime attempt"
+        Expect.equal requests.Count 2 "only the original and one replacement handshake are sent")
+
+let ``ChatGPT WebSocket records a bearer rejected after upgrade`` () =
+    let rejected = ref false
+
+    let authorize _ =
+        Task.FromResult<ModelCommon.RequestAuthorization>
+            { headers = [ "Authorization", "Bearer accepted-at-upgrade" ]
+              onUnauthorized =
+                Some (function
+                    | ModelCommon.RecordRejection ->
+                        rejected.Value <- true
+                        Task.FromResult None
+                    | ModelCommon.RecoverRejection ->
+                        failtest "an inference frame already sent must never trigger credential recovery") }
+
+    withWebSocketServer
+        [ [ """{"type":"error","status":401,"error":{"message":"expired"}}""" ] ]
+        (fun baseUrl requests _ _ ->
+            let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+            Expect.throwsT<ModelCommon.ProviderUnauthorized>
+                (fun () ->
+                    OpenAiResponses.chatGptWebSocketReply
+                        state
+                        (Some(SemanticSeq 1L))
+                        false
+                        responseLimit
+                        ignore
+                        (baseUrl + "/responses")
+                        authorize
+                        (codexWebSocketBody "[]")
+                        CancellationToken.None
+                    |> _.GetAwaiter().GetResult()
+                    |> ignore)
+                "a post-upgrade 401 rejects the exact connection credential without replaying the inference"
+
+            Expect.isTrue rejected.Value "the bearer captured by the successful handshake is fenced"
+            Expect.equal requests.Count 1 "the rejected inference frame is never redispatched")
+
+let ``ChatGPT WebSocket retries upgrade after a transient handshake rejection`` () =
+    withCapturedServer [ 500, "{}"; 426, "{}" ] (fun baseUrl requests _ _ ->
+        let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+        let call () =
+            OpenAiResponses.chatGptWebSocketReply
+                state
+                (Some(SemanticSeq 1L))
+                false
+                responseLimit
+                ignore
+                (baseUrl + "/responses")
+                subscriptionAuthorize
+                (codexWebSocketBody "[]")
+                CancellationToken.None
+            |> _.GetAwaiter().GetResult()
+
+        Expect.isNone (call ()) "the current call can use HTTP before any inference frame was sent"
+        Expect.isNone (call ()) "the next call can probe WebSocket support again"
+        Expect.equal requests.Count 2 "only an explicit 426 makes HTTP fallback sticky")
+
+let ``ChatGPT WebSocket falls back only before an inference frame is sent`` () =
+    let body = codexWebSocketBody "[]"
+
+    withCapturedServer [ 426, "{}" ] (fun baseUrl requests _ _ ->
+        let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+        let call () =
+            OpenAiResponses.chatGptWebSocketReply
+                state
+                (Some(SemanticSeq 1L))
+                false
+                responseLimit
+                ignore
+                (baseUrl + "/responses")
+                subscriptionAuthorize
+                body
+                CancellationToken.None
+            |> _.GetAwaiter().GetResult()
+
+        Expect.isNone (call ()) "an unsupported upgrade safely selects the existing HTTP path"
+        Expect.isNone (call ()) "the fallback is sticky for this client"
+        Expect.equal requests.Count 1 "the unsupported endpoint is probed only once")
+
+    withWebSocketServer
+        [ [ """{"type":"response.failed","response":{"error":{"message":"synthetic failure"}}}""" ] ]
+        (fun baseUrl requests _ _ ->
+            let state = OpenAiResponses.createChatGptSessionState (Some 2_940_000L)
+
+            Expect.throws
+                (fun () ->
+                    OpenAiResponses.chatGptWebSocketReply
+                        state
+                        (Some(SemanticSeq 1L))
+                        false
+                        responseLimit
+                        ignore
+                        (baseUrl + "/responses")
+                        subscriptionAuthorize
+                        body
+                        CancellationToken.None
+                    |> _.GetAwaiter().GetResult()
+                    |> ignore)
+                "a provider failure after response.create must fail instead of switching transports"
+
+            Expect.equal requests.Count 1 "the failed inference frame is never redispatched")
 
 let ``ChatGPT subscription never commits a response that requests a follow-up turn`` () =
     let wire endTurn =
@@ -1316,9 +1825,12 @@ let ``a 401 marks its request credential even when the diagnostic body is oversi
             let authorization: ModelCommon.RequestAuthorization =
                 { headers = []
                   onUnauthorized =
-                    Some(fun () ->
-                        marked.Value <- true
-                        Task.FromResult()) }
+                    Some (function
+                        | ModelCommon.RecoverRejection ->
+                            marked.Value <- true
+                            Task.FromResult None
+                        | ModelCommon.RecordRejection ->
+                            failtest "an HTTP 401 must offer request-scoped credential recovery") }
 
             Task.FromResult authorization
 
@@ -1354,7 +1866,8 @@ let ``key rotation after client construction cannot split authority attempt and 
                         keyEnv
                 )
 
-            let raw = modelFromConfig blobs ignore cfg
+            use modelSession = modelSessionFromConfig blobs ignore cfg
+            let raw = modelSession.Model
 
             let authorities =
                 Authority.derive cfg.active (Config.activeProvider cfg) raw.binding None []
@@ -1484,6 +1997,30 @@ let tests =
                 testCase
                     "ChatGPT subscription accepts the lean Codex Responses stream"
                     ``ChatGPT subscription accepts the lean Codex Responses stream``
+                testCase
+                    "ChatGPT WebSocket decodes metadata headers and sends only the completed suffix"
+                    ``ChatGPT WebSocket decodes metadata headers and sends only the completed suffix``
+                testCase
+                    "ChatGPT session cancellation stops an idle WebSocket before its lease is released"
+                    ``ChatGPT session cancellation stops an idle WebSocket before its lease is released``
+                testCase
+                    "ChatGPT HTTP replays turn state only within the current user turn"
+                    ``ChatGPT HTTP replays turn state only within the current user turn``
+                testCase
+                    "ChatGPT WebSocket stops when 401 credential recovery fails"
+                    ``ChatGPT WebSocket stops when 401 credential recovery fails``
+                testCase
+                    "ChatGPT WebSocket records a replacement bearer rejected by its retry"
+                    ``ChatGPT WebSocket records a replacement bearer rejected by its retry``
+                testCase
+                    "ChatGPT WebSocket records a bearer rejected after upgrade"
+                    ``ChatGPT WebSocket records a bearer rejected after upgrade``
+                testCase
+                    "ChatGPT WebSocket retries upgrade after a transient handshake rejection"
+                    ``ChatGPT WebSocket retries upgrade after a transient handshake rejection``
+                testCase
+                    "ChatGPT WebSocket falls back only before an inference frame is sent"
+                    ``ChatGPT WebSocket falls back only before an inference frame is sent``
                 testCase
                     "ChatGPT subscription never commits a response that requests a follow-up turn"
                     ``ChatGPT subscription never commits a response that requests a follow-up turn``
