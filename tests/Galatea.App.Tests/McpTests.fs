@@ -2307,10 +2307,8 @@ let tests =
                     ``MCP resource and prompt reads require their official result arrays``
                 testCase
                     "MCP tool and resource image ingestion share the supported media set"
-                    ``MCP tool and resource image ingestion share the supported media set`` ]
-          testList
-              "integration"
-              [ testCase
+                    ``MCP tool and resource image ingestion share the supported media set``
+                testCase
                     "Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)"
                     ``Mcp.mount lists a server's tools (namespaced) and proxies calls, mapping text and image results (multimodal)``
                 testCase
@@ -2323,6 +2321,35 @@ let tests =
                     "Mcp.mount refuses too many pagination pages without waiting for timeout"
                     ``Mcp.mount refuses too many pagination pages without waiting for timeout``
                 testCase
+                    "mounted tools stay in the frame catalog and remain callable"
+                    ``mounted tools stay in the frame catalog and remain callable``
+                testCase
+                    "Oversized admission preserves a too-large output in a blob and fits the caller's real limit"
+                    ``Oversized admission preserves a too-large output in a blob and fits the caller's real limit``
+                testCase
+                    "Oversized admission preserves structured content behind one fixed-size composite handle"
+                    ``Oversized admission preserves structured content behind one fixed-size composite handle``
+                testCase
+                    "Oversized response admission preserves text and call order in its bounded view"
+                    ``Oversized response admission preserves text and call order in its bounded view``
+                testCase
+                    "Oversized response admission never rewrites provider continuation artifacts"
+                    ``Oversized response admission never rewrites provider continuation artifacts``
+                testCase
+                    "Oversized response admission rejects forged content references before semantic commit"
+                    ``Oversized response admission rejects forged content references before semantic commit``
+                testCase
+                    "Oversized admission preserves outcome variants while fitting refusal and uncertainty fields"
+                    ``Oversized admission preserves outcome variants while fitting refusal and uncertainty fields``
+                testCase
+                    "the reserved tool outcome covers the one-handle minimum for any returned part count"
+                    ``the reserved tool outcome covers the one-handle minimum for any returned part count``
+                testCase
+                    "Oversized admission rejects forged uncertainty evidence before semantic commit"
+                    ``Oversized admission rejects forged uncertainty evidence before semantic commit`` ]
+          testList
+              "integration"
+              [ testCase
                     "Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call"
                     ``Mcp.mountHttp mounts over HTTP (JSON handshake + SSE result) and proxies a call``
                 testCase
@@ -2357,31 +2384,4 @@ let tests =
                     ``Mcp.stdioTransport rejects an oversized inbound message without truncating it``
                 unixCase
                     "Mcp.stdioTransport disposal does not wait for a detached stderr writer"
-                    ``Mcp.stdioTransport disposal does not wait for a detached stderr writer``
-                testCase
-                    "mounted tools stay in the frame catalog and remain callable"
-                    ``mounted tools stay in the frame catalog and remain callable``
-                testCase
-                    "Oversized admission preserves a too-large output in a blob and fits the caller's real limit"
-                    ``Oversized admission preserves a too-large output in a blob and fits the caller's real limit``
-                testCase
-                    "Oversized admission preserves structured content behind one fixed-size composite handle"
-                    ``Oversized admission preserves structured content behind one fixed-size composite handle``
-                testCase
-                    "Oversized response admission preserves text and call order in its bounded view"
-                    ``Oversized response admission preserves text and call order in its bounded view``
-                testCase
-                    "Oversized response admission never rewrites provider continuation artifacts"
-                    ``Oversized response admission never rewrites provider continuation artifacts``
-                testCase
-                    "Oversized response admission rejects forged content references before semantic commit"
-                    ``Oversized response admission rejects forged content references before semantic commit``
-                testCase
-                    "Oversized admission preserves outcome variants while fitting refusal and uncertainty fields"
-                    ``Oversized admission preserves outcome variants while fitting refusal and uncertainty fields``
-                testCase
-                    "the reserved tool outcome covers the one-handle minimum for any returned part count"
-                    ``the reserved tool outcome covers the one-handle minimum for any returned part count``
-                testCase
-                    "Oversized admission rejects forged uncertainty evidence before semantic commit"
-                    ``Oversized admission rejects forged uncertainty evidence before semantic commit`` ] ]
+                    ``Mcp.stdioTransport disposal does not wait for a detached stderr writer`` ] ]

@@ -833,7 +833,31 @@ let tests =
                     ``FileMemory parsers reject ambiguous fields and invalid scalar values``
                 testCase
                     "FileMemory parseRemember rejects the entire images field when any handle is invalid"
-                    ``FileMemory parseRemember rejects the entire images field when any handle is invalid`` ]
+                    ``FileMemory parseRemember rejects the entire images field when any handle is invalid``
+                testCase
+                    "FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)"
+                    ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)``
+                testCase
+                    "FileMemory.foldEdits: a Retire removes the item from the current memory set"
+                    ``FileMemory.foldEdits: a Retire removes the item from the current memory set``
+                testCase
+                    "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits"
+                    ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
+                testCase
+                    "FileMemory.foldEdits derives a committed edit from its recorded call"
+                    ``FileMemory.foldEdits derives a committed edit from its recorded call``
+                testCase
+                    "FileMemory.foldEdits requires a matching recorded memory call"
+                    ``FileMemory.foldEdits requires a matching recorded memory call``
+                testCase
+                    "FileMemory.foldEdits never derives an edit from returned display content"
+                    ``FileMemory.foldEdits never derives an edit from returned display content``
+                testCase
+                    "FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits"
+                    ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits``
+                testCase
+                    "profile id is pinned by invariant, not by a mutable frontmatter flag"
+                    ``profile id is pinned by invariant, not by a mutable frontmatter flag`` ]
           testList
               "integration"
               [ testCase
@@ -888,27 +912,6 @@ let tests =
                     "FileMemory commit includes image mediaType in the content-addressed id"
                     ``FileMemory commit includes image mediaType in the content-addressed id``
                 testCase
-                    "FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)"
-                    ``FileMemory.foldEdits replays the ledger to the current memory set (content-addressed Set idempotent-first ts; profile Set last-wins)``
-                testCase
-                    "FileMemory.foldEdits: a Retire removes the item from the current memory set"
-                    ``FileMemory.foldEdits: a Retire removes the item from the current memory set``
-                testCase
-                    "FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits"
-                    ``FileMemory.foldEdits ignores refused memory calls because only a successful ToolResolved commits``
-                testCase
-                    "FileMemory.foldEdits derives a committed edit from its recorded call"
-                    ``FileMemory.foldEdits derives a committed edit from its recorded call``
-                testCase
-                    "FileMemory.foldEdits requires a matching recorded memory call"
-                    ``FileMemory.foldEdits requires a matching recorded memory call``
-                testCase
-                    "FileMemory.foldEdits never derives an edit from returned display content"
-                    ``FileMemory.foldEdits never derives an edit from returned display content``
-                testCase
-                    "FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits"
-                    ``FileMemory.foldEdits ignores invalid memory tool attempts because they are not formed edits``
-                testCase
                     "FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported"
                     ``FileMemory.reconcile repairs an unreadable file from the ledger; a no-ledger-source corrupt file is reported``
                 testCase
@@ -950,9 +953,6 @@ let tests =
                 testCase
                     "an identical profile Set is idempotent — a redrive does not re-stamp committedAt"
                     ``an identical profile Set is idempotent — a redrive does not re-stamp committedAt``
-                testCase
-                    "profile id is pinned by invariant, not by a mutable frontmatter flag"
-                    ``profile id is pinned by invariant, not by a mutable frontmatter flag``
                 testCase
                     "FileMemory refuses unsafe explicit ids before they can become projection paths"
                     ``FileMemory refuses unsafe explicit ids before they can become projection paths`` ] ]
