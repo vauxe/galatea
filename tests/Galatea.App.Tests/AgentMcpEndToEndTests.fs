@@ -144,9 +144,18 @@ fi
         | outcome -> failtestf "the fake Claude call should return normally, got %A" outcome)
 
 let ``Claude Code MCP rejects malformed structured CLI output`` () =
+    let script =
+        """#!/bin/sh
+prompt=$(cat)
+if [ "$prompt" != "shape" ]; then
+  exit 2
+fi
+printf '%s\n' 'not-json'
+"""
+
     withFakeClaude
         "fake-claude-malformed"
-        "#!/bin/sh\nprintf '%s\\n' 'not-json'\n"
+        script
         None
         (TimeSpan.FromSeconds 10.0)
         (fun tools ->
