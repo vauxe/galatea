@@ -153,23 +153,15 @@ fi
 printf '%s\n' 'not-json'
 """
 
-    withFakeClaude
-        "fake-claude-malformed"
-        script
-        None
-        (TimeSpan.FromSeconds 10.0)
-        (fun tools ->
-            match callTool tools (ToolName "cc_claude") (ToolArgs """{"prompt":"shape"}""") with
-            | Returned parts ->
-                let text = Format.partsText parts.content
+    withFakeClaude "fake-claude-malformed" script None (TimeSpan.FromSeconds 10.0) (fun tools ->
+        match callTool tools (ToolName "cc_claude") (ToolArgs """{"prompt":"shape"}""") with
+        | Returned parts ->
+            let text = Format.partsText parts.content
 
-                Expect.stringContains
-                    text
-                    "output-format json"
-                    "malformed structured output is an attributed tool failure"
+            Expect.stringContains text "output-format json" "malformed structured output is an attributed tool failure"
 
-                Expect.isFalse (text = "not-json") "raw malformed stdout is never promoted to a successful answer"
-            | outcome -> failtestf "the malformed CLI output should return an MCP tool error, got %A" outcome)
+            Expect.isFalse (text = "not-json") "raw malformed stdout is never promoted to a successful answer"
+        | outcome -> failtestf "the malformed CLI output should return an MCP tool error, got %A" outcome)
 
 let ``Claude Code MCP enforces the official result discriminant and preserves retry coordinates on failure`` () =
     let script =
