@@ -1108,6 +1108,12 @@ let tests =
                     "recall blob refuses a missing exact content address"
                     ``recall blob refuses a missing exact content address``
                 testCase
+                    "the recall tool returns remembered images as native Image parts with copyable handles"
+                    ``the recall tool returns remembered images as native Image parts with copyable handles``
+                testCase
+                    "status is always an un-gateable inward built-in and reports when no reader is wired"
+                    ``status is always an un-gateable inward built-in and reports when no reader is wired``
+                testCase
                     "recall schema exposes four closed scope-specific argument objects"
                     ``recall schema exposes four closed scope-specific argument objects``
                 testCase
@@ -1122,12 +1128,6 @@ let tests =
               [ testCase
                     "the recall tool lists in the catalog and returns the whole memory"
                     ``the recall tool lists in the catalog and returns the whole memory``
-                testCase
-                    "the recall tool returns remembered images as native Image parts with copyable handles"
-                    ``the recall tool returns remembered images as native Image parts with copyable handles``
-                testCase
-                    "status is always an un-gateable inward built-in and reports when no reader is wired"
-                    ``status is always an un-gateable inward built-in and reports when no reader is wired``
                 testCase
                     "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined"
                     ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
