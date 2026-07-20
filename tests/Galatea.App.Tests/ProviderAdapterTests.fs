@@ -913,7 +913,7 @@ let ``fromConfig rejects an active provider whose credential is unavailable`` ()
             """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77","contextWindow":16000}}}}"""
 
     Expect.throws
-        (fun () -> modelFromConfig blobs ignore cfg |> ignore)
+        (fun () -> modelSessionFromConfig blobs ignore cfg |> ignore)
         "an explicit provider selection cannot silently become the stub"
 
 // ================= adapters: OpenAI Responses API (third native dialect) =================
@@ -1372,6 +1372,278 @@ let ``ChatGPT subscription maps Ultra to Max only on its provider wire`` () =
         "ultra"
         "the API-key Responses wire remains owner- and endpoint-defined"
 
+let private websocketBody instructions input =
+    sprintf
+        """{"model":"gpt-5","instructions":%s,"input":%s,"store":false,"stream":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"session","tool_choice":"auto","parallel_tool_calls":true}"""
+        (JsonSerializer.Serialize instructions)
+        input
+
+let ``ChatGPT WebSocket first request is a full Codex response.create`` () =
+    let body =
+        websocketBody "be exact" "[{\"type\":\"message\",\"role\":\"user\",\"content\":[]}]"
+
+    let request = OpenAiResponses.prepareWebSocketRequest false None body None
+
+    use bodyDocument = JsonDocument.Parse body
+    use requestDocument = JsonDocument.Parse request
+    let root = requestDocument.RootElement
+
+    Expect.equal (root.GetProperty("type").GetString()) "response.create" "the Codex WebSocket event type is explicit"
+    Expect.isFalse (root.TryGetProperty("previous_response_id") |> fst) "the first request starts a new chain"
+
+    Expect.isTrue
+        (JsonElement.DeepEquals(root.GetProperty("input"), bodyDocument.RootElement.GetProperty("input")))
+        "the first request carries the complete logical input"
+
+    Expect.equal
+        (root.GetProperty("client_metadata").GetProperty("session_id").GetString())
+        "session"
+        "the request carries the existing session identity without inventing another id"
+
+let ``ChatGPT WebSocket reuses only an exact completed prefix`` () =
+    let previousBody =
+        websocketBody "be exact" "[{\"type\":\"message\",\"role\":\"user\",\"content\":[]}]"
+
+    let output =
+        """{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}"""
+
+    let currentInput =
+        """[{"type":"message","role":"user","content":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]},{"type":"function_call_output","call_id":"call_1","output":"ok"}]"""
+
+    let currentBody = websocketBody "be exact" currentInput
+
+    let incremental =
+        OpenAiResponses.prepareWebSocketRequest false None currentBody (Some(previousBody, "resp_1", [ output ]))
+
+    use incrementalDocument = JsonDocument.Parse incremental
+    let incrementalRoot = incrementalDocument.RootElement
+
+    Expect.equal
+        (incrementalRoot.GetProperty("previous_response_id").GetString())
+        "resp_1"
+        "the cached response is linked"
+
+    Expect.equal (incrementalRoot.GetProperty("input").GetArrayLength()) 1 "only the new input suffix is sent"
+
+    Expect.equal
+        (incrementalRoot.GetProperty("input").EnumerateArray()
+         |> Seq.exactlyOne
+         |> _.GetProperty("type").GetString())
+        "function_call_output"
+        "the suffix is unchanged"
+
+    let changedProperties = websocketBody "different" currentInput
+
+    let fullAfterPropertyChange =
+        OpenAiResponses.prepareWebSocketRequest false None changedProperties (Some(previousBody, "resp_1", [ output ]))
+
+    use changedDocument = JsonDocument.Parse fullAfterPropertyChange
+
+    Expect.isFalse
+        (changedDocument.RootElement.TryGetProperty("previous_response_id") |> fst)
+        "changed context starts a new chain"
+
+    Expect.equal
+        (changedDocument.RootElement.GetProperty("input").GetArrayLength())
+        3
+        "the new chain carries full input"
+
+    let divergentBody =
+        websocketBody
+            "be exact"
+            "[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"different\"}]}]"
+
+    let fullAfterDivergence =
+        OpenAiResponses.prepareWebSocketRequest false None divergentBody (Some(previousBody, "resp_1", [ output ]))
+
+    use divergentDocument = JsonDocument.Parse fullAfterDivergence
+
+    Expect.isFalse
+        (divergentDocument.RootElement.TryGetProperty("previous_response_id") |> fst)
+        "a divergent history is never compressed"
+
+let ``Responses Lite WebSocket marks every request with Codex Lite metadata`` () =
+    let request =
+        OpenAiResponses.prepareWebSocketRequest true None (websocketBody "" "[]") None
+
+    use document = JsonDocument.Parse request
+
+    Expect.equal
+        (document.RootElement
+            .GetProperty("client_metadata")
+            .GetProperty("ws_request_header_x_openai_internal_codex_responses_lite")
+            .GetString())
+        "true"
+        "the backend can select Responses Lite on each reused WebSocket request"
+
+let ``ChatGPT WebSocket reuse leaves room for the configured model deadline`` () =
+    Expect.equal
+        (OpenAiResponses.chatGptWebSocketReuseMilliseconds (TimeSpan.FromMinutes 10.0))
+        (Some 2_940_000L)
+        "the default ten-minute call budget is reserved before the sixty-minute connection limit"
+
+    Expect.isNone
+        (OpenAiResponses.chatGptWebSocketReuseMilliseconds (TimeSpan.FromMinutes 59.0))
+        "calls that cannot fit with safety margin use HTTP instead of risking an ambiguous WebSocket expiry"
+
+let ``ChatGPT session close does not wait for uncooperative model preparation`` () =
+    let image =
+        { hash = String.replicate 64 "c"
+          mediaType = "image/png"
+          byteLength = 1L }
+
+    let frame: ModelFrame =
+        { system = [ Image image ]
+          elision = None
+          recent = []
+          catalog = ToolCatalog.create []
+          basedOn = SemanticSeq 0L
+          frameDigest = Digest "closing-frame" }
+
+    let readStarted =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let releaseRead =
+        TaskCompletionSource<byte[] option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let blobs: BlobStore =
+        { put = fun _ _ -> failtest "the response path does not publish blobs"
+          get =
+            fun _ ->
+                readStarted.TrySetResult() |> ignore
+                releaseRead.Task
+          find = fun _ -> Task.FromResult None }
+
+    let rec source: CodexAuth.Source =
+        { authorize =
+            fun ct ->
+                task {
+                    ct.ThrowIfCancellationRequested()
+
+                    return
+                        { headers = [ "Authorization", "Bearer test" ]
+                          onUnauthorized = None }
+                }
+          bindingKey = "test-principal"
+          sessionId = "test-session"
+          newSession = fun () -> source }
+
+    let model, close =
+        OpenAiResponses.createChatGptSession
+            "gpt-5"
+            (16 * 1024 * 1024)
+            (TimeSpan.FromMinutes 10.0)
+            source
+            blobs
+            None
+            ignore
+
+    use cancellation = new Threading.CancellationTokenSource()
+    let response = model.respond frame cancellation.Token
+    readStarted.Task.WaitAsync(TimeSpan.FromSeconds 2.0).GetAwaiter().GetResult()
+    let closing = Task.Run close
+    let closedPromptly = closing.Wait(TimeSpan.FromSeconds 2.0)
+    Expect.isFalse response.IsCompleted "closing the session cannot force an uncooperative blob read to finish"
+    cancellation.Cancel()
+    releaseRead.TrySetResult(Some [| 0uy |]) |> ignore
+
+    Expect.throwsT<OperationCanceledException>
+        (fun () -> response.WaitAsync(TimeSpan.FromSeconds 2.0).GetAwaiter().GetResult() |> ignore)
+        "the canceled model call exits after its in-progress preparation is released"
+
+    Expect.isTrue closedPromptly "session teardown cannot inherit an uncooperative provider task's lifetime"
+
+    Expect.isTrue (closing.Wait(TimeSpan.FromSeconds 2.0)) "close remains a finite operation"
+
+let ``ChatGPT request preparation does not hold the transport lease`` () =
+    let image =
+        { hash = String.replicate 64 "d"
+          mediaType = "image/png"
+          byteLength = 1L }
+
+    let frame: ModelFrame =
+        { system = [ Image image ]
+          elision = None
+          recent = []
+          catalog = ToolCatalog.create []
+          basedOn = SemanticSeq 0L
+          frameDigest = Digest "preparation-frame" }
+
+    let firstReadStarted =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let secondReadStarted =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let releaseFirstRead =
+        TaskCompletionSource<byte[] option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let releaseSecondRead =
+        TaskCompletionSource<byte[] option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let mutable reads = 0
+
+    let blobs: BlobStore =
+        { put = fun _ _ -> failtest "the response path does not publish blobs"
+          get =
+            fun _ ->
+                match Threading.Interlocked.Increment(&reads) with
+                | 1 ->
+                    firstReadStarted.TrySetResult() |> ignore
+                    releaseFirstRead.Task
+                | 2 ->
+                    secondReadStarted.TrySetResult() |> ignore
+                    releaseSecondRead.Task
+                | _ -> Task.FromResult(Some [| 0uy |])
+          find = fun _ -> Task.FromResult None }
+
+    let rec source: CodexAuth.Source =
+        { authorize =
+            fun ct ->
+                task {
+                    ct.ThrowIfCancellationRequested()
+                    return failtest "canceled preparation must not reach provider authorization"
+                }
+          bindingKey = "test-principal"
+          sessionId = "test-session"
+          newSession = fun () -> source }
+
+    let model, close =
+        OpenAiResponses.createChatGptSession
+            "gpt-5"
+            (16 * 1024 * 1024)
+            (TimeSpan.FromMinutes 10.0)
+            source
+            blobs
+            None
+            ignore
+
+    use firstCancellation = new Threading.CancellationTokenSource()
+    use secondCancellation = new Threading.CancellationTokenSource()
+    let first = model.respond frame firstCancellation.Token
+    firstReadStarted.Task.WaitAsync(TimeSpan.FromSeconds 2.0).GetAwaiter().GetResult()
+    let second = model.respond frame secondCancellation.Token
+    let secondPrepared = secondReadStarted.Task.Wait(TimeSpan.FromSeconds 2.0)
+
+    firstCancellation.Cancel()
+    secondCancellation.Cancel()
+    releaseFirstRead.TrySetResult(Some [| 0uy |]) |> ignore
+    releaseSecondRead.TrySetResult(Some [| 0uy |]) |> ignore
+
+    let awaitCancellation (pending: Task<ModelResponse>) =
+        try
+            pending.WaitAsync(TimeSpan.FromSeconds 2.0).GetAwaiter().GetResult() |> ignore
+        with :? OperationCanceledException ->
+            ()
+
+    awaitCancellation first
+    awaitCancellation second
+    close ()
+
+    Expect.isTrue
+        secondPrepared
+        "a detached preparation cannot prevent the next Runtime-owned attempt from preparing its request"
+
 let ``responsesInput carries an input image as a native input_image plus a copyable handle marker`` () =
     let blobs = blobsTmp ()
     let b = (blobs.put "image/png" [| 1uy; 2uy |]).Result
@@ -1478,7 +1750,8 @@ let private sourceHeaders source = (sourceAuthorization source).headers
 let private recoverUnauthorized (authorization: ModelCommon.RequestAuthorization) =
     authorization.onUnauthorized
     |> Option.defaultWith (fun () -> failtest "expected 401 recovery")
-    |> fun recover -> recover().GetAwaiter().GetResult()
+    |> fun recover -> recover ModelCommon.RecoverRejection |> _.GetAwaiter().GetResult()
+    |> ignore
 
 let ``CodexAuth decodes only the access-token expiry needed for refresh scheduling`` () =
     let jwt = fakeJwt 1893456000L "acct_ABC"
@@ -1787,6 +2060,13 @@ let ``CodexAuth source emits stable Codex backend headers for one principal`` ()
     Expect.equal headers["x-client-request-id"] source.sessionId "Codex correlates the stable thread id"
     Expect.isFalse (String.IsNullOrWhiteSpace source.bindingKey) "the model binding has a stable principal"
 
+    let next = source.newSession ()
+    let nextHeaders = sourceHeaders next |> Map.ofList
+    Expect.equal next.bindingKey source.bindingKey "transport sessions keep the authenticated principal"
+    Expect.notEqual next.sessionId source.sessionId "each model instance gets a distinct transport session"
+    Expect.equal nextHeaders["session-id"] next.sessionId "the new session owns its handshake routing id"
+    Expect.equal nextHeaders["thread-id"] next.sessionId "the new session owns its thread routing id"
+
 let ``CodexAuth source accepts an accountless personal session without inventing a routing header`` () =
     let path = Path.Combine(tmpDir (), "accountless-auth.json")
     let header = b64url """{"alg":"none","typ":"JWT"}"""
@@ -1828,10 +2108,50 @@ let ``CodexAuth principal binding has an unambiguous structural encoding`` () =
     let left = source "a|b" "c"
     let right = source "a" "b|c"
 
+    Expect.equal left.bindingKey "3:a|b1:c8:personal" "a stable user identity retains the existing artifact binding"
+
     Expect.notEqual
         left.bindingKey
         right.bindingKey
         "different account/user tuples cannot collide through delimiter characters"
+
+let ``CodexAuth binding separates opaque credentials without a stable user id`` () =
+    let accessToken = fakeJwt (farUnix ()) "shared-access"
+
+    let source marker =
+        let path = Path.Combine(tmpDir (), Guid.NewGuid().ToString "N" + ".json")
+        let header = b64url """{"alg":"none","typ":"JWT"}"""
+
+        let payload =
+            b64url (sprintf """{"exp":%d,"credential_marker":%s}""" (farUnix ()) (JsonSerializer.Serialize marker))
+
+        let token = sprintf "%s.%s.sig" header payload
+
+        File.WriteAllText(
+            path,
+            sprintf
+                """{"auth_mode":"chatgpt","tokens":{"id_token":%s,"access_token":%s,"refresh_token":"refresh","account_id":"shared-account"},"last_refresh":"2026-01-01T00:00:00Z"}"""
+                (JsonSerializer.Serialize token)
+                (JsonSerializer.Serialize accessToken)
+        )
+
+        let source =
+            CodexAuth.createSourceWith (fun _ _ -> failtest "a usable token must not refresh") path "galatea"
+            |> Option.defaultWith (fun () -> failtest "expected an opaque managed ChatGPT source")
+
+        source, token
+
+    let left, leftIdToken = source "left"
+    let right, rightIdToken = source "right"
+
+    Expect.notEqual
+        left.bindingKey
+        right.bindingKey
+        "credentials without a stable user claim cannot share provider artifacts"
+
+    for binding, idToken in [ left.bindingKey, leftIdToken; right.bindingKey, rightIdToken ] do
+        Expect.isFalse (binding.Contains idToken) "the non-secret binding never contains its raw ID token"
+        Expect.isFalse (binding.Contains accessToken) "the non-secret binding never contains its raw access token"
 
 let ``CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol`` () =
     let path = Path.Combine(tmpDir (), "auth.json")
@@ -2154,7 +2474,7 @@ let ``fromConfig rejects openai-chatgpt with no codex session`` () =
         )
 
     Expect.throws
-        (fun () -> modelFromConfig blobs ignore cfg |> ignore)
+        (fun () -> modelSessionFromConfig blobs ignore cfg |> ignore)
         "an explicit subscription selection cannot silently become the stub"
 
 let ``fromConfig constructs each explicit ChatGPT subscription wire from the Codex session`` () =
@@ -2172,7 +2492,8 @@ let ``fromConfig constructs each explicit ChatGPT subscription wire from the Cod
                     (JsonSerializer.Serialize path)
             )
 
-        let model = modelFromConfig blobs ignore cfg
+        use modelSession = modelSessionFromConfig blobs ignore cfg
+        let model = modelSession.Model
         Expect.equal model.binding.provider kind "the selected subscription wire is bound explicitly"
         Expect.equal model.binding.identity (ModelIdentity modelId) "the selected model is bound"
 
@@ -2195,7 +2516,8 @@ let ``fromConfig cannot redirect a ChatGPT subscription credential`` () =
         { active = Some "sub"
           providers = Map.ofList [ "sub", provider ] }
 
-    let model = modelFromConfig blobs ignore cfg
+    use modelSession = modelSessionFromConfig blobs ignore cfg
+    let model = modelSession.Model
 
     Expect.equal
         model.binding.endpoint
@@ -2335,6 +2657,24 @@ let tests =
                     "ChatGPT subscription maps Ultra to Max only on its provider wire"
                     ``ChatGPT subscription maps Ultra to Max only on its provider wire``
                 testCase
+                    "ChatGPT WebSocket first request is a full Codex response.create"
+                    ``ChatGPT WebSocket first request is a full Codex response.create``
+                testCase
+                    "ChatGPT WebSocket reuses only an exact completed prefix"
+                    ``ChatGPT WebSocket reuses only an exact completed prefix``
+                testCase
+                    "Responses Lite WebSocket marks every request with Codex Lite metadata"
+                    ``Responses Lite WebSocket marks every request with Codex Lite metadata``
+                testCase
+                    "ChatGPT WebSocket reuse leaves room for the configured model deadline"
+                    ``ChatGPT WebSocket reuse leaves room for the configured model deadline``
+                testCase
+                    "ChatGPT session close does not wait for uncooperative model preparation"
+                    ``ChatGPT session close does not wait for uncooperative model preparation``
+                testCase
+                    "ChatGPT request preparation does not hold the transport lease"
+                    ``ChatGPT request preparation does not hold the transport lease``
+                testCase
                     "responsesInput carries an input image as a native input_image plus a copyable handle marker"
                     ``responsesInput carries an input image as a native input_image plus a copyable handle marker``
                 testCase
@@ -2367,6 +2707,9 @@ let tests =
                 testCase
                     "CodexAuth principal binding has an unambiguous structural encoding"
                     ``CodexAuth principal binding has an unambiguous structural encoding``
+                testCase
+                    "CodexAuth binding separates opaque credentials without a stable user id"
+                    ``CodexAuth binding separates opaque credentials without a stable user id``
                 testCase
                     "CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol"
                     ``CodexAuth refresh is asynchronous, persisted, and creates no private lock protocol``

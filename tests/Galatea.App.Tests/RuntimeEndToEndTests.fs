@@ -100,7 +100,7 @@ let ``whole wired runtime executes an inward tool then delivers the following re
         Wiring.buildTools
             { blobs = FileBlobStore.create dir
               memory = memory
-              spawnModel = model
+              spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
               clock = clock
               budget = { codeUnits = 16000 }
               genesis = { constitution = [] }

@@ -269,11 +269,16 @@ module ModelCommon =
     // attempt, but this request is never redispatched here.
     exception ProviderUnauthorized of string
 
+    type UnauthorizedAction =
+        | RecordRejection
+        | RecoverRejection
+
     // Authorization and its 401 marker belong to the same HTTP request. Keeping them together prevents a concurrent
-    // credential rotation from marking a different request's bearer as rejected.
+    // credential rotation from marking a different request's bearer as rejected. A transport that already spent its
+    // one recovery may still record a replacement bearer rejected by the retry without refreshing twice.
     type RequestAuthorization =
         { headers: (string * string) list
-          onUnauthorized: (unit -> Task<unit>) option }
+          onUnauthorized: (UnauthorizedAction -> Task<RequestAuthorization option>) option }
 
     type RequestAuthorizer = Threading.CancellationToken -> Task<RequestAuthorization>
 
@@ -333,7 +338,9 @@ module ModelCommon =
                     // and may itself fail, so it must not decide whether a genuine 401 is remembered.
                     if code = 401 then
                         match authorization.onUnauthorized with
-                        | Some recover -> do! recover ()
+                        | Some recover ->
+                            let! _ = recover RecoverRejection
+                            ()
                         | None -> ()
 
                     let! body = HttpBody.readUtf8 maxResponseBytes failedResponse.Content ct
@@ -350,12 +357,13 @@ module ModelCommon =
             | :? TaskCanceledException as error -> return failwithf "provider unavailable: %s" error.Message
         }
 
-    let readSse
+    let readSseWithHeaders
         (maxResponseBytes: int)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
         (compress: bool)
+        (onHeaders: Net.Http.Headers.HttpResponseHeaders -> unit)
         (onData: string -> bool)
         (ct: Threading.CancellationToken)
         : Task<unit> =
@@ -376,8 +384,20 @@ module ModelCommon =
                     compress
                     ct
 
+            onHeaders resp.Headers
             do! HttpBody.readSse maxResponseBytes resp.Content onData ct
         }
+
+    let readSse
+        (maxResponseBytes: int)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (compress: bool)
+        (onData: string -> bool)
+        (ct: Threading.CancellationToken)
+        : Task<unit> =
+        readSseWithHeaders maxResponseBytes url authorize body compress ignore onData ct
 
     let renderSystem (frame: ModelFrame) : string =
         let parts = Assemble.systemParts frame

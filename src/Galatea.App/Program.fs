@@ -313,13 +313,16 @@ let main argv =
         | Some r -> r.canUseProvider
         | None -> false
 
-    let unboundModel =
+    let modelCallHardCap = TimeSpan.FromSeconds limits.modelTimeoutSec
+
+    let modelSessionFactory =
         match resolvedModel with
         | Some r when r.canUseProvider ->
             log ("model — " + providerLabel ())
 
-            ModelRegistry.fromResolvedConfig
+            ModelRegistry.sessionFactoryFromResolvedConfig
                 limits.maxResponseBytes
+                modelCallHardCap
                 blobs
                 (fun u ->
                     lastUsage.Value <- u
@@ -327,12 +330,15 @@ let main argv =
                 modelConfig
         | Some _ ->
             log "model — stub (no active provider selected)"
-            ModelRegistry.stub
+            fun () -> new ModelRegistry.ModelSession(ModelRegistry.stub, ignore)
         | None ->
             log
                 "model — stub (no owner provider config; copy galatea.config.example.json to the user config root or pass --config)"
 
-            ModelRegistry.stub
+            fun () -> new ModelRegistry.ModelSession(ModelRegistry.stub, ignore)
+
+    use unboundModelSession = modelSessionFactory ()
+    let unboundModel = unboundModelSession.Model
 
     // Resolve procedure-document reach before deriving tool authority. An absent setting selects the role-owned
     // directory when it exists; null explicitly revokes that fallback; an owner directory is already absolute and
@@ -358,6 +364,10 @@ let main argv =
     Store.registerAuthority storeDir authorities.toolRevision authorities.toolPayload
     let model = ModelRegistry.authorize authorities.providerRevision unboundModel
 
+    let spawnModelSession () =
+        modelSessionFactory ()
+        |> ModelRegistry.authorizeSession authorities.providerRevision
+
     use processHost = new ProcessSessions.Host()
     let onProcessExit = EventHandler(fun _ _ -> processHost.Dispose())
     AppDomain.CurrentDomain.ProcessExit.AddHandler onProcessExit
@@ -372,7 +382,6 @@ let main argv =
     for w in toolWarnings do
         log w
 
-    let modelCallHardCap = TimeSpan.FromSeconds limits.modelTimeoutSec
     let mcpCallTimeout = TimeSpan.FromSeconds limits.mcpTimeoutSec
     // Reconciliation queries are bounded independently of live invocation. Adapters own their execution deadlines; the
     // loop never fabricates quiescence by timing out an invocation task.
@@ -550,7 +559,7 @@ let main argv =
         Wiring.buildTools
             { blobs = blobs
               memory = memory
-              spawnModel = model
+              spawnModel = spawnModelSession
               clock = clock
               budget = budget
               genesis = coreGenesis

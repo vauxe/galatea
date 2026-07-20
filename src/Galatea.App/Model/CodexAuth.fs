@@ -74,7 +74,8 @@ module CodexAuth =
     type Source =
         { authorize: ModelCommon.RequestAuthorizer
           bindingKey: string
-          sessionId: string }
+          sessionId: string
+          newSession: unit -> Source }
 
     let defaultAuthPath () =
         let root =
@@ -262,12 +263,16 @@ module CodexAuth =
             | _ -> None)
         |> Option.exists (fun claim -> boolProperty claim "chatgpt_account_is_fedramp")
 
-    let private principalKey (principal: Principal) =
+    let private principalKey (tokens: Tokens) (principal: Principal) =
         let segment (value: string) = sprintf "%d:%s" value.Length value
 
         [ principal.accountId |> Option.defaultValue ""
           principal.userId |> Option.defaultValue ""
-          if principal.workspace then "workspace" else "personal" ]
+          if principal.workspace then "workspace" else "personal"
+          if principal.userId.IsNone then
+              // An account can be shared by multiple workspace users. When Codex exposes no stable user id, bind provider
+              // artifacts to this Source's initial credential snapshot; a different startup snapshot starts a new lineage.
+              ModelCommon.cacheKeyOf tokens.idToken ]
         |> List.map segment
         |> String.concat ""
 
@@ -629,8 +634,8 @@ module CodexAuth =
             match principalOf initial with
             | None -> None
             | Some principal ->
+                let principalBindingKey = principalKey initial principal
                 let gate = new SemaphoreSlim(1, 1)
-                let sessionId = Guid.NewGuid().ToString "N"
                 let mutable current = initial
                 let mutable forceRefreshFor: string option = None
                 let mutable permanentFailure: string option = None
@@ -710,47 +715,52 @@ module CodexAuth =
                             gate.Release() |> ignore
                     }
 
-                let authorize (ct: CancellationToken) : Task<ModelCommon.RequestAuthorization> =
+                let rec requestAuthorization sessionId (tokens: Tokens) : ModelCommon.RequestAuthorization =
+                    { headers =
+                        [ "Authorization", "Bearer " + tokens.accessToken
+                          match tokens.accountId with
+                          | Some accountId -> "chatgpt-account-id", accountId
+                          | None -> ()
+                          if fedRampOf tokens then
+                              "X-OpenAI-Fedramp", "true"
+                          "originator", originator
+                          "User-Agent", userAgent
+                          "session-id", sessionId
+                          "thread-id", sessionId
+                          "x-client-request-id", sessionId ]
+                      onUnauthorized =
+                        Some(fun action ->
+                            task {
+                                // Record the bearer captured for this request. HTTP may prepare a later attempt; a
+                                // WebSocket handshake may also request the exact replacement authorization before any
+                                // inference frame is sent. A rejected replacement is only recorded, never refreshed twice.
+                                forceRefreshFor <- Some tokens.accessToken
+
+                                match action with
+                                | ModelCommon.RecordRejection -> return None
+                                | ModelCommon.RecoverRejection ->
+                                    try
+                                        let! refreshed = credential CancellationToken.None
+                                        return Some(requestAuthorization sessionId refreshed)
+                                    with :? ModelCommon.ProviderUnauthorized ->
+                                        // The original 401 remains the request failure. Credential state records whether
+                                        // a later Runtime-owned attempt may try refresh again.
+                                        return None
+                            }) }
+
+                let authorize (sessionId: string) (ct: CancellationToken) : Task<ModelCommon.RequestAuthorization> =
                     task {
                         let! tokens = credential ct
-
-                        let authorization: ModelCommon.RequestAuthorization =
-                            { ModelCommon.RequestAuthorization.headers =
-                                [ "Authorization", "Bearer " + tokens.accessToken
-                                  match tokens.accountId with
-                                  | Some accountId -> "chatgpt-account-id", accountId
-                                  | None -> ()
-                                  if fedRampOf tokens then
-                                      "X-OpenAI-Fedramp", "true"
-                                  "originator", originator
-                                  "User-Agent", userAgent
-                                  "session-id", sessionId
-                                  "thread-id", sessionId
-                                  "x-client-request-id", sessionId ]
-                              onUnauthorized =
-                                Some(fun () ->
-                                    task {
-                                        // Refresh the bearer captured for this request and persist any rotation, but never
-                                        // redispatch the rejected model request. If it already rotated, the equality check
-                                        // makes this marker harmless.
-                                        forceRefreshFor <- Some tokens.accessToken
-
-                                        try
-                                            let! _ = credential CancellationToken.None
-                                            return ()
-                                        with :? ModelCommon.ProviderUnauthorized ->
-                                            // The original 401 remains the request failure. Credential state records
-                                            // whether a later Runtime-owned attempt may try refresh again.
-                                            return ()
-                                    }) }
-
-                        return authorization
+                        return requestAuthorization sessionId tokens
                     }
 
-                Some
-                    { authorize = authorize
-                      bindingKey = principalKey principal
-                      sessionId = sessionId }
+                let rec session sessionId =
+                    { authorize = authorize sessionId
+                      bindingKey = principalBindingKey
+                      sessionId = sessionId
+                      newSession = fun () -> session (Guid.NewGuid().ToString "N") }
+
+                Some(session (Guid.NewGuid().ToString "N"))
 
     let createSource maxResponseBytes path originator =
         createSourceWith (refresh maxResponseBytes originator) path originator

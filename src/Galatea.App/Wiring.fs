@@ -11,7 +11,7 @@ module Wiring =
     type ToolDependencies =
         { blobs: BlobStore
           memory: CuratedMemory
-          spawnModel: ModelClient
+          spawnModel: unit -> ModelRegistry.ModelSession
           clock: Clock
           budget: FrameBudget
           genesis: Genesis
@@ -72,7 +72,7 @@ module Wiring =
         // Each child surface is constructed one spawn level deeper, so the depth bound is a construction fact.
         let rec spawnEntry depth =
             Spawn.entry
-                { model = t.spawnModel
+                { modelSession = t.spawnModel
                   blobs = t.blobs
                   clock = t.clock
                   budget = t.budget
