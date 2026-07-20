@@ -280,21 +280,52 @@ omitted entirely; explicit null, empty, or whitespace values are not absence.
 Its optional `authFile` follows the absolute-path rule above. When `authFile` is
 omitted, an unset or empty `CODEX_HOME` selects `~/.codex/auth.json`; a non-empty
 `CODEX_HOME` must be absolute and is normalized before use.
+
+ChatGPT subscription calls lazily prefer Codex's Responses WebSocket v2 wire.
+The root and every spawned instance have distinct transport sessions while
+sharing the same pinned credential principal. One connection carries one
+request at a time. A completed response may compress the next logical request
+to `previous_response_id` plus the exact new `input` suffix only when every
+non-input request property and the full prior request/output prefix still
+match; otherwise the same connection receives a full `response.create`.
+Responses Lite is marked in each request, and the backend turn-state token is
+replayed only within the current user-input turn: as an HTTP header or
+WebSocket request metadata, matching the selected transport.
+The socket and its cached response id are disposable acceleration state: the
+assembled frame and provider artifact remain authoritative. An explicit 426
+upgrade rejection selects HTTP/SSE for the rest of that transport session.
+Other handshake failures select HTTP/SSE only for the current call, because no
+inference frame was sent; a later call may try WebSocket again. A bounded
+receive pump remains active between requests so WebSocket control frames are
+handled. Before another inference frame is sent, a closed or polluted
+connection is replaced; an aging connection is replaced early enough to retain
+the configured `modelTimeoutSec` plus one minute before ChatGPT's 60-minute
+connection limit. A timeout of 59 minutes or more selects HTTP/SSE without
+attempting WebSocket. Once `response.create` starts sending, any failure pauses
+the durable model attempt; Galatea never switches transport or redispatches it.
+A rejected handshake may refresh the captured credential and repeat only the
+upgrade. A 401 event after upgrade records the exact connection credential as
+rejected for a later Runtime-owned attempt without replaying the current one.
+
 Startup performs no provider metadata request outside a model attempt. API keys
 are read only from environment variables; ChatGPT credentials come only from
 the selected auth file. Startup binds its token snapshot to Codex's optional
-account ID, optional user ID, and workspace class; the routing header is omitted
-when the stored account ID is absent. Refresh is asynchronous: cancellation is
-honored before the token request starts, and the token HTTP exchange has its
-own 20-second deadline. Once an exchange returns a rotation, the short local
-writeback is intentionally uncancellable so the rotated refresh token is not
-lost. A provider 401 never replays the model request. It may refresh and persist
-that request's rejected credential once before bounded diagnostic handling
-finishes the failed call; otherwise the next Runtime-owned attempt refreshes
-before dispatch. A successful same-principal refresh patches the selected file
-by atomic replacement while preserving unrelated Codex fields. If the file no
-longer contains the snapshot being refreshed, the provider stops and requires
-restart after the owner resolves the credential.
+account ID, optional user ID, and workspace class. When the token has no stable
+user ID, a non-secret fingerprint of the initial ID token keeps provider
+artifacts inside that credential lineage; loading a different initial ID-token
+snapshot on restart starts a new lineage. The routing header is omitted when
+the stored account ID is absent.
+Refresh is asynchronous: cancellation is honored before the token request
+starts, and the token HTTP exchange has its own 20-second deadline. Once an
+exchange returns a rotation, the short local writeback is intentionally
+uncancellable so the rotated refresh token is not lost. A provider 401 never
+replays the model request. It may refresh and persist that request's rejected
+credential once before bounded diagnostic handling finishes the failed call;
+otherwise the next Runtime-owned attempt refreshes before dispatch. A
+successful same-principal refresh patches the selected file by atomic
+replacement while preserving unrelated Codex fields. If the file no longer
+contains the snapshot being refreshed, the provider stops and requires restart
+after the owner resolves the credential.
 Only the managed ChatGPT authority fields Galatea consumes are interpreted;
 other Codex fields remain opaque and are preserved rather than acquiring a
 second local schema.
@@ -321,18 +352,19 @@ Every value must be positive.
 
 | field | default | meaning |
 |---|---:|---|
-| `modelTimeoutSec` | 600 | Wall-clock deadline for one provider call, including its response body. A ChatGPT token exchange already started when this deadline fires may finish under its own 20-second network deadline; a returned rotation then performs short uncancellable local writeback and cannot redispatch the model request. |
+| `modelTimeoutSec` | 600 | Wall-clock deadline for Runtime to await one provider response, including its response body. A ChatGPT token exchange already started when this deadline fires may finish under its own 20-second network deadline, followed by short uncancellable local writeback. Session disposal immediately cancels the call and WebSocket receive pump, then leaves final transport disposal with its active lease instead of making shutdown wait for uncooperative work. It cannot redispatch the model request. |
 | `mcpTimeoutSec` | 600 | Wall-clock deadline for one MCP protocol call; startup mounting also has a 30-second total handshake deadline. |
-| `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response, MCP stdio message, MCP JSON body, or aggregate MCP SSE response. |
+| `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response, aggregate provider WebSocket response, MCP stdio message, MCP JSON body, or aggregate MCP SSE response. |
 | `maxIngressBytes` | 16,777,216 | Maximum complete UTF-8 console line or `@image` file. |
 | `maxCadenceSteps` | 128 | Maximum due model/tool actions completed by one loop activation. |
 | `ingressCapacity` | 64 | Accepted console inputs that may wait for the single semantic writer. |
 
-HTTP bodies are counted while streaming and declared oversized lengths fail
-before reading. Stdio MCP counts strict UTF-8 message bytes without the newline
-delimiter. Invalid UTF-8 and overflow fail the complete operation; neither is
-turned into a truncated protocol value. The ingress writer waits when its queue
-is full; oversized or malformed console/file input is rejected before enqueue.
+HTTP bodies and WebSocket response events are counted while streaming, and
+declared oversized HTTP lengths fail before reading. Stdio MCP counts strict
+UTF-8 message bytes without the newline delimiter. Invalid UTF-8 and overflow
+fail the complete operation; neither is turned into a truncated protocol value.
+The ingress writer waits when its queue is full; oversized or malformed
+console/file input is rejected before enqueue.
 Reaching the cadence limit preserves due semantic work, emits an
 operational notice, and stops the interactive run as not-at-rest rather than
 inventing completion.

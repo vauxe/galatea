@@ -1,7 +1,14 @@
 namespace Galatea.App
 
+open System
+open System.IO
+open System.Net
+open System.Net.WebSockets
+open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -600,6 +607,113 @@ module OpenAiResponses =
             None
             reasoningEffort
 
+    [<Literal>]
+    let private codexTurnStateHeader = "x-codex-turn-state"
+
+    let private parseWebSocketRequest (body: string) =
+        match JsonNode.Parse body with
+        | :? JsonObject as request ->
+            match request["input"] with
+            | :? JsonArray as input -> request, input |> Seq.toArray
+            | _ -> invalidOp "Responses WebSocket request missing input"
+        | _ -> invalidOp "Responses WebSocket request must be an object"
+
+    let private websocketRequestPropertiesMatch (previous: JsonObject) (current: JsonObject) =
+        let isModelProperty name =
+            name <> "input" && name <> "stream_options" && name <> "client_metadata"
+
+        let previousProperties =
+            previous
+            |> Seq.filter (fun property -> isModelProperty property.Key)
+            |> Seq.toArray
+
+        let currentCount =
+            current
+            |> Seq.filter (fun property -> isModelProperty property.Key)
+            |> Seq.length
+
+        previousProperties.Length = currentCount
+        && previousProperties
+           |> Array.forall (fun property ->
+               let mutable currentValue = null
+
+               current.TryGetPropertyValue(property.Key, &currentValue)
+               && JsonNode.DeepEquals(property.Value, currentValue))
+
+    let private websocketOutputItem (raw: string) =
+        match JsonNode.Parse raw with
+        | :? JsonObject as item ->
+            // ChatGPT continuation requests omit provider item ids on store=false, matching Codex.
+            item.Remove "id" |> ignore
+            item :> JsonNode
+        | _ -> invalidOp "Codex Responses completed output item was malformed"
+
+    // Pure request preparation mirrors Codex's WebSocket v2 reuse rule. The saved body is always the full logical
+    // request; previous_response_id is only a transport compression hint when the current input starts with the exact
+    // prior request plus its completed output items.
+    let internal prepareWebSocketRequest
+        (lite: bool)
+        (turnState: string option)
+        (body: string)
+        (previous: (string * string * string list) option)
+        : string =
+        let request, currentInput = parseWebSocketRequest body
+
+        let incrementalInput =
+            previous
+            |> Option.bind (fun (previousBody, responseId, responseItems) ->
+                let previousRequest, previousInput = parseWebSocketRequest previousBody
+
+                if
+                    System.String.IsNullOrWhiteSpace responseId
+                    || not (websocketRequestPropertiesMatch previousRequest request)
+                then
+                    None
+                else
+                    let baseline =
+                        Array.append previousInput (responseItems |> List.map websocketOutputItem |> List.toArray)
+
+                    if currentInput.Length < baseline.Length then
+                        None
+                    elif
+                        Array.forall2
+                            (fun expected actual -> JsonNode.DeepEquals(expected, actual))
+                            baseline
+                            (Array.take baseline.Length currentInput)
+                    then
+                        Some(responseId, currentInput[baseline.Length ..])
+                    else
+                        None)
+
+        request["type"] <- JsonValue.Create "response.create"
+
+        match incrementalInput with
+        | Some(responseId, input) ->
+            request["previous_response_id"] <- JsonValue.Create responseId
+            let delta = JsonArray()
+
+            for item in input do
+                delta.Add(if isNull item then null else item.DeepClone())
+
+            request["input"] <- delta
+        | None -> ()
+
+        let metadata = JsonObject()
+        let sessionId = request["prompt_cache_key"].GetValue<string>()
+        metadata["session_id"] <- JsonValue.Create sessionId
+        metadata["thread_id"] <- JsonValue.Create sessionId
+
+        if lite then
+            metadata["ws_request_header_x_openai_internal_codex_responses_lite"] <- JsonValue.Create "true"
+
+        match turnState with
+        | Some value -> metadata[codexTurnStateHeader] <- JsonValue.Create value
+        | None -> ()
+
+        request["client_metadata"] <- metadata
+
+        request.ToJsonString()
+
     let private extractWith decodeOutput (txt: string) : ModelResponse =
         use doc = JsonDocument.Parse txt
 
@@ -669,6 +783,16 @@ module OpenAiResponses =
         [ [ "message" ]; [ "error"; "message" ]; [ "response"; "error"; "message" ] ]
         |> List.tryPick stringAt
         |> Option.defaultValue (strProp root "type" "stream failed")
+
+    let private wrappedErrorStatus (root: JsonElement) =
+        [ "status"; "status_code" ]
+        |> List.tryPick (fun field ->
+            match tryProp root field with
+            | Some value when value.ValueKind = JsonValueKind.Number ->
+                match value.TryGetInt32() with
+                | true, status when status >= 100 && status <= 599 -> Some(enum<HttpStatusCode> status)
+                | _ -> None
+            | _ -> None)
 
     let private validateTerminalStatuses (termination: ModelTermination) (output: JsonElement) =
         for item in output.EnumerateArray() do
@@ -793,9 +917,568 @@ module OpenAiResponses =
                     |> ModelResponse.withTermination completed.termination
         }
 
+    type private CodexReply =
+        { response: ModelResponse
+          responseId: string
+          outputItems: string list }
+
+    type private CodexStreamError(status: HttpStatusCode option, message: string) =
+        inherit InvalidOperationException(message)
+        member _.Status = status
+
+    let rec private jsonHeaderValue (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.String -> value.GetString() |> Option.ofObj
+        | JsonValueKind.Array -> value.EnumerateArray() |> Seq.tryHead |> Option.bind jsonHeaderValue
+        | _ -> None
+
+    let private tryJsonHeader (name: string) (headers: JsonElement) =
+        if headers.ValueKind <> JsonValueKind.Object then
+            None
+        else
+            headers.EnumerateObject()
+            |> Seq.tryPick (fun header ->
+                if Ascii.EqualsIgnoreCase(header.Name.AsSpan(), name.AsSpan()) then
+                    jsonHeaderValue header.Value
+                else
+                    None)
+
+    type private CodexReplyAccumulator(reportUsage: string -> unit, onTurnState: string -> unit) =
+        let mutable responseId: string option = None
+        let completedItems = System.Collections.Generic.List<string>()
+        let mutable terminalId: string option = None
+
+        member _.IsComplete = terminalId.IsSome
+
+        member _.Accept(payload: string) =
+            use document = JsonDocument.Parse payload
+            let root = document.RootElement
+
+            match strProp root "type" "" with
+            | "response.metadata" ->
+                (tryProp root "headers" |> Option.bind (tryJsonHeader codexTurnStateHeader))
+                |> Option.iter onTurnState
+            | "response.created" ->
+                let _, id = responseData root
+
+                match responseId with
+                | None -> responseId <- Some id
+                | Some _ -> invalidOp "Codex Responses stream started more than one response"
+            | "response.output_item.done" ->
+                match tryProp root "item" with
+                | Some item when item.ValueKind = JsonValueKind.Object ->
+                    codexOutputParts [ item ] |> ignore
+                    completedItems.Add(item.GetRawText())
+                | _ -> invalidOp "Codex Responses completed output item was malformed"
+            | "response.completed" ->
+                let response, id = responseData root
+
+                match responseId with
+                | Some current when current <> id -> invalidOp "Codex Responses stream mixed response ids"
+                | _ -> ()
+
+                match tryProp response "end_turn" with
+                | None -> ()
+                | Some value when value.ValueKind = JsonValueKind.Null || value.ValueKind = JsonValueKind.True -> ()
+                | Some value when value.ValueKind = JsonValueKind.False ->
+                    invalidOp "Codex Responses requested an unsupported follow-up turn"
+                | Some _ -> invalidOp "Codex Responses end_turn was malformed"
+
+                reportResponseUsage reportUsage response
+                terminalId <- Some id
+            | "response.incomplete" -> invalidOp "Codex Responses stream was incomplete"
+            | "response.failed" -> invalidOp (streamErrorMessage root)
+            | "error" -> raise (CodexStreamError(wrappedErrorStatus root, streamErrorMessage root))
+            | _ -> ()
+
+        member _.Finish() =
+            match terminalId with
+            | None -> failwith "Codex Responses stream ended before response.completed"
+            | Some id ->
+                let outputItems = List.ofSeq completedItems
+                let outputJson = outputItems |> String.concat "," |> sprintf "[%s]"
+
+                { response = extractWith codexOutputParts (sprintf "{\"output\":%s}" outputJson)
+                  responseId = id
+                  outputItems = outputItems }
+
+    [<Literal>]
+    let private responsesWebSocketBeta = "responses_websockets=2026-02-06"
+
+    let internal chatGptWebSocketReuseMilliseconds (maxCallDuration: TimeSpan) =
+        if maxCallDuration <= TimeSpan.Zero then
+            invalidArg (nameof maxCallDuration) "model call duration must be positive"
+
+        let available =
+            TimeSpan.FromMinutes 60.0 - maxCallDuration - TimeSpan.FromMinutes 1.0
+
+        if available > TimeSpan.Zero then
+            Some(int64 available.TotalMilliseconds)
+        else
+            None
+
+    let private webSocketUtf8 = UTF8Encoding(false, true)
+
+    type internal WebSocketInbound =
+        | WebSocketText of payload: string * byteCount: int
+        | WebSocketClosed
+
+    type internal ChatGptWebSocketConnection =
+        { socket: ClientWebSocket
+          incoming: ChannelReader<WebSocketInbound>
+          lifetime: CancellationTokenSource
+          abortOnCancellation: CancellationTokenRegistration
+          pump: Task
+          openedAt: int64
+          recordCredentialRejection: (unit -> Task<unit>) option }
+
+    type internal ChatGptSessionState =
+        { gate: SemaphoreSlim
+          lifetime: CancellationTokenSource
+          webSocketReuseMilliseconds: int64 option
+          mutable connection: ChatGptWebSocketConnection option
+          mutable previous: (string * string * string list) option
+          mutable turn: SemanticSeq option
+          mutable turnState: string option
+          mutable webSocketUnsupported: bool }
+
+    let internal createChatGptSessionState webSocketReuseMilliseconds =
+        { gate = new SemaphoreSlim(1, 1)
+          lifetime = new CancellationTokenSource()
+          webSocketReuseMilliseconds = webSocketReuseMilliseconds
+          connection = None
+          previous = None
+          turn = None
+          turnState = None
+          webSocketUnsupported = false }
+
+    let private withChatGptSession (state: ChatGptSessionState) (ct: CancellationToken) work =
+        task {
+            use cancellation =
+                CancellationTokenSource.CreateLinkedTokenSource(ct, state.lifetime.Token)
+
+            let sessionToken = cancellation.Token
+            do! state.gate.WaitAsync sessionToken
+
+            try
+                return! work sessionToken
+            finally
+                state.gate.Release() |> ignore
+        }
+
+    let private resetWebSocket (state: ChatGptSessionState) =
+        state.connection
+        |> Option.iter (fun connection ->
+            connection.lifetime.Cancel()
+            connection.abortOnCancellation.Dispose()
+            connection.socket.Dispose()
+            connection.pump.GetAwaiter().GetResult()
+            connection.lifetime.Dispose())
+
+        state.connection <- None
+        state.previous <- None
+
+    let internal closeChatGptSessionState (state: ChatGptSessionState) =
+        state.lifetime.Cancel()
+
+        // Runtime may already have stopped awaiting an uncooperative provider task. Transfer cleanup to the final lease
+        // owner instead of making process or Spawn teardown inherit that task's lifetime. These coordination objects use
+        // no OS wait handles here and remain reachable until the active call and this continuation both finish, so
+        // disposing them concurrently would add a race without releasing a live external resource.
+        task {
+            do! Task.Yield()
+            do! state.gate.WaitAsync()
+
+            try
+                resetWebSocket state
+            finally
+                state.gate.Release() |> ignore
+        }
+        |> ignore
+
+    let private webSocketUri (url: string) =
+        let uri = Uri url
+        let builder = UriBuilder uri
+
+        builder.Scheme <-
+            match uri.Scheme with
+            | "https" -> "wss"
+            | "http" -> "ws"
+            | "wss"
+            | "ws" -> uri.Scheme
+            | scheme -> invalidOp ("unsupported Responses WebSocket URL scheme: " + scheme)
+
+        if uri.IsDefaultPort then
+            builder.Port <- -1
+
+        builder.Uri
+
+    let private receiveWebSocketMessage
+        (maxResponseBytes: int)
+        (buffer: byte[])
+        (socket: ClientWebSocket)
+        (ct: CancellationToken)
+        : Task<WebSocketInbound> =
+        task {
+            use message = new MemoryStream()
+            let mutable complete = false
+            let mutable closed = false
+
+            while not complete && not closed do
+                let! part = socket.ReceiveAsync(buffer.AsMemory(), ct)
+
+                match part.MessageType with
+                | WebSocketMessageType.Text ->
+                    if part.Count > maxResponseBytes - int message.Length then
+                        raise (
+                            InvalidDataException(
+                                sprintf "WebSocket message exceeds the configured limit of %d bytes" maxResponseBytes
+                            )
+                        )
+
+                    message.Write(buffer, 0, part.Count)
+                    complete <- part.EndOfMessage
+                | WebSocketMessageType.Close -> closed <- true
+                | WebSocketMessageType.Binary -> invalidOp "unexpected binary WebSocket response"
+                | kind -> invalidOp (sprintf "unexpected WebSocket message type: %O" kind)
+
+            if closed then
+                return WebSocketClosed
+            else
+                try
+                    return
+                        WebSocketText(
+                            webSocketUtf8.GetString(message.GetBuffer(), 0, int message.Length),
+                            int message.Length
+                        )
+                with :? DecoderFallbackException as error ->
+                    return raise (InvalidDataException("WebSocket response is not valid UTF-8", error))
+        }
+
+    // ClientWebSocket processes ping/pong frames only while ReceiveAsync is active. Keep one reader alive for the
+    // connection, as Codex does, so an idle connection is known closed before the next inference frame is sent.
+    let private startWebSocketConnection
+        (maxResponseBytes: int)
+        (socket: ClientWebSocket)
+        (sessionLifetime: CancellationToken)
+        (recordCredentialRejection: (unit -> Task<unit>) option)
+        =
+        let lifetime = CancellationTokenSource.CreateLinkedTokenSource sessionLifetime
+        let abortOnCancellation = lifetime.Token.Register(fun () -> socket.Abort())
+
+        let messages =
+            Channel.CreateBounded<WebSocketInbound>(
+                BoundedChannelOptions(
+                    1,
+                    SingleReader = true,
+                    SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.Wait,
+                    AllowSynchronousContinuations = false
+                )
+            )
+
+        let pump: Task =
+            task {
+                let buffer = Array.zeroCreate<byte> (min maxResponseBytes 8192)
+                let mutable failure: exn option = None
+
+                try
+                    let mutable receiving = true
+
+                    while receiving do
+                        let! message = receiveWebSocketMessage maxResponseBytes buffer socket lifetime.Token
+                        do! messages.Writer.WriteAsync(message, lifetime.Token).AsTask()
+                        receiving <- message <> WebSocketClosed
+                with
+                | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
+                | error -> failure <- Some error
+
+                messages.Writer.TryComplete(failure |> Option.toObj) |> ignore
+            }
+
+        { socket = socket
+          incoming = messages.Reader
+          lifetime = lifetime
+          abortOnCancellation = abortOnCancellation
+          pump = pump
+          openedAt = Environment.TickCount64
+          recordCredentialRejection = recordCredentialRejection }
+
+    let private canReuseWebSocket (state: ChatGptSessionState) (connection: ChatGptWebSocketConnection) =
+        let mutable pending = Unchecked.defaultof<WebSocketInbound>
+
+        connection.socket.State = WebSocketState.Open
+        && not connection.pump.IsCompleted
+        && not (connection.incoming.TryPeek(&pending))
+        // ChatGPT caps Responses WebSocket connections at 60 minutes. Reconnect between requests with margin because
+        // Galatea must not retry an inference after response.create has made delivery ambiguous.
+        && (state.webSocketReuseMilliseconds
+            |> Option.exists (fun maxReuseMilliseconds ->
+                Environment.TickCount64 - connection.openedAt < maxReuseMilliseconds))
+
+    let private tryOpenWebSocket
+        (maxResponseBytes: int)
+        (url: string)
+        (authorization: RequestAuthorization)
+        (sessionLifetime: CancellationToken)
+        (ct: CancellationToken)
+        : Task<Result<ChatGptWebSocketConnection, HttpStatusCode option>> =
+        task {
+            let socket = new ClientWebSocket()
+
+            let reject () =
+                let status =
+                    if int socket.HttpStatusCode = 0 then
+                        None
+                    else
+                        Some socket.HttpStatusCode
+
+                socket.Dispose()
+                Error status
+
+            try
+                socket.Options.UseDefaultCredentials <- false
+                socket.Options.CollectHttpResponseDetails <- true
+
+                for name, value in authorization.headers do
+                    if
+                        String.IsNullOrWhiteSpace name
+                        || value |> Seq.exists (fun c -> c < '\u0020' || c > '\u007e')
+                    then
+                        invalidOp (sprintf "provider authorization produced an invalid WebSocket header '%s'" name)
+
+                    socket.Options.SetRequestHeader(name, value)
+
+                socket.Options.SetRequestHeader("OpenAI-Beta", responsesWebSocketBeta)
+
+                use connectDeadline = CancellationTokenSource.CreateLinkedTokenSource ct
+                connectDeadline.CancelAfter(TimeSpan.FromSeconds 15.0)
+                do! socket.ConnectAsync(webSocketUri url, http, connectDeadline.Token)
+                // Codex's normal ModelClientSession does not seed turn state from the 101 response; response.metadata
+                // owns that per-turn value. Response details remain enabled here to classify rejected upgrades.
+                let recordCredentialRejection =
+                    authorization.onUnauthorized
+                    |> Option.map (fun record ->
+                        fun () ->
+                            task {
+                                let! _ = record RecordRejection
+                                return ()
+                            })
+
+                return Ok(startWebSocketConnection maxResponseBytes socket sessionLifetime recordCredentialRejection)
+            with
+            | :? OperationCanceledException when ct.IsCancellationRequested ->
+                socket.Dispose()
+                return raise (OperationCanceledException ct)
+            | :? OperationCanceledException ->
+                socket.Dispose()
+                return Error None
+            | :? WebSocketException -> return reject ()
+            | :? System.Net.Http.HttpRequestException -> return reject ()
+            | error ->
+                socket.Dispose()
+                return raise error
+        }
+
+    let private openWebSocket
+        (maxResponseBytes: int)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (sessionLifetime: CancellationToken)
+        (ct: CancellationToken)
+        =
+        let rec connect recovered authorization =
+            task {
+                let! result = tryOpenWebSocket maxResponseBytes url authorization sessionLifetime ct
+
+                match result with
+                | Ok socket -> return Ok socket
+                | Error(Some HttpStatusCode.Unauthorized) when not recovered ->
+                    match authorization.onUnauthorized with
+                    | Some recover ->
+                        match! recover RecoverRejection with
+                        | Some replacement -> return! connect true replacement
+                        | None -> return raise (ProviderUnauthorized "provider WebSocket HTTP 401")
+                    | None -> return raise (ProviderUnauthorized "provider WebSocket HTTP 401")
+                | Error(Some HttpStatusCode.Unauthorized) ->
+                    match authorization.onUnauthorized with
+                    | Some record ->
+                        let! _ = record RecordRejection
+                        ()
+                    | None -> ()
+
+                    return raise (ProviderUnauthorized "provider WebSocket HTTP 401")
+                // Galatea has no transport retry loop. Before response.create, choosing HTTP for this call is unambiguous;
+                // only an explicit 426 proves WebSocket is unsupported for later calls.
+                | Error status -> return Error status
+            }
+
+        task {
+            let! authorization = authorize ct
+            return! connect false authorization
+        }
+
+    let private selectChatGptTurn (state: ChatGptSessionState) (turn: SemanticSeq option) =
+        match turn with
+        | Some current when state.turn <> Some current ->
+            state.turn <- Some current
+            state.turnState <- None
+        | Some _
+        | None -> ()
+
+    let private captureChatGptTurnState (state: ChatGptSessionState) value =
+        if state.turnState.IsNone then
+            state.turnState <- Some value
+
+    let private chatGptWebSocketReplyUnderLease
+        (state: ChatGptSessionState)
+        (turn: SemanticSeq option)
+        (lite: bool)
+        (maxResponseBytes: int)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (ct: CancellationToken)
+        : Task<ModelResponse option> =
+        task {
+            if maxResponseBytes <= 0 then
+                invalidArg (nameof maxResponseBytes) "WebSocket response limit must be positive"
+
+            selectChatGptTurn state turn
+
+            if state.webSocketReuseMilliseconds.IsNone then
+                return None
+            elif state.webSocketUnsupported then
+                return None
+            else
+                let! connectionResult =
+                    task {
+                        match state.connection with
+                        | Some connection when canReuseWebSocket state connection -> return Ok connection
+                        | Some _ ->
+                            resetWebSocket state
+                            return! openWebSocket maxResponseBytes url authorize state.lifetime.Token ct
+                        | None -> return! openWebSocket maxResponseBytes url authorize state.lifetime.Token ct
+                    }
+
+                match connectionResult with
+                | Error status ->
+                    state.webSocketUnsupported <- status = Some HttpStatusCode.UpgradeRequired
+                    return None
+                | Ok connection ->
+                    state.connection <- Some connection
+
+                    try
+                        let request = prepareWebSocketRequest lite state.turnState body state.previous
+
+                        let bytes = webSocketUtf8.GetBytes request
+                        do! connection.socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, ct)
+
+                        let reply = CodexReplyAccumulator(reportUsage, captureChatGptTurnState state)
+
+                        let mutable total = 0
+
+                        while not reply.IsComplete do
+                            let! incoming = connection.incoming.ReadAsync(ct).AsTask()
+
+                            match incoming with
+                            | WebSocketText(payload, byteCount) ->
+                                if byteCount > maxResponseBytes - total then
+                                    raise (
+                                        InvalidDataException(
+                                            sprintf
+                                                "WebSocket response exceeds the configured limit of %d bytes"
+                                                maxResponseBytes
+                                        )
+                                    )
+
+                                total <- total + byteCount
+                                reply.Accept payload
+                            | WebSocketClosed -> invalidOp "WebSocket closed before response.completed"
+
+                        let completed = reply.Finish()
+                        state.previous <- Some(body, completed.responseId, completed.outputItems)
+
+                        return Some completed.response
+                    with
+                    | :? CodexStreamError as error ->
+                        resetWebSocket state
+
+                        match error.Status with
+                        | Some HttpStatusCode.Unauthorized ->
+                            match connection.recordCredentialRejection with
+                            | Some record -> do! record ()
+                            | None -> ()
+
+                            return raise (ProviderUnauthorized("provider WebSocket HTTP 401: " + error.Message))
+                        | _ -> return raise error
+                    | error ->
+                        // After SendAsync starts, delivery is ambiguous. Never fall back or redispatch this attempt.
+                        resetWebSocket state
+                        return raise error
+        }
+
+    let internal chatGptWebSocketReply
+        (state: ChatGptSessionState)
+        (turn: SemanticSeq option)
+        (lite: bool)
+        (maxResponseBytes: int)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (ct: CancellationToken)
+        : Task<ModelResponse option> =
+        withChatGptSession state ct (fun sessionToken ->
+            chatGptWebSocketReplyUnderLease
+                state
+                turn
+                lite
+                maxResponseBytes
+                reportUsage
+                url
+                authorize
+                body
+                sessionToken)
+
     // The first-party Codex client accepts only semantic output_item.done events plus a terminal response id. Galatea does
     // the same and stores those exact items as its continuation artifact; delta events are transport progress, not a second
     // source of accepted semantics.
+    let private codexStreamReplyDetailed
+        (maxResponseBytes: int)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (compress: bool)
+        (onTurnState: string -> unit)
+        (ct: CancellationToken)
+        : Task<CodexReply> =
+        task {
+            let reply = CodexReplyAccumulator(reportUsage, onTurnState)
+
+            do!
+                readSseWithHeaders
+                    maxResponseBytes
+                    url
+                    authorize
+                    body
+                    compress
+                    (fun headers ->
+                        let mutable values =
+                            Unchecked.defaultof<System.Collections.Generic.IEnumerable<string>>
+
+                        if headers.TryGetValues(codexTurnStateHeader, &values) then
+                            values |> Seq.tryHead |> Option.iter onTurnState)
+                    (fun payload ->
+                        reply.Accept payload
+                        not reply.IsComplete)
+                    ct
+
+            return reply.Finish()
+        }
+
     let codexStreamReply
         (maxResponseBytes: int)
         (reportUsage: string -> unit)
@@ -803,69 +1486,66 @@ module OpenAiResponses =
         (authorize: RequestAuthorizer)
         (body: string)
         (compress: bool)
-        (ct: System.Threading.CancellationToken)
+        (ct: CancellationToken)
         : Task<ModelResponse> =
         task {
-            let mutable responseId: string option = None
-            let completedItems = System.Collections.Generic.List<string>()
-            let mutable terminalId: string option = None
+            let! reply = codexStreamReplyDetailed maxResponseBytes reportUsage url authorize body compress ignore ct
+            return reply.response
+        }
 
-            let onData (payload: string) =
-                use document = JsonDocument.Parse payload
-                let root = document.RootElement
+    let private chatGptHttpReplyUnderLease
+        (state: ChatGptSessionState)
+        (turn: SemanticSeq option)
+        (maxResponseBytes: int)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (compress: bool)
+        (ct: CancellationToken)
+        : Task<ModelResponse> =
+        task {
+            selectChatGptTurn state turn
 
-                match strProp root "type" "" with
-                | "response.created" ->
-                    let _, id = responseData root
+            let authorizeWithTurnState token =
+                task {
+                    let! authorization = authorize token
 
-                    match responseId with
-                    | None -> responseId <- Some id
-                    | Some _ -> invalidOp "Codex Responses stream started more than one response"
-                | "response.output_item.done" ->
-                    match tryProp root "item" with
-                    | Some item when item.ValueKind = JsonValueKind.Object ->
-                        codexOutputParts [ item ] |> ignore
-                        completedItems.Add(item.GetRawText())
-                    | _ -> invalidOp "Codex Responses completed output item was malformed"
-                | "response.completed" ->
-                    let response, id = responseData root
+                    return
+                        match state.turnState with
+                        | Some value ->
+                            { authorization with
+                                headers = (codexTurnStateHeader, value) :: authorization.headers }
+                        | None -> authorization
+                }
 
-                    match responseId with
-                    | Some current when current <> id -> invalidOp "Codex Responses stream mixed response ids"
-                    | _ -> ()
-
-                    match tryProp response "end_turn" with
-                    | None -> ()
-                    | Some value when value.ValueKind = JsonValueKind.Null || value.ValueKind = JsonValueKind.True -> ()
-                    | Some value when value.ValueKind = JsonValueKind.False ->
-                        invalidOp "Codex Responses requested an unsupported follow-up turn"
-                    | Some _ -> invalidOp "Codex Responses end_turn was malformed"
-
-                    reportResponseUsage reportUsage response
-                    terminalId <- Some id
-                | "response.incomplete" -> invalidOp "Codex Responses stream was incomplete"
-                | "response.failed"
-                | "error" -> invalidOp (streamErrorMessage root)
-                | _ -> ()
-
-            do!
-                readSse
+            let! reply =
+                codexStreamReplyDetailed
                     maxResponseBytes
+                    reportUsage
                     url
-                    authorize
+                    authorizeWithTurnState
                     body
                     compress
-                    (fun payload ->
-                        onData payload
-                        terminalId.IsNone)
+                    (captureChatGptTurnState state)
                     ct
 
-            match terminalId with
-            | None -> return failwith "Codex Responses stream ended before response.completed"
-            | Some _ ->
-                let outputJson = completedItems |> String.concat "," |> sprintf "[%s]"
-                return extractWith codexOutputParts (sprintf "{\"output\":%s}" outputJson)
+            return reply.response
         }
+
+    let internal chatGptHttpReply
+        (state: ChatGptSessionState)
+        (turn: SemanticSeq option)
+        (maxResponseBytes: int)
+        (reportUsage: string -> unit)
+        (url: string)
+        (authorize: RequestAuthorizer)
+        (body: string)
+        (compress: bool)
+        (ct: CancellationToken)
+        : Task<ModelResponse> =
+        withChatGptSession state ct (fun sessionToken ->
+            chatGptHttpReplyUnderLease state turn maxResponseBytes reportUsage url authorize body compress sessionToken)
 
     type private ResponsesTarget =
         { dialect: ResponsesDialect
@@ -875,112 +1555,179 @@ module OpenAiResponses =
           bindingKey: string
           cacheKey: string -> string
           maxTokens: int option
-          compressRequest: bool }
+          compressRequest: bool
+          webSocketReuseMilliseconds: int64 option }
 
     // The target owns the few transport differences between the public Responses API and the ChatGPT subscription
     // backend. Its binding key is immutable for the client's lifetime; authorization may rotate an access token only
     // within that stable principal. Request-scoped 401 recovery may update that credential for a later Runtime-owned
     // attempt, never dispatch the rejected model request a second time here.
-    let private makeModel
+    let private makeModelSession
         (target: ResponsesTarget)
         (model: string)
         (maxResponseBytes: int)
         (blobs: BlobStore)
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
-        : ModelClient =
-        { binding = modelBinding target.provider model target.baseUrl target.bindingKey
-          respond =
-            fun prompt ct ->
-                task {
-                    do! validateFrameBlobs blobs prompt
+        : ModelClient * (unit -> unit) =
+        let chatGptState =
+            match target.dialect with
+            | PublicApi -> None
+            | ChatGptStandard
+            | ChatGptLite -> Some(createChatGptSessionState target.webSocketReuseMilliseconds)
 
-                    let! recentInput =
-                        match target.dialect with
-                        | PublicApi -> responsesInput blobs prompt.recent
-                        | ChatGptStandard
-                        | ChatGptLite -> chatGptInput blobs prompt.recent
+        let httpAuthorize =
+            match target.dialect with
+            | ChatGptLite ->
+                fun ct ->
+                    task {
+                        let! authorization = target.authorize ct
 
-                    let systemParts = Assemble.systemParts prompt
-                    let systemText = Format.partsText systemParts
+                        return
+                            { authorization with
+                                headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
+                    }
+            | PublicApi
+            | ChatGptStandard -> target.authorize
 
-                    let hasSystemImage =
-                        systemParts
-                        |> List.exists (function
-                            | Image _ -> true
-                            | Text _
-                            | Referenced _ -> false)
+        let respond (prompt: ModelFrame) (ct: CancellationToken) =
+            task {
+                ct.ThrowIfCancellationRequested()
+                do! validateFrameBlobs blobs prompt
 
-                    let! input, instructions =
-                        task {
-                            match target.dialect with
-                            | ChatGptLite ->
-                                if List.isEmpty systemParts then
-                                    return recentInput, ""
-                                else
-                                    let! content = responsesContent blobs systemParts
-
-                                    return
-                                        box
-                                            {| ``type`` = "message"
-                                               role = "developer"
-                                               content = content |}
-                                        :: recentInput,
-                                        ""
-                            | PublicApi
-                            | ChatGptStandard ->
-                                if hasSystemImage then
-                                    let! content = responsesContent blobs systemParts
-
-                                    return
-                                        box
-                                            {| ``type`` = "message"
-                                               role = "developer"
-                                               content = content |}
-                                        :: recentInput,
-                                        ""
-                                else
-                                    return recentInput, systemText
-                        }
-
-                    let body =
-                        responsesBodyWith
-                            target.dialect
-                            (target.cacheKey systemText)
-                            model
-                            instructions
-                            input
-                            (responsesTools prompt.catalog)
-                            target.maxTokens
-                            reasoningEffort
-
-                    let url = target.baseUrl.TrimEnd '/' + "/responses"
-                    // Authentication is resolved inside sendOnce after body compression, at the last application-controlled
-                    // boundary before SendAsync. This send is deliberately single-shot: credential rejection belongs to this
-                    // model attempt and cannot authorize another model dispatch.
+                let! recentInput =
                     match target.dialect with
-                    | PublicApi ->
-                        return!
-                            responsesStreamReply
-                                maxResponseBytes
-                                reportUsage
-                                url
-                                target.authorize
-                                body
-                                target.compressRequest
-                                ct
+                    | PublicApi -> responsesInput blobs prompt.recent
                     | ChatGptStandard
-                    | ChatGptLite ->
+                    | ChatGptLite -> chatGptInput blobs prompt.recent
+
+                let systemParts = Assemble.systemParts prompt
+                let systemText = Format.partsText systemParts
+
+                let hasSystemImage =
+                    systemParts
+                    |> List.exists (function
+                        | Image _ -> true
+                        | Text _
+                        | Referenced _ -> false)
+
+                let! input, instructions =
+                    task {
+                        match target.dialect with
+                        | ChatGptLite ->
+                            if List.isEmpty systemParts then
+                                return recentInput, ""
+                            else
+                                let! content = responsesContent blobs systemParts
+
+                                return
+                                    box
+                                        {| ``type`` = "message"
+                                           role = "developer"
+                                           content = content |}
+                                    :: recentInput,
+                                    ""
+                        | PublicApi
+                        | ChatGptStandard ->
+                            if hasSystemImage then
+                                let! content = responsesContent blobs systemParts
+
+                                return
+                                    box
+                                        {| ``type`` = "message"
+                                           role = "developer"
+                                           content = content |}
+                                    :: recentInput,
+                                    ""
+                            else
+                                return recentInput, systemText
+                    }
+
+                let body =
+                    responsesBodyWith
+                        target.dialect
+                        (target.cacheKey systemText)
+                        model
+                        instructions
+                        input
+                        (responsesTools prompt.catalog)
+                        target.maxTokens
+                        reasoningEffort
+
+                let url = target.baseUrl.TrimEnd '/' + "/responses"
+                // Blob reads have no cancellation channel; fence their completed request before provider IO.
+                ct.ThrowIfCancellationRequested()
+
+                match target.dialect with
+                | PublicApi ->
+                    // Authentication is resolved inside sendOnce at the last application-controlled boundary before IO.
+                    return!
+                        responsesStreamReply
+                            maxResponseBytes
+                            reportUsage
+                            url
+                            httpAuthorize
+                            body
+                            target.compressRequest
+                            ct
+                | ChatGptStandard
+                | ChatGptLite ->
+                    match chatGptState with
+                    | None -> return invalidOp "ChatGPT transport state is missing"
+                    | Some state ->
+                        let lite = target.dialect = ChatGptLite
+
+                        let turn =
+                            prompt.recent
+                            |> List.rev
+                            |> List.tryPick (fun message ->
+                                match message.role, message.source with
+                                | User _, Some source -> Some source
+                                | _ -> None)
+
                         return!
-                            codexStreamReply
-                                maxResponseBytes
-                                reportUsage
-                                url
-                                target.authorize
-                                body
-                                target.compressRequest
-                                ct
-                } }
+                            withChatGptSession state ct (fun sessionToken ->
+                                task {
+                                    let httpReply () =
+                                        chatGptHttpReplyUnderLease
+                                            state
+                                            turn
+                                            maxResponseBytes
+                                            reportUsage
+                                            url
+                                            httpAuthorize
+                                            body
+                                            target.compressRequest
+                                            sessionToken
+
+                                    match state.webSocketReuseMilliseconds with
+                                    | None -> return! httpReply ()
+                                    | Some _ ->
+                                        match!
+                                            chatGptWebSocketReplyUnderLease
+                                                state
+                                                turn
+                                                lite
+                                                maxResponseBytes
+                                                reportUsage
+                                                url
+                                                target.authorize
+                                                body
+                                                sessionToken
+                                        with
+                                        | Some response -> return response
+                                        | None -> return! httpReply ()
+                                })
+            }
+
+        let client =
+            { binding = modelBinding target.provider model target.baseUrl target.bindingKey
+              respond = respond }
+
+        let close () =
+            chatGptState |> Option.iter closeChatGptSessionState
+
+        client, close
 
     let create
         (model: string)
@@ -992,7 +1739,7 @@ module OpenAiResponses =
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
         : ModelClient =
-        makeModel
+        makeModelSession
             { dialect = PublicApi
               provider = "openai-responses"
               baseUrl = baseUrl
@@ -1004,22 +1751,25 @@ module OpenAiResponses =
               bindingKey = key
               cacheKey = cacheKeyOf
               maxTokens = maxTokens
-              compressRequest = false }
+              compressRequest = false
+              webSocketReuseMilliseconds = None }
             model
             maxResponseBytes
             blobs
             reasoningEffort
             reportUsage
+        |> fst
 
-    let createChatGpt
+    let internal createChatGptSession
         (model: string)
         (maxResponseBytes: int)
+        (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
         (blobs: BlobStore)
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
-        : ModelClient =
-        makeModel
+        : ModelClient * (unit -> unit) =
+        makeModelSession
             { dialect = ChatGptStandard
               provider = "openai-chatgpt"
               baseUrl = chatGptBaseUrl
@@ -1027,39 +1777,33 @@ module OpenAiResponses =
               bindingKey = source.bindingKey
               cacheKey = fun _ -> source.sessionId
               maxTokens = None
-              compressRequest = true }
+              compressRequest = true
+              webSocketReuseMilliseconds = chatGptWebSocketReuseMilliseconds maxCallDuration }
             model
             maxResponseBytes
             blobs
             reasoningEffort
             reportUsage
 
-    let createChatGptLite
+    let internal createChatGptLiteSession
         (model: string)
         (maxResponseBytes: int)
+        (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
         (blobs: BlobStore)
         (reasoningEffort: string option)
         (reportUsage: string -> unit)
-        : ModelClient =
-        let authorize ct =
-            task {
-                let! authorization = source.authorize ct
-
-                return
-                    { authorization with
-                        headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
-            }
-
-        makeModel
+        : ModelClient * (unit -> unit) =
+        makeModelSession
             { dialect = ChatGptLite
               provider = "openai-chatgpt-lite"
               baseUrl = chatGptBaseUrl
-              authorize = authorize
+              authorize = source.authorize
               bindingKey = source.bindingKey
               cacheKey = fun _ -> source.sessionId
               maxTokens = None
-              compressRequest = true }
+              compressRequest = true
+              webSocketReuseMilliseconds = chatGptWebSocketReuseMilliseconds maxCallDuration }
             model
             maxResponseBytes
             blobs
