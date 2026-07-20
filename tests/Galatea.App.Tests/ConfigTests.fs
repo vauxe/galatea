@@ -949,6 +949,9 @@ let tests =
                     "Layout path helpers: looksLikePath classifies name vs path, expandHome expands a leading tilde"
                     ``Layout path helpers: looksLikePath classifies name vs path, expandHome expands a leading tilde``
                 testCase
+                    "Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)"
+                    ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)``
+                testCase
                     "Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)"
                     ``Config.parseTools reads an explicit shell + shellArgs; absent leaves them empty (resolved later)``
                 testCase
@@ -965,9 +968,6 @@ let tests =
                 testCase
                     "Config.loadOwnerFiles requires an explicitly selected file instead of falling back"
                     ``Config.loadOwnerFiles requires an explicitly selected file instead of falling back``
-                testCase
-                    "Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)"
-                    ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a path verbatim; the store keys by (role, project)``
                 testCase
                     "Genesis requires the seed constitution — a missing seed fails before starting without a constitution"
                     ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution``
