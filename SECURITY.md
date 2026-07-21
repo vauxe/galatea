@@ -1,49 +1,50 @@
 # Security
 
-Galatea is self-hosted, with no shared service or repository telemetry. Security
-depends on the reach and provider access configured by the owner.
+Galatea is self-hosted and has no shared service or repository telemetry.
+Security depends on the provider and tool authority granted by the owner.
 
 ## Current Boundaries
 
-- Provider keys come from environment variables named by `keyEnv`; config stores
-  names, not raw keys. Keep real config and environment files out of git.
-- External tool reach is opt-in. Selecting a model provider is separate: it
-  authorizes provider cost and disclosure of the assembled frame, not tool reach.
-- Configured skill directories are explicit local reads available to the `skill`
-  built-in tool; they are not external-tool access grants.
-- Galatea exposes no built-in raw filesystem tool. Path-string checks are not a
-  security boundary; any future project-owned filesystem tool requires OS-backed
-  confinement. An owner-mounted MCP server may still expose filesystem reach
-  under that adapter's trust boundary.
-- `run` and stdio MCP are currently unconfined. They execute with this process's
-  privileges and can reach or modify the instance store. The single-writer lock
-  coordinates Galatea processes; it is not a defense against same-identity
-  arbitrary code. `run` requires `"unconfined": true` and emits a startup
-  warning. Streamable HTTP MCP endpoints are owner-trusted.
-- Tool and provider output is untrusted content even when attributed and
-  bounded; it may be false, stale, or prompt-injecting.
+- Config stores environment-variable names from `keyEnv`, never raw provider
+  keys. Keep real config and environment files out of git.
+- Provider authority is separate from tool authority. Selecting a provider
+  authorizes frame disclosure and provider cost; it grants no tool reach.
+- A configured skills directory is an explicit local read for the built-in
+  `skill` tool, not an external-tool grant.
+- Galatea has no built-in raw filesystem tool. Path checks are not confinement.
+  A future project-owned filesystem tool requires an OS-backed boundary. An
+  owner-mounted MCP adapter may expose filesystem access under its own trust
+  boundary.
+- `run` and stdio MCP are unconfined and execute with Galatea's OS privileges.
+  They can modify the instance store. The single-writer lock coordinates
+  Galatea processes; it does not defend against arbitrary code using the same
+  identity. `run` requires `"unconfined": true` and emits a startup warning.
+  Streamable HTTP MCP endpoints are owner-trusted.
+- Provider and tool output remains untrusted even when attributed and bounded.
+  It may be false, stale, or prompt-injecting.
 
 ## Effect Contract
 
-The binding rules are the numbered invariants in
-[ARCHITECTURE.md](ARCHITECTURE.md#invariants): a durable attempt before
-provider dispatch or effectful tool IO (I2–I3), three-state tool outcomes with
-an independent quiescence barrier and reconcile-without-replay (I3, I6), blob
-publication before reference (I4), and explicit provider/tool authority (I5).
-`Returned` proves only that the bound adapter supplied content, not that
-the content is true or its business goal succeeded (I3).
+[Architecture invariants](ARCHITECTURE.md#invariants) own the binding rules:
 
-Implemented and deferred boundaries are listed in
-[README.md § Current Status](README.md#current-status). The current unconfined
-process boundary and the evidence rules for any future sandbox backend are in
-[docs/sandbox.md](docs/sandbox.md).
+- durable attempt before provider dispatch or effectful tool IO (I2–I3);
+- three-state tool outcomes, independent quiescence, and reconcile without
+  replay (I3, I6);
+- blob publication before reference (I4);
+- explicit provider and tool authority (I5).
+
+`Returned` proves only that the bound adapter supplied content. It does not
+prove the content is true or that the intended business result occurred.
+
+[README Current Status](README.md#current-status) separates implemented and
+deferred boundaries. [Sandbox Boundary](docs/sandbox.md) describes current
+unconfined execution and requirements for a future managed backend.
 
 ## Reporting
 
-Report vulnerabilities privately through GitHub private vulnerability
-reporting. Include:
+Use GitHub private vulnerability reporting. Include:
 
-- commit or version,
-- tool access and provider config shape,
-- minimal reproduction,
+- commit or version;
+- provider and tool config shape;
+- minimal reproduction;
 - expected and observed behavior.

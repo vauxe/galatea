@@ -1,13 +1,16 @@
 # Contributing
 
-Start with [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md). `ARCHITECTURE.md` is the design source; `AGENTS.md` carries contributor and agent guardrails plus the build, test, and run commands. If documentation and code disagree, fix the docs or review the code as a bug.
+Read [ARCHITECTURE.md](ARCHITECTURE.md) for the design contract and
+[AGENTS.md](AGENTS.md) for workflow, build, test, and run instructions. Treat a
+code/document mismatch as a bug: correct whichever side is wrong.
 
-## Review and Commits
+## Before A Commit
 
-Before committing:
-
-- Run the relevant tests; the full suite should be green before commit.
-- For provider-wire changes, live-verify against the real provider when practical, or state why it was not run.
-- Review from a fresh-context, adversarial stance and fix root causes, not symptoms.
-
-Use clear conventional commit subjects such as `feat(...)`, `fix(...)`, `refactor(...)`, `test(...)`, or `docs(...)`. Never commit `galatea.config.json`, real secrets, or generated local stores.
+- Run relevant tests; the full suite should pass before commit.
+- For provider-wire changes, test the real provider when practical. Otherwise,
+  record why live verification was skipped.
+- Review the change once from a fresh, adversarial context. Fix root causes, not
+  symptoms.
+- Use a clear conventional subject such as `feat(...)`, `fix(...)`,
+  `refactor(...)`, `test(...)`, or `docs(...)`.
+- Never commit `galatea.config.json`, real secrets, or generated local stores.
