@@ -1,189 +1,200 @@
 # Memory Design
 
-This note specifies current App-owned memory and recall behavior. Deferred work
-is listed in [README.md](../README.md#current-status). Only exact history
-reachability is a substrate invariant; curation and pinning are application
-policy.
+This note describes current App-owned memory and recall behavior.
+[README.md](../README.md#current-status) lists deferred work. Exact history
+reachability is a substrate invariant; curation and pinning are App policy.
 
 ## Principle
 
-The model is stateless and the context window is finite. Therefore:
+The model is stateless and its context window is finite. Therefore:
 
-- anything omitted from a bounded frame must remain reachable from authoritative
-  history,
-- semantic history is the lossless semantic record,
-- the current memory set must be rebuildable from the authoritative genesis
-  baseline plus journaled edits,
-- reads must return real content or honest emptiness,
-- the runtime must not summarize or rank importance on the model's behalf.
+- omitted frame content must remain reachable from authoritative history;
+- semantic history is the lossless semantic record;
+- the current memory set must rebuild from genesis plus journaled edits;
+- reads return real content or honest emptiness;
+- Runtime does not summarize or rank importance for the model.
 
 ## Shape
 
-| layer | role |
+| layer | purpose |
 |---|---|
-| genesis baseline | authoritative SQLite copy of the constitution and optional initial profile, with source provenance |
-| semantic history | append-only `Input`, `Reply`, and `ToolResolved` events; the agent's experience |
-| operational records | attempts, authority/catalog revisions, provider artifacts, delivery, and runtime failure; not agent experience |
-| current memory set | an App-owned map folded from the optional genesis profile plus successful journaled memory edits; pinned entries form standing material supplied to Core |
-| projected messages | append-order model-facing view derived from closed semantic groups |
-| recent window | bounded tail assembled for the next model call |
-| search index | deferred derived index; never source of truth |
+| genesis baseline | Authoritative SQLite copy of the constitution and optional initial profile, including source provenance. |
+| semantic history | Append-only `Input`, `Reply`, and `ToolResolved` events: the agent's experience. |
+| operational records | Attempts, authority and catalog revisions, provider artifacts, delivery, and runtime failures. These are not agent experience. |
+| current memory set | App-owned map folded from the optional genesis profile and successful journaled edits. Pinned entries become standing material. |
+| projected messages | Append-order model view derived from closed semantic groups. |
+| recent window | Bounded tail assembled for the next model call. |
+| search index | Deferred derived index; never a source of truth. |
 
-SQLite genesis and semantic history determine the current memory set. Files under
-`memory/` are repaired human-readable projections only; deleting, corrupting, or
-editing one cannot change the live frame or recall view. A correction goes
-through a journaled tool call; the old value remains reachable through history.
-The call records the complete edit intent. The current set advances only when a
-`Returned` `ToolResolved` closes that exact recorded memory call. The App parses
-the recorded arguments with the same function used for execution and applies
-the resulting edit at the terminal semantic record's commit time. No second
-result type duplicates the call lineage. The live map and files advance
-after semantic commit and rebuild from the same fold on restart.
+SQLite genesis and semantic history determine the current memory set. Files
+under `memory/` are repairable, human-readable projections. Deleting, corrupting,
+or editing them cannot change the live frame or recall results.
+
+A correction must use a journaled memory tool call, so the previous value stays
+reachable in history. The call records the complete edit intent. The current set
+changes only when a `Returned` `ToolResolved` closes that exact call. App parses
+the recorded arguments with the same function used during execution and applies
+the edit at the terminal semantic record's commit time. This avoids a second
+result type with separate lineage. After commit, App updates the live map and
+files; restart rebuilds both from the same fold.
 
 ## Tools
 
-- `remember`: append or update a memory entry. An optional `id` upserts in
-  place; an optional `pin` furnishes the entry into every model call's frame.
-  Omission preserves an existing entry's pin; a new non-profile entry defaults
-  to unpinned, while `profile` remains pinned. An omitted id is the lowercase
-  SHA-256 address of the complete structured content. Identical content and pin
-  state make a redrive a no-op; an explicit pin change still applies. A
-  SHA-256-shaped id cannot be rebound to different content. Other explicit ids
-  are mutable opaque memory keys, not path fragments; accepted ids use only
-  letters, digits, `_`, and `-`, with a bounded length. The reserved id
-  `profile` is the pinned standing self-entry whenever it exists; `pin:false`
-  can unpin only non-profile entries. Any memory edit whose resulting entry is
-  pinned is refused before commit if it would violate `FrameFit`.
-- `retire`: remove a current curated item (its pin goes with it).
-- `recall`: read current memory items or raw history by exact filters.
+| tool | behavior |
+|---|---|
+| `remember` | Creates or updates one entry. Optional `id` selects the entry; optional `pin` controls whether it appears in every frame. |
+| `retire` | Removes an entry and its pin from the current set. History remains intact. |
+| `recall` | Reads current memory, semantic history, blobs, or provider artifacts through exact filters. |
 
-The current build exposes no project-owned raw filesystem tool. Curation goes
-through memory tools so every accepted change has semantic evidence; an
-owner-mounted MCP adapter is separate external reach.
+`remember` follows these rules:
+
+- Omitting `pin` preserves the pin of an existing entry. A new non-profile entry
+  defaults to unpinned. `profile` remains pinned.
+- Omitting `id` uses the lowercase SHA-256 address of the complete structured
+  content. Repeating identical content and pin state is a no-op; an explicit pin
+  change still applies.
+- A SHA-256-shaped ID cannot be rebound to different content.
+- Other explicit IDs are mutable opaque keys, not path fragments. They contain
+  only letters, digits, `_`, and `-`, with a bounded length.
+- Reserved ID `profile` is the pinned standing self-entry whenever it exists.
+  `pin:false` can unpin only non-profile entries.
+- If the resulting entry is pinned, App checks `FrameFit` before commit and
+  refuses an edit that would make the frame unschedulable.
+
+Galatea exposes no project-owned raw filesystem tool. Memory tools journal every
+accepted curation change. An owner-mounted MCP adapter is separate external
+reach.
 
 ## Recall
 
-`recall` is exact and transparent. Current continuations are exclusive positions,
-not fixed-snapshot cursors:
+`recall` is exact and transparent. Continuations are exclusive positions in the
+current data, not fixed-snapshot cursors:
 
-| scope | order and continuation |
+| scope | order | continuation |
+|---|---|---|
+| current memory | memory ID | `afterId` |
+| semantic history | descending semantic sequence | `beforeSeq` |
+| blob text | Unicode-scalar offset | `offset` / `nextOffset` |
+| blob image | whole immutable image | no paging fields |
+| provider artifact | descending reply sequence | exact `replySeq` or `beforeSeq` |
+
+Concurrent changes may move later pages. Fixed-snapshot cursors remain deferred.
+History and provider-artifact recall scan fixed-size store pages and retain only
+enough matches for one result page and its continuation. Filters never require
+loading the complete ledger.
+
+Available filters are scope-specific:
+
+| scope | filters |
 |---|---|
-| current memory | memory id; exclusive `afterId` |
-| semantic history | descending semantic sequence; exclusive `beforeSeq` |
-| blob | immutable address plus Unicode-scalar offset and length for text; supported images require no paging fields and return whole |
-| provider artifact | descending reply sequence; exact `replySeq` or exclusive `beforeSeq` |
+| current memory | `id`, `query`, `since`, `until`, `limit`, `afterId` |
+| history | `query`, `since`, `until`, `limit`, `beforeSeq`, `kind`, `source` |
+| provider artifact | `query`, `limit`, `beforeSeq`, `replySeq` |
+| blob | `hash`, `length`, `offset` |
 
-Concurrent changes can move later pages. Fixed-snapshot cursors remain deferred.
-History and provider-artifact recall scan the store in fixed-size pages and keep
-only enough matching rows to produce the requested page plus its continuation;
-filters never require materializing the complete ledger.
+Current memory is the default scope. Malformed, unknown, contradictory,
+out-of-range, or scope-inapplicable fields are refused; they are never ignored
+or broadened.
 
-Queries provide:
+Results follow these rules:
 
-- current memory set by default,
-- `scope:history` for transcript history, including memory-edit calls,
-- scope-specific filters: current memory accepts `id`, `query`, `since`,
-  `until`, `limit`, and `afterId`; history accepts `query`, `since`, `until`,
-  `limit`, `beforeSeq`, `kind`, and `source`; artifacts accept `query`, `limit`,
-  `beforeSeq`, and `replySeq`; blobs accept `hash`, `length`, and `offset`,
-- malformed, unknown, contradictory, out-of-range, or scope-inapplicable fields
-  are refused instead of being ignored or broadening the read,
-- current-memory records ordered by id, with exclusive `afterId` and
-  `nextAfterId` positions,
-- history records ordered by descending semantic sequence, with their sequence
-  included in every result,
-- an exclusive `beforeSeq` position and `nextBeforeSeq` continuation; filters
-  apply before the limit,
-- blob-bearing records retain semantic sequence and part indexes plus their
-  content-addressed image/blob handle; `scope:blob` returns a whole image only
-  when no paging fields are supplied, or bounded text content with `nextOffset`
-  continuation rather than replacing it with a summary; an offset beyond the
-  text end is refused,
-- readable provider artifacts are recalled separately by exact reply sequence
-  or an exclusive sequence cursor, with their complete view-lineage binding and provenance;
-  they are operational artifacts, not semantic reply content,
-- honest empty result when nothing matches.
+- Current-memory rows are ordered by ID and return exclusive `afterId` and
+  `nextAfterId` positions.
+- History rows are ordered by descending semantic sequence and include that
+  sequence. Filters apply before `limit`; pagination returns exclusive
+  `beforeSeq` and `nextBeforeSeq` positions.
+- Blob-bearing rows retain semantic sequence, part index, and the exact
+  content-addressed handle. `scope:blob` returns a supported image whole when no
+  paging fields are present. Text is bounded and returns `nextOffset`, never a
+  summary. An offset beyond the end is refused.
+- Provider artifacts are recalled separately by exact reply sequence or
+  exclusive cursor. Results include complete model-view lineage and provenance.
+  They are operational artifacts, not semantic reply content.
+- No match returns an honest empty result.
 
-Under `scope:history`, each semantic event projects to one or more attributed
-records, including an explicit record for an empty input, reply, or returned
-result. `source` names its origin. These are what a `kind:` / `source:`
-filter matches:
+Under `scope:history`, each semantic event becomes one or more attributed
+records. Empty input, reply, and returned result still produce an explicit
+record. `kind` and `source` filters match these values:
 
 | kind | semantic event | source |
 |---|---|---|
-| `heard` | an idempotently accepted input | the authenticated ingress principal |
-| `said` | the model's own reply text | `I` |
-| `called` | a tool call the model made (text is its args) | the tool name |
-| `noted` | a tool result | the tool name |
+| `heard` | Idempotently accepted input. | Authenticated ingress principal. |
+| `said` | Model reply text. | `I` |
+| `called` | Model-authored tool call; text is its arguments. | Tool name. |
+| `noted` | Tool result. | Tool name. |
 
-Operational attempt failure, process lifecycle, authority, and delivery records
-are available through status/owner diagnostics, not history recall as agent
-experience.
+Attempts, process lifecycle, authority, and delivery are operational evidence.
+They belong in status or owner diagnostics, not history recall.
 
-Semantic `search` is deferred; do not add a speculative embedding port without
-a concrete tool, backend, and authority contract.
+Semantic `search` is deferred. Do not add an embedding port without a concrete
+tool, backend, and authority contract.
 
 ## Overflow
 
-Closed-group elision and lossless blob projection are invariant I4 in
-[ARCHITECTURE.md](../ARCHITECTURE.md#invariants). Locally that means: the
-runtime retains only the newest complete-group suffix that can still contribute
-to a frame and never trims durable semantic history; a trimmed view records the
-exact omitted prefix in semantic-sequence coordinates. Recovery validates
-history and model-attempt lineage in bounded pages, while projection rebuilds
-use a streaming store fold. There is no fixed semantic-content threshold — every
-input, model response, and tool result is tested as an actual Core-frame
-candidate before commit.
+Invariant I4 in [ARCHITECTURE.md](../ARCHITECTURE.md#invariants) owns
+closed-group elision and lossless blob projection. Locally:
+
+- Runtime keeps only the newest complete-group suffix that can contribute to a
+  frame. It never trims durable semantic history.
+- A trimmed view records the exact omitted prefix in semantic-sequence
+  coordinates.
+- Recovery validates history and model-attempt lineage in bounded pages.
+  Projection rebuilds stream over the store.
+- There is no fixed semantic-content threshold. Every input, model response,
+  and tool result is tested as an actual Core frame candidate before commit.
 
 ## Furnishing
 
-The App folds every pinned entry into opaque `StandingMaterial`, so a new or
-resumed model call receives its standing facts without depending on a first
-recall. Core measures and orders that value but does not choose, parse, or edit
-memory. The owner-seeded profile remains pinned; the model controls other pins.
-Standing material is never trimmed or ranked.
+App folds every pinned entry into opaque `StandingMaterial`. New and resumed
+model calls therefore receive standing facts without first calling `recall`.
+Core measures and orders this value but does not choose, parse, or edit memory.
+The owner-seeded profile remains pinned; the model controls other pins. Standing
+material is never trimmed or ranked.
 
-`FrameFit` uses Core's deterministic UTF-16-based charge. A length-prefixed
-field of length `n` costs `digits(n) + 1 + n` (the length of `n:value`); the
-same rule recursively charges standing content, projected messages, catalogs,
-tool data, and artifacts. The frame total is the plain sum of its system,
-elision, recent, and catalog charges. An image costs its metadata plus `4096 +
-4 × byteLength`. Accumulation stops at `Int32.MaxValue + 1`, a sentinel
-strictly above every legal budget, so overflow cannot compare equal to the
-largest budget. This is a provider-independent fit metric, not a token
-estimate; `contextWindow × 3` only selects its heuristic envelope.
+`FrameFit` uses Core's deterministic UTF-16 charge:
 
-Provider continuation payloads persist with separate digest and UTF-16 length
-metadata. Runtime scans that payload-free metadata newest-first and materializes only
+- A length-prefixed field of length `n` costs `digits(n) + 1 + n`, the length of
+  `n:value`. The rule applies recursively to standing content, projected
+  messages, catalogs, tool data, and artifacts.
+- Frame charge is the sum of system, elision, recent, and catalog charges.
+- An image costs its metadata plus `4096 + 4 × byteLength`.
+- Accumulation stops at `Int32.MaxValue + 1`, a sentinel above every legal
+  budget, so overflow cannot equal the largest budget.
+
+This metric is provider-independent, not a token estimate.
+`contextWindow × 3` only selects its heuristic envelope.
+
+Provider continuation payloads store separate digest and UTF-16 length
+metadata. Runtime scans payload-free metadata newest-first and loads only
 compatible payloads whose aggregate raw length fits the frame envelope. The
-first compatible payload outside the envelope remains a length-only cutoff;
-Core charges it while selecting the newest complete-group suffix, so bounded
-reading cannot turn a required continuation into an artifact-free message.
+first compatible payload outside the envelope remains as a length-only cutoff.
+Core charges that cutoff while choosing the newest complete-group suffix, so a
+bounded read cannot silently remove a required continuation.
 
 The progress reserve charges the canonical minimal lossless content handle,
-maximum semantic/elision coordinates, and maximum bounded `Principal`, then
-admits the larger of the independently meaningful input and reply frontiers.
-The App checks it when admitting genesis, publishing a catalog, and editing
-resulting pinned material. A change that would make the standing frame
-unschedulable is refused without changing memory. Provider-native token/request
-fit is deferred; provider rejection leaves the model step due and preserves all
-content.
+maximum semantic and elision coordinates, and maximum bounded `Principal`. It
+then admits the larger of the independently meaningful input and reply
+frontiers. App checks this reserve when admitting genesis, publishing a catalog,
+or changing pinned material. An unschedulable change is refused without changing
+memory.
 
-Only the recent tail shrinks to fit the budget. A multi-tool reply reserves room
-for a minimal result for every accepted call; each real result is admitted while
-preserving that closed-group invariant. If even a handle-only candidate cannot
-fit, the operation stops without committing fabricated semantic history. The
-working context is not separately furnished; recent messages carry it.
+Provider-native token and request fit remain deferred. Provider rejection leaves
+the model step due and preserves all content.
 
-For a returned memory edit, the normalized edit derived from the recorded call
-is admitted against the prospective pinned frame and the complete current
-candidate group. The live map advances only after that exact `ToolResolved`
-commits; a fixed standing-frame reserve is not used as a substitute for this
+Only the recent tail shrinks to fit. A multi-tool reply reserves room for a
+minimal result for every accepted call. Each real result must preserve that
+closed-group invariant. If even a handle-only candidate cannot fit, the
+operation stops without fabricating semantic history. Recent messages already
+carry the working context; it is not furnished separately.
+
+For a returned memory edit, App derives the normalized edit from the recorded
+call and tests it against both the prospective pinned frame and the complete
+current candidate group. The live map changes only after that exact
+`ToolResolved` commits. A fixed standing-frame reserve cannot replace this
 check.
 
-Blob address binding and read verification follow invariant I4.
+Blob address binding and read verification follow I4.
 
-A `spawn` child has its own curated memory; parent memory is not implicitly
-shared, and the scratch store is deleted after successful rest and join. The
-spawn contract is in
+A `spawn` child has separate curated memory. Parent memory is not shared
+implicitly. After successful rest and join, App deletes the scratch store. See
 [Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn).
