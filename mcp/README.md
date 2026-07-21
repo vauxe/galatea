@@ -1,68 +1,74 @@
 # Project MCP Servers
 
 This directory contains MCP servers shipped with Galatea. They are external
-adapters mounted through an `mcp` tool access entry and outside Semantic Core.
+adapters mounted through an `mcp` tool entry and remain outside Core.
 
-An `mcp` access entry is an activation candidate for either a stdio command or
-an MCP Streamable HTTP URL. Use exactly one of `command` or `url`; `args` applies
-only to stdio `command`. A stdio server is currently a local unconfined process
-with full process privileges and instance-store reach. A Streamable HTTP
-endpoint is owner-trusted and outside Galatea's process-confinement boundary. In
-both cases, discovery and tool results are untrusted input. Mount only servers,
-commands, and endpoints you trust.
+Each entry selects exactly one transport:
 
-When no durable tool effect awaits reconciliation, the current build mounts
-configured servers synchronously at startup and publishes only successful
-discovery results in the startup catalog. Otherwise it skips MCP activation and
-catalog publication so startup reach cannot overtake the unresolved effect.
-Discovered tools publish as `<prefix>_<tool>` under the naming rule in
-[layout-and-config.md § Tool Access](../docs/layout-and-config.md#tool-access).
-Durable dynamic activation, hot publication, drain, and crash reconciliation
-remain deferred; see [README Current Status](../README.md#current-status).
+- stdio: `command` plus optional `args`;
+- Streamable HTTP: absolute `url`.
+
+A stdio server is an unconfined local process with Galatea's privileges and
+instance-store reach. An HTTP endpoint is owner-trusted and outside Galatea's
+process boundary. Discovery and results are untrusted on both transports. Mount
+only servers, commands, and endpoints you trust.
+
+When no durable tool effect awaits reconciliation, Galatea mounts servers
+synchronously at startup and publishes only successful discoveries. Otherwise
+it skips MCP activation, so new reach cannot overtake the unresolved effect.
+Tools publish as `<prefix>_<tool>` under the
+[tool naming rules](../docs/layout-and-config.md#tool-access).
+
+Dynamic activation, hot publication, draining, and crash reconciliation remain
+deferred; see [README Current Status](../README.md#current-status).
 
 ## Protocol
 
-In-repo servers are standalone stdio JSON-RPC 2.0 processes:
+In-repository servers are standalone stdio JSON-RPC 2.0 processes:
 
-- requests/responses over stdin/stdout,
-- diagnostics on stderr,
-- `initialize`, `tools/list`, and `tools/call` supported by the reusable server module,
-- complete protocol messages capped at 16 MiB and at most one active tool call.
+- requests and responses use stdin/stdout;
+- diagnostics use stderr;
+- the reusable server module supports `initialize`, `tools/list`, and
+  `tools/call`;
+- each complete message is limited to 16 MiB;
+- at most one tool call is active.
 
-Galatea can also mount owner-trusted MCP Streamable HTTP endpoints through `url`; responses may be JSON or `text/event-stream`.
-The App applies its configured MCP call deadline to both transports. The byte
-limit applies to one stdio message, one HTTP JSON body, or the aggregate body of
-one HTTP SSE response; an oversized or malformed response fails the mount or
-call rather than entering semantic history as a partial value.
-On either transport the client answers the base `ping` request, returns a
-JSON-RPC error for unsupported server-initiated methods, and bounds reverse
-requests while keeping them correlated with their originating call.
-If a stateful HTTP server rejects an expired session with 404, that call is not
-replayed; the next owner-initiated call starts a new session first.
+Galatea also mounts owner-trusted Streamable HTTP endpoints. Responses may be
+JSON or `text/event-stream`. Both transports use the configured MCP call
+deadline. The 16 MiB limit applies to one stdio message, one HTTP JSON body, or
+the aggregate body of one HTTP SSE response. An oversized or malformed response
+fails as a whole; no partial value enters semantic history.
 
-Factor the reusable module into a shared library when a second in-repo server needs it.
+On either transport, the client:
+
+- answers base `ping` requests;
+- returns a JSON-RPC error for unsupported server-initiated methods;
+- bounds reverse requests and correlates each with its originating call.
+
+If an HTTP server rejects an expired session with 404, Galatea does not replay
+that call. The next owner-initiated call first creates a new session.
+
+Move the reusable module into a shared library when a second in-repository
+server needs it.
 
 ## `Galatea.Mcp.ClaudeCode`
 
-Wraps the Claude Code CLI as delegable tools:
+This server wraps the owner's installed Claude Code CLI:
 
-- `claude`: start a one-shot task and return the answer plus `session_id` and
-  resolved `cwd` lines.
-- `claude_reply`: continue a prior Claude session using both returned values.
+- `claude` starts one task and returns the answer plus `session_id` and resolved
+  `cwd` lines;
+- `claude_reply` continues a session using both returned values.
 
-It runs the owner's installed `claude` binary. It does not log in, impersonate, or manage credentials.
+The server does not log in, impersonate a user, or manage credentials.
 
-Environment:
+| environment variable | default | purpose |
+|---|---|---|
+| `GALATEA_CLAUDE_BIN` | `claude` | Claude executable path. |
+| `GALATEA_CLAUDE_TIMEOUT_SECONDS` | `600` | Subprocess timeout in seconds. |
 
-- `GALATEA_CLAUDE_BIN`: binary path, default `claude`.
-- `GALATEA_CLAUDE_TIMEOUT_SECONDS`: subprocess timeout, default `600`.
-
-Prompts are written to the CLI's redirected stdin (never argv or the MCP JSON-RPC
-stream) under Galatea's decimal 10 MB piped-input boundary. Claude stdout and stderr
-are each captured under the same 16 MiB bound. An overflow or malformed UTF-8
-stream fails the tool result as a whole.
-
-Example tool access entry:
+Prompts go to redirected stdin, never argv or the MCP JSON-RPC stream, under a
+decimal 10 MB piped-input limit. Stdout and stderr each have a 16 MiB limit.
+Overflow or malformed UTF-8 fails the complete result.
 
 ```jsonc
 {
@@ -75,7 +81,9 @@ Example tool access entry:
 
 ## Codex
 
-No in-repo server is needed for Codex. The Codex CLI server exposes `codex` to start a session plus a reply/continue tool carrying `threadId`; list mounted tools for the exact reply tool name. Mount it directly:
+Codex needs no in-repository wrapper. Its MCP server exposes `codex` to start a
+session and a reply/continue tool carrying `threadId`. List mounted tools to get
+the exact reply tool name.
 
 ```jsonc
 {
@@ -86,7 +94,7 @@ No in-repo server is needed for Codex. The Codex CLI server exposes `codex` to s
 }
 ```
 
-MCP Streamable HTTP endpoint entry:
+Example Streamable HTTP entry:
 
 ```jsonc
 {

@@ -1,73 +1,68 @@
 # Sandbox Boundary
 
-Status: no managed sandbox backend is implemented. This note records the
-current trust boundary, why weaker mechanisms are rejected, and the evidence
-rules any future backend must satisfy. Interface signatures and platform
-mechanisms are deliberately not specified until implementation starts.
+Status: Galatea has no managed sandbox backend. This note defines the current
+trust boundary and the evidence a future backend must provide. It deliberately
+does not choose interfaces or platform mechanisms before implementation begins.
 
 ## Current Boundary
 
-A local process is arbitrary code on the owner's machine: it can read files,
-inherit handles, use local IPC, spawn descendants, consume resources, and
-outlive one request. A meaningful sandbox therefore constrains the complete
-process set at an OS boundary — nothing weaker counts as enforcement.
+A local process is arbitrary code running with the owner's OS identity. It can
+read files, inherit handles, use local IPC, start descendants, consume
+resources, and outlive a request. A sandbox counts as enforcement only when it
+constrains the complete process set at an OS boundary.
 
-Until that exists:
+Until that boundary exists:
 
-- `run`, pipe-backed process sessions, and stdio MCP execute unconfined under
-  Galatea's OS identity. Configuration makes this explicit: a `run` entry is
-  accepted only with the literal `unconfined: true`, so the owner asserts the
-  missing boundary rather than inheriting it silently.
-- Unconfined adapters share Galatea's identity and can modify the instance
-  store; strong store integrity begins only at an OS boundary (I6 in
-  [ARCHITECTURE.md](../ARCHITECTURE.md#invariants)).
-- Streamable HTTP MCP accepts one owner-selected absolute `http` or `https`
-  URL, sends every request only to that exact URL, and disables redirects. It
-  uses platform DNS/address selection and TLS validation; Galatea adds call
-  deadlines, complete-response byte limits, protocol/session-id validation,
-  and exact JSON-RPC response correlation across initialize, discovery, calls,
-  resources, prompts, and SSE. It does not implement an IP allowlist, DNS
-  pinning, or application authentication. The endpoint and downstream effects
-  remain owner-trusted.
-- Path-string `fs_*` tools are rejected at configuration time. A path string
-  plus root check cannot enforce filesystem authority across links,
-  hardlinks, mounts, and races, so no such tool exists until an OS-backed
-  boundary can actually enforce one — and that boundary must be able to
-  exclude every protected Galatea store by any supported alias.
+- `run`, pipe-backed sessions, and stdio MCP are unconfined. A `run` config must
+  contain literal `unconfined: true`, making the missing boundary explicit.
+- Unconfined adapters can modify the instance store. Strong store integrity
+  begins only at an OS boundary; see I6 in
+  [ARCHITECTURE.md](../ARCHITECTURE.md#invariants).
+- Streamable HTTP MCP sends requests only to one owner-selected absolute
+  `http` or `https` URL and does not follow redirects. Platform DNS, address
+  selection, and TLS validation still apply. Galatea adds deadlines,
+  complete-response byte limits, protocol and session-ID validation, and exact
+  JSON-RPC correlation across initialization, discovery, calls, resources,
+  prompts, and SSE. It adds no IP allowlist, DNS pinning, or application
+  authentication. The endpoint and its effects remain owner-trusted.
+- Galatea rejects path-based `fs_*` tools. A path and root check cannot enforce
+  authority across links, hardlinks, mounts, and races. Any future OS boundary
+  must exclude every protected Galatea store through every supported alias.
 - An executor, container CLI, or remote runner is an adapter, not proof of
-  confinement; its local launcher is itself confined or unconfined, and
-  owner-visible status must report which effects Galatea enforces versus
-  another system.
+  confinement. Its launcher is still either confined or unconfined. Status must
+  distinguish Galatea-enforced controls from controls supplied elsewhere.
 
 ## Rules For A Future Managed Backend
 
-- Managed and unconfined execution preserve the same model-facing tool name,
-  schema, arguments, shell behavior, streams, and exit-status semantics; they
-  differ only in granted authority and enforcement evidence.
-- A backend enforces the complete requested authority profile or reports it
-  unsupported; an unavoidable allowance outside a requested row makes that
-  row unsupported. Managed never degrades to unconfined.
-- Profile compilation receives every protected Galatea store; a filesystem
-  grant that reaches a protected store by any supported alias is invalid.
-- A stdio MCP server is one activation-scoped local process: initialization
-  and discovery run inside its selected boundary, the boundary stays active
-  for the server lifetime, and discovery is never retried with weaker
-  authority.
-- A future durable spawn child needs its own profile compilation, stdio MCP
-  activation, backend session, and protected-store membership; the current
-  child is delegation inside the parent's unconfined process
-  ([Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn)).
-- The generic catalog, attempt, and quiescence rules of
-  [ARCHITECTURE.md](../ARCHITECTURE.md#invariants) apply unchanged. The
-  process layer adds only evidence mapping: a completed exit (including
-  nonzero) is `Returned`; proven non-start with contained, cleaned partial
-  setup is `Refused`; timeout, cleanup uncertainty, lost response, or
-  boundary-integrity loss after attempt opening is `Uncertain`. Partial
-  stdout/stderr are diagnostic evidence, never a completed result or proof of
-  non-execution.
-- Recovery reconciles from durable pre-IO attempt identity and never starts
-  the target again (I6); authority changes create a new profile and
-  boundary — running processes never gain authority in place.
-- Call timeout, session close, MCP unmount, and App shutdown terminate the
-  complete contained process set within a bounded cleanup deadline
-  independent of caller cancellation.
+- Managed and unconfined execution expose the same model-facing tool name,
+  schema, arguments, shell behavior, streams, and exit status. Only authority
+  and enforcement evidence differ.
+- A backend either enforces the complete requested authority profile or reports
+  it unsupported. Any unavoidable extra allowance makes the affected row
+  unsupported. Managed execution never falls back to unconfined execution.
+- Profile compilation receives every protected Galatea store. A filesystem
+  grant is invalid if any supported alias can reach one of those stores.
+- One stdio MCP server is one activation-scoped process. Initialization and
+  discovery run inside the selected boundary, which remains active for the
+  server lifetime. Discovery never retries with weaker authority.
+- A future durable `spawn` child needs its own profile compilation, stdio MCP
+  activation, backend session, and protected-store membership. The current
+  child delegates inside the parent's unconfined process; see
+  [Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn).
+- Architecture catalog, attempt, and quiescence rules still apply. The process
+  layer maps evidence as follows:
+
+  | evidence | outcome |
+  |---|---|
+  | completed exit, including nonzero | `Returned` |
+  | proven non-start plus contained and cleaned partial setup | `Refused` |
+  | timeout, uncertain cleanup, lost response, or boundary-integrity loss after attempt opening | `Uncertain` |
+
+  Partial stdout or stderr is diagnostic evidence. It is never a completed
+  result or proof of non-execution.
+- Recovery starts from durable pre-IO attempt identity and never restarts the
+  target (I6). Authority changes create a new profile and boundary; a running
+  process never gains authority in place.
+- Call timeout, session close, MCP unmount, and App shutdown terminate the whole
+  contained process set within a bounded cleanup deadline independent of caller
+  cancellation.

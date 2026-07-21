@@ -1,18 +1,12 @@
 # Design Notes
 
-Long-form design notes live here so the repository root can stay focused on
-quick start, project status, and contributor policy.
+Read [ARCHITECTURE.md](../ARCHITECTURE.md) first. It owns cross-cutting terms and
+invariants. These notes describe current subsystem mechanics and tunable limits;
+they do not redefine the architecture. Explicitly deferred work is tracked in
+[README.md](../README.md#current-status).
 
-Read [../ARCHITECTURE.md](../ARCHITECTURE.md) first when a term is unclear.
-That file owns cross-cutting invariants; notes here add only subsystem-specific
-mechanics. They describe current behavior unless a section is explicitly marked
-deferred. [README.md](../README.md#current-status) tracks implementation status.
-
-## Notes
-
-- [layout-and-config.md](layout-and-config.md) - role, project, config, seed,
-  and store layout.
-- [memory.md](memory.md) - semantic-history recall, curated memory, overflow,
-  and rebuild design.
-- [sandbox.md](sandbox.md) - the current unconfined-process trust boundary and
-  the evidence rules any future sandbox backend must satisfy.
+| note | scope |
+|---|---|
+| [Layout And Config](layout-and-config.md) | Role, project, config, provider and tool authority, store layout, and limits. |
+| [Memory Design](memory.md) | Exact recall, curated memory, frame furnishing, overflow, and rebuild behavior. |
+| [Sandbox Boundary](sandbox.md) | Current unconfined execution and requirements for a future managed sandbox. |
