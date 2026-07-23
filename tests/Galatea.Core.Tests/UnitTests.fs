@@ -138,23 +138,46 @@ let ``input cannot interleave an open tool continuation`` () =
         "the open semantic cycle retains exclusive admission"
 
 let ``semantic principal identifiers are non-empty and bounded`` () =
-    let oversized = Principal(String.replicate (Principal.maxLength + 1) "p")
+    let oversized = Principal(String.replicate (Principal.maxUtf8Bytes + 1) "p")
+    let utf8Boundary = Principal(String.replicate 85 "界")
+    let utf8Overflow = Principal(String.replicate 86 "界")
 
     Expect.isNone
         (Decide.decide State.initial (Input(Principal "", [ Text "empty" ])))
-        "an empty authenticated identifier is not semantic input"
+        "an empty attribution identifier is not semantic input"
 
     Expect.isNone
         (Decide.decide State.initial (Input(oversized, [ Text "too long" ])))
         "unbounded identity text cannot invalidate the standing-frame reserve"
 
     Expect.isSome
-        (Decide.decide State.initial (Input(Principal(String.replicate Principal.maxLength "p"), [ Text "bounded" ])))
+        (Decide.decide State.initial (Input(Principal(String.replicate Principal.maxUtf8Bytes "p"), [ Text "bounded" ])))
         "the documented maximum remains admissible"
 
     Expect.isSome
         (Decide.decide State.initial (Input(Principal " ", [ Text "opaque identifier" ])))
         "Core bounds an opaque identifier rather than imposing display-name policy"
+
+    Expect.isSome
+        (Decide.decide State.initial (Input(utf8Boundary, [ Text "within 256 UTF-8 bytes" ])))
+        "a principal at the UTF-8 byte boundary is valid"
+
+    Expect.isNone
+        (Decide.decide State.initial (Input(utf8Overflow, [ Text "over 256 UTF-8 bytes" ])))
+        "a principal beyond the UTF-8 byte boundary is invalid"
+
+let ``canonical fields prefix UTF-8 byte lengths`` () =
+    Expect.equal (Canonical.fields [ "A" ]) "1:A" "ASCII occupies one UTF-8 byte"
+    Expect.equal (Canonical.fields [ "界" ]) "3:界" "a non-ASCII field is prefixed by its UTF-8 byte length"
+    Expect.equal (Canonical.fields [ "😀" ]) "4:😀" "a supplementary scalar occupies four UTF-8 bytes"
+
+let ``frame text measure uses UTF-8 bytes`` () =
+    let ascii = Assemble.partsMeasure [ Text "A" ]
+    let cjk = Assemble.partsMeasure [ Text "界" ]
+    let emoji = Assemble.partsMeasure [ Text "😀" ]
+
+    Expect.equal (cjk - ascii) 2L "the measure reflects the two additional UTF-8 bytes"
+    Expect.equal (emoji - ascii) 3L "the measure reflects the three additional UTF-8 bytes"
 
 let ``semantic sequence exhaustion fails stop instead of wrapping`` () =
     let exhausted =
@@ -217,23 +240,23 @@ let private genesis constitution = { constitution = constitution }
 let private standing pinned = StandingMaterial pinned
 
 let ``assemble returns Overflow when mandatory frame cannot fit`` () =
-    match Assemble.assemble { codeUnits = 3 } (genesis [ Text "required" ]) (standing []) emptyCatalog [] with
+    match Assemble.assemble { units = 3 } (genesis [ Text "required" ]) (standing []) emptyCatalog [] with
     | Overflow overflow ->
-        Expect.isGreaterThan overflow.requiredCodeUnits overflow.budgetCodeUnits "the exact overage is reported"
+        Expect.isGreaterThan overflow.requiredUnits overflow.budgetUnits "the exact overage is reported"
     | Fit _ -> failtest "an unschedulable standing frame must not be silently trimmed"
 
 let ``mandatory overflow does not inspect semantic history`` () =
     let invalidHistory = [ Input(principal "person", [ Text null ]) ]
-    let budget = { codeUnits = 0 }
+    let budget = { units = 0 }
     let requiredGenesis = genesis [ Text "required" ]
 
     match Assemble.draft budget requiredGenesis (standing []) emptyCatalog invalidHistory with
     | Error overflow ->
-        Expect.equal overflow.budgetCodeUnits 0 "the caller's clamped budget is preserved"
-        Expect.isGreaterThan overflow.requiredCodeUnits 0 "mandatory material alone explains the overflow"
+        Expect.equal overflow.budgetUnits 0 "the caller's clamped budget is preserved"
+        Expect.isGreaterThan overflow.requiredUnits 0 "mandatory material alone explains the overflow"
     | Ok _ -> failtest "mandatory material cannot fit in a zero-character frame"
 
-let ``frame charge overflow remains greater than every legal budget`` () =
+let ``frame measure overflow remains greater than every legal budget`` () =
     let image =
         Image
             { hash = String.replicate 64 "a"
@@ -242,12 +265,12 @@ let ``frame charge overflow remains greater than every legal budget`` () =
 
     let events = [ Input(principal "large", [ image; image ]) ]
 
-    match Assemble.assemble { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog events with
     | Overflow _ -> ()
-    | Fit _ -> failtest "mathematical charge above Int32.MaxValue cannot collapse onto a legal budget"
+    | Fit _ -> failtest "a mathematical measure above Int32.MaxValue cannot collapse onto a legal budget"
 
 let ``draft finalization is exactly the assembled frame`` () =
-    let budget = { codeUnits = 1000 }
+    let budget = { units = 1000 }
 
     let events =
         [ input "one" (String.replicate 5000 "x")
@@ -275,11 +298,11 @@ let ``assemble trims only whole old groups and marks elision`` () =
           input "two" "new"
           reply 3L [ ReplyPart.Content(Text "answer") ] ]
 
-    match Assemble.assemble { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = 1000 } (genesis []) (standing []) emptyCatalog events with
     | Overflow _ -> failtest "the bounded tail should fit"
     | Fit prompt ->
         Expect.equal prompt.basedOn (seq 4L) "the view records the highest semantic sequence included"
-        Expect.isLessThanOrEqual (Assemble.frameCharge prompt) 1000 "the complete prompt fits its budget"
+        Expect.isLessThanOrEqual (Assemble.frameMeasure prompt) 1000 "the complete prompt fits its budget"
 
         Expect.equal
             prompt.elision
@@ -294,7 +317,7 @@ let ``assemble can elide an older input while a model step remains due`` () =
     let events =
         [ input "first" (String.replicate 5000 "x"); input "continuation" "continue" ]
 
-    match Assemble.assemble { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = 1000 } (genesis []) (standing []) emptyCatalog events with
     | Overflow _ -> failtest "the latest independent input should fit"
     | Fit prompt ->
         Expect.equal
@@ -317,7 +340,7 @@ let ``assemble can elide older groups during a long tool cadence`` () =
           ToolResolved(latestFirstCall, returned "first done")
           ToolResolved(latestSecondCall, returned "second done") ]
 
-    match Assemble.assemble { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = 1000 } (genesis []) (standing []) emptyCatalog events with
     | Overflow _ -> failtest "the latest closed reply and tool outcome should fit"
     | Fit prompt ->
         Expect.equal
@@ -330,14 +353,14 @@ let ``assemble can elide older groups during a long tool cadence`` () =
             [ seq 4L; seq 5L; seq 6L ]
             "the reply and its ordered outcomes remain one semantic group"
 
-let ``the frame charge includes empty message structure`` () =
+let ``the frame measure includes empty message structure`` () =
     let emptyMessage =
         { source = Some(seq 1L)
           role = Agent
           content = []
           artifact = None }
 
-    Expect.isGreaterThan (Assemble.messageCharge emptyMessage) 0 "an attributed role and source are not free"
+    Expect.isGreaterThan (Assemble.messageMeasure emptyMessage) 0 "an attributed role and source are not free"
 
 let ``assemble keeps a tool call and outcome in one closed window`` () =
     let callId = ToolCallId(seq 4L, 0)
@@ -349,7 +372,7 @@ let ``assemble keeps a tool call and outcome in one closed window`` () =
           reply 3L [ call "first" ]
           ToolResolved(callId, returned "done") ]
 
-    match Assemble.assemble { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = 1000 } (genesis []) (standing []) emptyCatalog events with
     | Overflow _ -> failtest "the closed recent interaction should fit"
     | Fit prompt ->
         let parts = prompt.recent |> List.collect _.content
@@ -386,7 +409,7 @@ let ``assemble never cuts a reply from its tool outcomes`` () =
           ToolResolved(callId, returned "done") ]
 
     for budget in 1..8000 do
-        match Assemble.assemble { codeUnits = budget } (genesis []) (standing []) emptyCatalog events with
+        match Assemble.assemble { units = budget } (genesis []) (standing []) emptyCatalog events with
         | Overflow _ -> ()
         | Fit prompt ->
             let sources = prompt.recent |> List.choose _.source |> Set.ofList
@@ -405,28 +428,28 @@ let ``overflow reports the complete smallest closed tool window`` () =
           ToolResolved(callId, returned "done") ]
 
     let required =
-        match Assemble.assemble { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog events with
+        match Assemble.assemble { units = 1000 } (genesis []) (standing []) emptyCatalog events with
         | Overflow _ -> failtest "the elision marker and closed tool window should fit"
-        | Fit prompt -> Assemble.frameCharge prompt
+        | Fit prompt -> Assemble.frameMeasure prompt
 
-    match Assemble.assemble { codeUnits = int required - 1 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = int required - 1 } (genesis []) (standing []) emptyCatalog events with
     | Fit _ -> failtest "the complete closed tool window cannot fit"
     | Overflow overflow ->
-        Expect.equal overflow.requiredCodeUnits required "requiredCodeUnits includes both the call and its outcome"
+        Expect.equal overflow.requiredUnits required "requiredUnits includes both the call and its outcome"
 
 let ``overflow reports the exact requirement when the only semantic group cannot be elided`` () =
     let events = [ input "only" (String.replicate 5000 "x") ]
 
     let required =
-        match Assemble.assemble { codeUnits = 10000 } (genesis []) (standing []) emptyCatalog events with
+        match Assemble.assemble { units = 10000 } (genesis []) (standing []) emptyCatalog events with
         | Overflow overflow -> failtestf "the reference budget should fit the one semantic group: %A" overflow
-        | Fit prompt -> Assemble.frameCharge prompt
+        | Fit prompt -> Assemble.frameMeasure prompt
 
-    match Assemble.assemble { codeUnits = int required - 1 } (genesis []) (standing []) emptyCatalog events with
+    match Assemble.assemble { units = int required - 1 } (genesis []) (standing []) emptyCatalog events with
     | Fit _ -> failtest "the only semantic group cannot be elided"
     | Overflow overflow ->
         Expect.equal
-            overflow.requiredCodeUnits
+            overflow.requiredUnits
             required
             "the error reports the real closed-frame requirement rather than a sentinel"
 
@@ -438,7 +461,7 @@ let ``artifact-aware fit preserves a reply group across the append boundary`` ()
     let extra = [ ToolResolved(callId, returned "done") ]
 
     let selected =
-        Assemble.draft { codeUnits = 1000 } (genesis []) (standing []) emptyCatalog (history @ extra)
+        Assemble.draft { units = 1000 } (genesis []) (standing []) emptyCatalog (history @ extra)
         |> Result.defaultWith (fun overflow -> failtestf "the closed reply group should fit: %A" overflow)
         |> Assemble.finalize
 
@@ -449,7 +472,7 @@ let ``artifact-aware fit preserves a reply group across the append boundary`` ()
         [ seq 2L; seq 3L ]
         "the reply and newly appended result remain indivisible"
 
-    let exactBudget = { codeUnits = int (Assemble.frameCharge selected) }
+    let exactBudget = { units = int (Assemble.frameMeasure selected) }
 
     let projection =
         prepare exactBudget (genesis []) (standing []) emptyCatalog history
@@ -461,26 +484,26 @@ let ``artifact-aware fit preserves a reply group across the append boundary`` ()
 
     Expect.isFalse
         (Assemble.fitsAppendedWithArtifacts
-            { codeUnits = exactBudget.codeUnits - 1 }
+            { units = exactBudget.units - 1 }
             Assemble.ArtifactWindow.empty
             projection
             extra)
-        "one code unit below the closed-frame boundary overflows"
+        "one measure unit below the closed-frame boundary overflows"
 
 let ``artifact-aware fit is exact across decimal length boundaries`` () =
     let projection =
-        prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog []
+        prepare { units = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog []
         |> Result.defaultWith (fun overflow -> failtestf "the empty base projection should fit: %A" overflow)
 
     for size in [ 0; 8; 9; 10; 98; 99; 100; 998; 999; 1000 ] do
         let extra = [ input "candidate" (String.replicate size "x") ]
 
         let exactBudget =
-            Assemble.draft { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog extra
+            Assemble.draft { units = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog extra
             |> Result.defaultWith (fun overflow -> failtestf "the reference frame should fit: %A" overflow)
             |> Assemble.finalize
-            |> Assemble.frameCharge
-            |> fun codeUnits -> { codeUnits = int codeUnits }
+            |> Assemble.frameMeasure
+            |> fun units -> { units = int units }
 
         Expect.isTrue
             (Assemble.fitsAppendedWithArtifacts exactBudget Assemble.ArtifactWindow.empty projection extra)
@@ -488,11 +511,11 @@ let ``artifact-aware fit is exact across decimal length boundaries`` () =
 
         Expect.isFalse
             (Assemble.fitsAppendedWithArtifacts
-                { codeUnits = exactBudget.codeUnits - 1 }
+                { units = exactBudget.units - 1 }
                 Assemble.ArtifactWindow.empty
                 projection
                 extra)
-            (sprintf "one code unit less overflows for payload length %d" size)
+            (sprintf "one measure unit less overflows for payload length %d" size)
 
 let ``artifact-aware fit agrees at budget and semantic-coordinate boundaries`` () =
     let replyResultSplit replySequence =
@@ -517,24 +540,24 @@ let ``artifact-aware fit agrees at budget and semantic-coordinate boundaries`` (
     for history, extra in scenarios do
         let allEvents = history @ extra
 
-        let referenceCodeUnits =
-            Assemble.draft { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog allEvents
+        let referenceMeasure =
+            Assemble.draft { units = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog allEvents
             |> Result.defaultWith (fun overflow -> failtestf "the maximum budget should fit: %A" overflow)
             |> Assemble.finalize
-            |> Assemble.frameCharge
+            |> Assemble.frameMeasure
 
         let projection =
-            prepare { codeUnits = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog history
+            prepare { units = System.Int32.MaxValue } (genesis []) (standing []) emptyCatalog history
             |> Result.defaultWith (fun overflow -> failtestf "the base projection should fit: %A" overflow)
 
-        for codeUnits in
+        for units in
             [ -1
               0
-              max 0 (int referenceCodeUnits - 1)
-              int referenceCodeUnits
+              max 0 (int referenceMeasure - 1)
+              int referenceMeasure
               System.Int32.MaxValue ]
             |> List.distinct do
-            let budget = { codeUnits = codeUnits }
+            let budget = { units = units }
 
             let expected =
                 Assemble.draft budget (genesis []) (standing []) emptyCatalog allEvents
@@ -548,7 +571,7 @@ let ``artifact-aware fit agrees at budget and semantic-coordinate boundaries`` (
                 expected
                 (sprintf
                     "artifact-aware admission matches canonical drafting at budget %d with %d base and %d appended events"
-                    codeUnits
+                    units
                     history.Length
                     extra.Length)
 
@@ -597,7 +620,7 @@ let ``uncertain outcome projection preserves stage code detail and evidence`` ()
         Expect.equal evidence.blob.mediaType "text/plain" "non-image evidence remains a typed blob handle"
     | parts -> failtestf "unexpected projection: %A" parts
 
-let ``non-image uncertainty evidence is charged as its bounded model projection`` () =
+let ``non-image uncertainty evidence is measured as its bounded model projection`` () =
     let evidence =
         { hash = String.replicate 64 "a"
           mediaType = "text/plain"
@@ -618,7 +641,7 @@ let ``non-image uncertainty evidence is charged as its bounded model projection`
           artifact = None }
 
     Expect.isLessThan
-        (Assemble.messageCharge message)
+        (Assemble.messageMeasure message)
         10000
         "a non-image evidence blob is rendered as an exact bounded handle, not embedded bytes"
 
@@ -629,7 +652,7 @@ let ``frame digest depends on the model projection of a tool outcome`` () =
         let events =
             [ input "one" "go"; reply 1L [ call "work" ]; ToolResolved(callId, outcome) ]
 
-        match Assemble.assemble { codeUnits = 10000 } (genesis []) (standing []) emptyCatalog events with
+        match Assemble.assemble { units = 10000 } (genesis []) (standing []) emptyCatalog events with
         | Fit prompt -> prompt.frameDigest
         | Overflow overflow -> failtestf "the bounded prompt should fit: %A" overflow
 
@@ -654,7 +677,7 @@ let ``frame digest depends on the model projection of a tool outcome`` () =
         "provider lineage is bound to the projected model view rather than a second outcome encoding"
 
 let ``artifact-aware drafting elides older groups before declaring overflow`` () =
-    let budget = { codeUnits = 10000 }
+    let budget = { units = 10000 }
 
     let events =
         [ input "one" "old question"
@@ -693,7 +716,7 @@ let ``artifact-aware drafting elides older groups before declaring overflow`` ()
         Assemble.draft budget (genesis []) (standing []) emptyCatalog []
         |> Result.defaultWith (fun overflow -> failtestf "mandatory material should fit: %A" overflow)
         |> Assemble.finalize
-        |> Assemble.frameCharge
+        |> Assemble.frameMeasure
 
     let artifacts =
         Map.ofList [ seq 2L, String.replicate 2000 "x"; seq 4L, "new-continuation" ]
@@ -701,16 +724,16 @@ let ``artifact-aware drafting elides older groups before declaring overflow`` ()
     let minimumClosed =
         match
             Assemble.draftPreparedWithArtifacts
-                { codeUnits = int mandatoryCharge }
+                { units = int mandatoryCharge }
                 (Assemble.ArtifactWindow.ofMap artifacts)
                 projection
         with
         | Ok _ -> failtest "the mandatory-only budget cannot contain the newest semantic group"
-        | Error overflow -> overflow.requiredCodeUnits
+        | Error overflow -> overflow.requiredUnits
 
     let frame =
         Assemble.draftPreparedWithArtifacts
-            { codeUnits = int minimumClosed }
+            { units = int minimumClosed }
             (Assemble.ArtifactWindow.ofMap artifacts)
             projection
         |> Result.defaultWith (fun overflow -> failtestf "the newest complete group should fit: %A" overflow)
@@ -728,14 +751,14 @@ let ``artifact-aware drafting elides older groups before declaring overflow`` ()
         |> Assemble.ArtifactWindow.withCutoff (seq 2L) 2000L
 
     let boundedFrame =
-        Assemble.draftPreparedWithArtifacts { codeUnits = int minimumClosed } boundedWindow projection
+        Assemble.draftPreparedWithArtifacts { units = int minimumClosed } boundedWindow projection
         |> Result.defaultWith (fun overflow -> failtestf "the metadata-only artifact boundary should fit: %A" overflow)
         |> Assemble.finalize
 
     Expect.equal
         boundedFrame
         frame
-        "an unmaterialized artifact boundary is charged exactly and cannot re-enter as an artifact-free group"
+        "an unmaterialized artifact boundary is measured exactly and cannot re-enter as an artifact-free group"
 
     let oldProjection =
         prepare budget (genesis []) (standing []) emptyCatalog (events |> List.take 2)
@@ -745,13 +768,13 @@ let ``artifact-aware drafting elides older groups before declaring overflow`` ()
 
     let materializedOverflow =
         Assemble.draftPreparedWithArtifacts
-            { codeUnits = int mandatoryCharge }
+            { units = int mandatoryCharge }
             (Assemble.ArtifactWindow.ofMap (Map.ofList [ seq 2L, oldArtifact ]))
             oldProjection
 
     let boundedOverflow =
         Assemble.draftPreparedWithArtifacts
-            { codeUnits = int mandatoryCharge }
+            { units = int mandatoryCharge }
             (Assemble.ArtifactWindow.empty
              |> Assemble.ArtifactWindow.withCutoff (seq 2L) 2000L)
             oldProjection
@@ -824,6 +847,8 @@ let tests =
                 testCase
                     "semantic principal identifiers are non-empty and bounded"
                     ``semantic principal identifiers are non-empty and bounded``
+                testCase "canonical fields prefix UTF-8 byte lengths" ``canonical fields prefix UTF-8 byte lengths``
+                testCase "frame text measure uses UTF-8 bytes" ``frame text measure uses UTF-8 bytes``
                 testCase
                     "semantic sequence exhaustion fails stop instead of wrapping"
                     ``semantic sequence exhaustion fails stop instead of wrapping``
@@ -834,8 +859,8 @@ let tests =
                     "mandatory overflow does not inspect semantic history"
                     ``mandatory overflow does not inspect semantic history``
                 testCase
-                    "frame charge overflow remains greater than every legal budget"
-                    ``frame charge overflow remains greater than every legal budget``
+                    "frame measure overflow remains greater than every legal budget"
+                    ``frame measure overflow remains greater than every legal budget``
                 testCase
                     "draft finalization is exactly the assembled frame"
                     ``draft finalization is exactly the assembled frame``
@@ -849,8 +874,8 @@ let tests =
                     "assemble can elide older groups during a long tool cadence"
                     ``assemble can elide older groups during a long tool cadence``
                 testCase
-                    "the frame charge includes empty message structure"
-                    ``the frame charge includes empty message structure``
+                    "the frame measure includes empty message structure"
+                    ``the frame measure includes empty message structure``
                 testCase
                     "assemble keeps a tool call and outcome in one closed window"
                     ``assemble keeps a tool call and outcome in one closed window``
@@ -882,8 +907,8 @@ let tests =
                     "uncertain outcome projection preserves stage code detail and evidence"
                     ``uncertain outcome projection preserves stage code detail and evidence``
                 testCase
-                    "non-image uncertainty evidence is charged as its bounded model projection"
-                    ``non-image uncertainty evidence is charged as its bounded model projection``
+                    "non-image uncertainty evidence is measured as its bounded model projection"
+                    ``non-image uncertainty evidence is measured as its bounded model projection``
                 testCase
                     "frame digest depends on the model projection of a tool outcome"
                     ``frame digest depends on the model projection of a tool outcome``

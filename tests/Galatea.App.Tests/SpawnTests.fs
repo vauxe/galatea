@@ -72,14 +72,15 @@ let private recursingModel: ModelClient =
 // surface itself comes from the one Wiring assembly, exactly as production wiring passes it.
 let private spawnWithModelSession (modelSession: unit -> ModelRegistry.ModelSession) : ToolRuntime =
     let blobs = blobsIn ()
-    let budget = { codeUnits = 8000 }
+    let admissionCapacity = { units = 8000 }
 
     let rec spawnEntry depth =
         Spawn.entry
             { modelSession = modelSession
               blobs = blobs
               clock = clock
-              budget = budget
+              admissionCapacity = admissionCapacity
+              contextTarget = None
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
               maxCadenceSteps = 100
@@ -89,7 +90,8 @@ let private spawnWithModelSession (modelSession: unit -> ModelRegistry.ModelSess
               toolAuthorityPayload = "spawn-test-tool-authority"
               depth = depth
               childTools =
-                Wiring.childTools blobs budget toolAuthority (fun () -> Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
+                Wiring.childTools blobs admissionCapacity toolAuthority (fun () ->
+                    Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
 
     ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry 0 ])
 

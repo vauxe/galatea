@@ -13,10 +13,10 @@ module FrameFit =
             { first = SemanticSeq 1L
               last = SemanticSeq(Int64.MaxValue - 1L) }
 
-    // Input and reply are independently meaningful frontiers. Charge their bounded worst cases directly: maximal
+    // Input and reply are independently meaningful frontiers. Measure their bounded worst cases directly: maximal
     // source/elision coordinates, the maximal semantic principal, and the canonical minimal lossless content handle.
     // This is a uniform future reserve, not an estimate derived from one short synthetic history.
-    let requiredCodeUnits (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
+    let requiredUnits (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
         let prompt event =
             { system = Assemble.frameSystem genesis standing
               elision = maximumCut
@@ -25,32 +25,37 @@ module FrameFit =
               basedOn = maximumSequence
               frameDigest = Digest "" }
 
-        [ Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ])
+        [ Input(Principal(String.replicate Principal.maxUtf8Bytes "p"), [ Oversized.reservedContent ])
           Reply [ ReplyPart.Content Oversized.reservedContent ] ]
-        |> List.map (prompt >> Assemble.frameCharge)
+        |> List.map (prompt >> Assemble.frameMeasure)
         |> List.max
 
-    let check (budget: FrameBudget) (genesis: Genesis) (standing: StandingMaterial) (catalog: ToolCatalogView) =
-        let required = requiredCodeUnits genesis standing catalog
+    let check
+        (admissionCapacity: FrameBudget)
+        (genesis: Genesis)
+        (standing: StandingMaterial)
+        (catalog: ToolCatalogView)
+        =
+        let required = requiredUnits genesis standing catalog
 
-        if int64 (max 0 budget.codeUnits) >= required then
+        if int64 (max 0 admissionCapacity.units) >= required then
             Ok()
         else
             Error(
                 sprintf
-                    "standing frame plus the bounded semantic progress reserve requires %d UTF-16-based charge units; the budget provides %d"
+                    "standing frame plus the bounded semantic progress reserve requires %d measure units; the admission capacity provides %d"
                     required
-                    budget.codeUnits
+                    admissionCapacity.units
             )
 
-    let require budget genesis standing catalog =
-        match check budget genesis standing catalog with
+    let require admissionCapacity genesis standing catalog =
+        match check admissionCapacity genesis standing catalog with
         | Ok() -> ()
         | Error reason -> invalidOp reason
 
     let guardMemory
         (blobs: BlobStore)
-        (budget: FrameBudget)
+        (admissionCapacity: FrameBudget)
         (genesis: Genesis)
         (catalog: unit -> ToolCatalogView option)
         (memory: CuratedMemory)
@@ -89,8 +94,40 @@ module FrameFit =
 
                                 match catalog () with
                                 | Some current ->
-                                    match check budget genesis (StandingMaterial pinned) current with
+                                    match check admissionCapacity genesis (StandingMaterial pinned) current with
                                     | Ok() -> return Ok()
                                     | Error reason -> return Error reason
                                 | None -> return Error "tool catalog is not ready for FrameFit admission"
                     } }
+
+// Provider token counts are observations, not Core semantics. Each runtime session keeps one small calibration over
+// its completed calls; the admission capacity remains the hard boundary and caps every preferred value.
+module FrameSizing =
+
+    type Estimator =
+        { preferred: unit -> FrameBudget
+          observe: ModelFrame -> ModelUsage -> unit }
+
+    let create (admissionCapacity: FrameBudget) (contextTarget: int option) : Estimator =
+        let capacityUnits = max 0 admissionCapacity.units
+        let mutable measured = 0M
+        let mutable tokens = 0M
+        let mutable preferred = capacityUnits
+
+        let observe frame usage =
+            match contextTarget with
+            | Some target when target > 0 && usage.totalInputTokens > 0L ->
+                measured <- measured + decimal (Assemble.frameMeasure frame)
+                tokens <- tokens + decimal usage.totalInputTokens
+
+                let projected =
+                    Decimal.Floor(decimal target * measured / tokens)
+                    |> min (decimal capacityUnits)
+                    |> max 0M
+                    |> int
+
+                preferred <- projected
+            | _ -> ()
+
+        { preferred = fun () -> { units = preferred }
+          observe = observe }

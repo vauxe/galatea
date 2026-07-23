@@ -93,7 +93,7 @@ let private modelAttempt id basedOn =
       frameDigest = Digest "frame"
       binding = modelBinding
       toolActivation = toolActivation
-      budgetCodeUnits = 1000
+      admissionCapacityUnits = 1000
       progress = ModelAttemptProgress.Open }
 
 let private acceptCallFreeReply () =
@@ -182,8 +182,8 @@ let ``the only development schema separates semantic and operational records`` (
 
     Expect.equal
         (tableColumns dir "provider_artifacts")
-        (set [ "reply_seq"; "artifact_digest"; "artifact_units"; "artifact" ])
-        "artifact size and digest are bounded metadata rather than hidden inside the payload"
+        (set [ "reply_seq"; "artifact_digest"; "artifact_utf8_bytes"; "artifact" ])
+        "artifact UTF-8 size and digest are bounded metadata rather than hidden inside the payload"
 
     let indexes = indexNames dir
     Expect.contains indexes "model_attempts_one_open" "the single-open-attempt invariant has a relational constraint"
@@ -230,7 +230,10 @@ let ``schema validation requires the complete current index shape`` () =
         "the performance-only index is still part of the current schema shape"
 
     let hiddenArtifactMetadata = tmpDir ()
-    executeSql hiddenArtifactMetadata "ALTER TABLE provider_artifacts RENAME COLUMN artifact_units TO artifact_size;"
+
+    executeSql
+        hiddenArtifactMetadata
+        "ALTER TABLE provider_artifacts RENAME COLUMN artifact_utf8_bytes TO artifact_size;"
 
     Expect.throws
         (fun () -> Store.init hiddenArtifactMetadata)
@@ -246,7 +249,7 @@ let ``schema validation requires the complete current index shape`` () =
         (fun () -> Store.init malformedInvariant)
         "an index name cannot impersonate the unique partial constraint in the current schema"
 
-let ``semantic history pages descend by exclusive sequence and retain tool attribution`` () =
+let ``semantic history scans descend by exclusive sequence and retain tool attribution`` () =
     let dir = tmpDir ()
     let definition = contract "first"
     let state2, _ = acceptToolReply dir [ definition ]
@@ -257,21 +260,63 @@ let ``semantic history pages descend by exclusive sequence and retain tool attri
     Store.commitToolOutcomeWithoutEffect dir 1002L (ToolResolved(callId, outcome)) state3
     |> ignore
 
-    let newest = Store.readSemanticBefore dir None 1
+    let newest = Store.scanSemanticBefore dir None 1 1L
 
-    Expect.sequenceEqual (newest |> List.map (_.record.sequence)) [ SemanticSeq 3L ] "newest first"
+    Expect.sequenceEqual (newest.records |> List.map (_.record.sequence)) [ SemanticSeq 3L ] "newest first"
 
     Expect.equal
-        newest.Head.tool
+        newest.records.Head.tool
         (Some definition.tool)
         "a result page is attributed even when its reply is outside the page"
 
-    let older = Store.readSemanticBefore dir (Some(SemanticSeq 3L)) 2
+    Expect.isGreaterThan
+        newest.materializedUtf8Bytes
+        1L
+        "one complete attributed history record is the indivisible progress unit"
+
+    Expect.equal newest.nextBefore (Some(seq 3L)) "older history remains reachable after the indivisible record"
+
+    let older =
+        Store.scanSemanticBefore dir (Some(SemanticSeq 3L)) 2 (int64 Int32.MaxValue)
 
     Expect.sequenceEqual
-        (older |> List.map (_.record.sequence))
+        (older.records |> List.map (_.record.sequence))
         [ SemanticSeq 2L; SemanticSeq 1L ]
         "the cursor is exclusive"
+
+let ``semantic history recall scan bounds bytes before materializing events`` () =
+    let dir = tmpDir ()
+    let definition = contract "first"
+    let state2, _ = acceptToolReply dir [ definition ]
+    let callId = ToolCallId(state2.head, 0)
+    let outcome = ToolOutcome.returned [ Text "done" ]
+    let state3 = accepted state2 (ToolResolved(callId, outcome))
+
+    Store.commitToolOutcomeWithoutEffect dir 1002L (ToolResolved(callId, outcome)) state3
+    |> ignore
+
+    let prefix = Store.scanSemanticBefore dir None 2 (int64 Int32.MaxValue)
+
+    Expect.sequenceEqual
+        (prefix.records |> List.map (_.record.sequence))
+        [ seq 3L; seq 2L ]
+        "the measured prefix contains the newest two semantic events"
+
+    executeSql dir "UPDATE semantic_events SET event_json='not-json' WHERE seq=1;"
+
+    let bounded = Store.scanSemanticBefore dir None 64 prefix.materializedUtf8Bytes
+
+    Expect.sequenceEqual
+        (bounded.records |> List.map (_.record.sequence))
+        [ seq 3L; seq 2L ]
+        "the scan does not deserialize the first event outside its cumulative byte budget"
+
+    Expect.equal bounded.nextBefore (Some(seq 2L)) "the omitted event remains reachable from the exclusive cursor"
+
+    Expect.equal
+        bounded.records.Head.tool
+        (Some definition.tool)
+        "tool attribution reuses the reply already inside the materialized prefix"
 
 let ``reading an uninitialized directory does not create a store`` () =
     let dir =
@@ -388,10 +433,10 @@ let ``input identity is bounded at the runtime boundary`` () =
           principal = Principal "ada"
           content = [ Text "hello" ] }
 
-    Expect.isError (AuthenticatedInput.validate (invalid "")) "an empty input identity is not durable attribution"
+    Expect.isError (AttributedInput.validate (invalid "")) "an empty input identity is not durable attribution"
 
     Expect.isError
-        (AuthenticatedInput.validate (invalid (String.replicate (InputId.maxLength + 1) "x")))
+        (AttributedInput.validate (invalid (String.replicate (InputId.maxUtf8Bytes + 1) "x")))
         "an unbounded input identity cannot become a database key"
 
 let ``input continuation requires a durable model pause`` () =
@@ -514,7 +559,7 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
     let parts = [ ReplyPart.Content(Text "hello") ]
     let reply = Reply parts
     let state2 = accepted state1 reply
-    let providerArtifact = "provider-🧠-private"
+    let providerArtifact = "provider-\u0000🧠-private"
 
     let sequence =
         Store.acceptModelReply dir attempt.id 1001L parts state2 (Some providerArtifact)
@@ -530,21 +575,48 @@ let ``model reply closes its attempt and binds artifact and delivery atomically`
     command.CommandText <- "SELECT reply_seq FROM model_attempts WHERE id='model-1';"
     Expect.equal (command.ExecuteScalar() |> Convert.ToInt64) 2L "reply lineage is a relational fact, not JSON only"
 
+    command.CommandText <- "SELECT artifact_utf8_bytes FROM provider_artifacts WHERE reply_seq=2;"
+
+    Expect.equal
+        (command.ExecuteScalar() |> Convert.ToInt64)
+        (int64 (Utf8.byteCount providerArtifact))
+        "artifact metadata records its strict UTF-8 representation"
+
+    command.CommandText <- "SELECT typeof(artifact) FROM provider_artifacts WHERE reply_seq=2;"
+    Expect.equal (command.ExecuteScalar() :?> string) "blob" "the durable payload is the measured UTF-8 byte sequence"
+
     Expect.equal
         (Store.tryReadProviderArtifact dir (seq 2L) |> Option.map _.artifact)
         (Some providerArtifact)
-        "artifact is operational and keeps its exact UTF-16 representation"
+        "artifact is operational and keeps its exact strict UTF-8 text, including NUL"
 
-    Expect.sequenceEqual
-        (Store.readProviderArtifactsBefore dir None 1 |> List.map _.replySeq)
-        [ seq 2L ]
-        "artifact pages are newest-first"
+    let artifactWindow =
+        Store.readProviderArtifactWindow
+            dir
+            (seq 2L)
+            (int64 (Utf8.byteCount providerArtifact))
+            modelBinding
+            modelBinding.authorityRevision
+            catalog.revision
 
-    Expect.isEmpty (Store.readProviderArtifactsBefore dir (Some(seq 2L)) 1) "the artifact page cursor is exclusive"
+    Expect.equal
+        (artifactWindow.availableNewestFirst |> List.map _.artifact)
+        [ providerArtifact ]
+        "bounded window materialization slices UTF-8 bytes rather than SQLite TEXT"
+
+    let artifactPage =
+        Store.scanProviderArtifactsBefore dir None 1 (int64 Int32.MaxValue)
+
+    Expect.sequenceEqual (artifactPage.records |> List.map _.replySeq) [ seq 2L ] "artifact pages are newest-first"
+    Expect.equal (artifactPage.records |> List.map _.artifact) [ providerArtifact ] "artifact pages preserve NUL text"
+
+    Expect.isEmpty
+        (Store.scanProviderArtifactsBefore dir (Some(seq 2L)) 1 (int64 Int32.MaxValue)).records
+        "the artifact page cursor is exclusive"
 
     Expect.equal (Store.pendingDeliveries dir |> List.map _.sequence) [ seq 2L ] "delivery is owed after commit"
 
-let ``provider artifact cannot exceed its recorded attempt budget`` () =
+let ``provider artifact cannot exceed its recorded admission capacity`` () =
     let dir = tmpDir ()
     let event = input "one" "hello"
     let state1 = accepted State.initial (semanticInput event)
@@ -552,20 +624,20 @@ let ``provider artifact cannot exceed its recorded attempt budget`` () =
 
     let attempt =
         { modelAttempt "model-1" state1.head with
-            budgetCodeUnits = 4 }
+            admissionCapacityUnits = 5 }
 
     Store.openModelAttempt dir attempt
     let parts = [ ReplyPart.Content(Text "ok") ]
     let state2 = accepted state1 (Reply parts)
 
     Expect.throws
-        (fun () ->
-            Store.acceptModelReply dir attempt.id 1001L parts state2 (Some "12345")
-            |> ignore)
-        "Store is the final artifact-size fence even for a direct model client"
+        (fun () -> Store.acceptModelReply dir attempt.id 1001L parts state2 (Some "界界") |> ignore)
+        "Store applies the UTF-8 artifact-size fence even for a direct model client"
 
     Expect.equal
-        (Store.readSemanticBefore dir None 2 |> List.map (_.record.sequence))
+        (Store.scanSemanticBefore dir None 2 (int64 Int32.MaxValue)
+         |> _.records
+         |> List.map (_.record.sequence))
         [ seq 1L ]
         "the oversized reply rolls back"
 
@@ -575,6 +647,76 @@ let ``provider artifact cannot exceed its recorded attempt budget`` () =
         "the attempt remains due"
 
     Expect.isNone (Store.tryReadProviderArtifact dir (seq 2L)) "no oversized artifact is persisted"
+
+let ``provider artifact recall scan bounds bytes before materializing payloads`` () =
+    let dir = tmpDir ()
+    let mutable state = State.initial
+    let replies = ResizeArray<SemanticSeq>()
+
+    for index in 1..3 do
+        let inputEvent = input (sprintf "input-%d" index) "go"
+        let inputState = accepted state (semanticInput inputEvent)
+
+        Store.commitInput dir (int64 (index * 2)) inputEvent inputEvent.content inputState
+        |> ignore
+
+        let attempt =
+            { modelAttempt (sprintf "model-%d" index) inputState.head with
+                admissionCapacityUnits = 1024 }
+
+        Store.openModelAttempt dir attempt
+        let parts = [ ReplyPart.Content(Text "ok") ]
+        let replyState = accepted inputState (Reply parts)
+        let artifact = String(char (int 'a' + index), 128)
+
+        let reply =
+            Store.acceptModelReply dir attempt.id (int64 (index * 2 + 1)) parts replyState (Some artifact)
+
+        replies.Insert(0, reply)
+        state <- replyState
+
+    let first = Store.scanProviderArtifactsBefore dir None 1 (int64 Int32.MaxValue)
+
+    let second =
+        Store.scanProviderArtifactsBefore dir (Some first.records.Head.replySeq) 1 (int64 Int32.MaxValue)
+
+    let byteBudget = first.materializedUtf8Bytes + second.materializedUtf8Bytes
+
+    let indivisible = Store.scanProviderArtifactsBefore dir None 64 1L
+
+    Expect.sequenceEqual
+        (indivisible.records |> List.map _.replySeq)
+        [ replies[0] ]
+        "one complete artifact is the indivisible progress unit"
+
+    Expect.isGreaterThan indivisible.materializedUtf8Bytes 1L "the first record may exceed the aggregate scan target"
+
+    Expect.equal
+        indivisible.nextBefore
+        (Some replies[0])
+        "older artifacts remain reachable after the indivisible record"
+
+    let third = replies[2]
+    let (SemanticSeq thirdValue) = third
+
+    executeSql dir (sprintf "UPDATE provider_artifacts SET artifact=X'FF' WHERE reply_seq=%d;" thirdValue)
+
+    let bounded = Store.scanProviderArtifactsBefore dir None 64 byteBudget
+
+    Expect.sequenceEqual
+        (bounded.records |> List.map _.replySeq)
+        [ replies[0]; replies[1] ]
+        "the scan materializes only the newest prefix inside its cumulative UTF-8 byte budget"
+
+    Expect.isLessThanOrEqual
+        bounded.materializedUtf8Bytes
+        byteBudget
+        "a multi-record scan stays inside its cumulative byte budget"
+
+    Expect.equal
+        bounded.nextBefore
+        (Some replies[1])
+        "the exclusive continuation resumes below the last materialized payload"
 
 let ``provider artifact continuation scan is bounded newest-first`` () =
     let dir = tmpDir ()
@@ -592,7 +734,7 @@ let ``provider artifact continuation scan is bounded newest-first`` () =
 
             let attempt =
                 { modelAttempt (sprintf "model-%d" index) inputState.head with
-                    budgetCodeUnits = artifactSize }
+                    admissionCapacityUnits = artifactSize }
 
             Store.openModelAttempt dir attempt
             let parts = [ ReplyPart.Content(Text "ok") ]
@@ -1237,8 +1379,15 @@ let ``model attempt JSON contains only immutable dispatch lineage`` () =
 
     Expect.isFalse (json.Contains("model-row", StringComparison.Ordinal)) "the relational row key is not duplicated"
     Expect.isFalse (json.Contains("progress", StringComparison.OrdinalIgnoreCase)) "mutable progress is not duplicated"
-    Expect.stringContains json "budgetCodeUnits" "the persisted lineage uses the domain unit name"
-    Expect.isFalse (json.Contains("budgetChars", StringComparison.Ordinal)) "the dispatch lineage has one budget field"
+
+    Expect.stringContains
+        json
+        "admissionCapacityUnits"
+        "the persisted lineage names the hard response-admission capacity"
+
+    Expect.isFalse
+        (json.Contains("\"budget", StringComparison.OrdinalIgnoreCase))
+        "the dispatch lineage does not misname admission capacity as an assembly budget"
 
     Expect.isFalse
         (json.Contains("\"binding\"", StringComparison.Ordinal))
@@ -1473,8 +1622,11 @@ let tests =
                     "schema validation requires the complete current index shape"
                     ``schema validation requires the complete current index shape``
                 testCase
-                    "semantic history pages descend by exclusive sequence and retain tool attribution"
-                    ``semantic history pages descend by exclusive sequence and retain tool attribution``
+                    "semantic history scans descend by exclusive sequence and retain tool attribution"
+                    ``semantic history scans descend by exclusive sequence and retain tool attribution``
+                testCase
+                    "semantic history recall scan bounds bytes before materializing events"
+                    ``semantic history recall scan bounds bytes before materializing events``
                 testCase
                     "reading an uninitialized directory does not create a store"
                     ``reading an uninitialized directory does not create a store``
@@ -1517,8 +1669,11 @@ let tests =
                     "model reply closes its attempt and binds artifact and delivery atomically"
                     ``model reply closes its attempt and binds artifact and delivery atomically``
                 testCase
-                    "provider artifact cannot exceed its recorded attempt budget"
-                    ``provider artifact cannot exceed its recorded attempt budget``
+                    "provider artifact cannot exceed its recorded admission capacity"
+                    ``provider artifact cannot exceed its recorded admission capacity``
+                testCase
+                    "provider artifact recall scan bounds bytes before materializing payloads"
+                    ``provider artifact recall scan bounds bytes before materializing payloads``
                 testCase
                     "provider artifact continuation scan is bounded newest-first"
                     ``provider artifact continuation scan is bounded newest-first``

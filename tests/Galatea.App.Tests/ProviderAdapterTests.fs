@@ -406,8 +406,8 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
         ((OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) None None).Contains
             "max_tokens")
         "OpenAI omits the cap when the owner provisioned none"
-    // The `openai` kind is the compatibility adapter. Keep its wire on the legacy field shared by old third-party
-    // Chat Completions implementations; current OpenAI reasoning models use the `openai-responses` kind instead.
+    // The `openai` kind is the compatibility adapter. Keep its wire on the legacy field shared by Chat Completions
+    // implementations; an endpoint requiring the Responses wire uses the `openai-responses` kind instead.
     Expect.stringContains
         (OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) (Some 4096) None)
         "\"max_tokens\":4096"
@@ -417,7 +417,7 @@ let ``max_tokens is owner-provisioned: OpenAI omits it when unset, sends it when
         ((OpenAiChat.openAiBody "m" "sys" msgs (OpenAiChat.openAiTools (ToolCatalog.create [])) (Some 4096) None)
             .Contains
             "max_completion_tokens")
-        "the compatibility adapter does not require the newer OpenAI-only cap field"
+        "the compatibility adapter does not require max_completion_tokens"
     // Anthropic always sends it (the API requires it; the caller guarantees a value)
     let an =
         Anthropic.anthropicBody
@@ -512,7 +512,7 @@ let ``Anthropic preserves adjacent tool-result and input messages for the provid
     Expect.stringContains body "tool_result" "the tool result is preserved"
     Expect.stringContains body "and now?" "the following user text is preserved"
 
-let ``the OpenAI compatibility body omits optional OpenAI-only extensions`` () =
+let ``the OpenAI Chat body uses one fixed compatibility contract`` () =
     let blobs = blobsTmp ()
     let msgs = (OpenAiChat.openAiMessages blobs [ userMessage "x" "hi" ]).Result
 
@@ -531,8 +531,18 @@ let ``the OpenAI compatibility body omits optional OpenAI-only extensions`` () =
 
     Expect.equal
         fields
-        (Set.ofList [ "messages"; "model"; "stream"; "tools" ])
-        "a strict legacy endpoint receives no redundant optional fields"
+        (Set.ofList [ "messages"; "model"; "store"; "stream"; "stream_options"; "tools" ])
+        "the request has one predictable streamed compatibility shape"
+
+    Expect.isFalse (doc.RootElement.GetProperty("store").GetBoolean()) "provider-side storage is explicitly disabled"
+
+    Expect.isTrue
+        (doc.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean())
+        "streaming usage is requested so the runtime can use provider accounting"
+
+    Expect.isFalse
+        (doc.RootElement.TryGetProperty("prompt_cache_key") |> fst)
+        "the generic compatibility wire does not impose OpenAI-specific cache routing"
 
     let user = doc.RootElement.GetProperty("messages").EnumerateArray() |> Seq.item 1
 
@@ -913,7 +923,7 @@ let ``fromConfig rejects an active provider whose credential is unavailable`` ()
             """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","baseUrl":"http://x/v3","keyEnv":"GALATEA_UNSET_77","contextWindow":16000}}}}"""
 
     Expect.throws
-        (fun () -> modelSessionFromConfig blobs ignore cfg |> ignore)
+        (fun () -> modelSessionFromConfig blobs cfg |> ignore)
         "an explicit provider selection cannot silently become the stub"
 
 // ================= adapters: OpenAI Responses API (third native dialect) =================
@@ -1529,14 +1539,7 @@ let ``ChatGPT session close does not wait for uncooperative model preparation`` 
           newSession = fun () -> source }
 
     let model, close =
-        OpenAiResponses.createChatGptSession
-            "gpt-5"
-            (16 * 1024 * 1024)
-            (TimeSpan.FromMinutes 10.0)
-            source
-            blobs
-            None
-            ignore
+        OpenAiResponses.createChatGptSession "gpt-5" (16 * 1024 * 1024) (TimeSpan.FromMinutes 10.0) source blobs None
 
     use cancellation = new Threading.CancellationTokenSource()
     let response = model.respond frame cancellation.Token
@@ -1609,14 +1612,7 @@ let ``ChatGPT request preparation does not hold the transport lease`` () =
           newSession = fun () -> source }
 
     let model, close =
-        OpenAiResponses.createChatGptSession
-            "gpt-5"
-            (16 * 1024 * 1024)
-            (TimeSpan.FromMinutes 10.0)
-            source
-            blobs
-            None
-            ignore
+        OpenAiResponses.createChatGptSession "gpt-5" (16 * 1024 * 1024) (TimeSpan.FromMinutes 10.0) source blobs None
 
     use firstCancellation = new Threading.CancellationTokenSource()
     use secondCancellation = new Threading.CancellationTokenSource()
@@ -2062,7 +2058,7 @@ let ``CodexAuth source emits stable Codex backend headers for one principal`` ()
 
     let next = source.newSession ()
     let nextHeaders = sourceHeaders next |> Map.ofList
-    Expect.equal next.bindingKey source.bindingKey "transport sessions keep the authenticated principal"
+    Expect.equal next.bindingKey source.bindingKey "transport sessions keep the credential principal"
     Expect.notEqual next.sessionId source.sessionId "each model instance gets a distinct transport session"
     Expect.equal nextHeaders["session-id"] next.sessionId "the new session owns its handshake routing id"
     Expect.equal nextHeaders["thread-id"] next.sessionId "the new session owns its thread routing id"
@@ -2474,7 +2470,7 @@ let ``fromConfig rejects openai-chatgpt with no codex session`` () =
         )
 
     Expect.throws
-        (fun () -> modelSessionFromConfig blobs ignore cfg |> ignore)
+        (fun () -> modelSessionFromConfig blobs cfg |> ignore)
         "an explicit subscription selection cannot silently become the stub"
 
 let ``fromConfig constructs each explicit ChatGPT subscription wire from the Codex session`` () =
@@ -2492,7 +2488,7 @@ let ``fromConfig constructs each explicit ChatGPT subscription wire from the Cod
                     (JsonSerializer.Serialize path)
             )
 
-        use modelSession = modelSessionFromConfig blobs ignore cfg
+        use modelSession = modelSessionFromConfig blobs cfg
         let model = modelSession.Model
         Expect.equal model.binding.provider kind "the selected subscription wire is bound explicitly"
         Expect.equal model.binding.identity (ModelIdentity modelId) "the selected model is bound"
@@ -2516,7 +2512,7 @@ let ``fromConfig cannot redirect a ChatGPT subscription credential`` () =
         { active = Some "sub"
           providers = Map.ofList [ "sub", provider ] }
 
-    use modelSession = modelSessionFromConfig blobs ignore cfg
+    use modelSession = modelSessionFromConfig blobs cfg
     let model = modelSession.Model
 
     Expect.equal
@@ -2570,8 +2566,8 @@ let tests =
                     "Anthropic preserves adjacent tool-result and input messages for the provider to combine"
                     ``Anthropic preserves adjacent tool-result and input messages for the provider to combine``
                 testCase
-                    "the OpenAI compatibility body omits optional OpenAI-only extensions"
-                    ``the OpenAI compatibility body omits optional OpenAI-only extensions``
+                    "the OpenAI Chat body uses one fixed compatibility contract"
+                    ``the OpenAI Chat body uses one fixed compatibility contract``
                 testCase
                     "tool-result images render natively where supported and stop on a text-only wire"
                     ``tool-result images render natively where supported and stop on a text-only wire``

@@ -16,17 +16,6 @@ module Oversized =
     [<Literal>]
     let private responseMediaType = "application/vnd.galatea.model-response+json"
 
-    let private prefix length (text: string) =
-        let length = min length text.Length
-
-        let safeLength =
-            if length > 0 && length < text.Length && Char.IsHighSurrogate text.[length - 1] then
-                length - 1
-            else
-                length
-
-        text.Substring(0, safeLength)
-
     let private referenced reference preview =
         Referenced { blob = reference; preview = preview }
 
@@ -66,10 +55,10 @@ module Oversized =
         task {
             match content with
             | [ Text text ] ->
-                let! reference = blobs.put "text/plain" (Text.Encoding.UTF8.GetBytes text)
+                let! reference = blobs.put "text/plain" (Utf8.encode text)
                 return reference, text
             | _ ->
-                let bytes = content |> Json.serialize |> Text.Encoding.UTF8.GetBytes
+                let bytes = content |> Json.serialize |> Utf8.encode
                 let! reference = blobs.put contentMediaType bytes
                 return reference, Format.partsText content
         }
@@ -84,10 +73,10 @@ module Oversized =
                 let! reference, rendered = contentBlob blobs content
 
                 let project preview =
-                    [ referenced reference (prefix preview rendered) ]
+                    [ referenced reference (Format.prefixScalars preview rendered) ]
 
                 if fits (project 0) then
-                    return maximize rendered.Length project fits
+                    return maximize (Format.scalarCount rendered) project fits
                 else
                     return None
         }
@@ -103,9 +92,9 @@ module Oversized =
                 contentRun.Clear()
 
                 if rendered <> "" then
-                    let admitted = min remaining rendered.Length
+                    let admitted = min remaining (Format.scalarCount rendered)
                     remaining <- remaining - admitted
-                    output.Add(ModelContent(referenced reference (prefix admitted rendered)))
+                    output.Add(ModelContent(referenced reference (Format.prefixScalars admitted rendered)))
 
         for part in response.parts do
             match part with
@@ -136,7 +125,7 @@ module Oversized =
                 let totalPreview =
                     response.parts
                     |> List.sumBy (function
-                        | ModelContent content -> int64 (ContentPart.render content).Length
+                        | ModelContent content -> int64 (Format.scalarCount (ContentPart.render content))
                         | ModelToolCall _ -> 0L)
                     |> min (int64 Int32.MaxValue)
                     |> int
@@ -144,7 +133,7 @@ module Oversized =
                 if totalPreview = 0 then
                     return None
                 else
-                    let bytes = response.parts |> Json.serialize |> Text.Encoding.UTF8.GetBytes
+                    let bytes = response.parts |> Json.serialize |> Utf8.encode
                     let! reference = blobs.put responseMediaType bytes
 
                     let project preview =
@@ -182,7 +171,7 @@ module Oversized =
                 | None -> return None
             | Refused refusal ->
                 let normalized =
-                    if refusal.code.Length <= 128 then
+                    if Utf8.byteCount refusal.code <= 128 then
                         refusal
                     else
                         { code = "oversized_code"
@@ -192,7 +181,7 @@ module Oversized =
                     admitText blobs fits (fun detail -> Refused { normalized with detail = detail }) normalized.detail
             | Uncertain uncertainty ->
                 let normalized =
-                    if uncertainty.code.Length <= 128 then
+                    if Utf8.byteCount uncertainty.code <= 128 then
                         uncertainty
                     else
                         { uncertainty with

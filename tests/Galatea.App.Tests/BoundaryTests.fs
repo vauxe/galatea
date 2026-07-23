@@ -17,16 +17,13 @@ open Galatea.App.UnitTestSupport
 let ``ConsoleUi.render gives each runtime notice a distinct, non-empty line`` () =
     let unavailable = ModelUnavailable "unreachable"
 
-    let overflow =
-        FrameOverflowed
-            { budgetCodeUnits = 10
-              requiredCodeUnits = 11 }
+    let overflow = FrameOverflowed { budgetUnits = 10; requiredUnits = 11 }
 
     let refused = InputRefused "conflicting id"
     let blocked = EffectBlocked(ToolCallId(SemanticSeq 3L, 1), "unknown quiescence")
     let limited = CadenceLimitReached 12
     Expect.stringContains (ConsoleUi.render unavailable) "unreachable" "should contain"
-    Expect.stringContains (ConsoleUi.render overflow) "UTF-16-based charge units" "the charge unit should be explicit"
+    Expect.stringContains (ConsoleUi.render overflow) "measure units" "the measure unit should be explicit"
 
     let rendered =
         [ unavailable; overflow; refused; blocked; limited ]
@@ -64,7 +61,7 @@ let ``ConsoleUi ingress applies backpressure instead of dropping queued input`` 
     Expect.isFalse waiting.IsCompleted "a full queue waits instead of dropping or overwriting"
 
     let reader = ConsoleUi.reader inbox
-    let mutable read = Unchecked.defaultof<AuthenticatedInput>
+    let mutable read = Unchecked.defaultof<AttributedInput>
     Expect.isTrue (reader.TryRead(&read)) "the loop can consume the queued input"
     Expect.equal read first "FIFO order is preserved"
 
@@ -85,7 +82,7 @@ let ``ConsoleUi shutdown drains queued input and refuses waiting writers`` () =
 
     let first = input "first" "one"
     let second = input "second" "two"
-    let refused = ResizeArray<AuthenticatedInput>()
+    let refused = ResizeArray<AttributedInput>()
 
     Expect.isTrue
         (ConsoleUi.enqueue inbox refused.Add first |> _.GetAwaiter().GetResult())
@@ -122,7 +119,7 @@ let ``ConsoleUi runner accounts for queued and waiting input when runtime work f
         (ConsoleUi.enqueue inbox ignore queued |> _.GetAwaiter().GetResult())
         "the adapter owns one queued input"
 
-    let reported = ResizeArray<AuthenticatedInput>()
+    let reported = ResizeArray<AttributedInput>()
 
     let waitingInput =
         { queued with
@@ -148,7 +145,7 @@ let ``ConsoleUi runner accounts for queued and waiting input when runtime work f
 
     Expect.isTrue (ConsoleUi.reader inbox).Completion.IsCompleted "failure completes the inbox"
 
-let ``FrameFit charges maximal coordinates and principal for both progress frontiers`` () =
+let ``FrameFit measures maximal coordinates and principal for both progress frontiers`` () =
     let catalog = ToolCatalog.create []
     let genesis = { constitution = [] }
     let standing = StandingMaterial []
@@ -169,19 +166,19 @@ let ``FrameFit charges maximal coordinates and principal for both progress front
 
     let expected =
         max
-            (prompt (Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ]))
-             |> Assemble.frameCharge)
+            (prompt (Input(Principal(String.replicate Principal.maxUtf8Bytes "p"), [ Oversized.reservedContent ]))
+             |> Assemble.frameMeasure)
             (prompt (Reply [ ReplyPart.Content Oversized.reservedContent ])
-             |> Assemble.frameCharge)
+             |> Assemble.frameMeasure)
 
-    let actual = FrameFit.requiredCodeUnits genesis standing catalog
+    let actual = FrameFit.requiredUnits genesis standing catalog
 
-    Expect.equal actual expected "the reserve uses the same charge as the maximal bounded projections"
-    Expect.isOk (FrameFit.check { codeUnits = int actual } genesis standing catalog) "the exact reserve is admitted"
+    Expect.equal actual expected "the reserve uses the same measure as the maximal bounded projections"
+    Expect.isOk (FrameFit.check { units = int actual } genesis standing catalog) "the exact reserve is admitted"
 
     Expect.isError
-        (FrameFit.check { codeUnits = int actual - 1 } genesis standing catalog)
-        "one fewer UTF-16 code unit is refused"
+        (FrameFit.check { units = int actual - 1 } genesis standing catalog)
+        "one fewer measure unit is refused"
 
     let oversizedOld =
         Input(
@@ -193,14 +190,14 @@ let ``FrameFit charges maximal coordinates and principal for both progress front
         )
 
     let frontiers =
-        [ Input(Principal(String.replicate Principal.maxLength "p"), [ Oversized.reservedContent ])
+        [ Input(Principal(String.replicate Principal.maxUtf8Bytes "p"), [ Oversized.reservedContent ])
           Reply [ ReplyPart.Content Oversized.reservedContent ] ]
 
     for frontier in frontiers do
-        match Assemble.assemble { codeUnits = int actual } genesis standing catalog [ oversizedOld; frontier ] with
+        match Assemble.assemble { units = int actual } genesis standing catalog [ oversizedOld; frontier ] with
         | Fit assembled ->
             Expect.isLessThanOrEqual
-                (Assemble.frameCharge assembled)
+                (Assemble.frameMeasure assembled)
                 actual
                 "the reserve closes a real assembled frontier after elision"
         | Overflow overflow -> failtestf "the admitted reserve could not assemble its frontier: %A" overflow
@@ -219,10 +216,10 @@ let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () 
 
     let catalog = ToolCatalog.create []
     let genesis = { constitution = [] }
-    let baseline = FrameFit.requiredCodeUnits genesis (StandingMaterial []) catalog
+    let baseline = FrameFit.requiredUnits genesis (StandingMaterial []) catalog
 
     let guarded =
-        FrameFit.guardMemory (blobsIn ()) { codeUnits = int baseline + 500 } genesis (fun () -> Some catalog) memory
+        FrameFit.guardMemory (blobsIn ()) { units = int baseline + 500 } genesis (fun () -> Some catalog) memory
 
     let result =
         guarded.validate (Upsert(None, [ Text "large" ], Some true)) |> _.Result
@@ -231,7 +228,7 @@ let ``FrameFit refuses an unschedulable pinned edit before memory mutation`` () 
 
     Expect.equal writes.Value 0 "memory was not changed before the fit decision"
 
-let ``FrameFit charges pinned images instead of treating them as free`` () =
+let ``FrameFit measures pinned images instead of treating them as free`` () =
     let image =
         Image
             { hash = String.replicate 64 "a"
@@ -241,9 +238,9 @@ let ``FrameFit charges pinned images instead of treating them as free`` () =
     let result =
         let catalog = ToolCatalog.create []
         let genesis = { constitution = [] }
-        let baseline = FrameFit.requiredCodeUnits genesis (StandingMaterial []) catalog
+        let baseline = FrameFit.requiredUnits genesis (StandingMaterial []) catalog
 
-        FrameFit.check { codeUnits = int baseline + 1000 } genesis (StandingMaterial [ image ]) catalog
+        FrameFit.check { units = int baseline + 1000 } genesis (StandingMaterial [ image ]) catalog
 
     Expect.isError result "a pinned image consumes standing-frame capacity"
 
@@ -264,7 +261,7 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
     let guarded =
         let genesis = { constitution = [] }
 
-        FrameFit.guardMemory blobs { codeUnits = 100000 } genesis (fun () -> Some(ToolCatalog.create [])) memory
+        FrameFit.guardMemory blobs { units = 100000 } genesis (fun () -> Some(ToolCatalog.create [])) memory
 
     let result =
         guarded.validate (Upsert(None, [ Image { real with byteLength = 1L } ], Some true))
@@ -273,6 +270,51 @@ let ``FrameFit refuses a forged image size before memory mutation`` () =
     Expect.isError result "a claimed size cannot bypass admission"
 
     Expect.equal writes.Value 0 "the forged reference never reaches memory"
+
+let ``FrameSizing calibrates the preferred frame from provider input tokens`` () =
+    let frame =
+        match
+            Assemble.assemble
+                { units = 100000 }
+                { constitution = [ Text "守 truth" ] }
+                (StandingMaterial [])
+                (ToolCatalog.create [])
+                [ Input(Principal "person", [ Text "hello 世界" ]) ]
+        with
+        | Fit frame -> frame
+        | Overflow overflow -> failtestf "test frame did not fit: %A" overflow
+
+    let hard = { units = 30000 }
+    let sizing = FrameSizing.create hard (Some 1000)
+
+    let usage =
+        { totalInputTokens = 250L
+          outputTokens = 10L
+          cacheReadTokens = 0L
+          cacheWriteTokens = 0L }
+
+    sizing.observe frame usage
+
+    let expected =
+        min (int64 hard.units) (1000L * Assemble.frameMeasure frame / usage.totalInputTokens)
+        |> int
+
+    Expect.equal (sizing.preferred ()).units expected "the provider's complete-frame ratio calibrates the next call"
+
+    sizing.observe frame { usage with totalInputTokens = 500L }
+
+    let cumulativeExpected =
+        min (int64 hard.units) (1000L * (2L * Assemble.frameMeasure frame) / 750L)
+        |> int
+
+    Expect.equal
+        (sizing.preferred ()).units
+        cumulativeExpected
+        "the session uses cumulative evidence instead of replacing it with one noisy call"
+
+    sizing.observe frame { usage with totalInputTokens = 0L }
+
+    Expect.equal (sizing.preferred ()).units cumulativeExpected "missing token evidence does not change the preference"
 
 let tests =
     testList
@@ -295,14 +337,17 @@ let tests =
                     "ConsoleUi runner accounts for queued and waiting input when runtime work fails"
                     ``ConsoleUi runner accounts for queued and waiting input when runtime work fails``
                 testCase
-                    "FrameFit charges maximal coordinates and principal for both progress frontiers"
-                    ``FrameFit charges maximal coordinates and principal for both progress frontiers``
+                    "FrameFit measures maximal coordinates and principal for both progress frontiers"
+                    ``FrameFit measures maximal coordinates and principal for both progress frontiers``
                 testCase
                     "FrameFit refuses an unschedulable pinned edit before memory mutation"
                     ``FrameFit refuses an unschedulable pinned edit before memory mutation``
                 testCase
-                    "FrameFit charges pinned images instead of treating them as free"
-                    ``FrameFit charges pinned images instead of treating them as free``
+                    "FrameFit measures pinned images instead of treating them as free"
+                    ``FrameFit measures pinned images instead of treating them as free``
                 testCase
                     "FrameFit refuses a forged image size before memory mutation"
-                    ``FrameFit refuses a forged image size before memory mutation`` ] ]
+                    ``FrameFit refuses a forged image size before memory mutation``
+                testCase
+                    "FrameSizing calibrates the preferred frame from provider input tokens"
+                    ``FrameSizing calibrates the preferred frame from provider input tokens`` ] ]

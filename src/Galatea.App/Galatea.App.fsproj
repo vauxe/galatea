@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="Format.fs" />
     <Compile Include="Ports.fs" />
+    <Compile Include="BoundedIO.fs" />
     <Compile Include="Config.fs" />
     <Compile Include="Authority.fs" />
     <Compile Include="Memory.fs" />
@@ -19,7 +20,6 @@
     <Compile Include="ConsoleUi.fs" />
     <Compile Include="ProcessExecution.fs" />
     <Compile Include="ExternalTools.fs" />
-    <Compile Include="BoundedIO.fs" />
     <Compile Include="HttpBody.fs" />
     <Compile Include="Mcp.fs" />
     <Compile Include="Model/Common.fs" />

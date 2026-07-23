@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open System
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -10,10 +11,14 @@ type InputId = InputId of string
 module InputId =
 
     [<Literal>]
-    let maxLength = 256
+    let maxUtf8Bytes = 256
 
     let isValid (InputId value) =
-        not (String.IsNullOrEmpty value) && value.Length <= maxLength
+        not (String.IsNullOrEmpty value)
+        && try
+            Utf8.byteCount value <= maxUtf8Bytes
+           with :? EncoderFallbackException ->
+               false
 
 type AuthorityRevision = AuthorityRevision of string
 
@@ -37,6 +42,14 @@ type ModelResponsePart =
     | ModelContent of ContentPart
     | ModelToolCall of ModelToolRequest
 
+// Provider adapters normalize their wire usage to totalInputTokens. Cache fields are a breakdown of that total, not
+// values that a consumer should add again.
+type ModelUsage =
+    { totalInputTokens: int64
+      outputTokens: int64
+      cacheReadTokens: int64
+      cacheWriteTokens: int64 }
+
 [<RequireQualifiedAccess>]
 type ModelTermination =
     | Complete
@@ -45,17 +58,21 @@ type ModelTermination =
 type ModelResponse =
     { parts: ModelResponsePart list
       artifact: string option
-      termination: ModelTermination }
+      termination: ModelTermination
+      usage: ModelUsage option }
 
 module ModelResponse =
     let ofParts parts artifact =
         { parts = parts
           artifact = artifact
-          termination = ModelTermination.Complete }
+          termination = ModelTermination.Complete
+          usage = None }
 
     let withTermination termination response =
         { response with
             termination = termination }
+
+    let withUsage usage response = { response with usage = Some usage }
 
     let textOnly text artifact =
         ofParts (if text = "" then [] else [ ModelContent(Text text) ]) artifact
@@ -166,7 +183,7 @@ type ModelAttempt =
       frameDigest: Digest
       binding: ModelBinding
       toolActivation: ToolActivation
-      budgetCodeUnits: int
+      admissionCapacityUnits: int
       progress: ModelAttemptProgress }
 
 // Projection work derived from a tool outcome. It may preview the next standing frame before ToolResolved commits, then
@@ -214,12 +231,12 @@ module GenesisRecord =
     let core record : Genesis =
         { constitution = [ Text record.constitution ] }
 
-type AuthenticatedInput =
+type AttributedInput =
     { inputId: InputId
       principal: Principal
       content: ContentPart list }
 
-// A scheduled wake becomes ordinary authenticated input when it is due. The absolute instant is repeated in the
+// A scheduled wake becomes ordinary adapter-attributed input when it is due. The absolute instant is repeated in the
 // semantic content because Event.Input intentionally does not retain the operational input id. The append boundary
 // reserves `clock` for this canonical id/content pair, so consumption remains derivable from semantic history.
 module WakeInput =
@@ -230,7 +247,7 @@ module WakeInput =
     [<Literal>]
     let private suffix = " is due)"
 
-    let create (Instant milliseconds) : AuthenticatedInput =
+    let create (Instant milliseconds) : AttributedInput =
         let instant = milliseconds.ToString(Globalization.CultureInfo.InvariantCulture)
 
         { inputId = InputId("wake:" + instant)
@@ -256,13 +273,13 @@ module WakeInput =
             | _ -> None
         | _ -> None
 
-module AuthenticatedInput =
+module AttributedInput =
 
     let validate input =
         if not (InputId.isValid input.inputId) then
-            Error(sprintf "inputId length must be 1..%d UTF-16 code units" InputId.maxLength)
+            Error(sprintf "inputId must be 1..%d UTF-8 bytes" InputId.maxUtf8Bytes)
         elif not (Principal.isValid input.principal) then
-            Error(sprintf "principal length must be 1..%d UTF-16 code units" Principal.maxLength)
+            Error(sprintf "principal must be 1..%d UTF-8 bytes" Principal.maxUtf8Bytes)
         elif input.principal = Principal "clock" then
             match WakeInput.tryInstant (Input(input.principal, input.content)) with
             | Some instant when input = WakeInput.create instant -> Ok()

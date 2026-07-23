@@ -56,7 +56,9 @@ let private createEnv
                 Task.FromResult()
           notify = fun _ -> Task.FromResult() }
       clock = clock
-      budget = { codeUnits = 16000 }
+      admissionCapacity = { units = 16000 }
+      preferredCapacity = fun () -> { units = 16000 }
+      observeUsage = fun _ _ -> ()
       genesis = { constitution = [ Text "be exact" ] }
       standing = fun () -> StandingMaterial []
       providerAuthorityRevision = authority
@@ -102,7 +104,8 @@ let ``whole wired runtime executes an inward tool then delivers the following re
               memory = memory
               spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
               clock = clock
-              budget = { codeUnits = 16000 }
+              admissionCapacity = { units = 16000 }
+              contextTarget = None
               genesis = { constitution = [] }
               modelTimeout = TimeSpan.FromSeconds 5.0
               reconcileTimeout = TimeSpan.FromSeconds 5.0
@@ -207,7 +210,7 @@ let ``input arriving during a model attempt waits until the observed reply commi
     let tools = ToolRegistry.createWithAuthority authority Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
-    let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let inbox = Channel.CreateUnbounded<AttributedInput>()
     let running = Loop.run env inbox.Reader
 
     inbox.Writer.TryWrite
@@ -256,7 +259,7 @@ let ``prequeued inputs each wait for the preceding semantic cadence to rest`` ()
     let tools = ToolRegistry.createWithAuthority authority Map.empty
     let delivered = ConcurrentQueue<SemanticSeq * string>()
     let env = createEnv dir model tools delivered
-    let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let inbox = Channel.CreateUnbounded<AttributedInput>()
 
     for index in 1..2 do
         inbox.Writer.TryWrite
@@ -326,7 +329,7 @@ let ``an oversized model reply is committed only as a lossless view that fits th
 
     let events = semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event
 
-    match Assemble.assemble env.budget env.genesis (env.standing ()) tools.catalog events with
+    match Assemble.assemble env.admissionCapacity env.genesis (env.standing ()) tools.catalog events with
     | Fit _ -> ()
     | Overflow overflow -> failwithf "an admitted semantic frontier must assemble: %A" overflow
 
@@ -438,7 +441,7 @@ let ``a many-part tool result crosses the full loop through one bounded lossless
 
     match
         Assemble.assemble
-            env.budget
+            env.admissionCapacity
             env.genesis
             (env.standing ())
             tools.catalog

@@ -13,7 +13,8 @@ module Wiring =
           memory: CuratedMemory
           spawnModel: unit -> ModelRegistry.ModelSession
           clock: Clock
-          budget: FrameBudget
+          admissionCapacity: FrameBudget
+          contextTarget: int option
           genesis: Genesis
           modelTimeout: TimeSpan
           reconcileTimeout: TimeSpan
@@ -30,7 +31,7 @@ module Wiring =
     // Guard memory against the live catalog before activating the complete tool surface.
     let private assemble
         (blobs: BlobStore)
-        (budget: FrameBudget)
+        (admissionCapacity: FrameBudget)
         (authority: AuthorityRevision)
         (status: (unit -> ToolOutcome) option)
         (recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option)
@@ -41,7 +42,7 @@ module Wiring =
         let catalog = ref None
 
         let guardedMemory =
-            FrameFit.guardMemory blobs budget genesis (fun () -> catalog.Value) memory
+            FrameFit.guardMemory blobs admissionCapacity genesis (fun () -> catalog.Value) memory
 
         let tools =
             BuiltinTools.handlers guardedMemory status recall entries
@@ -50,14 +51,14 @@ module Wiring =
         catalog.Value <- Some tools.catalog
 
         let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-        FrameFit.require budget genesis (StandingMaterial pinned) tools.catalog
+        FrameFit.require admissionCapacity genesis (StandingMaterial pinned) tools.catalog
         tools
 
     // A child has no live shell status, but its semantic store and shared durable blobs remain exactly recallable.
-    let childTools blobs budget authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
+    let childTools blobs admissionCapacity authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
         fun childDir (genesis: Genesis) (memory: CuratedMemory) ->
             let recall = BuiltinTools.recallStored childDir blobs
-            assemble blobs budget authority None (Some recall) (entries ()) genesis memory
+            assemble blobs admissionCapacity authority None (Some recall) (entries ()) genesis memory
 
     let buildTools (t: ToolDependencies) : ToolRuntime =
         let withSkill =
@@ -75,7 +76,8 @@ module Wiring =
                 { modelSession = t.spawnModel
                   blobs = t.blobs
                   clock = t.clock
-                  budget = t.budget
+                  admissionCapacity = t.admissionCapacity
+                  contextTarget = t.contextTarget
                   modelTimeout = t.modelTimeout
                   reconcileTimeout = t.reconcileTimeout
                   maxCadenceSteps = t.maxCadenceSteps
@@ -85,8 +87,8 @@ module Wiring =
                   toolAuthorityPayload = t.toolAuthorityPayload
                   depth = depth
                   childTools =
-                    childTools t.blobs t.budget t.toolAuthorityRevision (fun () ->
+                    childTools t.blobs t.admissionCapacity t.toolAuthorityRevision (fun () ->
                         Map.add "spawn" (spawnEntry (depth + 1)) withSkill) }
 
         let withSpawn = Map.add "spawn" (spawnEntry 0) withSkill
-        assemble t.blobs t.budget t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory
+        assemble t.blobs t.admissionCapacity t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory

@@ -10,11 +10,22 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Mcp
 
-// Exposes the owner-authenticated Claude Code CLI through `claude` and `claude_reply` MCP tools. The server neither
+// Exposes the owner's installed Claude Code CLI through `claude` and `claude_reply` MCP tools. The server neither
 // authenticates nor impersonates; its output remains an external tool result, not Galatea's model.
 
 // In-flight `claude` processes, so a clean shutdown (stdin EOF) can kill any still running rather than orphan them.
 let private live = ConcurrentDictionary<int, Process>()
+
+let private prefixScalars count (text: string) =
+    let mutable offset = 0
+    let mutable seen = 0
+
+    while offset < text.Length && seen < max 0 count do
+        let scalar = Rune.GetRuneAt(text, offset)
+        offset <- offset + scalar.Utf16SequenceLength
+        seen <- seen + 1
+
+    text.Substring(0, offset)
 
 // Resolve the Claude Code binary. GALATEA_CLAUDE_BIN overrides the path (owner-provisioned, like a keyEnv name — the
 // adapter hardcodes nothing); otherwise "claude" on PATH.
@@ -70,9 +81,9 @@ let private runClaude
     (cancellationToken: CancellationToken)
     : Task<int * string * string * string> =
     task {
-        let promptBytes = UTF8Encoding(false, true).GetByteCount prompt
+        let promptBytes = UTF8Encoding(false, true).GetBytes prompt
 
-        if promptBytes > 10_000_000 then
+        if promptBytes.Length > 10_000_000 then
             invalidArg (nameof prompt) "Galatea bounds Claude Code piped input at 10 MB."
 
         let resolvedCwd =
@@ -149,8 +160,8 @@ let private runClaude
                 let inputT =
                     task {
                         try
-                            do! p.StandardInput.WriteAsync(prompt.AsMemory(), cancellation.Token)
-                            do! p.StandardInput.FlushAsync cancellation.Token
+                            do! p.StandardInput.BaseStream.WriteAsync(promptBytes.AsMemory(), cancellation.Token)
+                            do! p.StandardInput.BaseStream.FlushAsync cancellation.Token
                         finally
                             p.StandardInput.Close()
                     }
@@ -329,11 +340,7 @@ let private toParts (code: int, out: string, err: string, cwd: string) : Server.
                 let e = err.Trim()
                 if e <> "" then e else out.Trim()
 
-        let primary =
-            if primary.Length > 2000 then
-                primary.Substring(0, 2000)
-            else
-                primary
+        let primary = prefixScalars 2000 primary
 
         let coordinates =
             parsed

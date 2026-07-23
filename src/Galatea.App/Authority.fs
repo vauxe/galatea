@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System.Globalization
-open System.Text
 open Galatea.Core
 open Galatea.Runtime
 
@@ -14,7 +13,7 @@ type AuthoritySet =
 module Authority =
 
     let private revision (payload: string) =
-        AuthorityRevision(Format.sha256Hex (Encoding.UTF8.GetBytes payload))
+        AuthorityRevision(Format.sha256Hex (Utf8.encode payload))
 
     let private toolCapabilityPayload capability =
         match capability with
