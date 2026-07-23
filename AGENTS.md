@@ -55,7 +55,7 @@ that owns its behavior.
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
-dotnet build galatea.slnx --no-restore -v quiet
+dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project tests/Galatea.Core.Tests --no-build
 dotnet run --project tests/Galatea.Runtime.Tests --no-build
 dotnet run --project tests/Galatea.App.Tests --no-build
@@ -65,6 +65,14 @@ dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list un
 dotnet run --project src/Galatea.App -- --role <role>
 dotnet run --project src/Galatea.App -- --role <role> --store <new-store-dir>
 dotnet run --project src/Galatea.App -- --store <existing-store-dir>
+```
+
+Use the solution graph build as the repository-wide gate. During an edit loop,
+build only the owning project; stale project references remain included:
+
+```sh
+dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet
+dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v quiet
 ```
 
 | test kind | scope |
@@ -85,7 +93,7 @@ servers. If restricted sandboxing causes `TcpListener` to report
 
 ## Tooling And CI
 
-- `global.json` pins the .NET SDK. `Directory.Build.props` treats compiler
+- `global.json` pins the .NET 10 SDK. `Directory.Build.props` treats compiler
   warnings as errors.
 - Committed `packages.lock.json` files make restore reproducible. CI uses locked
   restore and audits with
