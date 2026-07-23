@@ -325,7 +325,6 @@ let main argv =
         | None -> 24000
 
     let admissionCapacity: FrameBudget = { units = effectiveUnits }
-    let frameSizing = FrameSizing.create admissionCapacity contextTarget
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
     use storeLock =
@@ -489,6 +488,16 @@ let main argv =
     // Reconciliation queries are bounded independently of live invocation. Adapters own their execution deadlines; the
     // loop never fabricates quiescence by timing out an invocation task.
     let reconcileTimeout = TimeSpan.FromSeconds(limits.mcpTimeoutSec + 60.0)
+
+    let instanceSettings: InstanceRuntime.Settings =
+        { blobs = blobs
+          clock = clock
+          admissionCapacity = admissionCapacity
+          contextTarget = contextTarget
+          modelTimeout = modelCallHardCap
+          reconcileTimeout = reconcileTimeout
+          maxCadenceSteps = limits.maxCadenceSteps
+          authorities = authorities }
 
     // Mount any MCP servers (blocking at startup: start + initialize + tools/list, under a deadline so a broken
     // server can't hang startup; a failed mount kills its process and costs only that server). Their tools join
@@ -660,20 +669,10 @@ let main argv =
     // The full tool surface. The loop admits every result against its actual candidate frame; tools do not guess a size.
     let tools =
         Wiring.buildTools
-            { blobs = blobs
+            { settings = instanceSettings
               memory = memory
               spawnModel = spawnModelSession
-              clock = clock
-              admissionCapacity = admissionCapacity
-              contextTarget = contextTarget
               genesis = coreGenesis
-              modelTimeout = modelCallHardCap
-              maxCadenceSteps = limits.maxCadenceSteps
-              reconcileTimeout = reconcileTimeout
-              providerAuthorityRevision = authorities.providerRevision
-              providerAuthorityPayload = authorities.providerPayload
-              toolAuthorityRevision = authorities.toolRevision
-              toolAuthorityPayload = authorities.toolPayload
               externalTools = externalEntries
               skillsDir = skillsDir
               status = Some renderStatus
@@ -689,32 +688,17 @@ let main argv =
     if externalToolCount > 0 then
         log (sprintf "tools — %d external tools available" externalToolCount)
 
-    let env: LoopEnv =
-        { storeDir = storeDir
-          model = model
-          tools = tools
-          output = output
-          clock = clock
-          admissionCapacity = admissionCapacity
-          preferredCapacity = frameSizing.preferred
-          observeUsage =
-            fun frame usage ->
-                lastUsage.Value <- usage
-                usage |> Option.iter (frameSizing.observe frame)
-          genesis = coreGenesis
-          standing = FileMemory.standing memory
-          providerAuthorityRevision = authorities.providerRevision
-          toolAuthorityRevision = authorities.toolRevision
-          modelTimeout = modelCallHardCap
-          reconcileTimeout = reconcileTimeout
-          maxCadenceSteps = limits.maxCadenceSteps
-          admitContent = Oversized.admitParts blobs
-          admitResponse = Oversized.admitResponse blobs
-          admitOutcome = Oversized.admitOutcome blobs
-          responseReservation = Oversized.reservedContent
-          outcomeReservation = Oversized.reservedOutcome
-          outcomeProjection = InstanceProjection.outcome memory storeDir
-          report = fun rs -> statusSnapshot.Value <- rs }
+    let env =
+        InstanceRuntime.createEnvironment
+            instanceSettings
+            { storeDir = storeDir
+              model = model
+              tools = tools
+              output = output
+              genesis = coreGenesis
+              memory = memory
+              recordUsage = fun usage -> lastUsage.Value <- usage
+              report = fun status -> statusSnapshot.Value <- status }
 
     let exitCode =
         (task {

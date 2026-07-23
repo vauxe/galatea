@@ -19,17 +19,7 @@ module Spawn =
 
     type Dependencies =
         { modelSession: unit -> ModelRegistry.ModelSession
-          blobs: BlobStore
-          clock: Clock
-          admissionCapacity: FrameBudget
-          contextTarget: int option
-          modelTimeout: TimeSpan
-          reconcileTimeout: TimeSpan
-          maxCadenceSteps: int
-          providerAuthorityRevision: AuthorityRevision
-          providerAuthorityPayload: string
-          toolAuthorityRevision: AuthorityRevision
-          toolAuthorityPayload: string
+          settings: InstanceRuntime.Settings
           // This entry's position in the joined spawn chain. Depth is a construction fact, not ambient state:
           // the caller builds each child's tool surface one level deeper, so the bound needs no runtime context.
           depth: int
@@ -65,21 +55,22 @@ module Spawn =
             let gate = obj ()
             use modelSession = dependencies.modelSession ()
             let model = modelSession.Model
+            let settings = dependencies.settings
 
             try
                 Store.init childDir
-                let genesisRecord = childGenesis (dependencies.clock.now ()) childDir
+                let genesisRecord = childGenesis (settings.clock.now ()) childDir
                 let genesis = Genesis.core genesisRecord
                 Store.createGenesis childDir genesisRecord
 
                 Store.registerAuthority
                     childDir
-                    dependencies.providerAuthorityRevision
-                    dependencies.providerAuthorityPayload
+                    settings.authorities.providerRevision
+                    settings.authorities.providerPayload
 
-                Store.registerAuthority childDir dependencies.toolAuthorityRevision dependencies.toolAuthorityPayload
+                Store.registerAuthority childDir settings.authorities.toolRevision settings.authorities.toolPayload
 
-                let memory = FileMemory.createCurrent childDir dependencies.clock []
+                let memory = FileMemory.createCurrent childDir settings.clock []
                 let tools = dependencies.childTools childDir genesis memory
                 Store.registerCatalogBindings childDir tools.activation tools.catalog (ToolRegistry.bindings tools)
 
@@ -90,32 +81,17 @@ module Spawn =
                             Task.FromResult()
                       notify = fun _ -> Task.FromResult() }
 
-                let frameSizing =
-                    FrameSizing.create dependencies.admissionCapacity dependencies.contextTarget
-
-                let env: LoopEnv =
-                    { storeDir = childDir
-                      model = model
-                      tools = tools
-                      output = output
-                      clock = dependencies.clock
-                      admissionCapacity = dependencies.admissionCapacity
-                      preferredCapacity = frameSizing.preferred
-                      observeUsage = fun frame usage -> usage |> Option.iter (frameSizing.observe frame)
-                      genesis = genesis
-                      standing = FileMemory.standing memory
-                      providerAuthorityRevision = dependencies.providerAuthorityRevision
-                      toolAuthorityRevision = dependencies.toolAuthorityRevision
-                      modelTimeout = dependencies.modelTimeout
-                      reconcileTimeout = dependencies.reconcileTimeout
-                      maxCadenceSteps = dependencies.maxCadenceSteps
-                      admitContent = Oversized.admitParts dependencies.blobs
-                      admitResponse = Oversized.admitResponse dependencies.blobs
-                      admitOutcome = Oversized.admitOutcome dependencies.blobs
-                      responseReservation = Oversized.reservedContent
-                      outcomeReservation = Oversized.reservedOutcome
-                      outcomeProjection = InstanceProjection.outcome memory childDir
-                      report = ignore }
+                let env =
+                    InstanceRuntime.createEnvironment
+                        settings
+                        { storeDir = childDir
+                          model = model
+                          tools = tools
+                          output = output
+                          genesis = genesis
+                          memory = memory
+                          recordUsage = ignore
+                          report = ignore }
 
                 let input =
                     { inputId = InputId "spawn:brief"

@@ -9,20 +9,10 @@ open Galatea.Runtime
 module Wiring =
 
     type ToolDependencies =
-        { blobs: BlobStore
+        { settings: InstanceRuntime.Settings
           memory: CuratedMemory
           spawnModel: unit -> ModelRegistry.ModelSession
-          clock: Clock
-          admissionCapacity: FrameBudget
-          contextTarget: int option
           genesis: Genesis
-          modelTimeout: TimeSpan
-          reconcileTimeout: TimeSpan
-          maxCadenceSteps: int
-          providerAuthorityRevision: AuthorityRevision
-          providerAuthorityPayload: string
-          toolAuthorityRevision: AuthorityRevision
-          toolAuthorityPayload: string
           externalTools: Map<string, ToolRegistry.Entry> // provisioned run (+ mcp), merged by the caller
           skillsDir: string option
           status: (unit -> ToolOutcome) option // the live-situation reader (the status built-in)
@@ -30,9 +20,7 @@ module Wiring =
 
     // Guard memory against the live catalog before activating the complete tool surface.
     let private assemble
-        (blobs: BlobStore)
-        (admissionCapacity: FrameBudget)
-        (authority: AuthorityRevision)
+        (settings: InstanceRuntime.Settings)
         (status: (unit -> ToolOutcome) option)
         (recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option)
         (entries: Map<string, ToolRegistry.Entry>)
@@ -42,23 +30,23 @@ module Wiring =
         let catalog = ref None
 
         let guardedMemory =
-            FrameFit.guardMemory blobs admissionCapacity genesis (fun () -> catalog.Value) memory
+            FrameFit.guardMemory settings.blobs settings.admissionCapacity genesis (fun () -> catalog.Value) memory
 
         let tools =
             BuiltinTools.handlers guardedMemory status recall entries
-            |> ToolRegistry.createWithAuthority authority
+            |> ToolRegistry.createWithAuthority settings.authorities.toolRevision
 
         catalog.Value <- Some tools.catalog
 
         let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-        FrameFit.require admissionCapacity genesis (StandingMaterial pinned) tools.catalog
+        FrameFit.require settings.admissionCapacity genesis (StandingMaterial pinned) tools.catalog
         tools
 
     // A child has no live shell status, but its semantic store and shared durable blobs remain exactly recallable.
-    let childTools blobs admissionCapacity authority (entries: unit -> Map<string, ToolRegistry.Entry>) =
+    let childTools (settings: InstanceRuntime.Settings) (entries: unit -> Map<string, ToolRegistry.Entry>) =
         fun childDir (genesis: Genesis) (memory: CuratedMemory) ->
-            let recall = BuiltinTools.recallStored childDir blobs
-            assemble blobs admissionCapacity authority None (Some recall) (entries ()) genesis memory
+            let recall = BuiltinTools.recallStored childDir settings.blobs
+            assemble settings None (Some recall) (entries ()) genesis memory
 
     let buildTools (t: ToolDependencies) : ToolRuntime =
         let withSkill =
@@ -74,21 +62,10 @@ module Wiring =
         let rec spawnEntry depth =
             Spawn.entry
                 { modelSession = t.spawnModel
-                  blobs = t.blobs
-                  clock = t.clock
-                  admissionCapacity = t.admissionCapacity
-                  contextTarget = t.contextTarget
-                  modelTimeout = t.modelTimeout
-                  reconcileTimeout = t.reconcileTimeout
-                  maxCadenceSteps = t.maxCadenceSteps
-                  providerAuthorityRevision = t.providerAuthorityRevision
-                  providerAuthorityPayload = t.providerAuthorityPayload
-                  toolAuthorityRevision = t.toolAuthorityRevision
-                  toolAuthorityPayload = t.toolAuthorityPayload
+                  settings = t.settings
                   depth = depth
-                  childTools =
-                    childTools t.blobs t.admissionCapacity t.toolAuthorityRevision (fun () ->
-                        Map.add "spawn" (spawnEntry (depth + 1)) withSkill) }
+                  childTools = childTools t.settings (fun () -> Map.add "spawn" (spawnEntry (depth + 1)) withSkill) }
 
         let withSpawn = Map.add "spawn" (spawnEntry 0) withSkill
-        assemble t.blobs t.admissionCapacity t.toolAuthorityRevision t.status t.recall withSpawn t.genesis t.memory
+
+        assemble t.settings t.status t.recall withSpawn t.genesis t.memory
