@@ -1,9 +1,12 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
 open System.IO
+open System.Numerics
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.Core
 
 type ProviderKind =
     | OpenAiChatKind
@@ -93,7 +96,7 @@ type EffectiveToolCapability =
 
 [<RequireQualifiedAccess>]
 type SkillConfig =
-    | RoleDefault
+    | RoleDirectory
     | Disabled
     | OwnerDirectory of string
 
@@ -107,10 +110,13 @@ type OwnerConfig =
 
 module Config =
 
+    [<Literal>]
+    let internal maxOwnerConfigBytes = 1024 * 1024
+
     let defaults: OwnerConfig =
         { model = { active = None; providers = Map.empty }
           tools = []
-          skills = SkillConfig.RoleDefault
+          skills = SkillConfig.RoleDirectory
           limits =
             { modelTimeoutSec = 600.0
               mcpTimeoutSec = 600.0
@@ -157,30 +163,123 @@ module Config =
         | :? NotSupportedException
         | :? PathTooLongException -> invalid path "a valid absolute path"
 
+    // JSON numbers are decimal syntax, while provider fields and TimeSpan have discrete boundaries. Preserve the exact
+    // decimal value for validation instead of first rounding it through double.
+    type private ExactDecimal =
+        { negative: bool
+          digits: string
+          powerOfTen: BigInteger }
+
+    let private exactDecimal (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Number then
+            None
+        else
+            let raw = value.GetRawText()
+            let negative = raw.[0] = '-'
+            let unsigned = if negative then raw.Substring 1 else raw
+            let exponentAt = unsigned.IndexOfAny([| 'e'; 'E' |])
+
+            let mantissa, exponent =
+                if exponentAt < 0 then
+                    unsigned, BigInteger.Zero
+                else
+                    unsigned.Substring(0, exponentAt),
+                    BigInteger.Parse(
+                        unsigned.Substring(exponentAt + 1),
+                        NumberStyles.AllowLeadingSign,
+                        CultureInfo.InvariantCulture
+                    )
+
+            let decimalPoint = mantissa.IndexOf '.'
+
+            let fractionalDigits =
+                if decimalPoint < 0 then
+                    0
+                else
+                    mantissa.Length - decimalPoint - 1
+
+            let digits = mantissa.Replace(".", "").TrimStart('0')
+
+            Some
+                { negative = negative
+                  digits = digits
+                  powerOfTen = exponent - bigint fractionalDigits }
+
+    let private tryPositiveInt32 (value: JsonElement) =
+        match exactDecimal value with
+        | Some number when not number.negative && number.digits <> "" ->
+            let digits = number.digits
+
+            let integerDigits =
+                if number.powerOfTen.Sign >= 0 then
+                    let maximumZeros = 10 - digits.Length
+
+                    if maximumZeros < 0 || number.powerOfTen > bigint maximumZeros then
+                        None
+                    else
+                        Some(digits + String('0', int number.powerOfTen))
+                else
+                    let fractionalDigits = BigInteger.Negate number.powerOfTen
+
+                    if fractionalDigits >= bigint digits.Length then
+                        None
+                    else
+                        let fractionalCount = int fractionalDigits
+                        let integerLength = digits.Length - fractionalCount
+                        let fraction = digits.AsSpan(integerLength, fractionalCount)
+
+                        if fraction.IndexOfAnyExcept('0') >= 0 then
+                            None
+                        else
+                            Some(digits.Substring(0, integerLength))
+
+            integerDigits
+            |> Option.bind (fun digits ->
+                match Int32.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, parsed when parsed > 0 -> Some parsed
+                | _ -> None)
+        | _ -> None
+
+    let private isAtMostOneDay (number: ExactDecimal) =
+        let decimalPosition = bigint number.digits.Length + number.powerOfTen
+
+        if decimalPosition < 5I then
+            true
+        elif decimalPosition > 5I then
+            false
+        else
+            let leading =
+                if number.digits.Length >= 5 then
+                    number.digits.Substring(0, 5)
+                else
+                    number.digits.PadRight(5, '0')
+
+            match String.CompareOrdinal(leading, "86400") with
+            | comparison when comparison < 0 -> true
+            | comparison when comparison > 0 -> false
+            | _ -> number.digits.Length <= 5 || number.digits.AsSpan(5).IndexOfAnyExcept('0') < 0
+
     // Absence selects the documented default. A present value must be valid: normalizing an invalid override to None
     // could turn a finite OpenAI output cap into no cap at all.
+    let private wholeNumberRange = "a whole number from 1 through 2147483647"
+
     let private optionalPositiveInt (path: string) (name: string) (value: JsonElement) =
         match value.TryGetProperty name with
         | false, _ -> None
-        | true, field when field.ValueKind = JsonValueKind.Number ->
-            match field.TryGetDouble() with
-            | true, number when
-                Double.IsFinite number
-                && number >= 1.0
-                && number <= float Int32.MaxValue
-                && Math.Truncate number = number
-                ->
-                Some(int number)
-            | _ -> invalid (path + "." + name) "a positive integer"
-        | _ -> invalid (path + "." + name) "a positive integer"
+        | true, field ->
+            match tryPositiveInt32 field with
+            | Some number -> Some number
+            | None -> invalid (path + "." + name) wholeNumberRange
 
     let private boundedPositiveSeconds (path: string) (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.Number ->
+        let expected = "a number in (0, 86400] whose effective runtime duration is non-zero"
+
+        match exactDecimal value with
+        | Some exact when not exact.negative && exact.digits <> "" && isAtMostOneDay exact ->
             match value.TryGetDouble() with
-            | true, seconds when Double.IsFinite seconds && seconds > 0.0 && seconds <= 86400.0 -> seconds
-            | _ -> invalid path "a finite number in (0, 86400]"
-        | _ -> invalid path "a finite number in (0, 86400]"
+            | true, seconds when Double.IsFinite seconds && TimeSpan.FromSeconds(seconds) > TimeSpan.Zero -> seconds
+            | _ -> invalid path expected
+        | _ -> invalid path expected
 
     let private parseModel (root: JsonElement) : ModelConfig =
         match root.TryGetProperty "model" with
@@ -283,7 +382,7 @@ module Config =
 
                 match provider.contextWindow with
                 | Some value when value >= 1000 -> ()
-                | _ -> invalid (path + ".contextWindow") "an integer of at least 1000"
+                | _ -> invalid (path + ".contextWindow") "a whole-number token count from 1000 through 2147483647"
 
                 match provider.kind with
                 | OpenAiChatKind
@@ -305,7 +404,7 @@ module Config =
 
                 match provider.kind with
                 | AnthropicKind when provider.maxTokens.IsNone ->
-                    invalid (path + ".maxTokens") "a positive integer for anthropic"
+                    invalid (path + ".maxTokens") (wholeNumberRange + " for anthropic")
                 | _ -> ()
 
             match active, Map.isEmpty providers with
@@ -459,7 +558,7 @@ module Config =
 
         let skills =
             match root.TryGetProperty "skills" with
-            | false, _ -> SkillConfig.RoleDefault
+            | false, _ -> SkillConfig.RoleDirectory
             | true, value when value.ValueKind = JsonValueKind.Null -> SkillConfig.Disabled
             | true, value when value.ValueKind = JsonValueKind.String ->
                 value.GetString()
@@ -524,12 +623,14 @@ module Config =
     // and the final merged value crosses the typed validation boundary exactly once.
     let private readFiles (paths: string list) =
         let readLayer path =
-            try
-                Some(File.ReadAllText path)
-            with
-            | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> None
-            | ex -> raise (FormatException(sprintf "Could not read configuration file '%s'." path, ex))
+            if not (File.Exists path) then
+                None
+            else
+                try
+                    Some(BoundedIO.readUtf8File maxOwnerConfigBytes "configuration file" path)
+                with
+                | ex when not (File.Exists path) -> None
+                | ex -> raise (FormatException(sprintf "Could not read configuration file '%s'." path, ex))
 
         paths |> List.choose readLayer
 
@@ -538,7 +639,7 @@ module Config =
             raise (FormatException "The explicit configuration path is empty.")
 
         try
-            File.ReadAllText path
+            BoundedIO.readUtf8File maxOwnerConfigBytes "explicit configuration file" path
         with ex ->
             raise (FormatException(sprintf "Could not read explicit configuration file '%s'." path, ex))
 
@@ -663,7 +764,7 @@ module Layout =
     let projectIdentity (projectDir: string) : string = Path.GetFullPath projectDir
 
     let private digest (identity: string) =
-        (Format.sha256Hex (Text.Encoding.UTF8.GetBytes identity)).Substring(0, digestWidth)
+        (Format.sha256Hex (Utf8.encode identity)).Substring(0, digestWidth)
 
     let private slug (fallback: string) (value: string) =
         let normalized =

@@ -78,11 +78,7 @@ let memoryTool (memory: CuratedMemory) (name: string) (args: string) : ToolOutco
     outcome
 
 // Production wiring (Program) branches on readiness itself; tests keep this compact construct-or-reject helper.
-let modelSessionFromConfig
-    (blobs: BlobStore)
-    (reportUsage: string -> unit)
-    (cfg: ModelConfig)
-    : ModelRegistry.ModelSession =
+let modelSessionFromConfig (blobs: BlobStore) (cfg: ModelConfig) : ModelRegistry.ModelSession =
     let resolved = ModelRegistry.resolve cfg
 
     if cfg.active.IsNone then
@@ -92,7 +88,6 @@ let modelSessionFromConfig
             (Config.parseLimits "{}").maxResponseBytes
             (TimeSpan.FromMinutes 10.0)
             blobs
-            reportUsage
             cfg
             ()
     else

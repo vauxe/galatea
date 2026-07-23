@@ -12,7 +12,7 @@ open Galatea.TestSupport
 open Microsoft.Data.Sqlite
 
 type private CancellationTrackingReader() =
-    inherit ChannelReader<AuthenticatedInput>()
+    inherit ChannelReader<AttributedInput>()
 
     let mutable waits = 0
 
@@ -21,7 +21,7 @@ type private CancellationTrackingReader() =
 
     member _.CancellationObserved = cancellationObserved.Task
 
-    override _.TryRead(_: byref<AuthenticatedInput>) = false
+    override _.TryRead(_: byref<AttributedInput>) = false
 
     override _.WaitToReadAsync(cancellationToken: CancellationToken) =
         waits <- waits + 1
@@ -51,7 +51,7 @@ let private openModelAttemptRecord id basedOn =
       frameDigest = Digest "frame"
       binding = modelBinding
       toolActivation = toolActivation
-      budgetCodeUnits = 1000
+      admissionCapacityUnits = 1000
       progress = ModelAttemptProgress.Open }
 
 let private openEffectAttemptRecord callId (definition: ToolDefinition) args =
@@ -123,7 +123,9 @@ let private env dir model tools output =
       tools = tools
       output = output
       clock = clock
-      budget = { codeUnits = 10000 }
+      admissionCapacity = { units = 10000 }
+      preferredCapacity = fun () -> { units = 10000 }
+      observeUsage = fun _ _ -> ()
       genesis = genesis
       standing = fun () -> standing
       providerAuthorityRevision = authorityRevision
@@ -182,6 +184,58 @@ let ``one reply executes its calls serially and then returns to the model`` () =
     Expect.equal modelCalls.Value 2 "the model runs again after both outcomes"
     Expect.equal (List.ofSeq delivered) [ "done" ] "only committed reply text is delivered"
     Expect.isFalse (Decide.due live.semanticState) "the call-free reply rests"
+
+let ``preferred sizing cannot block a frame that fits the admission capacity`` () =
+    let dir = tmpDir ()
+    let observed = ref None
+    let calls = ref 0
+
+    let usage =
+        { totalInputTokens = 20L
+          outputTokens = 2L
+          cacheReadTokens = 0L
+          cacheWriteTokens = 0L }
+
+    let model =
+        { binding = modelBinding
+          respond =
+            fun _ _ ->
+                calls.Value <- calls.Value + 1
+
+                response "done" [] None |> ModelResponse.withUsage usage |> Task.FromResult }
+
+    let boundary =
+        { env dir model (immediateToolsWith (ResizeArray())) noOutput with
+            preferredCapacity = fun () -> { units = 1 }
+            observeUsage = fun frame actual -> observed.Value <- Some(Assemble.frameMeasure frame, actual) }
+
+    let live = Loop.drive boundary [ input "one" "hello" ] |> _.Result
+
+    Expect.equal calls.Value 1 "the soft preference falls back before provider dispatch"
+    Expect.isFalse (Decide.due live.semanticState) "the required semantic step completes"
+    Expect.equal (observed.Value |> Option.bind snd) (Some usage) "structured provider usage is observed with its frame"
+
+    Expect.equal
+        (modelAttemptRecords dir |> List.exactlyOne |> _.admissionCapacityUnits)
+        boundary.admissionCapacity.units
+        "durable admission records the hard capacity, not the soft projection preference"
+
+let ``usage observation reports an unavailable count without blocking the reply`` () =
+    let dir = tmpDir ()
+    let observed: ModelUsage option option ref = ref None
+
+    let model =
+        { binding = modelBinding
+          respond = fun _ _ -> Task.FromResult(response "done" [] None) }
+
+    let boundary =
+        { env dir model (immediateToolsWith (ResizeArray())) noOutput with
+            observeUsage = fun _ usage -> observed.Value <- Some usage }
+
+    let live = Loop.drive boundary [ input "one" "hello" ] |> _.Result
+
+    Expect.equal observed.Value (Some None) "the observer can clear stale last-call accounting"
+    Expect.isFalse (Decide.due live.semanticState) "missing accounting metadata does not affect semantic progress"
 
 let ``status reports pending model work before provider IO completes`` () =
     let dir = tmpDir ()
@@ -245,6 +299,64 @@ let ``an immediate tool commits no external effect attempt`` () =
     Expect.isNone
         (Store.tryReadEffectAttempt dir (ToolCallId(seq 2L, 0)))
         "an in-process replay-safe handler must not fabricate an external effect attempt"
+
+let ``an immediate handler failure is Refused even though local validation already ran`` () =
+    let dir = tmpDir ()
+    let entered = ResizeArray<string>()
+    let modelCalls = ref 0
+
+    let model =
+        { binding = modelBinding
+          respond =
+            fun _ _ ->
+                modelCalls.Value <- modelCalls.Value + 1
+
+                if modelCalls.Value = 1 then
+                    Task.FromResult(
+                        response
+                            ""
+                            [ { tool = ToolName "first"
+                                args = ToolArgs "{}" } ]
+                            None
+                    )
+                else
+                    Task.FromResult(response "done" [] None) }
+
+    let baseline = immediateToolsWith entered
+
+    let failing =
+        { baseline with
+            bindings =
+                baseline.bindings
+                |> Map.map (fun _ ->
+                    function
+                    | Immediate binding ->
+                        Immediate
+                            { binding with
+                                invoke =
+                                    fun _ ->
+                                        entered.Add "validated"
+                                        Task.FromException<ToolOutcome>(InvalidOperationException "read failed") }
+                    | Effectful _ -> failwith "expected an immediate test binding") }
+
+    Loop.drive (env dir model failing noOutput) [ input "one" "go" ] |> _.Wait()
+
+    Expect.contains entered "validated" "the immediate handler entered before its failure became evidence"
+
+    Expect.isNone
+        (Store.tryReadEffectAttempt dir (ToolCallId(seq 2L, 0)))
+        "local immediate work never fabricates an effect dispatch"
+
+    match
+        semanticRecordsAfter dir (seq 0L)
+        |> List.map _.event
+        |> List.tryPick (function
+            | ToolResolved(_, outcome) -> Some outcome
+            | _ -> None)
+    with
+    | Some(Refused refusal) ->
+        Expect.equal refusal.code "immediate_tool_failed" "Refused records the local non-dispatch reason"
+    | other -> failtestf "expected an immediate refusal, got %A" other
 
 let ``an effect preflight refusal commits without opening an operational attempt`` () =
     let dir = tmpDir ()
@@ -453,7 +565,7 @@ let ``a committed semantic outcome does not prevent independent quiescence recov
         (OperationalBlock.EffectBlocked(ToolCallId(seq 2L, 0)))
         "the mutually exclusive operational barrier is visible"
 
-    let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let closedInbox = Channel.CreateUnbounded<AttributedInput>()
     closedInbox.Writer.Complete()
 
     let runBlocked = Loop.run boundary closedInbox.Reader |> _.Result
@@ -522,7 +634,7 @@ let ``run waits for a far future wake without overflowing the platform timer`` (
         { env dir model (immediateToolsWith (ResizeArray())) noOutput with
             clock = { now = fun () -> Instant 0L } }
 
-    let inbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let inbox = Channel.CreateUnbounded<AttributedInput>()
     let running = Loop.run boundary inbox.Reader
     let first = Task.WhenAny(running :> Task, Task.Delay 100).Result
 
@@ -554,7 +666,7 @@ let ``run can consume a validated startup recovery without folding the store aga
     command.CommandText <- "UPDATE snapshots SET phase_json='invalid-after-startup-validation' WHERE id=1;"
     command.ExecuteNonQuery() |> ignore
 
-    let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let closedInbox = Channel.CreateUnbounded<AttributedInput>()
     closedInbox.Writer.Complete()
 
     let live = Loop.runRecovered boundary recovered closedInbox.Reader |> _.Result
@@ -585,7 +697,7 @@ let ``runRecovered follows a store moved to a new path`` () =
         { binding = modelBinding
           respond = fun _ _ -> Task.FromResult(response "unused" [] None) }
 
-    let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let closedInbox = Channel.CreateUnbounded<AttributedInput>()
     closedInbox.Writer.Complete()
 
     let live =
@@ -612,7 +724,7 @@ let ``runRecovered rejects a symlink retargeted to another store`` () =
             { binding = modelBinding
               respond = fun _ _ -> Task.FromResult(response "unused" [] None) }
 
-        let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+        let closedInbox = Channel.CreateUnbounded<AttributedInput>()
         closedInbox.Writer.Complete()
 
         Expect.throws
@@ -663,7 +775,7 @@ let ``runRecovered rejects another store before delivering its pending reply`` (
         { binding = modelBinding
           respond = fun _ _ -> Task.FromResult(response "unused" [] None) }
 
-    let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let closedInbox = Channel.CreateUnbounded<AttributedInput>()
     closedInbox.Writer.Complete()
 
     let rejected =
@@ -714,7 +826,7 @@ let ``runRecovered rejects another store before reconciling its open effect`` ()
         { binding = modelBinding
           respond = fun _ _ -> Task.FromResult(response "unused" [] None) }
 
-    let closedInbox = Channel.CreateUnbounded<AuthenticatedInput>()
+    let closedInbox = Channel.CreateUnbounded<AttributedInput>()
     closedInbox.Writer.Complete()
 
     let rejected =
@@ -730,7 +842,7 @@ let ``runRecovered rejects another store before reconciling its open effect`` ()
     Expect.equal reconciliations.Value 0 "store identity is checked before adapter reconciliation"
     Expect.isTrue rejected "an effect recovery cannot cross store boundaries"
 
-let ``input admission and model cadence share one fixed budget and capture standing once`` () =
+let ``input admission and model cadence share one fixed capacity and capture standing once`` () =
     let dir = tmpDir ()
     let standingReads = ref 0
 
@@ -1039,10 +1151,7 @@ let ``restart pauses an interrupted model step instead of redispatching it`` () 
 
     Expect.equal calls.Value 0 "recovery must not duplicate a possibly dispatched provider request"
 
-    Expect.equal
-        paused.block
-        OperationalBlock.ModelPaused
-        "the still-due semantic step waits for new authenticated input"
+    Expect.equal paused.block OperationalBlock.ModelPaused "the still-due semantic step waits for new attributed input"
 
     Expect.equal paused.semanticState.head (seq 1L) "recovery adds no semantic event"
 
@@ -1063,7 +1172,7 @@ let ``restart pauses an interrupted model step instead of redispatching it`` () 
 
     let resumed = Loop.drive boundary [ input "two" "continue" ] |> _.Result
 
-    Expect.equal calls.Value 1 "new authenticated input permits one fresh model dispatch"
+    Expect.equal calls.Value 1 "new attributed input permits one fresh model dispatch"
     Expect.equal resumed.block OperationalBlock.Ready "the explicitly resumed step reaches rest"
 
 let ``provider artifact is stored outside Reply and replayed only as view metadata`` () =
@@ -1478,7 +1587,7 @@ let ``an invalid principal is refused before content admission or semantic persi
 
     let invalid =
         { input "invalid" "payload" with
-            principal = Principal(String.replicate (Principal.maxLength + 1) "p") }
+            principal = Principal(String.replicate (Principal.maxUtf8Bytes + 1) "p") }
 
     let output =
         { noOutput with
@@ -1652,11 +1761,20 @@ let tests =
                     "one reply executes its calls serially and then returns to the model"
                     ``one reply executes its calls serially and then returns to the model``
                 testCase
+                    "preferred sizing cannot block a frame that fits the admission capacity"
+                    ``preferred sizing cannot block a frame that fits the admission capacity``
+                testCase
+                    "usage observation reports an unavailable count without blocking the reply"
+                    ``usage observation reports an unavailable count without blocking the reply``
+                testCase
                     "status reports pending model work before provider IO completes"
                     ``status reports pending model work before provider IO completes``
                 testCase
                     "an immediate tool commits no external effect attempt"
                     ``an immediate tool commits no external effect attempt``
+                testCase
+                    "an immediate handler failure is Refused even though local validation already ran"
+                    ``an immediate handler failure is Refused even though local validation already ran``
                 testCase
                     "an effect preflight refusal commits without opening an operational attempt"
                     ``an effect preflight refusal commits without opening an operational attempt``
@@ -1694,8 +1812,8 @@ let tests =
                     "runRecovered rejects another store before reconciling its open effect"
                     ``runRecovered rejects another store before reconciling its open effect``
                 testCase
-                    "input admission and model cadence share one fixed budget and capture standing once"
-                    ``input admission and model cadence share one fixed budget and capture standing once``
+                    "input admission and model cadence share one fixed capacity and capture standing once"
+                    ``input admission and model cadence share one fixed capacity and capture standing once``
                 testCase
                     "cadence limit stops before dispatching the next due action"
                     ``cadence limit stops before dispatching the next due action``

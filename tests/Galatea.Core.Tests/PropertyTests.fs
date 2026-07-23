@@ -70,18 +70,16 @@ let tests =
                 testPropertyWithConfig
                     fsConfig
                     "every fitted prompt respects its complete budget"
-                    (fun (PositiveInt codeUnits) (events: Event list) ->
-                        match
-                            Assemble.assemble { codeUnits = codeUnits } emptyGenesis emptyStanding emptyCatalog events
-                        with
-                        | Fit prompt -> Assemble.frameCharge prompt <= int64 codeUnits
+                    (fun (PositiveInt units) (events: Event list) ->
+                        match Assemble.assemble { units = units } emptyGenesis emptyStanding emptyCatalog events with
+                        | Fit prompt -> Assemble.frameMeasure prompt <= int64 units
                         | Overflow _ -> true)
 
                 testPropertyWithConfig
                     fsConfig
                     "bounded history assembly is identical to full-history assembly"
                     (fun (NonNegativeInt budgetSeed) (events: Event list) ->
-                        let budget = { codeUnits = budgetSeed % 6000 }
+                        let budget = { units = budgetSeed % 6000 }
 
                         let window = Assemble.HistoryWindow.ofEvents budget events
 
@@ -96,7 +94,7 @@ let tests =
                     fsConfig
                     "incremental bounded history is identical to one-pass construction"
                     (fun (NonNegativeInt budgetSeed) (events: Event list) ->
-                        let budget = { codeUnits = budgetSeed % 6000 }
+                        let budget = { units = budgetSeed % 6000 }
 
                         let incremental =
                             (Assemble.HistoryWindow.empty budget, events)
@@ -113,7 +111,7 @@ let tests =
                         incrementalFrame = onePassFrame)
 
                 testCase "bounded history discards a prefix that can never re-enter a frame" (fun () ->
-                    let budget = { codeUnits = 1000 }
+                    let budget = { units = 1000 }
 
                     let events =
                         List.init 10_000 (fun index -> fitInput (sprintf "%05d-%s" index (String.replicate 1000 "x")))
@@ -129,15 +127,15 @@ let tests =
                     | Fit _ -> failtest "the newest oversized group must still report its honest overflow"
                     | Overflow overflow ->
                         Expect.isGreaterThan
-                            overflow.requiredCodeUnits
-                            overflow.budgetCodeUnits
+                            overflow.requiredUnits
+                            overflow.budgetUnits
                             "discarding the unreachable prefix cannot hide the newest-group overflow")
 
                 testPropertyWithConfig
                     fsConfig
                     "prepared fit agrees with drafting the appended semantic history"
                     (fun (NonNegativeInt budgetSeed) (NonNegativeInt oldSizeSeed) (NonNegativeInt newSizeSeed) ->
-                        let budget = { codeUnits = budgetSeed % 6000 }
+                        let budget = { units = budgetSeed % 6000 }
                         let oldText = String.replicate (oldSizeSeed % 1000) "o"
                         let newText = String.replicate (newSizeSeed % 1000) "n"
 
@@ -166,7 +164,7 @@ let tests =
                     fsConfig
                     "prepared fit agrees across every generated append boundary"
                     (fun (NonNegativeInt budgetSeed) (NonNegativeInt splitSeed) (events: Event list) ->
-                        let budget = { codeUnits = budgetSeed % 6000 }
+                        let budget = { units = budgetSeed % 6000 }
                         let splitIndex = splitSeed % (events.Length + 1)
                         let history, extra = List.splitAt splitIndex events
 
@@ -187,8 +185,8 @@ let tests =
                     fsConfig
                     "a length-only artifact cutoff is equivalent to its materialized payload"
                     (fun (NonNegativeInt cutoffSizeSeed) (NonNegativeInt newestSizeSeed) ->
-                        let cutoffArtifact = String.replicate (cutoffSizeSeed % 1000) "c"
-                        let newestArtifact = String.replicate (newestSizeSeed % 1000) "n"
+                        let cutoffArtifact = String.replicate (cutoffSizeSeed % 1000) "界"
+                        let newestArtifact = String.replicate (newestSizeSeed % 1000) "🧠"
 
                         let events =
                             [ fitInput "go"
@@ -198,13 +196,13 @@ let tests =
                               fitReply "new reply" ]
 
                         let projection =
-                            prepare { codeUnits = 10000 } emptyGenesis emptyStanding emptyCatalog events
+                            prepare { units = 10000 } emptyGenesis emptyStanding emptyCatalog events
                             |> Result.defaultWith (fun overflow -> failtestf "projection should fit: %A" overflow)
 
-                        let chargedLength (value: string) = max 1 value.Length
+                        let artifactBytes (value: string) = max 1 (Utf8.byteCount value)
 
                         let shrunkBudget =
-                            { codeUnits = chargedLength cutoffArtifact + chargedLength newestArtifact - 1 }
+                            { units = artifactBytes cutoffArtifact + artifactBytes newestArtifact - 1 }
 
                         let materialized =
                             Map.ofList [ SemanticSeq 2L, cutoffArtifact; SemanticSeq 5L, newestArtifact ]
@@ -213,7 +211,9 @@ let tests =
                         let bounded =
                             Map.ofList [ SemanticSeq 5L, newestArtifact ]
                             |> Assemble.ArtifactWindow.ofMap
-                            |> Assemble.ArtifactWindow.withCutoff (SemanticSeq 2L) (int64 cutoffArtifact.Length)
+                            |> Assemble.ArtifactWindow.withCutoff
+                                (SemanticSeq 2L)
+                                (int64 (Utf8.byteCount cutoffArtifact))
 
                         Assemble.draftPreparedWithArtifacts shrunkBudget bounded projection = Assemble.draftPreparedWithArtifacts
                             shrunkBudget

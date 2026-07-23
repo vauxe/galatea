@@ -250,9 +250,11 @@ module OpenAiChat =
                  box {| role = "system"; content = system |} :: msgs)
             |> List.toArray
 
-        [ "model", box model; "messages", box messages; "stream", box true ]
-        // `openai` is the compatibility path for older Chat Completions servers. Current OpenAI models use the
-        // `openai-responses` path, so keep this request on the smaller legacy contract shared by third-party endpoints.
+        [ "model", box model
+          "messages", box messages
+          "stream", box true
+          "stream_options", box {| include_usage = true |}
+          "store", box false ]
         @ (match maxTokens with
            | Some n -> [ "max_tokens", box n ]
            | None -> [])
@@ -440,7 +442,6 @@ module OpenAiChat =
 
     let openAiStreamReply
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
         (body: string)
@@ -455,6 +456,8 @@ module OpenAiChat =
                   finish = None
                   doneMarker = false
                   failure = None }
+
+            let mutable usage: ModelUsage option = None
 
             let onData (payload: string) =
                 if payload = "[DONE]" then
@@ -473,16 +476,30 @@ module OpenAiChat =
 
                         match tryProp d.RootElement "usage" with
                         | Some u when u.ValueKind = JsonValueKind.Object ->
-                            let cached =
-                                tryProp u "prompt_tokens_details"
-                                |> Option.map (fun pd -> intProp pd "cached_tokens")
-                                |> Option.defaultValue 0
+                            let cache =
+                                match tryProp u "prompt_tokens_details" with
+                                | None -> Some(0L, 0L)
+                                | Some details when details.ValueKind = JsonValueKind.Null -> Some(0L, 0L)
+                                | Some details when details.ValueKind = JsonValueKind.Object ->
+                                    match
+                                        optionalTokenProp details "cached_tokens",
+                                        optionalTokenProp details "cache_write_tokens"
+                                    with
+                                    | Some read, Some write -> Some(read, write)
+                                    | _ -> None
+                                | Some _ -> None
 
-                            reportUsage (
-                                formatUsage (intProp u "prompt_tokens") (intProp u "completion_tokens") cached 0
-                            )
+                            match tryTokenProp u "prompt_tokens", tryTokenProp u "completion_tokens", cache with
+                            | Some input, Some output, Some(cacheRead, cacheWrite) ->
+                                usage <-
+                                    Some
+                                        { totalInputTokens = input
+                                          outputTokens = output
+                                          cacheReadTokens = cacheRead
+                                          cacheWriteTokens = cacheWrite }
+                            | _ -> ()
                         | Some u when u.ValueKind = JsonValueKind.Null -> ()
-                        | Some _ -> invalidOp "OpenAI Chat usage must be an object or null"
+                        | Some _ -> ()
                         | None -> ()
 
                         let choices =
@@ -594,12 +611,17 @@ module OpenAiChat =
                     | Some OutputLimit -> ModelTermination.OutputLimit
                     | None -> invalidOp "the finish_reason was checked above"
 
-                return
+                let response =
                     ModelResponse.ofParts
                         ((if text = "" then [] else [ ModelContent(Text text) ])
                          @ (requests |> List.map ModelToolCall))
                         artifact
                     |> ModelResponse.withTermination termination
+
+                return
+                    usage
+                    |> Option.map (fun observed -> ModelResponse.withUsage observed response)
+                    |> Option.defaultValue response
         }
 
     let create
@@ -610,7 +632,6 @@ module OpenAiChat =
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient =
         { binding = modelBinding "openai-chat" model baseUrl key
           respond =
@@ -619,19 +640,13 @@ module OpenAiChat =
                     do! validateFrameBlobs blobs prompt
                     let! msgs = openAiMessages blobs prompt.recent
 
-                    let body =
-                        openAiBody
-                            model
-                            (renderSystem prompt)
-                            msgs
-                            (openAiTools prompt.catalog)
-                            maxTokens
-                            reasoningEffort
+                    let system = renderSystem prompt
+                    let tools = openAiTools prompt.catalog
+                    let body = openAiBody model system msgs tools maxTokens reasoningEffort
 
                     return!
                         openAiStreamReply
                             maxResponseBytes
-                            reportUsage
                             (baseUrl.TrimEnd '/' + "/chat/completions")
                             [ "Authorization", "Bearer " + key ]
                             body

@@ -32,7 +32,7 @@ them out of Core.
 | `src/Galatea.Core` | Semantic algebra and pure `assemble`, `decide`, and `due`. |
 | `src/Galatea.Runtime` | Single-writer loop, instance store, attempts, persistence, and serialization. |
 | `src/Galatea.App` | Owner config, ingress, provider and effect adapters, built-ins, MCP mounting, `spawn`, and process wiring. |
-| `mcp/` | Project-owned external MCP adapters; never Runtime Core. |
+| `mcp/` | Project-owned external MCP adapters; outside both Runtime and Core. |
 | `seed/` | Runtime seed material; not developer documentation. |
 | `docs/` | Detailed subsystem notes; not first-read entry points. |
 
@@ -63,7 +63,8 @@ dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list u
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
 dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- --role <role> --store <store-dir>
+dotnet run --project src/Galatea.App -- --role <role> --store <new-store-dir>
+dotnet run --project src/Galatea.App -- --store <existing-store-dir>
 ```
 
 | test kind | scope |

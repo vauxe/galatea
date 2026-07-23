@@ -132,7 +132,7 @@ type private ProcessView =
     { session: string option
       output: string
       exitCode: int option
-      droppedChars: int64
+      droppedUtf8Bytes: int64
       error: string option }
 
 let private processGrant =
@@ -164,7 +164,7 @@ let private processView outcome =
             None
         else
             Some(exitCode.GetInt32())
-      droppedChars = root.GetProperty("droppedChars").GetInt64()
+      droppedUtf8Bytes = root.GetProperty("droppedUtf8Bytes").GetInt64()
       error =
         if error.ValueKind = JsonValueKind.Null then
             None
@@ -682,7 +682,64 @@ let ``run bounds captured output and reports truncation`` () =
     Expect.isNone completed.session "the finite command completes within the wait"
     Expect.equal completed.exitCode (Some 0) "exit is structured"
     Expect.equal completed.output.Length 65536 "capture retains exactly the configured tail"
-    Expect.equal completed.droppedChars 4464L "truncation reports every discarded character"
+    Expect.equal completed.droppedUtf8Bytes 4464L "truncation reports every discarded UTF-8 byte"
+
+let ``run bounds multibyte output without splitting a Unicode scalar`` () =
+    use host = new ProcessSessions.Host()
+    let tools, _ = provision (Directory.GetCurrentDirectory()) host [ processGrant ]
+    let registry = ToolRegistry.create tools
+
+    let args =
+        JsonSerializer.Serialize
+            {| command = "awk 'BEGIN { for (i=0; i<30000; i++) printf \"界\" }'"
+               waitMs = 5000 |}
+
+    let completed =
+        callTool registry (ToolName ProcessSessions.runToolName) (ToolArgs args)
+        |> processView
+
+    Expect.equal (Utf8.byteCount completed.output) 65535 "the retained suffix stays within the 65536-byte boundary"
+    Expect.equal completed.output.Length 21845 "the retained suffix contains only complete scalars"
+    Expect.equal completed.droppedUtf8Bytes 24465L "discard accounting uses the encoded boundary unit"
+
+let ``run preserves supplementary scalars across pipe read boundaries`` () =
+    use host = new ProcessSessions.Host()
+    let tools, _ = provision (Directory.GetCurrentDirectory()) host [ processGrant ]
+    let registry = ToolRegistry.create tools
+
+    let args =
+        JsonSerializer.Serialize
+            {| command = "printf x; awk 'BEGIN { for (i=0; i<20000; i++) printf \"😀\" }'"
+               waitMs = 5000 |}
+
+    let completed =
+        callTool registry (ToolName ProcessSessions.runToolName) (ToolArgs args)
+        |> processView
+
+    Expect.isNone completed.error "valid UTF-8 remains valid across an internal character-read boundary"
+    Expect.equal (Utf8.byteCount completed.output) 65536 "the retained suffix fills the byte boundary exactly"
+
+    Expect.equal
+        (Format.scalarCount completed.output)
+        16384
+        "the retained value contains complete supplementary scalars"
+
+    Expect.equal completed.droppedUtf8Bytes 14465L "the ASCII prefix and oldest scalars are counted in UTF-8 bytes"
+
+let ``run rejects non-UTF-8 process output instead of detecting another encoding`` () =
+    use host = new ProcessSessions.Host()
+    let tools, _ = provision (Directory.GetCurrentDirectory()) host [ processGrant ]
+    let registry = ToolRegistry.create tools
+
+    let completed =
+        callTool
+            registry
+            (ToolName ProcessSessions.runToolName)
+            (ToolArgs """{"command":"printf '\\377\\376A\\000'","waitMs":5000}""")
+        |> processView
+
+    Expect.isSome completed.error "a UTF-16LE BOM is not an alternate accepted process encoding"
+    Expect.equal completed.output "" "invalid encoded bytes never become returned text"
 
 let ``disposing the process host closes its owned command and child`` () =
     let host = new ProcessSessions.Host()
@@ -784,6 +841,15 @@ let tests =
                 unixCase
                     "run bounds captured output and reports truncation"
                     ``run bounds captured output and reports truncation``
+                unixCase
+                    "run bounds multibyte output without splitting a Unicode scalar"
+                    ``run bounds multibyte output without splitting a Unicode scalar``
+                unixCase
+                    "run preserves supplementary scalars across pipe read boundaries"
+                    ``run preserves supplementary scalars across pipe read boundaries``
+                unixCase
+                    "run rejects non-UTF-8 process output instead of detecting another encoding"
+                    ``run rejects non-UTF-8 process output instead of detecting another encoding``
                 unixCase
                     "disposing the process host closes its owned command and child"
                     ``disposing the process host closes its owned command and child`` ] ]

@@ -21,7 +21,8 @@ module Spawn =
         { modelSession: unit -> ModelRegistry.ModelSession
           blobs: BlobStore
           clock: Clock
-          budget: FrameBudget
+          admissionCapacity: FrameBudget
+          contextTarget: int option
           modelTimeout: TimeSpan
           reconcileTimeout: TimeSpan
           maxCadenceSteps: int
@@ -89,13 +90,18 @@ module Spawn =
                             Task.FromResult()
                       notify = fun _ -> Task.FromResult() }
 
+                let frameSizing =
+                    FrameSizing.create dependencies.admissionCapacity dependencies.contextTarget
+
                 let env: LoopEnv =
                     { storeDir = childDir
                       model = model
                       tools = tools
                       output = output
                       clock = dependencies.clock
-                      budget = dependencies.budget
+                      admissionCapacity = dependencies.admissionCapacity
+                      preferredCapacity = frameSizing.preferred
+                      observeUsage = fun frame usage -> usage |> Option.iter (frameSizing.observe frame)
                       genesis = genesis
                       standing = FileMemory.standing memory
                       providerAuthorityRevision = dependencies.providerAuthorityRevision

@@ -9,11 +9,14 @@ open Galatea.Runtime
 // which seed belongs to an existing store.
 module Genesis =
 
+    [<Literal>]
+    let private maxRoleFileBytes = 16 * 1024 * 1024
+
     let private readRequired (path: string) =
         if not (File.Exists path) then
             failwithf "no %s — the constitution is required to create a store" path
 
-        File.ReadAllText path
+        BoundedIO.readUtf8File maxRoleFileBytes "role constitution" path
 
     let fromRole
         (roleIdentity: string)
@@ -27,7 +30,7 @@ module Genesis =
 
         let profile =
             if File.Exists profilePath then
-                let value = File.ReadAllText profilePath
+                let value = BoundedIO.readUtf8File maxRoleFileBytes "role profile" profilePath
                 if String.IsNullOrWhiteSpace value then None else Some value
             else
                 None
@@ -40,10 +43,9 @@ module Genesis =
           profile = profile
           createdAt = createdAt }
 
-    // A derived store must match the complete identities encoded by its path. An explicit store is owner-selected:
-    // once created, its recorded genesis stays authoritative even if another role argument is supplied later.
+    // Every store has one immutable role/project identity. Callers opening an existing explicit store must first select
+    // that identity from genesis; callers creating a store supply the new identity.
     let openOrCreate
-        (verifyIdentity: bool)
         (roleIdentity: string)
         (projectIdentity: string)
         (roleDir: string)
@@ -54,11 +56,10 @@ module Genesis =
         match Store.readGenesis dir with
         | Some existing ->
             if
-                verifyIdentity
-                && (existing.roleIdentity <> roleIdentity
-                    || existing.projectIdentity <> projectIdentity)
+                existing.roleIdentity <> roleIdentity
+                || existing.projectIdentity <> projectIdentity
             then
-                failwith "the derived store identity does not match its recorded role and project"
+                failwith "the store identity does not match its recorded role and project"
 
             admit existing
             existing
@@ -73,7 +74,14 @@ module Genesis =
     let private writeProjection (dir: string) (name: string) (text: string) =
         let path = Path.Combine(dir, name)
         // skip-if-identical: an unchanged projection is not rewritten (and never churns a temp file)
-        if not (File.Exists path) || File.ReadAllText path <> text then
+        let agrees =
+            try
+                File.Exists path
+                && BoundedIO.readDirectUtf8File (max 1 (Utf8.byteCount text)) "genesis projection" path = text
+            with _ ->
+                false
+
+        if not agrees then
             AtomicFile.writeUtf8Replacing path text
 
     let project (dir: string) (record: GenesisRecord) =

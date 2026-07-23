@@ -5,8 +5,10 @@ open Expecto
 open System
 open System.IO
 open System.Net.Http
+open System.Text.Json
 open System.Threading
 open Galatea.Core
+open Galatea.Runtime
 open Galatea.App
 open Galatea.App.UnitTestSupport
 
@@ -142,6 +144,88 @@ let ``Program.resolveStore uses only --store or the derived role-project store``
         (Layout.derivedStore "default" project)
         "without --store, the store is derived from role and project"
 
+let ``Program resolves an existing explicit store only from its recorded genesis`` () =
+    let roleDir = Path.Combine(tmpDir (), "recorded-role")
+    let project = Path.Combine(tmpDir (), "recorded-project") |> Path.GetFullPath
+
+    let genesis: GenesisRecord =
+        { roleIdentity = "scholar"
+          projectIdentity = project
+          constitutionSource = Path.Combine(roleDir, "constitution.md") |> Path.GetFullPath
+          constitution = "recorded constitution"
+          profileSource = None
+          profile = None
+          createdAt = Instant 1L }
+
+    let resolved = Program.resolveExistingExplicitInstance None None genesis
+
+    Expect.equal resolved.roleIdentity "scholar" "the recorded role identity is authoritative"
+    Expect.equal resolved.roleDir (Path.GetFullPath roleDir) "the recorded constitution source owns role-local inputs"
+    Expect.equal resolved.project project "the recorded project is the run baseline"
+
+    Expect.equal
+        (Program.resolveExistingExplicitInstance (Some "scholar") (Some project) genesis)
+        resolved
+        "matching CLI selectors are optional assertions, not new identity sources"
+
+let ``Program rejects selectors or recorded paths that conflict with an existing explicit store`` () =
+    let roleDir = Path.Combine(tmpDir (), "recorded-role")
+    let project = Path.Combine(tmpDir (), "recorded-project") |> Path.GetFullPath
+
+    let genesis: GenesisRecord =
+        { roleIdentity = "scholar"
+          projectIdentity = project
+          constitutionSource = Path.Combine(roleDir, "constitution.md") |> Path.GetFullPath
+          constitution = "recorded constitution"
+          profileSource = None
+          profile = None
+          createdAt = Instant 1L }
+
+    Expect.throws
+        (fun () -> Program.resolveExistingExplicitInstance (Some "other") None genesis |> ignore)
+        "a different --role must not retarget an existing store"
+
+    Expect.throws
+        (fun () ->
+            Program.resolveExistingExplicitInstance None (Some(Path.Combine(tmpDir (), "other-project"))) genesis
+            |> ignore)
+        "a different --project must not retarget an existing store"
+
+    let malformed =
+        { genesis with
+            constitutionSource = "constitution.md" }
+
+    Expect.throws
+        (fun () -> Program.resolveExistingExplicitInstance None None malformed |> ignore)
+        "a relative recorded source must fail closed instead of falling back to the current role"
+
+let ``Program.resolveSkillsDirectory uses the role convention with explicit disable and override`` () =
+    let roleDir = tmpDir ()
+    let roleSkills = Path.Combine(roleDir, "skills")
+    let ownerSkills = Path.Combine(tmpDir (), "shared-skills")
+
+    Expect.equal
+        (Program.resolveSkillsDirectory roleDir SkillConfig.RoleDirectory)
+        None
+        "an absent optional role skills directory is an empty source"
+
+    Directory.CreateDirectory roleSkills |> ignore
+
+    Expect.equal
+        (Program.resolveSkillsDirectory roleDir SkillConfig.RoleDirectory)
+        (Some roleSkills)
+        "the conventional role skills directory works without owner config"
+
+    Expect.equal
+        (Program.resolveSkillsDirectory roleDir SkillConfig.Disabled)
+        None
+        "an explicit null disables role-local skills"
+
+    Expect.equal
+        (Program.resolveSkillsDirectory roleDir (SkillConfig.OwnerDirectory ownerSkills))
+        (Some ownerSkills)
+        "an explicit owner directory overrides the role convention"
+
 let ``Program.ownerConfigFiles never grants authority from an implicitly selected project`` () =
     let project = Path.Combine(tmpDir (), "untrusted-project")
     let explicit = Path.Combine(project, "owner-selected.json")
@@ -226,6 +310,37 @@ let ``HttpBody.readUtf8 rejects malformed UTF-8`` () =
             |> ignore)
         "external HTTP bytes must decode as strict UTF-8"
 
+let ``provider token metadata is optional and never invalidates a response`` () =
+    use valid = JsonDocument.Parse """{"input_tokens":11,"missing":null}"""
+
+    use malformed =
+        JsonDocument.Parse """{"negative":-1,"fractional":1.5,"text":"11"}"""
+
+    Expect.equal
+        (ModelCommon.tryTokenProp valid.RootElement "input_tokens")
+        (Some 11L)
+        "a non-negative provider count is available to the estimator"
+
+    Expect.equal (ModelCommon.tryTokenProp valid.RootElement "missing") None "a null required count is unavailable"
+
+    Expect.equal (ModelCommon.tryTokenProp valid.RootElement "absent") None "an absent required count is unavailable"
+
+    Expect.equal
+        (ModelCommon.optionalTokenProp valid.RootElement "missing")
+        (Some 0L)
+        "a null optional count contributes zero"
+
+    Expect.equal
+        (ModelCommon.optionalTokenProp valid.RootElement "absent")
+        (Some 0L)
+        "an absent optional count contributes zero"
+
+    for name in [ "negative"; "fractional"; "text" ] do
+        Expect.equal
+            (ModelCommon.tryTokenProp malformed.RootElement name)
+            None
+            "malformed accounting metadata is ignored rather than failing semantic content"
+
 let tests =
     testList
         "Galatea.App.UtilityTests"
@@ -253,6 +368,15 @@ let tests =
                     "Program.resolveStore uses only --store or the derived role-project store"
                     ``Program.resolveStore uses only --store or the derived role-project store``
                 testCase
+                    "Program resolves an existing explicit store only from its recorded genesis"
+                    ``Program resolves an existing explicit store only from its recorded genesis``
+                testCase
+                    "Program rejects selectors or recorded paths that conflict with an existing explicit store"
+                    ``Program rejects selectors or recorded paths that conflict with an existing explicit store``
+                testCase
+                    "Program.resolveSkillsDirectory uses the role convention with explicit disable and override"
+                    ``Program.resolveSkillsDirectory uses the role convention with explicit disable and override``
+                testCase
                     "Program.ownerConfigFiles never grants authority from an implicitly selected project"
                     ``Program.ownerConfigFiles never grants authority from an implicitly selected project``
                 testCase
@@ -267,4 +391,7 @@ let tests =
                 testCase
                     "HttpBody.readUtf8 enforces the byte limit without truncating"
                     ``HttpBody.readUtf8 enforces the byte limit without truncating``
-                testCase "HttpBody.readUtf8 rejects malformed UTF-8" ``HttpBody.readUtf8 rejects malformed UTF-8`` ] ]
+                testCase "HttpBody.readUtf8 rejects malformed UTF-8" ``HttpBody.readUtf8 rejects malformed UTF-8``
+                testCase
+                    "provider token metadata is optional and never invalidates a response"
+                    ``provider token metadata is optional and never invalidates a response`` ] ]

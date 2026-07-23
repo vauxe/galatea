@@ -1,7 +1,8 @@
 # Project MCP Servers
 
 This directory contains MCP servers shipped with Galatea. They are external
-adapters mounted through an `mcp` tool entry and remain outside Core.
+adapters mounted through an `mcp` tool entry and remain outside both Runtime and
+Core.
 
 Each entry selects exactly one transport:
 
@@ -15,12 +16,10 @@ only servers, commands, and endpoints you trust.
 
 When no durable tool effect awaits reconciliation, Galatea mounts servers
 synchronously at startup and publishes only successful discoveries. Otherwise
-it skips MCP activation, so new reach cannot overtake the unresolved effect.
+it skips MCP mounting, so new reach cannot overtake the unresolved effect.
 Tools publish as `<prefix>_<tool>` under the
 [tool naming rules](../docs/layout-and-config.md#tool-access).
-
-Dynamic activation, hot publication, draining, and crash reconciliation remain
-deferred; see [README Current Status](../README.md#current-status).
+The resulting catalog is fixed for the process lifetime.
 
 ## Protocol
 
@@ -30,14 +29,15 @@ In-repository servers are standalone stdio JSON-RPC 2.0 processes:
 - diagnostics use stderr;
 - the reusable server module supports `initialize`, `tools/list`, and
   `tools/call`;
-- each complete message is limited to 16 MiB;
+- each complete stdio request and response is limited to 16 MiB;
 - at most one tool call is active.
 
 Galatea also mounts owner-trusted Streamable HTTP endpoints. Responses may be
 JSON or `text/event-stream`. Both transports use the configured MCP call
-deadline. The 16 MiB limit applies to one stdio message, one HTTP JSON body, or
-the aggregate body of one HTTP SSE response. An oversized or malformed response
-fails as a whole; no partial value enters semantic history.
+deadline. The client-side `maxResponseBytes` limit, 16 MiB by default, applies
+to one stdio message in either direction, one HTTP JSON response body, or the
+aggregate body of one HTTP SSE response. An oversized or malformed value fails
+as a whole; no partial value enters semantic history.
 
 On either transport, the client:
 
@@ -66,9 +66,11 @@ The server does not log in, impersonate a user, or manage credentials.
 | `GALATEA_CLAUDE_BIN` | `claude` | Claude executable path. |
 | `GALATEA_CLAUDE_TIMEOUT_SECONDS` | `600` | Subprocess timeout in seconds. |
 
-Prompts go to redirected stdin, never argv or the MCP JSON-RPC stream, under a
-decimal 10 MB piped-input limit. Stdout and stderr each have a 16 MiB limit.
-Overflow or malformed UTF-8 fails the complete result.
+Prompts first arrive as `tools/call` arguments on the server's MCP JSON-RPC
+stdin. The wrapper never puts them in the Claude child process argv; it forwards
+them to that child's separate redirected stdin under a decimal 10 MB piped-input
+limit. Stdout and stderr each have a 16 MiB limit. Overflow or malformed UTF-8
+fails the complete result.
 
 ```jsonc
 {

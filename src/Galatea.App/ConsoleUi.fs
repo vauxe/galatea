@@ -12,7 +12,7 @@ module ConsoleUi =
 
     type Inbox =
         private
-            { channel: Channel<AuthenticatedInput>
+            { channel: Channel<AttributedInput>
               gate: obj
               mutable accepting: bool
               mutable enqueuing: bool }
@@ -26,7 +26,7 @@ module ConsoleUi =
         options.SingleWriter <- true
         options.FullMode <- BoundedChannelFullMode.Wait
 
-        { channel = Channel.CreateBounded<AuthenticatedInput>(options)
+        { channel = Channel.CreateBounded<AttributedInput>(options)
           gate = obj ()
           accepting = true
           enqueuing = false }
@@ -77,8 +77,8 @@ module ConsoleUi =
             while inbox.enqueuing do
                 Monitor.Wait inbox.gate |> ignore)
 
-        let pending = ResizeArray<AuthenticatedInput>()
-        let mutable input = Unchecked.defaultof<AuthenticatedInput>
+        let pending = ResizeArray<AttributedInput>()
+        let mutable input = Unchecked.defaultof<AttributedInput>
 
         while inbox.channel.Reader.TryRead(&input) do
             pending.Add input
@@ -103,9 +103,9 @@ module ConsoleUi =
         | CadenceLimitReached limit -> sprintf "cadence limit reached — %d actions completed" limit
         | FrameOverflowed overflow ->
             sprintf
-                "the standing frame does not fit (required %d, available %d; UTF-16-based charge units)"
-                overflow.requiredCodeUnits
-                overflow.budgetCodeUnits
+                "the standing frame does not fit (required %d, available %d measure units)"
+                overflow.requiredUnits
+                overflow.budgetUnits
 
     let deliveryLine (SemanticSeq sequence) (text: string) =
         JsonSerializer.Serialize {| sequence = sequence; text = text |}

@@ -470,7 +470,7 @@ let ``MCP preserves oversized text through the central blob bound and stops on o
             return!
                 Oversized.admitOutcome
                     blobs
-                    (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsCharge <= 16384)
+                    (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsMeasure <= 16384)
                     raw
         }
         |> _.Result
@@ -2003,7 +2003,7 @@ let ``mounted tools stay in the frame catalog and remain callable`` () =
 // ================= oversized tool output → blob (lossless, never silent truncation) =================
 
 let private outcomeWithin limit outcome =
-    outcome |> ToolOutcome.project |> Assemble.partsCharge <= limit
+    outcome |> ToolOutcome.project |> Assemble.partsMeasure <= limit
 
 let private blobHashFrom (text: string) =
     let marker = "blob "
@@ -2045,7 +2045,7 @@ let ``Oversized admission preserves structured content behind one fixed-size com
     let original = [ Text(String.replicate 20000 "a"); Image image; Text "tail" ]
 
     let projected =
-        Oversized.admitParts blobs (fun parts -> Assemble.partsCharge parts <= 1000) original
+        Oversized.admitParts blobs (fun parts -> Assemble.partsMeasure parts <= 1000) original
         |> _.Result
         |> Option.defaultWith (fun () -> failwith "the handle-only projection must fit")
 
@@ -2173,7 +2173,7 @@ let ``Oversized admission preserves outcome variants while fitting refusal and u
             (Oversized.admitOutcome blobs (outcomeWithin 4096) outcome).Result
             |> Option.defaultWith (fun () -> failwith "the minimal outcome projection must fit")
 
-        Expect.equal (bounded |> ToolOutcome.project |> Assemble.partsCharge <= 32768) true "projection is bounded"
+        Expect.equal (bounded |> ToolOutcome.project |> Assemble.partsMeasure <= 32768) true "projection is bounded"
 
         match outcome, bounded with
         | Refused _, Refused refusal -> Expect.stringContains refusal.detail "blob" "case is preserved"
@@ -2186,7 +2186,7 @@ let ``the reserved tool outcome covers the one-handle minimum for any returned p
     let blobs = blobsIn ()
 
     let reservation =
-        Oversized.reservedOutcome |> ToolOutcome.project |> Assemble.partsCharge
+        Oversized.reservedOutcome |> ToolOutcome.project |> Assemble.partsMeasure
 
     let original =
         ToolOutcome.returned [ for index in 1..1000 -> Text(sprintf "%d:%s" index (String.replicate 100 "x")) ]
@@ -2194,14 +2194,14 @@ let ``the reserved tool outcome covers the one-handle minimum for any returned p
     let admitted =
         Oversized.admitOutcome
             blobs
-            (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsCharge <= reservation)
+            (fun outcome -> outcome |> ToolOutcome.project |> Assemble.partsMeasure <= reservation)
             original
         |> _.Result
 
     match admitted with
     | Some outcome ->
         Expect.isLessThanOrEqual
-            (outcome |> ToolOutcome.project |> Assemble.partsCharge)
+            (outcome |> ToolOutcome.project |> Assemble.partsMeasure)
             reservation
             "reply reservation is at least the actual minimum terminal outcome"
     | None -> failwith "the canonical reservation must cover every one-handle result projection"

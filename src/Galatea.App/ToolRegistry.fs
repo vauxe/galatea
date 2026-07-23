@@ -1,6 +1,5 @@
 namespace Galatea.App
 
-open System.Text
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
@@ -18,7 +17,7 @@ module ToolRegistry =
         let material =
             Canonical.fields [ "tool-implementation"; mode; implementationId; contractDigest ]
 
-        Digest(Format.sha256Hex (Encoding.UTF8.GetBytes material))
+        Digest(Format.sha256Hex (Utf8.encode material))
 
     let immediate implementationId definition handler =
         { definition = definition
@@ -84,7 +83,7 @@ module ToolRegistry =
         let activation =
             { catalogRevision = publicCatalog.revision
               authorityRevision = authorityRevision
-              bindingSetDigest = Digest(Format.sha256Hex (Encoding.UTF8.GetBytes activationMaterial)) }
+              bindingSetDigest = Digest(Format.sha256Hex (Utf8.encode activationMaterial)) }
 
         { catalog = publicCatalog
           activation = activation

@@ -11,6 +11,12 @@ module BuiltinTools =
     let recallRef = ToolName "recall"
     let statusRef = ToolName "status"
 
+    [<Literal>]
+    let private maximumStoredRecallScan = 4096
+
+    [<Literal>]
+    let private maximumStoredRecallScanUtf8Bytes = 1024 * 1024
+
     // Render curated memory in the supplied deterministic order, tagging each item with its id so the model can retire
     // it. Keep content as Parts, so a recalled multimodal memory re-enters the model as a native Image where the
     // provider supports it; the text fallback still carries a copyable [image <hash> <mediaType> <byteLength>] handle.
@@ -422,7 +428,39 @@ module BuiltinTools =
         else
             None
 
-    let private historyOutcome hadHistory hasMore kept =
+    type private RecallContinuation =
+        { before: SemanticSeq
+          scanLimited: bool }
+
+    let private pageOf size sequenceOf matches scanContinuation =
+        let kept = matches |> List.truncate size
+
+        let continuation =
+            if List.length matches > List.length kept then
+                Some
+                    { before = sequenceOf (List.last kept)
+                      scanLimited = false }
+            else
+                scanContinuation
+                |> Option.map (fun before -> { before = before; scanLimited = true })
+
+        kept, continuation
+
+    let private continuationText continuation =
+        match continuation with
+        | None -> ""
+        | Some continuation ->
+            let (SemanticSeq sequence) = continuation.before
+
+            sprintf
+                "\n[nextBeforeSeq: %d]%s"
+                sequence
+                (if continuation.scanLimited then
+                     "\n[scan limit reached]"
+                 else
+                     "")
+
+    let private historyOutcome hadHistory continuation kept =
         let body =
             if List.isEmpty kept then
                 if hadHistory then
@@ -444,53 +482,37 @@ module BuiltinTools =
                             text))
                 |> String.concat "\n"
 
-        let cursor =
-            if hasMore then
-                let sequence, _, _ = List.last kept
-                sprintf "\n[nextBeforeSeq: %d]" sequence
-            else
-                ""
-
-        ToolOutcome.returned [ Text(body + cursor) ]
+        ToolOutcome.returned [ Text(body + continuationText continuation) ]
 
     // Pure page rendering for tests and adapters that already own a bounded descending page.
     let renderHistory (records: Store.SemanticHistoryRecord list) (filter: HistoryRecall) : ToolOutcome =
         let matching = records |> List.choose (selectHistory filter)
         let size = pageSize filter.limit
-        let kept = matching |> List.truncate size
-        historyOutcome (not (List.isEmpty records)) (List.length matching > List.length kept) kept
 
-    // Exact filtered recall over a bounded page reader. Rare matches may scan the whole store, but live memory never
-    // grows with store history: only one fixed page and at most limit + 1 matching semantic events are retained.
+        let kept, continuation =
+            pageOf size (fun (sequence, _, _) -> SemanticSeq sequence) matching None
+
+        historyOutcome (not (List.isEmpty records)) continuation kept
+
+    // Store owns the one bounded source scan; App only filters and renders its already bounded materialized prefix.
     let recallHistory
-        (readPage: SemanticSeq option -> int -> Store.SemanticHistoryRecord list)
+        (readScan: SemanticSeq option -> int -> int64 -> Store.BoundedStoredScan<Store.SemanticHistoryRecord>)
         (filter: HistoryRecall)
         : ToolOutcome =
         let size = pageSize filter.limit
-        let batchSize = 64
-        let hadHistory = not (List.isEmpty (readPage None 1))
 
-        let found =
-            Collections.Generic.List<int64 * int64 * (int * HistoryKind * string * string) list>()
+        let scan =
+            readScan
+                (filter.beforeSeq |> Option.map SemanticSeq)
+                maximumStoredRecallScan
+                (int64 maximumStoredRecallScanUtf8Bytes)
 
-        let mutable cursor = filter.beforeSeq |> Option.map SemanticSeq
-        let mutable scanning = true
+        let matches = scan.records |> List.choose (selectHistory filter)
 
-        while scanning && found.Count <= size do
-            let page = readPage cursor batchSize
+        let kept, continuation =
+            pageOf size (fun (sequence, _, _) -> SemanticSeq sequence) matches scan.nextBefore
 
-            for record in page do
-                if found.Count <= size then
-                    match selectHistory filter record with
-                    | Some selected -> found.Add selected
-                    | None -> ()
-
-            match List.tryLast page with
-            | Some last when List.length page = batchSize && found.Count <= size -> cursor <- Some last.record.sequence
-            | _ -> scanning <- false
-
-        let kept = found |> Seq.truncate size |> List.ofSeq
-        historyOutcome hadHistory (found.Count > size) kept
+        historyOutcome scan.sourceExists continuation kept
 
     let private matchesArtifact (filter: ArtifactRecall) (artifact: ProviderArtifact) =
         let (SemanticSeq sequence) = artifact.replySeq
@@ -500,7 +522,7 @@ module BuiltinTools =
         && (filter.query
             |> Option.forall (fun query -> artifact.artifact.ToLowerInvariant().Contains(query.ToLowerInvariant())))
 
-    let private artifactOutcome hadArtifacts hasMore (artifacts: ProviderArtifact list) =
+    let private artifactOutcome hadArtifacts continuation (artifacts: ProviderArtifact list) =
         let render (artifact: ProviderArtifact) =
             let (SemanticSeq replySequence) = artifact.replySeq
             let (SemanticSeq basedOn) = artifact.basedOn
@@ -530,21 +552,14 @@ module BuiltinTools =
             | [] -> "(no matching provider artifacts)"
             | values -> values |> List.map render |> String.concat "\n"
 
-        let cursor =
-            if hasMore then
-                let (SemanticSeq sequence) = (List.last artifacts).replySeq
-                sprintf "\n[nextBeforeSeq: %d]" sequence
-            else
-                ""
-
-        ToolOutcome.returned [ Text(body + cursor) ]
+        ToolOutcome.returned [ Text(body + continuationText continuation) ]
 
     let recallArtifacts
-        (readPage: SemanticSeq option -> int -> ProviderArtifact list)
+        (readScan: SemanticSeq option -> int -> int64 -> Store.BoundedStoredScan<ProviderArtifact>)
         (readExact: SemanticSeq -> ProviderArtifact option)
+        (sourceExists: unit -> bool)
         (filter: ArtifactRecall)
         : ToolOutcome =
-        let hadArtifacts = not (List.isEmpty (readPage None 1))
         let size = pageSize filter.limit
 
         match filter.replySeq with
@@ -554,26 +569,20 @@ module BuiltinTools =
                 |> Option.filter (matchesArtifact filter)
                 |> Option.toList
 
-            artifactOutcome hadArtifacts false kept
+            artifactOutcome (sourceExists ()) None kept
         | None ->
-            let batchSize = 64
-            let found = Collections.Generic.List<ProviderArtifact>()
-            let mutable cursor = filter.beforeSeq |> Option.map SemanticSeq
-            let mutable scanning = true
+            let scan =
+                readScan
+                    (filter.beforeSeq |> Option.map SemanticSeq)
+                    maximumStoredRecallScan
+                    (int64 maximumStoredRecallScanUtf8Bytes)
 
-            while scanning && found.Count <= size do
-                let page = readPage cursor batchSize
+            let matches = scan.records |> List.filter (matchesArtifact filter)
 
-                for artifact in page do
-                    if found.Count <= size && matchesArtifact filter artifact then
-                        found.Add artifact
+            let kept, continuation =
+                pageOf size (fun (artifact: ProviderArtifact) -> artifact.replySeq) matches scan.nextBefore
 
-                match List.tryLast page with
-                | Some last when List.length page = batchSize && found.Count <= size -> cursor <- Some last.replySeq
-                | _ -> scanning <- false
-
-            let kept = found |> Seq.truncate size |> List.ofSeq
-            artifactOutcome hadArtifacts (found.Count > size) kept
+            artifactOutcome scan.sourceExists continuation kept
 
     let readBlob (blobs: BlobStore) (request: BlobRecall) : Task<ToolOutcome> =
         task {
@@ -597,7 +606,7 @@ module BuiltinTools =
                     | Some(_, bytes) ->
                         let decoded =
                             try
-                                Ok(Text.UTF8Encoding(false, true).GetString bytes)
+                                Ok(Utf8.decode bytes)
                             with :? Text.DecoderFallbackException ->
                                 Error(
                                     ToolOutcome.refused
@@ -609,13 +618,13 @@ module BuiltinTools =
                         | Error refusal -> return refusal
                         | Ok text ->
                             let boundaries = ResizeArray<int>()
-                            let mutable utf16Offset = 0
-                            boundaries.Add utf16Offset
+                            let mutable charOffset = 0
+                            boundaries.Add charOffset
 
-                            while utf16Offset < text.Length do
-                                let rune = Text.Rune.GetRuneAt(text, utf16Offset)
-                                utf16Offset <- utf16Offset + rune.Utf16SequenceLength
-                                boundaries.Add utf16Offset
+                            while charOffset < text.Length do
+                                let rune = Text.Rune.GetRuneAt(text, charOffset)
+                                charOffset <- charOffset + rune.Utf16SequenceLength
+                                boundaries.Add charOffset
 
                             let scalarLength = boundaries.Count - 1
 
@@ -662,12 +671,13 @@ module BuiltinTools =
     let recallStored (storeDir: string) (blobs: BlobStore) (request: StoredRecallRequest) : Task<ToolOutcome> =
         match request with
         | StoredRecallRequest.History filter ->
-            Task.FromResult(recallHistory (Store.readSemanticBefore storeDir) filter)
+            Task.FromResult(recallHistory (Store.scanSemanticBefore storeDir) filter)
         | StoredRecallRequest.Artifacts filter ->
             Task.FromResult(
                 recallArtifacts
-                    (Store.readProviderArtifactsBefore storeDir)
+                    (Store.scanProviderArtifactsBefore storeDir)
                     (Store.tryReadProviderArtifact storeDir)
+                    (fun () -> Store.providerArtifactsExist storeDir)
                     filter
             )
         | StoredRecallRequest.Blob filter -> readBlob blobs filter
@@ -690,7 +700,7 @@ module BuiltinTools =
         let schema =
             { tool = recallRef
               description =
-                "Exact recall. {} reads curated memories ordered by id; afterId is exclusive. history and artifacts are newest-first and beforeSeq is exclusive. Artifact replySeq is exact and cannot be combined with beforeSeq. blob reads exact-hash text by Unicode-scalar offset/length; images return whole and reject paging fields. query is a case-insensitive substring and filters combine with AND. Invalid or inapplicable fields are refused. List limits are 1-200 items; blob length is 1-12000 scalars."
+                "Exact recall. {} reads curated memories ordered by id; afterId is exclusive. history and artifacts are newest-first and beforeSeq is exclusive. A filtered search may return fewer items plus nextBeforeSeq; repeat the same query from that cursor. Artifact replySeq is exact and cannot be combined with beforeSeq. blob reads exact-hash text by Unicode-scalar offset/length; images return whole and reject paging fields. query is a case-insensitive substring and filters combine with AND. Invalid or inapplicable fields are refused. List limits are 1-200 items; blob length is 1-12000 scalars."
               schema =
                 Some(
                     String.concat

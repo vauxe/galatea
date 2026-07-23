@@ -44,6 +44,8 @@ module Exec =
         prog, argv
 
     let internal processStartInfo (program: string) (argv: string list) (cwd: string) =
+        let utf8 = UTF8Encoding(false, true)
+
         let startInfo =
             ProcessStartInfo(
                 program,
@@ -52,6 +54,8 @@ module Exec =
                 RedirectStandardError = true,
                 UseShellExecute = false
             )
+
+        startInfo.StandardInputEncoding <- utf8
 
         if cwd <> "" then
             startInfo.WorkingDirectory <- cwd
@@ -74,7 +78,7 @@ module ProcessSessions =
     let sessionToolName = "run_session"
 
     [<Literal>]
-    let private maxBufferedChars = 65536
+    let private maxBufferedUtf8Bytes = 65536
 
     [<Literal>]
     let private maxRetainedCompletions = 128
@@ -97,7 +101,7 @@ module ProcessSessions =
         { session: string option
           output: string
           exitCode: int option
-          droppedChars: int64
+          droppedUtf8Bytes: int64
           error: string option }
 
     let render (snapshot: Snapshot) =
@@ -110,7 +114,7 @@ module ProcessSessions =
             {| session = Option.defaultValue null snapshot.session
                output = snapshot.output
                exitCode = exitCode
-               droppedChars = snapshot.droppedChars
+               droppedUtf8Bytes = snapshot.droppedUtf8Bytes
                error = Option.defaultValue null snapshot.error |}
 
     let private signal () =
@@ -120,26 +124,25 @@ module ProcessSessions =
         { code = "stdin_closed"
           detail = sprintf "stdin for process session %s is closed" id }
 
-    // Trim `buffer` from the front to at most maxBufferedChars without splitting a surrogate pair; returns the number
-    // of chars removed (0 when within budget).
+    // Retain the newest complete Unicode scalars whose strict UTF-8 representation fits the byte boundary. A whole
+    // scalar may leave one byte unused.
     let private trimToBudget (buffer: StringBuilder) : int =
-        if buffer.Length <= maxBufferedChars then
+        let text = buffer.ToString()
+        let total = Utf8.byteCount text
+
+        if total <= maxBufferedUtf8Bytes then
             0
         else
-            let overflow = buffer.Length - maxBufferedChars
+            let mutable charOffset = 0
+            let mutable removedBytes = 0
 
-            let removed =
-                if
-                    overflow < buffer.Length
-                    && Char.IsHighSurrogate buffer.[overflow - 1]
-                    && Char.IsLowSurrogate buffer.[overflow]
-                then
-                    overflow + 1
-                else
-                    overflow
+            while total - removedBytes > maxBufferedUtf8Bytes do
+                let scalar = Rune.GetRuneAt(text, charOffset)
+                charOffset <- charOffset + scalar.Utf16SequenceLength
+                removedBytes <- removedBytes + scalar.Utf8SequenceLength
 
-            buffer.Remove(0, removed) |> ignore
-            removed
+            buffer.Remove(0, charOffset) |> ignore
+            removedBytes
 
     type private CommandSession(id: string, proc: Process, writeTimeout: TimeSpan, onCompleted: Snapshot -> unit) =
         let gate = obj ()
@@ -150,10 +153,18 @@ module ProcessSessions =
         let registered = signal ()
         let buffer = StringBuilder()
         let input = proc.StandardInput
-        let output = proc.StandardOutput
-        let error = proc.StandardError
+        let pipeUtf8 = UTF8Encoding(false, true)
+
+        // Process.StandardOutput/Error enable BOM detection even when an encoding is configured. Decode their raw
+        // streams explicitly so a UTF-16 BOM is invalid data, not an implicit alternate wire encoding.
+        let output =
+            new StreamReader(proc.StandardOutput.BaseStream, pipeUtf8, false, 4096, false)
+
+        let error =
+            new StreamReader(proc.StandardError.BaseStream, pipeUtf8, false, 4096, false)
+
         let mutable exitCode: int option = None
-        let mutable droppedChars = 0L
+        let mutable droppedUtf8Bytes = 0L
         let mutable captureError: string option = None
         let mutable stopping = false
         let mutable readersClosing = false
@@ -173,7 +184,7 @@ module ProcessSessions =
                 lock gate (fun () ->
                     let wasEmpty = buffer.Length = 0
                     buffer.Append text |> ignore
-                    droppedChars <- droppedChars + int64 (trimToBudget buffer)
+                    droppedUtf8Bytes <- droppedUtf8Bytes + int64 (trimToBudget buffer)
 
                     if wasEmpty then
                         notifyLocked ())
@@ -212,15 +223,15 @@ module ProcessSessions =
         let takeSnapshotLocked session code =
             let unread = buffer.ToString()
             buffer.Clear() |> ignore
-            let dropped = droppedChars
-            droppedChars <- 0L
+            let dropped = droppedUtf8Bytes
+            droppedUtf8Bytes <- 0L
             let observedError = captureError
             captureError <- None
 
             { session = session
               output = unread
               exitCode = code
-              droppedChars = dropped
+              droppedUtf8Bytes = dropped
               error = observedError }
 
         let takeSnapshot () =
@@ -485,7 +496,7 @@ module ProcessSessions =
 
         { terminal with
             output = combined.ToString()
-            droppedChars = earlier.droppedChars + terminal.droppedChars + int64 additionallyDropped
+            droppedUtf8Bytes = earlier.droppedUtf8Bytes + terminal.droppedUtf8Bytes + int64 additionallyDropped
             error =
                 match earlier.error with
                 | Some _ -> earlier.error
@@ -956,9 +967,9 @@ module ProcessSessions =
 
         let runDescription =
             sprintf
-                "Run one shell command through redirected pipes (UNCONFINED). cwd defaults to the selected project and relative cwd values resolve against it. Waits up to waitMs (default %d) for completion, capped by owner configuration; otherwise returns a process-local session for run_session. stdin remains open while a session exists. Output is bounded to the newest %d unread characters and truncation is explicit. Do not daemonize: only processes that remain observable through the command can be cleaned up."
+                "Run one shell command through redirected UTF-8 pipes (UNCONFINED). cwd defaults to the selected project and relative cwd values resolve against it. Waits up to waitMs (default %d) for completion, capped by owner configuration; otherwise returns a process-local session for run_session. stdin remains open while a session exists. Output is bounded to the newest %d unread UTF-8 bytes without splitting a Unicode scalar, and truncation is explicit. Do not daemonize: only processes that remain observable through the command can be cleaned up."
                 defaultRunWaitMs
-                maxBufferedChars
+                maxBufferedUtf8Bytes
 
         let runSchema =
             sprintf

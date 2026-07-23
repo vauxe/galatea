@@ -1,10 +1,35 @@
 # Layout And Config
 
 This note describes current project, role, config, store, and startup resolution.
-[README.md](../README.md#current-status) lists deferred work. `Config.fs` and
-`Program.fs` own the implementation.
+[README.md](../README.md#current-status) lists deferred work. `Config.fs` owns
+config parsing and merging; `Program.fs` owns startup wiring. Adapter-specific
+sections name their other implementation owners where useful.
 
-The CLI accepts each of these options at most once:
+Start with [Boundaries](#boundaries), [Selection](#selection), and
+[Resolution](#resolution) for instance identity. Use
+[Config Merge](#config-merge) for owner wiring,
+[Tool Access](#tool-access) and [Provider Authority](#provider-authority) for
+grants, and [Resource Envelope](#resource-envelope) for limits.
+
+## Boundaries
+
+| value | meaning |
+|---|---|
+| `role` | Reusable, model-independent input directory. Required `constitution.md` and optional `profile.md` seed a new store; optional `skills/` supplies live procedure documents. |
+| `project` | Working context used to derive the default store and as the working directory of an authorized `run` call. |
+| `store` | One self-contained agent instance and transaction domain. |
+| `config` | Owner wiring for providers, credential references, tools, disclosure targets, paths, and limits. |
+
+Selecting a role furnishes only its documented local inputs. Selecting a
+project or store grants no provider disclosure or external tool reach. Config
+defines those grants explicitly: `tools` grants external tool reach, while the
+active model profile grants provider disclosure and spend. Provider choices,
+credential references, external tool wiring, and tunable limits belong in
+config. Config stores secret names, never secret values.
+
+## Selection
+
+The CLI accepts each option at most once:
 
 - `--role <value>`
 - `--project <dir>`
@@ -13,18 +38,6 @@ The CLI accepts each of these options at most once:
 
 Startup rejects unknown options, positional arguments, duplicates, missing or
 blank values, and `--key=value` syntax.
-
-Selecting a project does not grant access. `tools` grants external tool reach.
-The active model profile separately grants provider disclosure and spend.
-
-## Boundaries
-
-| value | purpose | authority |
-|---|---|---|
-| `role` | Reusable, model-independent seed containing required `constitution.md` and optional `profile.md` and `skills/`. | Must not contain provider keys, provider choices, or machine paths. |
-| `store` | One self-contained agent instance with one cooperating writer. `state.sqlite` is authoritative; projections, blobs, and lock state stay beside it. | Writable copy or restore is unsupported. |
-| `config` | Owner wiring for providers, credential references, tools, disclosure targets, paths, and limits. | Stores secret names, never secret values. |
-| `project` | Absolute path used to derive the default store and as the working directory of an authorized `run` call. | Grants no provider, process, network, credential, or file access. |
 
 ## Files
 
@@ -35,7 +48,7 @@ The active model profile separately grants provider disclosure and spend.
   roles/<name>/
     constitution.md          # required for a new store
     profile.md               # optional initial profile
-    skills/                  # optional procedure documents
+    skills/                  # optional live procedure documents
 
 ~/.local/state/galatea/<role-slug>-<role-id>/<project-slug>-<project-id>/
   state.sqlite               # genesis, semantic history, operational records
@@ -53,11 +66,25 @@ Exclude XDG config files from dotfiles and backup repositories separately.
 
 ## Resolution
 
-| value | resolution |
-|---|---|
-| project | `--project <dir>`, otherwise the current directory. |
-| role | `--role <name>` resolves under `~/.config/galatea/roles/`. `--role <path>` uses that path. Without `--role`, Galatea uses `default` when present. Otherwise startup fails. |
-| store | `--store <dir>`, otherwise `~/.local/state/galatea/<role-slug>-<role-id>/<project-slug>-<project-id>/`. |
+Startup has three cases:
+
+| invocation | role and project | store |
+|---|---|---|
+| no `--store` | Resolve role and project from the invocation, then verify both against genesis if the derived store already exists. | Derive the path from role and project. |
+| `--store` without genesis | Resolve role and project from the invocation and record both in a new genesis. | Use the explicit path. |
+| `--store` with genesis | Read role and project from genesis. Supplied `--role` or `--project` values are assertions and must match. | Use the explicit path. |
+
+Resolving from the invocation means:
+
+- project is `--project <dir>`, otherwise the current directory;
+- `--role <name>` resolves under `~/.config/galatea/roles/`;
+- `--role <path>` uses that path;
+- without `--role`, Galatea uses `default` when present and otherwise fails.
+
+A role value is a path when it contains `/` or the platform directory
+separator, or starts with `~` or `.`; every other value is a name. A lone `~`,
+or `~` followed by a directory separator, expands to the user profile. Other
+relative paths resolve from the current directory.
 
 To create the default role, add
 `~/.config/galatea/roles/default/constitution.md`.
@@ -73,9 +100,15 @@ project identities. If an existing derived directory records different
 identities, startup refuses it; digest collision or manual reuse cannot combine
 histories.
 
-`--store` is an explicit owner choice. A new explicit store records the same
-identity and genesis metadata as a derived store. Reopening any existing store
-uses its recorded genesis; changed role files do not silently reseed it.
+`--store` selects the store location; that path is not a genesis identity
+input. A new explicit store initializes genesis from the resolved role and
+project by the same rules as the derived-path case. For an existing explicit
+store, role and project come from genesis, so `--store <dir>` alone is enough:
+the current directory and default role are not consulted. The recorded project
+is the `run` baseline. Constitution and profile remain the snapshots in
+genesis; only the default live `skills/` source comes from the directory
+containing the recorded `constitutionSource`. Conflicting CLI assertions fail
+startup.
 
 ## Config Merge
 
@@ -109,16 +142,22 @@ After merging, Galatea validates the complete result once as typed owner config.
 Unknown fields and invalid explicit limits are rejected. Defaults apply only to
 absent fields.
 
-File-read authority does not depend on cwd:
+Procedure-document resolution does not depend on the project or cwd:
 
-- Absent `skills` uses the role's `skills/` directory when present.
-- `skills: null` revokes that fallback and every lower-layer value.
-- A string selects an owner directory.
+- If the complete merged config has no `skills` value, Galatea uses the role's
+  `skills/` directory when it exists; otherwise no procedure-document source is
+  available.
+- `skills: null` disables the role directory and revokes every lower-layer
+  override.
+- An absolute string selects a different owner directory.
 
-Selected `skills` and provider `authFile` paths must be absolute and are
-normalized before authority is derived. The effective skills directory is part
-of tool-authority identity, so a pending call cannot resume against a different
-directory. Relative, blank, or malformed paths reject startup.
+For an existing store, the role directory comes from the genesis
+`constitutionSource`; a CLI assertion cannot retarget its live procedure
+documents. A `skills` override and provider `authFile` must be
+absolute and are normalized before authority is derived. The effective skills
+directory is part of tool-authority identity, so a pending call cannot resume
+against a different directory. Relative, blank, or malformed overrides reject
+startup.
 
 ## Tool Access
 
@@ -145,8 +184,11 @@ At most one `run` entry is allowed. It must contain literal
 `unconfined: true`; absent or false values reject startup. An accepted entry
 publishes `run` and `run_session`.
 
-`run` is the only operation that starts a command. Before deriving authority,
-Galatea resolves the configured shell and selected project directory:
+Within this two-tool process-session interface, only `run` starts a command;
+`run_session` only operates on one already-started command. A configured stdio
+MCP mount separately starts its server process during startup. Before deriving
+`run` authority, Galatea resolves the configured shell and selected project
+directory:
 
 - omitted `cwd` uses the selected project;
 - relative `cwd` resolves against that project;
@@ -156,7 +198,7 @@ The call waits up to `waitMs`, default 10 seconds. Its result contains:
 
 - `output`,
 - `exitCode`,
-- `droppedChars`,
+- `droppedUtf8Bytes`,
 - `error`,
 - a process-local `session` while the command remains available, otherwise
   null.
@@ -177,13 +219,16 @@ These tools do not create a reusable interactive shell. They provide no TTY, job
 control, window size, or Ctrl-C character convention.
 
 Requested waits are capped at 30 seconds. The configured `timeout`, default 30
-seconds, caps the initial `run` wait and a stdin write. It is not a command or
-session lifetime and not a global reconciliation deadline.
+seconds, must be a JSON number in `(0, 86400]` whose effective duration is at
+least one runtime clock tick. Its exact decimal value is range-checked before
+conversion. It caps the initial `run` wait and a stdin write. It is not a
+command or session lifetime and not a global reconciliation deadline.
 
-The process-local buffer keeps the newest 65,536 unread characters.
-`droppedChars` reports discarded older text. `error` reports capture failure
-separately. Merged stdout/stderr order is not a causal guarantee because the two
-streams use independent pipes.
+Process stdin, stdout, and stderr use strict UTF-8. The process-local buffer
+keeps the newest complete Unicode scalars whose encoding fits 65,536 UTF-8
+bytes. `droppedUtf8Bytes` reports discarded older bytes. `error` reports capture
+or encoding failure separately. Merged stdout/stderr order is not a causal
+guarantee because the two streams use independent pipes.
 
 Sessions are not recoverable. Normal App shutdown closes every session and each
 descendant still visible to the process API. This is lifecycle cleanup, not OS
@@ -214,28 +259,36 @@ complete-message byte limit.
 When no durable effect awaits reconciliation, Galatea mounts MCP candidates
 synchronously at startup. A successful mount adds its discovered contracts to
 one startup catalog. A failed mount publishes nothing and creates no durable
-activation record.
+catalog or implementation-association record.
 
-Any collision among discovered names or existing external bindings rejects the
-entire MCP catalog candidate. Galatea disposes all candidate clients; binding
-order never chooses a winner. Dynamic publication and crash-reconciled adapter
-lifecycle remain deferred.
+Any collision among discovered names or existing external tools rejects the
+entire MCP catalog candidate. Galatea disposes all candidate clients; candidate
+order never chooses a winner. The catalog is fixed after startup; there is no
+dynamic publication, draining, or crash-reconciled adapter lifecycle.
 
 Exact `recall` is not external tool access. Other built-ins are model-authored
 tool calls but have no external reach; see I3 and I5 in
 [ARCHITECTURE.md](../ARCHITECTURE.md#invariants).
 
 In-process built-ins publish stable catalog entries after local validation.
-Without configuration, `skill` returns an empty set and `status` reports
-unavailable when no live source exists. External tool policy cannot hide or
-replace either tool.
+Without an available role-local `skills/` directory or owner override, `skill`
+returns an empty set; `status` reports unavailable when no live source exists.
+External tool policy cannot hide or replace either tool.
+
+The skill reader accepts at most 256 directory entries and only direct,
+non-symlink, seekable files. Stream-like entries such as FIFOs and sockets are
+not skills; Unix opens are non-blocking so they cannot wait for a peer. A list
+hint reads at most 1,024 UTF-8 bytes, never splits a Unicode scalar, and ends in
+`…` when its selected line is truncated. One complete list or named file value
+is limited to 1 MiB of strict UTF-8; overflow or invalid encoding refuses the
+value without returning a prefix.
 
 ### Joined Scratch Spawn
 
-`spawn` is an App-owned, depth-bounded effectful tool. The parent opens an
-attempt before creating a fresh scratch child. The child receives only the
-authored task and optional context. It has separate genesis, semantic history,
-and curated memory.
+`spawn` is an App-owned effectful tool with a maximum nesting depth of 3. The
+parent opens an attempt before creating a fresh scratch child. The child
+receives only the authored task and optional context. It has separate genesis,
+semantic history, and curated memory.
 
 The child reuses the parent's active model and external bindings in the same
 unconfined process. This is delegation, not isolation.
@@ -244,7 +297,7 @@ The call returns only after the child reaches rest, its output is collected, and
 its scratch store is deleted. Failure after attempt opening is `Uncertain`
 unless non-execution is proved. Restart reconciliation never creates another
 child. Without durable parent-call/child identity, the ordering barrier remains
-unknown. Durable identity and recovery remain deferred.
+unknown.
 
 Example entries:
 
@@ -257,9 +310,9 @@ Example entries:
 
 {
   "kind": "mcp",
-  "command": "npx",
-  "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/galatea-workspace"],
-  "prefix": "files"
+  "command": "/usr/local/bin/reviewed-mcp-server",
+  "args": ["/srv/galatea-workspace"],
+  "prefix": "workspace"
 }
 
 {
@@ -281,28 +334,50 @@ are invariant I2.
 
 Provider resolution reads local config and checks credential presence. Every
 external profile requires `contextWindow`. Anthropic also requires
-`maxTokens`; OpenAI profiles may omit it.
+`maxTokens`; OpenAI profiles may omit it. When present, these two token counts
+must be mathematically whole JSON numbers from 1 through 2,147,483,647;
+`contextWindow` must additionally be at least 1,000.
 
-An active profile must exist, use a supported kind, and name its required
-credential source. Missing environment keys or ChatGPT sessions fail startup.
-Only an absent active profile selects the local stub. A `baseUrl` override
-changes only the endpoint; that endpoint must implement the chosen kind's full
-request, response, and authentication contract.
+`contextWindow` is the provider's input-token target, not a character or byte
+limit. Galatea uses it to establish a finite hard frame capacity, then uses
+valid provider-reported input-token usage to calibrate only the optional history
+projection for that runtime session. See
+[Memory Design § Furnishing](memory.md#furnishing).
+
+An active profile must exist and use a supported kind. API-key profiles must
+name their environment-variable source. ChatGPT profiles use `authFile` or the
+documented Codex auth-file default. Missing environment keys or ChatGPT sessions
+fail startup. Only an absent active profile selects the local stub. A `baseUrl`
+override changes only the endpoint; that endpoint must implement the chosen
+kind's full request, response, and authentication contract.
 
 ### Provider Kinds
 
-`openai` is the legacy Chat Completions compatibility path:
+`openai` is the Chat Completions compatibility path:
 
-- It sends the common streaming `messages` and `tools` contract.
-- It sends legacy `max_tokens` when configured.
-- It does not require OpenAI-specific cache or stream-usage extensions.
+- Every request sends `model`, `messages`, `stream: true`,
+  `stream_options.include_usage: true`, and `store: false`.
+- It sends `tools` only for a non-empty catalog. It sends optional `max_tokens`
+  under the legacy compatibility name and optional `reasoning_effort` only when
+  each value is configured.
 - Text-only user input uses the legacy string shape; images use content-part
   arrays.
 - It omits redundant `tool_choice: "auto"`.
+- It does not send the OpenAI-specific `prompt_cache_key` on this generic
+  compatibility wire.
 
-Use `openai-responses` for the current OpenAI API and reasoning models. Galatea
-never falls back automatically between the two wires; a second dispatch could
-spend twice and violate I2.
+This is one fixed wire contract, not a capability probe. The adapter never
+removes fields, remembers an endpoint profile, or sends a second inference
+request after rejection. Any HTTP, transport, or stream failure fails the
+current call; Runtime records the failure and pauses the still-due model step as
+required by I2. A valid returned input-token usage value may calibrate the next
+session-local optional-history projection. Missing or invalid usage leaves that
+calibration unchanged. `store: false` expresses the owner's retention request;
+the selected endpoint is responsible for honoring it.
+
+Use `openai-responses` when the selected endpoint implements the OpenAI
+Responses request/response wire. Galatea never falls back automatically between
+the two wires; a second dispatch could spend twice and violate I2.
 
 `openai-chatgpt` and `openai-chatgpt-lite` use subscription authentication
 against the fixed ChatGPT Codex backend:
@@ -361,9 +436,9 @@ selected auth file.
 
 The startup token snapshot is bound to optional Codex account ID, optional user
 ID, and workspace class. Without a stable user ID, a non-secret fingerprint of
-the initial ID token keeps artifacts in that credential lineage. A different
-initial ID-token snapshot after restart creates a new lineage. Galatea omits the
-routing header when no account ID is stored.
+the initial ID token keeps artifacts under one credential identity. A different
+initial ID-token snapshot after restart creates a different credential identity.
+Galatea omits the routing header when no account ID is stored.
 
 Refresh behavior:
 
@@ -385,7 +460,7 @@ The selected `auth.json` must have one writer while Galatea runs. Use a dedicate
 `CODEX_HOME` if Codex and Galatea might refresh the same file.
 
 ARCHITECTURE.md owns frame fit, provider rejection, credential principals, and
-artifact lineage.
+provider-artifact identity.
 
 ### Reasoning Effort
 
@@ -394,7 +469,8 @@ the provider/model default:
 
 - Anthropic uses it for output effort. It does not enable thinking mode, and
   Galatea does not enable prompt caching without owner policy.
-- Legacy `openai` should use it only when the endpoint supports that extension.
+- `openai` should use it only when the compatible endpoint supports that
+  extension.
 - Both ChatGPT subscription kinds send `ultra` as `max`, matching the Codex
   wire. This does not enable Codex proactive multi-agent mode. Galatea's
   [`spawn`](#joined-scratch-spawn) remains a joined App effect chosen by the
@@ -403,16 +479,19 @@ the provider/model default:
 ## Resource Envelope
 
 `limits` is one complete mechanical-safety domain. A later config layer replaces
-it as a whole. Missing fields use these defaults; every explicit value must be
-positive.
+it as a whole. Missing fields use these defaults. Timeout fields must be JSON
+numbers in `(0, 86400]` whose effective runtime duration is non-zero; byte and
+count fields must be mathematically whole JSON numbers from 1 through
+2,147,483,647. All range and integrality checks use the exact JSON decimal value
+before its typed conversion.
 
 | field | default | meaning |
 |---|---:|---|
 | `modelTimeoutSec` | 600 | Wall-clock deadline for one provider response, including its body. |
-| `mcpTimeoutSec` | 600 | Deadline for one MCP call. Startup mounting has a separate 30-second total handshake deadline. |
+| `mcpTimeoutSec` | 600 | Deadline for one MCP call. Each startup mount has its own separate 30-second deadline shared by initialization and discovery; mounts are attempted sequentially. |
 | `maxResponseBytes` | 16,777,216 | Maximum complete provider HTTP response, aggregate provider WebSocket response, MCP stdio message, MCP JSON body, or aggregate MCP SSE response. |
 | `maxIngressBytes` | 16,777,216 | Maximum complete UTF-8 console line or `@image` file. |
-| `maxCadenceSteps` | 128 | Maximum due model/tool actions in one loop activation. |
+| `maxCadenceSteps` | 128 | Maximum due model/tool actions in one loop pass. |
 | `ingressCapacity` | 64 | Console inputs that may wait for the single semantic writer. |
 
 If `modelTimeoutSec` expires during a ChatGPT token exchange, that exchange may
@@ -430,14 +509,22 @@ The ingress writer waits when its queue is full. Oversized or malformed input is
 rejected before enqueue. Reaching the cadence limit preserves due semantic work,
 emits an operational notice, and stops the interactive run as not-at-rest.
 
-These limits implement I7. They do not approve semantics or impose total quotas.
-Provider spend, store growth, live children, adapter-process count, and wake
-count remain unmetered.
+These limits implement the listed value, wait, queue, and cadence portions of
+I7. They do not approve semantics or impose total quotas. Provider spend, store
+growth, live children, adapter-process count, and wake count remain unmetered.
+Owner config files are fixed at 1 MiB each and role constitution/profile files
+at 16 MiB each; both are complete strict UTF-8 values. Projection comparison is
+bounded by the expected UTF-8 value. These are mechanism defaults, not extra
+owner configuration.
+
+This domain does not bound traversal of the complete current-memory or
+armed-wake sets. Selected auth and blob integrity reads remain outside these
+limits.
+[README.md](../README.md#current-status) tracks those implementation gaps.
 
 A scheduled wake stores an absolute millisecond instant. The loop waits in
 cancelable intervals of at most one day and rereads the clock and durable
 schedule between intervals. Platform timer limits therefore do not narrow the
 accepted instant range.
 
-A deployment may add broader resource policy outside Core. Galatea has no
-runtime approver.
+A deployment may add broader resource policy outside Core.

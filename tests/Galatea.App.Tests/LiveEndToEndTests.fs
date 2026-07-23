@@ -40,8 +40,7 @@ let ``LIVE opt-in provider returns an accepted response shape`` () =
     let resolved = ModelRegistry.resolve cfg
     Expect.isTrue resolved.canUseProvider (resolved.readinessError |> Option.defaultValue "provider is unavailable")
 
-    use modelSession =
-        modelSessionFromConfig (FileBlobStore.create (tmpDir ())) ignore cfg
+    use modelSession = modelSessionFromConfig (FileBlobStore.create (tmpDir ())) cfg
 
     let model = modelSession.Model
 

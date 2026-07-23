@@ -5,8 +5,8 @@
 {
   "model": {
     // The active provider NAME selects a profile below. Each profile's `kind` selects the provider adapter:
-    //   "openai"           = conservative legacy OpenAI-compatible Chat Completions
-    //   "openai-responses" = current OpenAI Responses API
+    //   "openai"           = OpenAI-compatible streamed Chat Completions with usage and store: false
+    //   "openai-responses" = OpenAI Responses request/response wire
     //   "anthropic"        = Anthropic Messages
     //   "openai-chatgpt"   = standard Codex Responses wire over an existing ChatGPT subscription session
     //   "openai-chatgpt-lite" = Codex Responses Lite wire over the same subscription authentication
@@ -15,6 +15,8 @@
     // selected kind's request, response, and authentication contract. Both openai-chatgpt kinds use the fixed ChatGPT
     // Codex backend.
     // Define as many profiles as you like; exactly one is active.
+    // contextWindow and maxTokens are token counts. When present, each must be a mathematically whole JSON number from
+    // 1 through 2147483647; contextWindow must additionally be at least 1000.
     "active": "anthropic",
     "providers": {
       "anthropic": {
@@ -27,21 +29,21 @@
         "maxTokens": 8192,
         // OPTIONAL output effort. Omit to use the provider/model default; this does not enable a thinking mode.
         "reasoningEffort": "low",
-        // REQUIRED owner-provisioned input-token limit. Startup performs no provider IO; this value defines the
-        // heuristic UTF-16 code-unit envelope, while the provider remains authoritative for token accounting.
+        // REQUIRED owner-provisioned input-token target. Startup performs no provider IO. This establishes a finite
+        // hard frame capacity; returned input-token usage calibrates only later optional-history projection.
         "contextWindow": 256000
       },
       "openai": {
         "kind": "openai",
-        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint. This compatibility path uses
-        // the common legacy request subset (including max_tokens when configured), not OpenAI-only cache extensions.
-        // Use openai-responses for current OpenAI reasoning models.
+        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint. Every request streams, requests
+        // usage, and sends store: false. Galatea does not probe, downgrade, or retry a rejected request. Use
+        // openai-responses when the selected endpoint requires the Responses wire.
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
-        // OPTIONAL provider extension. Keep this omitted for strict legacy endpoints.
+        // OPTIONAL model-dependent field. Omit it unless the selected endpoint supports it.
         // "reasoningEffort": "low",
-        // REQUIRED owner-provisioned input-token limit. Omitting it rejects the configuration.
+        // REQUIRED owner-provisioned input-token target. Omitting it rejects the configuration.
         "contextWindow": 256000
       },
       "openai-responses": {
@@ -51,7 +53,7 @@
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",
         // OPTIONAL model-dependent reasoning effort. Omit to use the provider/model default.
         "reasoningEffort": "low",
-        // REQUIRED owner-provisioned input-token limit.
+        // REQUIRED owner-provisioned input-token target.
         "contextWindow": 256000
       },
       // The openai-chatgpt kinds use an eligible CHATGPT SUBSCRIPTION instead of an API key. There is NO keyEnv: run
@@ -62,30 +64,28 @@
       // To activate, set `active` above to "openai-chatgpt".
       "openai-chatgpt": {
         // Use "openai-chatgpt" for the standard Codex Responses request. Change this to "openai-chatgpt-lite" only when
-        // the selected model's current provider metadata requires Responses Lite. Galatea does not infer or retry wires.
+        // the selected endpoint contract requires Responses Lite. Galatea does not infer or retry wires.
         "kind": "openai-chatgpt",
-        // A model your ChatGPT plan's Codex backend currently serves. A model the backend does not serve returns an
-        // error, not a stub.
+        // A model ID accepted by your ChatGPT plan's Codex backend. An unsupported ID returns an error, not a stub.
         "model": "replace-with-a-chatgpt-codex-model-id",
         // OPTIONAL: override the codex auth.json path (default ~/.codex/auth.json, honoring $CODEX_HOME).
         // "authFile": "/home/you/.codex/auth.json",
         // OPTIONAL model-dependent reasoning effort. "ultra" is sent as "max", matching Codex's provider wire; it does
         // not enable Codex's separate proactive multi-agent mode.
         "reasoningEffort": "medium",
-        // REQUIRED: the ChatGPT Codex backend reports no context window — set your model's input window.
+        // REQUIRED owner-provisioned input-token target; Galatea does not fetch context-window metadata at startup.
         "contextWindow": 256000
       }
     }
   },
 
-  // OPTIONAL: set to expose a directory of procedure-documents through the `skill` reader. This is not a tool access,
-  // but it does let configured skill reading list/read files in that directory. If unset, the selected role's
-  // own skills/ directory is used when it exists; otherwise no skill docs are exposed.
+  // OPTIONAL override: omit to use the role's skills/ directory, use null to disable it, or set an absolute path.
   // "skills": "/srv/galatea-workspace/skills",
 
-  // OPTIONAL finite resource envelope. Omitted fields use these defaults; every override must be positive. Deadlines
-  // are seconds; byte limits bound complete responses/messages and console/file inputs; cadence counts model/tool
-  // actions in one activation; ingressCapacity bounds accepted console inputs waiting for the writer.
+  // OPTIONAL finite resource envelope. Omitted fields use these defaults. Deadlines are JSON numbers in (0, 86400]
+  // whose runtime duration is non-zero; byte and count limits are mathematically whole JSON numbers from 1 through
+  // 2147483647. Byte limits bound complete responses/messages and console/file inputs; cadence counts due model/tool
+  // actions in one loop pass; ingressCapacity bounds pending console ingress items waiting for the single semantic writer.
   "limits": {
     "modelTimeoutSec": 600,
     "mcpTimeoutSec": 600,
