@@ -562,20 +562,22 @@ let private withWiredChatUsing createModel script assertion =
 
         let tools =
             Wiring.buildTools
-                { blobs = blobs
+                { settings =
+                    { blobs = blobs
+                      clock = clock
+                      admissionCapacity = { units = 16000 }
+                      contextTarget = Some 16000
+                      modelTimeout = TimeSpan.FromSeconds 5.0
+                      reconcileTimeout = TimeSpan.FromSeconds 5.0
+                      maxCadenceSteps = 100
+                      authorities =
+                        { providerRevision = authority
+                          providerPayload = authorityPayload
+                          toolRevision = authority
+                          toolPayload = authorityPayload } }
                   memory = memory
                   spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
-                  clock = clock
-                  admissionCapacity = { units = 16000 }
-                  contextTarget = Some 16000
                   genesis = { constitution = [ Text "be exact" ] }
-                  modelTimeout = TimeSpan.FromSeconds 5.0
-                  reconcileTimeout = TimeSpan.FromSeconds 5.0
-                  maxCadenceSteps = 100
-                  providerAuthorityRevision = authority
-                  providerAuthorityPayload = authorityPayload
-                  toolAuthorityRevision = authority
-                  toolAuthorityPayload = authorityPayload
                   externalTools = Map.empty
                   skillsDir = None
                   status = None
