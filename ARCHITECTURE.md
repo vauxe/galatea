@@ -87,43 +87,24 @@ The contract is conditional on a small trusted base:
   configuration, credential sources, and the principals and grants presented
   to Galatea. Their authenticity is an input to, not a result of, discovery.
 
-Galatea adopts these design stances:
+From these conditions Galatea chooses seven distinct safety obligations. A2
+underwrites all trusted enforcement; the table names the primary boundary each
+obligation protects:
 
-- **S1 — Continuity.** One agent has one immutable genesis and one gapless,
-  linear semantic history, independent of process or model replacement.
-- **S2 — Honest evidence.** Committed observations, claims, attempts, known
-  refusals, and uncertainty stay distinguishable.
-- **S3 — Semantic agency.** Within owner authority and mechanical limits, the
-  model chooses what to say, call, remember, or leave unfinished. Galatea
-  controls authority and mechanical order, not semantic approval or completion
-  judgment.
-- **S4 — Reachable omission.** A bounded model view may omit history only when
-  it identifies the omitted source exactly and keeps that source reachable.
-- **S5 — Ordered-effect safety.** An effectful tool invocation that may still be
-  running is neither replayed nor overtaken.
-- **S6 — Owner authority.** Every disclosure, spend, and external reach requires
-  owner authority. Authority is limited to the selected source or capability;
-  one grant never implies another.
+| obligation | primary boundary |
+|---|---|
+| **I1 — Semantic identity and admission** | F1, F3, and A1: preserve one identity and one retry-safe admission order outside the model. |
+| **I2 — Model dispatch** | F1, F2, F3, and A1: bind non-atomic provider spend and its response to exact durable intent. |
+| **I3 — Ordered tool effects** | F2, F3, and A1: keep result knowledge distinct from quiescence, without replay or overtaking. |
+| **I4 — Bounded, attributable model views** | F1 and F4: fit finite context while keeping every omission exact and reachable. |
+| **I5 — Explicit authority** | A3: prevent configuration, discovery, or one grant from widening another. |
+| **I6 — Durable truth, recovery, and delivery** | F2, F3, and A1: recover and deliver only from committed facts. |
+| **I7 — Visible finite work** | F4: bound growing live work and make exhaustion visible without claiming global quotas. |
 
-These constraints imply the following contract, not one implementation:
-
-1. F1 + S1 require genesis, durable semantic history, and a recurring host
-   outside the model.
-2. F1 + S2 make provider-neutral history authoritative. Provider-held session
-   state cannot replace it; attempts remain operational evidence.
-3. F2 + F3 + A1 + S2 require durable intent before non-atomic outward IO and
-   explicit uncertainty afterward. Provider and effectful-tool dispatches
-   record that intent as an attempt; S5 tracks quiescence separately from
-   result knowledge.
-4. F3 + A1 + S1 require one local linearization order for semantic admission.
-   That sequence records admission, not causality between independent senders.
-5. F1 + F4 + S4 require bounded, attributed projection and exact retrieval.
-6. S6 + A3 require authority checks at every disclosure and external-reach
-   boundary.
-7. F4 requires finite envelopes and visible exhaustion at selected live IO
-   boundaries. It does not require global quotas.
-8. F2 + F3 + A1 require recovery from committed facts, stale-completion
-   rejection, and delivery only after semantic commit.
+These obligations constrain mechanism, not semantic choice. Within owner
+authority and mechanical limits, the model chooses what to say, call, remember,
+or leave unfinished. Galatea does not perform semantic approval or completion
+judgment.
 
 ## Layers
 
@@ -160,8 +141,10 @@ model failure/interruption -> durable pause -> explicit input may continue
 
 ## Invariants
 
-These seven safety obligations are the design contract. Types and tests own
-record shapes; README owns status; subsystem notes own mechanics and limits.
+These seven safety obligations protect distinct failure domains. Implementations
+may share mechanisms across them, but removing an obligation would narrow the
+current contract. Types and tests own record shapes; README owns status;
+subsystem notes own mechanics and limits.
 
 ### I1 — Semantic identity and admission
 
