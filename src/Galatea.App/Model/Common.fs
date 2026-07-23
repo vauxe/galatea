@@ -42,17 +42,6 @@ module ModelCommon =
         | Some v when v.ValueKind = JsonValueKind.String -> v.GetString()
         | _ -> dflt
 
-    let intProp (el: JsonElement) (name: string) : int =
-        match tryProp el name with
-        | Some v when v.ValueKind = JsonValueKind.Number ->
-            match v.TryGetInt32() with
-            | true, n -> n
-            | _ ->
-                match v.TryGetInt64() with
-                | true, m -> int (min m (int64 Int32.MaxValue))
-                | _ -> 0
-        | _ -> 0
-
     // Usage is optional accounting metadata. A malformed count makes the observation unavailable; it must not turn an
     // otherwise valid provider response into a semantic failure.
     let tryTokenProp (el: JsonElement) (name: string) : int64 option =
@@ -70,11 +59,6 @@ module ModelCommon =
         | None -> Some 0L
         | Some value when value.ValueKind = JsonValueKind.Null -> Some 0L
         | Some _ -> tryTokenProp el name
-
-    let arrProp (el: JsonElement) (name: string) =
-        match tryProp el name with
-        | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
-        | _ -> []
 
     let formatUsage (usage: ModelUsage) : string =
         sprintf
