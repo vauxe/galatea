@@ -12,18 +12,34 @@ not a workflow engine.
 
 ## Quick Start
 
-From the repository root:
+Install the exact .NET SDK pinned by `global.json`, then run from the repository
+root.
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
-dotnet build galatea.slnx --no-restore -v quiet
+dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet
 dotnet run --project src/Galatea.App --no-build -- --role ./seed
 ```
 
-The last command uses the repository seed as an explicit role path. On first
-use, Galatea records its constitution and optional profile in a new instance
-store; it does not modify `seed/`. With no provider configuration, it uses an
-honest stub adapter. For ongoing use, configure a
+The App project build includes its Core and Runtime references without
+compiling test or MCP projects. Use the solution graph build as the
+repository-wide gate:
+
+```sh
+dotnet build galatea.slnx --no-restore -v quiet -graphBuild
+```
+
+During an edit loop, build only the owning project; MSBuild still builds stale
+project references:
+
+```sh
+dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v quiet
+```
+
+The `dotnet run` command uses the repository seed as an explicit role path. On
+first use, Galatea records its constitution and optional profile in a new
+instance store; it does not modify `seed/`. With no provider configuration, it
+uses an honest stub adapter. For ongoing use, configure a
 [named role](#seed-and-role). Without `--store`, switching roles selects a
 different instance store.
 

@@ -11,7 +11,7 @@
     <PackageVersion Include="Expecto" Version="11.1.0" />
     <PackageVersion Include="Expecto.FsCheck" Version="11.1.0" />
     <PackageVersion Include="FsCheck" Version="3.3.3" />
-    <PackageVersion Include="FSharp.Core" Version="10.1.301" />
+    <PackageVersion Include="FSharp.Core" Version="10.1.302" />
     <PackageVersion Include="FSharp.SystemTextJson" Version="1.4.36" />
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.9" />
     <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
