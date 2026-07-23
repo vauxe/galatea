@@ -143,7 +143,7 @@ module Server =
             stdout.AutoFlush <- true
             let readLine = boundedLines (Console.OpenStandardInput())
             let writeGate = new SemaphoreSlim(1, 1) // detached call completion can overlap a read-loop response
-            let handlerGate = new SemaphoreSlim(1, 1) // one active tools/call; additional calls fail instead of queueing
+            let handlerGate = new SemaphoreSlim(1, 1) // one active tool execution; overlapping calls fail instead of queueing
             let byName = tools |> List.map (fun t -> t.name, t) |> dict
 
             let toolsPayload =
@@ -244,7 +244,16 @@ module Server =
                 (method: string)
                 (paramsEl: JsonElement option)
                 (ct: CancellationToken)
+                (beforeResponse: unit -> unit)
                 : Task<unit> =
+                let respondResult payload =
+                    beforeResponse ()
+                    resultOf idEl payload
+
+                let respondError code message =
+                    beforeResponse ()
+                    errorOf idEl code message
+
                 task {
                     match method, lifecycle with
                     | "initialize", PreInit ->
@@ -271,33 +280,32 @@ module Server =
                                 lifecycle <- AwaitingInitialized
 
                                 do!
-                                    resultOf
-                                        idEl
-                                        (box
+                                    respondResult (
+                                        box
                                             {| protocolVersion = ProtocolVersion
                                                capabilities = {| tools = emptyObj |}
-                                               serverInfo = {| name = serverName; version = "1" |} |})
+                                               serverInfo = {| name = serverName; version = "1" |} |}
+                                    )
                             | _ ->
                                 do!
-                                    errorOf
-                                        idEl
+                                    respondError
                                         -32602
                                         "initialize requires protocolVersion, capabilities, and clientInfo"
-                        | _ -> do! errorOf idEl -32602 "initialize params must be an object"
-                    | "initialize", _ -> do! errorOf idEl -32600 "server is already initialized"
+                        | _ -> do! respondError -32602 "initialize params must be an object"
+                    | "initialize", _ -> do! respondError -32600 "server is already initialized"
                     | "ping", AwaitingInitialized
                     | "ping", Running ->
                         match paramsEl with
-                        | None -> do! resultOf idEl emptyObj
-                        | Some value when value.ValueKind = JsonValueKind.Object -> do! resultOf idEl emptyObj
-                        | _ -> do! errorOf idEl -32602 "ping params must be an object"
+                        | None -> do! respondResult emptyObj
+                        | Some value when value.ValueKind = JsonValueKind.Object -> do! respondResult emptyObj
+                        | _ -> do! respondError -32602 "ping params must be an object"
                     | _, PreInit
-                    | _, AwaitingInitialized -> do! errorOf idEl -32600 "server is not initialized"
+                    | _, AwaitingInitialized -> do! respondError -32600 "server is not initialized"
                     | "tools/list", Running ->
                         match paramsEl with
-                        | None -> do! resultOf idEl toolsPayload
-                        | Some value when value.ValueKind = JsonValueKind.Object -> do! resultOf idEl toolsPayload
-                        | _ -> do! errorOf idEl -32602 "tools/list params must be an object"
+                        | None -> do! respondResult toolsPayload
+                        | Some value when value.ValueKind = JsonValueKind.Object -> do! respondResult toolsPayload
+                        | _ -> do! respondError -32602 "tools/list params must be an object"
                     | "tools/call", Running ->
                         match paramsEl with
                         | Some p when p.ValueKind = JsonValueKind.Object ->
@@ -317,11 +325,11 @@ module Server =
                                 | _ -> None
 
                             match name, arguments with
-                            | None, _ -> do! errorOf idEl -32602 "tools/call requires a non-blank name"
-                            | _, None -> do! errorOf idEl -32602 "tools/call arguments must be an object"
+                            | None, _ -> do! respondError -32602 "tools/call requires a non-blank name"
+                            | _, None -> do! respondError -32602 "tools/call arguments must be an object"
                             | Some name, Some argsEl ->
                                 match byName.TryGetValue name with
-                                | false, _ -> do! errorOf idEl -32602 (sprintf "unknown tool '%s'" name)
+                                | false, _ -> do! respondError -32602 (sprintf "unknown tool '%s'" name)
                                 | true, tool ->
                                     let! payload =
                                         task {
@@ -339,9 +347,9 @@ module Server =
                                             | ex -> return isErrorText ex.Message
                                         }
 
-                                    do! resultOf idEl payload
-                        | _ -> do! errorOf idEl -32602 "tools/call params must be an object"
-                    | other, Running -> do! errorOf idEl -32601 (sprintf "method not found: %s" other)
+                                    do! respondResult payload
+                        | _ -> do! respondError -32602 "tools/call params must be an object"
+                    | other, Running -> do! respondError -32601 (sprintf "method not found: %s" other)
                 }
 
             let decode (line: string) =
@@ -390,8 +398,8 @@ module Server =
                 with :? JsonException ->
                     ParseError
 
-            // Read loop: one message per line. Exactly one tools/call may run detached; every representable request id
-            // receives a result or protocol error, while notifications remain one-way.
+            // Read loop: one message per line. Exactly one detached tools/call may execute tool work at a time; every
+            // representable request id receives a result or protocol error, while notifications remain one-way.
             try
                 let mutable go = true
 
@@ -422,6 +430,21 @@ module Server =
                                 let start =
                                     TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
 
+                                let mutable completed = 0
+
+                                // Make call completion visible before publishing its response. A client may issue the
+                                // next sequential call as soon as it reads that response; retaining the gate until
+                                // afterward would incorrectly reject that call as concurrent.
+                                let complete () =
+                                    if Interlocked.Exchange(&completed, 1) = 0 then
+                                        lock activeSync (fun () ->
+                                            match activeCall with
+                                            | Some active when obj.ReferenceEquals(active.cancellation, cancellation) ->
+                                                activeCall <- None
+                                            | _ -> ())
+
+                                        handlerGate.Release() |> ignore
+
                                 // A start gate makes publication of the active call atomic with starting its hot task.
                                 let running =
                                     task {
@@ -429,22 +452,16 @@ module Server =
 
                                         try
                                             try
-                                                do! handle idEl "tools/call" paramsEl cancellation.Token
+                                                do! handle idEl "tools/call" paramsEl cancellation.Token complete
                                             with
                                             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                                                 ()
-                                            | error -> do! errorOf idEl -32603 error.Message
+                                            | error ->
+                                                complete ()
+                                                do! errorOf idEl -32603 error.Message
                                         finally
-                                            lock activeSync (fun () ->
-                                                match activeCall with
-                                                | Some active when
-                                                    obj.ReferenceEquals(active.cancellation, cancellation)
-                                                    ->
-                                                    activeCall <- None
-                                                | _ -> ())
-
+                                            complete ()
                                             cancellation.Dispose()
-                                            handlerGate.Release() |> ignore
                                     }
 
                                 lock activeSync (fun () ->
@@ -458,7 +475,8 @@ module Server =
                                 running |> ignore
                             else
                                 do! errorOf idEl -32000 "server busy"
-                        | Request(idEl, method, paramsEl) -> do! handle idEl method paramsEl CancellationToken.None
+                        | Request(idEl, method, paramsEl) ->
+                            do! handle idEl method paramsEl CancellationToken.None ignore
             with _ ->
                 () // stdin broke / was closed mid-read → end the loop and let the process exit
 
