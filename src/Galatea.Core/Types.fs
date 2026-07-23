@@ -4,6 +4,15 @@ open System
 open System.Security.Cryptography
 open System.Text
 
+// Galatea-owned text serialization and length contracts use strict UTF-8. Keeping the primitive here gives Core one
+// pure, deterministic representation for identities and frame measurement, independent of runtime string storage.
+module Utf8 =
+    let private strict = UTF8Encoding(false, true)
+
+    let byteCount (value: string) = strict.GetByteCount value
+    let encode (value: string) = strict.GetBytes value
+    let decode (value: byte[]) = strict.GetString value
+
 type Instant = Instant of int64
 type SemanticSeq = SemanticSeq of int64
 type Principal = Principal of string
@@ -16,12 +25,16 @@ type ToolCallId = ToolCallId of SemanticSeq * int
 
 module Principal =
 
-    // This is a semantic identifier, not a display name or an authentication claim. Bounding its UTF-16 code-unit
-    // length makes future Input framing finite without prescribing adapter authentication evidence.
-    let maxLength = 256
+    // This is a semantic identifier, not a display name or an authentication claim. Bounding its UTF-8 representation
+    // makes future Input framing finite without prescribing adapter authentication evidence.
+    let maxUtf8Bytes = 256
 
     let isValid (Principal value) =
-        not (String.IsNullOrEmpty value) && value.Length <= maxLength
+        not (String.IsNullOrEmpty value)
+        && try
+            Utf8.byteCount value <= maxUtf8Bytes
+           with :? EncoderFallbackException ->
+               false
 
 type ElisionCut =
     { first: SemanticSeq
@@ -74,7 +87,7 @@ module Canonical =
     let fields (values: string list) =
         values
         |> List.map (fun value ->
-            value.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            Utf8.byteCount(value).ToString(System.Globalization.CultureInfo.InvariantCulture)
             + ":"
             + value)
         |> String.concat ""
@@ -86,7 +99,7 @@ module Canonical =
 
 module internal ContentAddress =
     let digest (text: string) =
-        SHA256.HashData(Encoding.UTF8.GetBytes text)
+        SHA256.HashData(Utf8.encode text)
         |> Array.map (fun b -> b.ToString "x2")
         |> String.concat ""
         |> Digest
@@ -254,7 +267,7 @@ type Genesis = { constitution: ContentPart list }
 
 type StandingMaterial = StandingMaterial of ContentPart list
 
-type FrameBudget = { codeUnits: int }
+type FrameBudget = { units: int }
 
 type ModelFrame =
     { system: ContentPart list
@@ -265,8 +278,8 @@ type ModelFrame =
       frameDigest: Digest }
 
 type FrameOverflow =
-    { budgetCodeUnits: int64
-      requiredCodeUnits: int64 }
+    { budgetUnits: int64
+      requiredUnits: int64 }
 
 type Assembly =
     | Fit of ModelFrame

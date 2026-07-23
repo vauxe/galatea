@@ -139,12 +139,11 @@ module ModelRegistry =
         new ModelSession(authorize revision session.Model, fun () -> (session :> IDisposable).Dispose())
 
     // Capture provider authority once, then create transport-local clients. Spawned instances must not share a
-    // ChatGPT response-id/turn-state chain, while all sessions remain bound to the same authenticated principal.
+    // ChatGPT response-id/turn-state chain, while all sessions remain bound to the same credential principal.
     let sessionFactoryFromResolvedConfig
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (blobs: BlobStore)
-        (reportUsage: string -> unit)
         (cfg: ModelConfig)
         : unit -> ModelSession =
         match Config.activeProvider cfg with
@@ -157,22 +156,14 @@ module ModelRegistry =
                 Config.resolveKey p
                 |> Option.defaultWith (fun () -> invalidOp "active provider credential became unavailable")
 
-            let statelessSessionFactory model () = new ModelSession(model, ignore)
+            let sharedClientSessionFactory model () = new ModelSession(model, ignore)
 
             match kind with
             | OpenAiChatKind ->
                 let key = requireKey ()
 
-                OpenAiChat.create
-                    p.model
-                    configuredBaseUrl
-                    key
-                    maxResponseBytes
-                    blobs
-                    p.maxTokens
-                    p.reasoningEffort
-                    reportUsage
-                |> statelessSessionFactory
+                OpenAiChat.create p.model configuredBaseUrl key maxResponseBytes blobs p.maxTokens p.reasoningEffort
+                |> sharedClientSessionFactory
             | OpenAiResponsesKind ->
                 let key = requireKey ()
 
@@ -184,23 +175,14 @@ module ModelRegistry =
                     blobs
                     p.maxTokens
                     p.reasoningEffort
-                    reportUsage
-                |> statelessSessionFactory
+                |> sharedClientSessionFactory
             | AnthropicKind ->
                 match p.maxTokens with
                 | Some mt ->
                     let key = requireKey ()
 
-                    Anthropic.create
-                        p.model
-                        configuredBaseUrl
-                        key
-                        maxResponseBytes
-                        blobs
-                        mt
-                        p.reasoningEffort
-                        reportUsage
-                    |> statelessSessionFactory
+                    Anthropic.create p.model configuredBaseUrl key maxResponseBytes blobs mt p.reasoningEffort
+                    |> sharedClientSessionFactory
                 | None -> invalidOp "active anthropic provider has no maxTokens"
             | OpenAiChatGptKind
             | OpenAiChatGptLiteKind ->
@@ -222,7 +204,6 @@ module ModelRegistry =
                                     session
                                     blobs
                                     p.reasoningEffort
-                                    reportUsage
                             else
                                 OpenAiResponses.createChatGptSession
                                     p.model
@@ -231,7 +212,6 @@ module ModelRegistry =
                                     session
                                     blobs
                                     p.reasoningEffort
-                                    reportUsage
 
                         new ModelSession(model, close)
                 | None -> invalidOp "active ChatGPT subscription credential became unavailable during startup"

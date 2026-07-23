@@ -61,7 +61,7 @@ let ``operational attempt records round-trip`` () =
           frameDigest = Digest "frame"
           binding = modelBinding
           toolActivation = toolActivation
-          budgetCodeUnits = 1000
+          admissionCapacityUnits = 1000
           progress = ModelAttemptProgress.Open }
 
     let effectAttempt =

@@ -737,13 +737,15 @@ module OpenAiResponses =
                 None
             else
                 Some(outputElement.GetRawText())
-          termination = ModelTermination.Complete }
+          termination = ModelTermination.Complete
+          usage = None }
 
     let extractResponses (txt: string) : ModelResponse = extractWith outputParts txt
 
     type private ResponsesTerminal =
         { termination: ModelTermination
-          outputJson: string }
+          outputJson: string
+          usage: ModelUsage option }
 
     let private responseData (root: JsonElement) =
         match tryProp root "response" with
@@ -757,18 +759,30 @@ module OpenAiResponses =
             | _ -> invalidOp "Responses event was missing response id"
         | _ -> invalidOp "Responses event was missing response"
 
-    let private reportResponseUsage reportUsage (response: JsonElement) =
+    let private responseUsage (response: JsonElement) =
         match tryProp response "usage" with
         | Some usage when usage.ValueKind = JsonValueKind.Object ->
-            let cached =
-                tryProp usage "input_tokens_details"
-                |> Option.map (fun details -> intProp details "cached_tokens")
-                |> Option.defaultValue 0
+            let cache =
+                match tryProp usage "input_tokens_details" with
+                | None -> Some(0L, 0L)
+                | Some details when details.ValueKind = JsonValueKind.Null -> Some(0L, 0L)
+                | Some details when details.ValueKind = JsonValueKind.Object ->
+                    match optionalTokenProp details "cached_tokens", optionalTokenProp details "cache_write_tokens" with
+                    | Some read, Some write -> Some(read, write)
+                    | _ -> None
+                | Some _ -> None
 
-            reportUsage (formatUsage (intProp usage "input_tokens") (intProp usage "output_tokens") cached 0)
-        | Some usage when usage.ValueKind = JsonValueKind.Null -> ()
-        | None -> ()
-        | Some _ -> invalidOp "terminal response usage was malformed"
+            match tryTokenProp usage "input_tokens", tryTokenProp usage "output_tokens", cache with
+            | Some input, Some output, Some(cacheRead, cacheWrite) ->
+                Some
+                    { totalInputTokens = input
+                      outputTokens = output
+                      cacheReadTokens = cacheRead
+                      cacheWriteTokens = cacheWrite }
+            | _ -> None
+        | Some usage when usage.ValueKind = JsonValueKind.Null -> None
+        | None -> None
+        | Some _ -> None
 
     let private streamErrorMessage (root: JsonElement) =
         let stringAt (path: string list) =
@@ -813,7 +827,6 @@ module OpenAiResponses =
 
     let responsesStreamReply
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -862,12 +875,12 @@ module OpenAiResponses =
 
                 outputParts (output.EnumerateArray()) |> ignore
                 validateTerminalStatuses termination output
-                reportResponseUsage reportUsage response
 
                 terminal <-
                     Some
                         { termination = termination
-                          outputJson = output.GetRawText() }
+                          outputJson = output.GetRawText()
+                          usage = responseUsage response }
 
             let incompleteReason (root: JsonElement) =
                 tryProp root "response"
@@ -912,9 +925,14 @@ module OpenAiResponses =
             match terminal with
             | None -> return failwith "Responses stream ended before a terminal response event"
             | Some completed ->
-                return
+                let response =
                     extractResponses (sprintf "{\"output\":%s}" completed.outputJson)
                     |> ModelResponse.withTermination completed.termination
+
+                return
+                    completed.usage
+                    |> Option.map (fun usage -> ModelResponse.withUsage usage response)
+                    |> Option.defaultValue response
         }
 
     type private CodexReply =
@@ -943,10 +961,11 @@ module OpenAiResponses =
                 else
                     None)
 
-    type private CodexReplyAccumulator(reportUsage: string -> unit, onTurnState: string -> unit) =
+    type private CodexReplyAccumulator(onTurnState: string -> unit) =
         let mutable responseId: string option = None
         let completedItems = System.Collections.Generic.List<string>()
         let mutable terminalId: string option = None
+        let mutable usage: ModelUsage option = None
 
         member _.IsComplete = terminalId.IsSome
 
@@ -984,7 +1003,7 @@ module OpenAiResponses =
                     invalidOp "Codex Responses requested an unsupported follow-up turn"
                 | Some _ -> invalidOp "Codex Responses end_turn was malformed"
 
-                reportResponseUsage reportUsage response
+                usage <- responseUsage response
                 terminalId <- Some id
             | "response.incomplete" -> invalidOp "Codex Responses stream was incomplete"
             | "response.failed" -> invalidOp (streamErrorMessage root)
@@ -998,7 +1017,12 @@ module OpenAiResponses =
                 let outputItems = List.ofSeq completedItems
                 let outputJson = outputItems |> String.concat "," |> sprintf "[%s]"
 
-                { response = extractWith codexOutputParts (sprintf "{\"output\":%s}" outputJson)
+                let response = extractWith codexOutputParts (sprintf "{\"output\":%s}" outputJson)
+
+                { response =
+                    usage
+                    |> Option.map (fun observed -> ModelResponse.withUsage observed response)
+                    |> Option.defaultValue response
                   responseId = id
                   outputItems = outputItems }
 
@@ -1335,7 +1359,6 @@ module OpenAiResponses =
         (turn: SemanticSeq option)
         (lite: bool)
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -1375,7 +1398,7 @@ module OpenAiResponses =
                         let bytes = webSocketUtf8.GetBytes request
                         do! connection.socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, ct)
 
-                        let reply = CodexReplyAccumulator(reportUsage, captureChatGptTurnState state)
+                        let reply = CodexReplyAccumulator(captureChatGptTurnState state)
 
                         let mutable total = 0
 
@@ -1424,30 +1447,19 @@ module OpenAiResponses =
         (turn: SemanticSeq option)
         (lite: bool)
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
         (ct: CancellationToken)
         : Task<ModelResponse option> =
         withChatGptSession state ct (fun sessionToken ->
-            chatGptWebSocketReplyUnderLease
-                state
-                turn
-                lite
-                maxResponseBytes
-                reportUsage
-                url
-                authorize
-                body
-                sessionToken)
+            chatGptWebSocketReplyUnderLease state turn lite maxResponseBytes url authorize body sessionToken)
 
     // The first-party Codex client accepts only semantic output_item.done events plus a terminal response id. Galatea does
     // the same and stores those exact items as its continuation artifact; delta events are transport progress, not a second
     // source of accepted semantics.
     let private codexStreamReplyDetailed
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -1456,7 +1468,7 @@ module OpenAiResponses =
         (ct: CancellationToken)
         : Task<CodexReply> =
         task {
-            let reply = CodexReplyAccumulator(reportUsage, onTurnState)
+            let reply = CodexReplyAccumulator(onTurnState)
 
             do!
                 readSseWithHeaders
@@ -1481,7 +1493,6 @@ module OpenAiResponses =
 
     let codexStreamReply
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -1489,7 +1500,7 @@ module OpenAiResponses =
         (ct: CancellationToken)
         : Task<ModelResponse> =
         task {
-            let! reply = codexStreamReplyDetailed maxResponseBytes reportUsage url authorize body compress ignore ct
+            let! reply = codexStreamReplyDetailed maxResponseBytes url authorize body compress ignore ct
             return reply.response
         }
 
@@ -1497,7 +1508,6 @@ module OpenAiResponses =
         (state: ChatGptSessionState)
         (turn: SemanticSeq option)
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -1522,7 +1532,6 @@ module OpenAiResponses =
             let! reply =
                 codexStreamReplyDetailed
                     maxResponseBytes
-                    reportUsage
                     url
                     authorizeWithTurnState
                     body
@@ -1537,7 +1546,6 @@ module OpenAiResponses =
         (state: ChatGptSessionState)
         (turn: SemanticSeq option)
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (authorize: RequestAuthorizer)
         (body: string)
@@ -1545,7 +1553,7 @@ module OpenAiResponses =
         (ct: CancellationToken)
         : Task<ModelResponse> =
         withChatGptSession state ct (fun sessionToken ->
-            chatGptHttpReplyUnderLease state turn maxResponseBytes reportUsage url authorize body compress sessionToken)
+            chatGptHttpReplyUnderLease state turn maxResponseBytes url authorize body compress sessionToken)
 
     type private ResponsesTarget =
         { dialect: ResponsesDialect
@@ -1568,7 +1576,6 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (blobs: BlobStore)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient * (unit -> unit) =
         let chatGptState =
             match target.dialect with
@@ -1661,15 +1668,7 @@ module OpenAiResponses =
                 match target.dialect with
                 | PublicApi ->
                     // Authentication is resolved inside sendOnce at the last application-controlled boundary before IO.
-                    return!
-                        responsesStreamReply
-                            maxResponseBytes
-                            reportUsage
-                            url
-                            httpAuthorize
-                            body
-                            target.compressRequest
-                            ct
+                    return! responsesStreamReply maxResponseBytes url httpAuthorize body target.compressRequest ct
                 | ChatGptStandard
                 | ChatGptLite ->
                     match chatGptState with
@@ -1693,7 +1692,6 @@ module OpenAiResponses =
                                             state
                                             turn
                                             maxResponseBytes
-                                            reportUsage
                                             url
                                             httpAuthorize
                                             body
@@ -1709,7 +1707,6 @@ module OpenAiResponses =
                                                 turn
                                                 lite
                                                 maxResponseBytes
-                                                reportUsage
                                                 url
                                                 target.authorize
                                                 body
@@ -1737,7 +1734,6 @@ module OpenAiResponses =
         (blobs: BlobStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient =
         makeModelSession
             { dialect = PublicApi
@@ -1757,7 +1753,6 @@ module OpenAiResponses =
             maxResponseBytes
             blobs
             reasoningEffort
-            reportUsage
         |> fst
 
     let internal createChatGptSession
@@ -1767,7 +1762,6 @@ module OpenAiResponses =
         (source: CodexAuth.Source)
         (blobs: BlobStore)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient * (unit -> unit) =
         makeModelSession
             { dialect = ChatGptStandard
@@ -1783,7 +1777,6 @@ module OpenAiResponses =
             maxResponseBytes
             blobs
             reasoningEffort
-            reportUsage
 
     let internal createChatGptLiteSession
         (model: string)
@@ -1792,7 +1785,6 @@ module OpenAiResponses =
         (source: CodexAuth.Source)
         (blobs: BlobStore)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient * (unit -> unit) =
         makeModelSession
             { dialect = ChatGptLite
@@ -1808,4 +1800,3 @@ module OpenAiResponses =
             maxResponseBytes
             blobs
             reasoningEffort
-            reportUsage

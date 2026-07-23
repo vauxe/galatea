@@ -53,23 +53,40 @@ module ModelCommon =
                 | _ -> 0
         | _ -> 0
 
+    // Usage is optional accounting metadata. A malformed count makes the observation unavailable; it must not turn an
+    // otherwise valid provider response into a semantic failure.
+    let tryTokenProp (el: JsonElement) (name: string) : int64 option =
+        match tryProp el name with
+        | None -> None
+        | Some value when value.ValueKind = JsonValueKind.Null -> None
+        | Some value when value.ValueKind = JsonValueKind.Number ->
+            match value.TryGetInt64() with
+            | true, count when count >= 0L -> Some count
+            | _ -> None
+        | Some _ -> None
+
+    let optionalTokenProp (el: JsonElement) (name: string) : int64 option =
+        match tryProp el name with
+        | None -> Some 0L
+        | Some value when value.ValueKind = JsonValueKind.Null -> Some 0L
+        | Some _ -> tryTokenProp el name
+
     let arrProp (el: JsonElement) (name: string) =
         match tryProp el name with
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> List.ofSeq
         | _ -> []
 
-    // The display-only usage status line shared by the provider adapters; cache segments appear only when non-zero.
-    let formatUsage (inputTokens: int) (outputTokens: int) (cacheRead: int) (cacheWrite: int) : string =
+    let formatUsage (usage: ModelUsage) : string =
         sprintf
             "in=%d out=%d%s%s"
-            inputTokens
-            outputTokens
-            (if cacheRead > 0 then
-                 sprintf " cache_read=%d" cacheRead
+            usage.totalInputTokens
+            usage.outputTokens
+            (if usage.cacheReadTokens > 0L then
+                 sprintf " cache_read=%d" usage.cacheReadTokens
              else
                  "")
-            (if cacheWrite > 0 then
-                 sprintf " cache_write=%d" cacheWrite
+            (if usage.cacheWriteTokens > 0L then
+                 sprintf " cache_write=%d" usage.cacheWriteTokens
              else
                  "")
 
@@ -285,7 +302,7 @@ module ModelCommon =
     let zstdCompress (s: string) : byte[] =
         use c = new ZstdSharp.Compressor 3
         // Wrap returns a Span into a pooled buffer; ToArray copies it out before the Compressor is disposed.
-        (c.Wrap(ReadOnlySpan<byte>(Encoding.UTF8.GetBytes s))).ToArray()
+        (c.Wrap(ReadOnlySpan<byte>(Utf8.encode s))).ToArray()
 
     let private sendOnce
         (maxResponseBytes: int)
@@ -306,7 +323,10 @@ module ModelCommon =
                 c.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
                 c.Headers.ContentEncoding.Add "zstd"
                 c
-            | None -> new StringContent(body, Encoding.UTF8, "application/json")
+            | None ->
+                let c = new ByteArrayContent(Utf8.encode body)
+                c.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                c
 
         task {
             try
@@ -343,9 +363,13 @@ module ModelCommon =
                             ()
                         | None -> ()
 
-                    let! body = HttpBody.readUtf8 maxResponseBytes failedResponse.Content ct
+                    let! details = HttpBody.readUtf8 maxResponseBytes failedResponse.Content ct
 
-                    let message = if body.Length > 300 then body.Substring(0, 300) else body
+                    let message =
+                        if Format.scalarCount details > 300 then
+                            Format.prefixScalars 300 details
+                        else
+                            details
 
                     if code = 401 then
                         return raise (ProviderUnauthorized(sprintf "provider HTTP 401: %s" message))
@@ -414,7 +438,7 @@ module ModelCommon =
         Format.partsText parts
 
     let cacheKeyOf (s: string) =
-        System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes s)
+        System.Security.Cryptography.SHA256.HashData(Utf8.encode s)
         |> Array.map (fun b -> b.ToString "x2")
         |> String.concat ""
         |> fun h -> h.Substring(0, 32)

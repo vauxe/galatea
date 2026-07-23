@@ -48,8 +48,12 @@ let private chatText text =
             """{"id":"chatcmpl_text","choices":[{"index":0,"delta":{"reasoning_content":"not replayable on this wire","content":%s},"finish_reason":"stop"}],"usage":null}"""
             (jsonString text)
     )
-    + sse """{"id":"chatcmpl_text","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}"""
+    + sse
+        """{"id":"chatcmpl_text","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":5}}}"""
     + sse "[DONE]"
+
+let private unsupportedChatStreamOptions =
+    """{"error":{"message":"Unsupported parameter: 'stream_options'.","type":"invalid_request_error","param":"stream_options","code":"unsupported_parameter"}}"""
 
 let private chatRefusal text =
     sse (
@@ -196,7 +200,7 @@ let private responsesText text =
         "resp_1"
         "completed"
         [ item ]
-        ",\"usage\":{\"input_tokens\":11,\"output_tokens\":7}"
+        ",\"usage\":{\"input_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":3,\"cache_write_tokens\":5},\"output_tokens\":7,\"total_tokens\":18}"
 
 let private incompleteResponsesStream text =
     let item =
@@ -220,14 +224,36 @@ let private incompleteResponsesStream text =
 
 let private anthropicText text =
     sse
-        """{"type":"message_start","message":{"id":"msg_text","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":11}}}"""
+        """{"type":"message_start","message":{"id":"msg_text","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":11,"cache_read_input_tokens":13}}}"""
     + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
     + sse (
         sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
     )
     + sse """{"type":"content_block_stop","index":0}"""
     + sse
-        """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}"""
+        """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":17}}"""
+    + sse """{"type":"message_stop"}"""
+
+let private anthropicOverflowUsage text =
+    sse
+        """{"type":"message_start","message":{"id":"msg_usage_overflow","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}}}"""
+    + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
+    + sse (
+        sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
+    )
+    + sse """{"type":"content_block_stop","index":0}"""
+    + sse """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"""
+    + sse """{"type":"message_stop"}"""
+
+let private anthropicMalformedUsage text =
+    sse
+        """{"type":"message_start","message":{"id":"msg_usage_malformed","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":11,"cache_read_input_tokens":"invalid"}}}"""
+    + sse """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
+    + sse (
+        sprintf """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%s}}""" (jsonString text)
+    )
+    + sse """{"type":"content_block_stop","index":0}"""
+    + sse """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"""
     + sse """{"type":"message_stop"}"""
 
 let private responsesOutputLimit text =
@@ -540,7 +566,8 @@ let private withWiredChatUsing createModel script assertion =
                   memory = memory
                   spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
                   clock = clock
-                  budget = { codeUnits = 16000 }
+                  admissionCapacity = { units = 16000 }
+                  contextTarget = Some 16000
                   genesis = { constitution = [ Text "be exact" ] }
                   modelTimeout = TimeSpan.FromSeconds 5.0
                   reconcileTimeout = TimeSpan.FromSeconds 5.0
@@ -568,7 +595,9 @@ let private withWiredChatUsing createModel script assertion =
                         Task.FromResult()
                   notify = fun _ -> Task.FromResult() }
               clock = clock
-              budget = { codeUnits = 16000 }
+              admissionCapacity = { units = 16000 }
+              preferredCapacity = fun () -> { units = 16000 }
+              observeUsage = fun _ _ -> ()
               genesis = { constitution = [ Text "be exact" ] }
               standing =
                 fun () ->
@@ -602,7 +631,7 @@ let private withWiredChatUsing createModel script assertion =
 
 let private withWiredChat script assertion =
     let createModel baseUrl blobs =
-        OpenAiChat.create "model" baseUrl "key" responseLimit blobs None None ignore,
+        OpenAiChat.create "model" baseUrl "key" responseLimit blobs None None,
         AuthorityRevision "provider-e2e-authority",
         "provider-e2e-authority"
 
@@ -611,7 +640,7 @@ let private withWiredChat script assertion =
 
 let private withWiredAnthropic script assertion =
     let createModel baseUrl blobs =
-        Anthropic.create "model" baseUrl "key" responseLimit blobs 512 None ignore,
+        Anthropic.create "model" baseUrl "key" responseLimit blobs 512 None,
         AuthorityRevision "provider-e2e-authority",
         "provider-e2e-authority"
 
@@ -634,12 +663,22 @@ let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
                         keyEnv
                 )
 
-            use modelSession = modelSessionFromConfig (blobsIn ()) ignore cfg
+            use modelSession = modelSessionFromConfig (blobsIn ()) cfg
             let response = run modelSession.Model
             Expect.equal (responseText response) "hello from chat" "streamed text is assembled"
             Expect.isEmpty (responseCalls response) "no tool call was emitted"
             Expect.equal response.artifact None "Chat reasoning is not replayable on this wire and is not persisted"
             Expect.equal response.termination ModelTermination.Complete "the provider reported a complete response"
+
+            Expect.equal
+                response.usage
+                (Some
+                    { totalInputTokens = 11L
+                      outputTokens = 7L
+                      cacheReadTokens = 3L
+                      cacheWriteTokens = 5L })
+                "provider usage preserves total input and cache breakdowns"
+
             use request = JsonDocument.Parse(requests |> Seq.exactlyOne)
 
             Expect.isTrue
@@ -669,7 +708,7 @@ let ``OpenAI Chat sends the configured reasoning effort`` () =
                         keyEnv
                 )
 
-            use modelSession = modelSessionFromConfig (blobsIn ()) ignore cfg
+            use modelSession = modelSessionFromConfig (blobsIn ()) cfg
             let model = modelSession.Model
             run model |> ignore
 
@@ -685,7 +724,7 @@ let ``OpenAI Chat sends the configured reasoning effort`` () =
 let ``OpenAI Chat preserves refusal attribution across turns`` () =
     withServer [ 200, chatRefusal "policy refusal"; 200, chatText "after refusal" ] (fun baseUrl requests ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         let first = run model
 
@@ -732,7 +771,7 @@ let ``OpenAI Chat uses native content-before-calls order independent of SSE chun
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         match (run model).parts with
         | [ ModelContent(Text "content"); ModelToolCall call ] ->
@@ -747,7 +786,7 @@ let ``OpenAI Chat rejects sparse tool-call indexes`` () =
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.throws
             (fun () -> run model |> ignore)
@@ -760,7 +799,7 @@ let ``OpenAI Chat rejects sparse tool-call indexes`` () =
 
     withServer [ 200, wrongChoice ] (fun baseUrl _ ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.throws (fun () -> run model |> ignore) "the only requested choice must retain index zero")
 
@@ -806,7 +845,7 @@ let ``OpenAI Chat rejects mixed completion ids and malformed semantic deltas`` (
           blankToolId ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+                OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -815,11 +854,21 @@ let ``OpenAI Chat rejects mixed completion ids and malformed semantic deltas`` (
 let ``OpenAI Responses crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, responsesText "hello from responses" ] (fun baseUrl requests ->
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         let response = run model
         Expect.equal (responseText response) "hello from responses" "the completed response item is accepted"
         Expect.equal response.termination ModelTermination.Complete "the terminal event reported completion"
+
+        Expect.equal
+            response.usage
+            (Some
+                { totalInputTokens = 11L
+                  outputTokens = 7L
+                  cacheReadTokens = 3L
+                  cacheWriteTokens = 5L })
+            "cached input remains a breakdown of the provider's total input count"
+
         Expect.stringContains (requests |> Seq.exactlyOne) "\"store\":false" "provider storage remains disabled")
 
 let ``ChatGPT subscription accepts the lean Codex Responses stream`` () =
@@ -836,7 +885,6 @@ let ``ChatGPT subscription accepts the lean Codex Responses stream`` () =
         let response =
             OpenAiResponses.codexStreamReply
                 responseLimit
-                ignore
                 (baseUrl + "/responses")
                 (fun _ ->
                     Task.FromResult
@@ -903,7 +951,6 @@ let ``ChatGPT WebSocket decodes metadata headers and sends only the completed su
                     turn
                     false
                     responseLimit
-                    ignore
                     (baseUrl + "/responses")
                     subscriptionAuthorize
                     body
@@ -929,7 +976,7 @@ let ``ChatGPT WebSocket decodes metadata headers and sends only the completed su
             Expect.equal
                 (beta |> Seq.exactlyOne)
                 "responses_websockets=2026-02-06"
-                "the current Codex beta is negotiated"
+                "the pinned Codex beta is negotiated"
 
             Expect.equal
                 (auth |> Seq.exactlyOne)
@@ -988,7 +1035,6 @@ let ``ChatGPT session cancellation stops an idle WebSocket before its lease is r
             (Some(SemanticSeq 1L))
             false
             responseLimit
-            ignore
             (baseUrl + "/responses")
             subscriptionAuthorize
             (codexWebSocketBody "[]")
@@ -1039,7 +1085,6 @@ let ``ChatGPT HTTP replays turn state only within the current user turn`` () =
                     state
                     turn
                     responseLimit
-                    ignore
                     (baseUrl + "/responses")
                     subscriptionAuthorize
                     "{}"
@@ -1089,7 +1134,6 @@ let ``ChatGPT WebSocket stops when 401 credential recovery fails`` () =
                     (Some(SemanticSeq 1L))
                     false
                     responseLimit
-                    ignore
                     (baseUrl + "/responses")
                     authorize
                     (codexWebSocketBody "[]")
@@ -1136,7 +1180,6 @@ let ``ChatGPT WebSocket records a replacement bearer rejected by its retry`` () 
                     (Some(SemanticSeq 1L))
                     false
                     responseLimit
-                    ignore
                     (baseUrl + "/responses")
                     authorize
                     (codexWebSocketBody "[]")
@@ -1175,7 +1218,6 @@ let ``ChatGPT WebSocket records a bearer rejected after upgrade`` () =
                         (Some(SemanticSeq 1L))
                         false
                         responseLimit
-                        ignore
                         (baseUrl + "/responses")
                         authorize
                         (codexWebSocketBody "[]")
@@ -1197,7 +1239,6 @@ let ``ChatGPT WebSocket retries upgrade after a transient handshake rejection`` 
                 (Some(SemanticSeq 1L))
                 false
                 responseLimit
-                ignore
                 (baseUrl + "/responses")
                 subscriptionAuthorize
                 (codexWebSocketBody "[]")
@@ -1220,7 +1261,6 @@ let ``ChatGPT WebSocket falls back only before an inference frame is sent`` () =
                 (Some(SemanticSeq 1L))
                 false
                 responseLimit
-                ignore
                 (baseUrl + "/responses")
                 subscriptionAuthorize
                 body
@@ -1243,7 +1283,6 @@ let ``ChatGPT WebSocket falls back only before an inference frame is sent`` () =
                         (Some(SemanticSeq 1L))
                         false
                         responseLimit
-                        ignore
                         (baseUrl + "/responses")
                         subscriptionAuthorize
                         body
@@ -1266,7 +1305,6 @@ let ``ChatGPT subscription never commits a response that requests a follow-up tu
                 (fun () ->
                     OpenAiResponses.codexStreamReply
                         responseLimit
-                        ignore
                         (baseUrl + "/responses")
                         (fun _ ->
                             Task.FromResult
@@ -1289,7 +1327,7 @@ let ``Responses sends standing images natively instead of flattening them into i
                 system = [ Text "inspect this"; Image image ] }
 
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit blobs None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit blobs None None
 
         Expect.equal (runWith frame model |> responseText) "seen" "the native standing image reaches the provider"
 
@@ -1318,7 +1356,7 @@ let ``OpenAI Responses projects terminal message content in authored order`` () 
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.equal
             (run model |> responseText)
@@ -1328,7 +1366,7 @@ let ``OpenAI Responses projects terminal message content in authored order`` () 
 let ``OpenAI Responses treats terminal output as authoritative without redundant finalizers`` () =
     withServer [ 200, incompleteResponsesStream "terminal value" ] (fun baseUrl _ ->
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         let response = run model
 
@@ -1422,7 +1460,7 @@ let ``OpenAI Responses rejects malformed terminal state`` () =
           "completed response with incomplete details", completedWithIncompleteDetails ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+                OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
             Expect.throws (fun () -> run model |> ignore) ("malformed terminal Responses state cannot commit: " + name))
 
@@ -1444,7 +1482,7 @@ let ``OpenAI Responses preserves the authoritative terminal item instead of an i
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         let response = run model
 
@@ -1486,7 +1524,7 @@ let ``OpenAI Responses rejects unsupported terminal function attribution`` () =
 
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+                OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -1494,16 +1532,22 @@ let ``OpenAI Responses rejects unsupported terminal function attribution`` () =
 
 let ``Anthropic crosses the real HTTP and SSE boundary`` () =
     withServer [ 200, anthropicText "hello from anthropic" ] (fun baseUrl requests ->
-        let usage = ref ""
-
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None (fun value ->
-                usage.Value <- value)
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         let response = run model
         Expect.equal (responseText response) "hello from anthropic" "content block deltas are assembled"
         Expect.equal response.termination ModelTermination.Complete "the stop reason reported completion"
-        Expect.equal usage.Value "in=11 out=7" "nullable cumulative fields retain prior usage totals"
+
+        Expect.equal
+            response.usage
+            (Some
+                { totalInputTokens = 41L
+                  outputTokens = 7L
+                  cacheReadTokens = 13L
+                  cacheWriteTokens = 17L })
+            "the normalized input total includes cumulative cache reads and writes"
+
         let request = requests |> Seq.exactlyOne
         Expect.stringContains request "\"max_tokens\":512" "the native request body crossed HTTP"
 
@@ -1511,10 +1555,23 @@ let ``Anthropic crosses the real HTTP and SSE boundary`` () =
             (request.Contains "\"cache_control\"")
             "the adapter does not silently opt the owner into billed prompt caching")
 
+let ``Anthropic invalid accounting does not invalidate semantic content`` () =
+    for name, wire, expected in
+        [ "overflow", anthropicOverflowUsage "overflow-safe", "overflow-safe"
+          "malformed field", anthropicMalformedUsage "malformed-safe", "malformed-safe" ] do
+        withServer [ 200, wire ] (fun baseUrl _ ->
+            let model =
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
+
+            let response = run model
+            Expect.equal (responseText response) expected (name + " semantic content remains authoritative")
+            Expect.equal response.termination ModelTermination.Complete (name + " stop reason remains authoritative")
+            Expect.isNone response.usage (name + " accounting metadata is ignored as advisory evidence"))
+
 let ``Anthropic preserves native continuation blocks with direct tool attribution`` () =
     withServer [ 200, anthropicThinkingTool ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         let response = run model
 
@@ -1546,7 +1603,7 @@ let ``Anthropic accepts an optional caller and a complete initial tool input`` (
 
     withServer [ 200, wire ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         let response = run model
 
@@ -1585,7 +1642,7 @@ let ``Anthropic rejects unsupported callers and contradictory tool input snapsho
           "conflicting input snapshots", contradictoryInput ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -1607,7 +1664,7 @@ let ``Anthropic thinking signatures seal the thinking stream`` () =
     for wire in [ lateThinking; duplicateSignature ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -1674,7 +1731,7 @@ let ``Anthropic validates stop reason as a discriminated union`` () =
           "stop_sequence without sequence", stopSequenceWithoutSequence ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -1684,7 +1741,7 @@ let ``Anthropic surfaces refusal details and never returns partial output`` () =
     for wire in [ anthropicRefusal; anthropicPartialRefusal ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
             let error =
                 try
@@ -1703,14 +1760,14 @@ let ``Anthropic surfaces refusal details and never returns partial output`` () =
 let ``Anthropic rejects a content delta without a matching started block`` () =
     withServer [ 200, anthropicDeltaWithoutStart ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         Expect.throws (fun () -> run model |> ignore) "the stream cannot invent a content block around an orphan delta")
 
 let ``Anthropic rejects content blocks after the message delta phase starts`` () =
     withServer [ 200, anthropicBlockAfterMessageDelta ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         Expect.throws
             (fun () -> run model |> ignore)
@@ -1735,7 +1792,7 @@ let ``Anthropic stop reason must agree with client tool blocks`` () =
     for wire in [ toolWithEndTurn; toolStopWithoutTool ] do
         withServer [ 200, wire ] (fun baseUrl _ ->
             let model =
-                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+                Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
             Expect.throws
                 (fun () -> run model |> ignore)
@@ -1744,28 +1801,28 @@ let ``Anthropic stop reason must agree with client tool blocks`` () =
 let ``OpenAI Chat preserves length termination evidence`` () =
     withServer [ 200, chatOutputLimit "partial chat answer" ] (fun baseUrl _ ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "length is not stop")
 
 let ``Responses preserves max-output termination evidence`` () =
     withServer [ 200, responsesOutputLimit "partial responses answer" ] (fun baseUrl _ ->
         let model =
-            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiResponses.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "incomplete is not completed")
 
 let ``Anthropic preserves max-token termination evidence`` () =
     withServer [ 200, anthropicTruncated "max_tokens" "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         Expect.equal (run model).termination ModelTermination.OutputLimit "max_tokens is not end_turn")
 
 let ``Anthropic preserves context-window termination evidence`` () =
     withServer [ 200, anthropicTruncated "model_context_window_exceeded" "partial anthropic answer" ] (fun baseUrl _ ->
         let model =
-            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None ignore
+            Anthropic.create "model" baseUrl "key" responseLimit (blobsIn ()) 512 None
 
         Expect.equal
             (run model).termination
@@ -1774,8 +1831,7 @@ let ``Anthropic preserves context-window termination evidence`` () =
 
 let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
     withServer [ 200, chatText (String.replicate 512 "x") ] (fun baseUrl _ ->
-        let model =
-            OpenAiChat.create "model" baseUrl "key" 128 (blobsIn ()) None None ignore
+        let model = OpenAiChat.create "model" baseUrl "key" 128 (blobsIn ()) None None
 
         let error =
             try
@@ -1789,7 +1845,7 @@ let ``provider SSE fails when the configured HTTP byte budget is crossed`` () =
 let ``a transient provider failure does not redispatch an unproven-idempotent request`` () =
     withServer [ 503, "{\"error\":\"overloaded\"}"; 200, chatText "after retry" ] (fun baseUrl requests ->
         let model =
-            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
         Expect.throws
             (fun () -> run model |> ignore)
@@ -1797,13 +1853,43 @@ let ``a transient provider failure does not redispatch an unproven-idempotent re
 
         Expect.equal requests.Count 1 "the adapter must not redispatch without provider idempotency proof")
 
+let ``OpenAI Chat request validation failure is never redispatched`` () =
+    withServer [ 400, unsupportedChatStreamOptions; 200, chatText "must not retry" ] (fun baseUrl requests ->
+        let model =
+            OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
+
+        Expect.throws
+            (fun () -> run model |> ignore)
+            "request validation failure returns to Runtime instead of starting another inference"
+
+        Expect.equal requests.Count 1 "one model invocation sends exactly one inference request")
+
+let ``OpenAI Chat request validation failure pauses one durable attempt`` () =
+    withWiredChat
+        [ 400, unsupportedChatStreamOptions; 200, chatText "must not retry" ]
+        (fun dir _ delivered requests live ->
+            Expect.equal requests.Count 1 "one durable attempt sends exactly one inference request"
+            Expect.isEmpty delivered "a rejected request commits and delivers no reply"
+            Expect.equal live.block OperationalBlock.ModelPaused "the still-due model step is visibly paused"
+
+            Expect.equal
+                (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
+                [ Input(Principal "tester", [ Text "remember this" ]) ]
+                "request rejection creates no semantic Reply"
+
+            match (modelAttemptRecords dir |> List.exactlyOne).progress with
+            | ModelAttemptProgress.Failed _ -> ()
+            | progress -> failwithf "expected one failed model attempt, got %A" progress)
+
 let ``provider HTTP errors preserve status and bounded provider details without guessing semantics`` () =
     for status, body in
         [ 400, "{\"error\":{\"message\":\"context window is mentioned but this is provider-defined\"}}"
+          400,
+          "{\"error\":{\"message\":\"messages are invalid\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"invalid_value\"}}"
           429, "{\"error\":{\"message\":\"limit\",\"plan_type\":\"pro\",\"resets_at\":0}}" ] do
-        withServer [ status, body ] (fun baseUrl _ ->
+        withServer [ status, body; 200, chatText "must not retry" ] (fun baseUrl requests ->
             let model =
-                OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None ignore
+                OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
             let error =
                 try
@@ -1815,7 +1901,9 @@ let ``provider HTTP errors preserve status and bounded provider details without 
             Expect.equal
                 error.Message
                 (sprintf "provider HTTP %d: %s" status body)
-                "the common HTTP boundary reports facts without applying one provider's error taxonomy to another")
+                "the common HTTP boundary reports facts without applying one provider's error taxonomy to another"
+
+            Expect.equal requests.Count 1 "a request rejection never authorizes another inference dispatch")
 
 let ``a 401 marks its request credential even when the diagnostic body is oversized`` () =
     withServer [ 401, String.replicate 512 "x" ] (fun baseUrl _ ->
@@ -1866,7 +1954,7 @@ let ``key rotation after client construction cannot split authority attempt and 
                         keyEnv
                 )
 
-            use modelSession = modelSessionFromConfig blobs ignore cfg
+            use modelSession = modelSessionFromConfig blobs cfg
             let raw = modelSession.Model
 
             let authorities =
@@ -2046,6 +2134,9 @@ let tests =
                     "Anthropic crosses the real HTTP and SSE boundary"
                     ``Anthropic crosses the real HTTP and SSE boundary``
                 testCase
+                    "Anthropic invalid accounting does not invalidate semantic content"
+                    ``Anthropic invalid accounting does not invalidate semantic content``
+                testCase
                     "Anthropic preserves native continuation blocks with direct tool attribution"
                     ``Anthropic preserves native continuation blocks with direct tool attribution``
                 testCase
@@ -2090,6 +2181,12 @@ let tests =
                 testCase
                     "a transient provider failure does not redispatch an unproven-idempotent request"
                     ``a transient provider failure does not redispatch an unproven-idempotent request``
+                testCase
+                    "OpenAI Chat request validation failure is never redispatched"
+                    ``OpenAI Chat request validation failure is never redispatched``
+                testCase
+                    "OpenAI Chat request validation failure pauses one durable attempt"
+                    ``OpenAI Chat request validation failure pauses one durable attempt``
                 testCase
                     "provider HTTP errors preserve status and bounded provider details without guessing semantics"
                     ``provider HTTP errors preserve status and bounded provider details without guessing semantics``

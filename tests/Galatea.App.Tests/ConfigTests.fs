@@ -36,13 +36,13 @@ let ``Config projects validated provider fields without string sentinels`` () =
 
     Expect.equal
         (Config.parseSkills "{}")
-        SkillConfig.RoleDefault
-        "an absent skills setting retains the role-owned default"
+        SkillConfig.RoleDirectory
+        "an absent skills setting selects the conventional role directory"
 
     Expect.equal
         (Config.parseSkills """{"skills":null}""")
         SkillConfig.Disabled
-        "null explicitly revokes role and lower-layer skill reach"
+        "null explicitly revokes lower-layer skill reach"
 
     let emptyResolution = ModelRegistry.resolve empty
     Expect.isFalse emptyResolution.canUseProvider "an absent selection is not provider-ready"
@@ -138,27 +138,52 @@ let ``Config.parse requires explicit provider kind so profile names do not selec
             |> ignore)
         "a configured provider without its required kind rejects the configuration"
 
-let ``Config.parse accepts an integral JSON number for maxTokens`` () =
-    let cfg =
-        Config.parse
-            """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":8000.0,"contextWindow":16000}}}}"""
+let ``Config.parse accepts a whole-valued JSON number for maxTokens`` () =
+    for value, expected in [ "8000.0", 8000; "8e3", 8000; "2147483647.000", Int32.MaxValue ] do
+        let cfg =
+            Config.parse (
+                sprintf
+                    """{"model":{"active":"anthropic","providers":{"anthropic":{"kind":"anthropic","model":"m","keyEnv":"K","maxTokens":%s,"contextWindow":16000}}}}"""
+                    value
+            )
 
-    Expect.equal
-        cfg.providers.["anthropic"].maxTokens
-        (Some 8000)
-        "an integral JSON number is a valid positive integer even when written with a decimal point"
+        Expect.equal
+            cfg.providers.["anthropic"].maxTokens
+            (Some expected)
+            "a mathematically whole JSON number is valid independent of decimal notation"
 
 let ``Config.parse rejects invalid maxTokens instead of silently removing the cap`` () =
-    for value in [ "0"; "-1"; "1.5" ] do
+    for value in
+        [ "0"
+          "-1"
+          "1.5"
+          "0.999999999999999999999999"
+          "2147483646.999999999999999999" ] do
         Expect.throws
             (fun () ->
                 Config.parse (
                     sprintf
-                        """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","keyEnv":"K","maxTokens":%s}}}}"""
+                        """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","keyEnv":"K","maxTokens":%s,"contextWindow":16000}}}}"""
                         value
                 )
                 |> ignore)
             "a present invalid output cap must reject the configuration"
+
+let ``Config.parse reports the accepted whole-number range for bounded counts`` () =
+    let error =
+        try
+            Config.parse
+                """{"model":{"active":"openai","providers":{"openai":{"kind":"openai","model":"m","keyEnv":"K","maxTokens":2147483648,"contextWindow":16000}}}}"""
+            |> ignore
+
+            failtest "an out-of-range token count was accepted"
+        with :? FormatException as exceptionValue ->
+            exceptionValue.Message
+
+    Expect.stringContains
+        error
+        "a whole number from 1 through 2147483647"
+        "the boundary error states the actual accepted range"
 
 let ``Config.parse keeps a keyless openai-chatgpt provider and normalizes its absolute authFile override`` () =
     // the subscription kind carries no keyEnv (it authenticates from ~/.codex/auth.json); kind+model are still required
@@ -326,6 +351,22 @@ let ``Config.loadOwnerFiles requires an explicitly selected file instead of fall
         (fun () -> Config.loadOwnerFiles [ lower ] (Some missingExplicit) |> ignore)
         "a missing explicit layer must not silently retain lower provider or tool authority"
 
+let ``Config.loadOwnerFiles accepts only bounded strict UTF-8`` () =
+    let dir = tmpDir ()
+    let utf16 = Path.Combine(dir, "utf16.json")
+    File.WriteAllBytes(utf16, Array.append (Text.Encoding.Unicode.GetPreamble()) (Text.Encoding.Unicode.GetBytes "{}"))
+
+    Expect.throws
+        (fun () -> Config.loadOwnerFiles [] (Some utf16) |> ignore)
+        "a UTF-16 configuration is not silently transcoded"
+
+    let oversized = Path.Combine(dir, "oversized.json")
+    File.WriteAllBytes(oversized, Array.create (Config.maxOwnerConfigBytes + 1) (byte ' '))
+
+    Expect.throws
+        (fun () -> Config.loadOwnerFiles [] (Some oversized) |> ignore)
+        "owner configuration has one fixed finite read boundary"
+
 let ``Config.parseTools rejects an invalid explicit timeout`` () =
     let toolWith t =
         Config.parseTools (sprintf """{"tools":[{"kind":"run","timeout":%s,"unconfined":true}]}""" t)
@@ -334,9 +375,20 @@ let ``Config.parseTools rejects an invalid explicit timeout`` () =
     Expect.throws (fun () -> toolWith "-1" |> ignore) "an explicit negative timeout is invalid"
     Expect.throws (fun () -> toolWith "0" |> ignore) "an explicit zero timeout is invalid"
 
-    match toolWith "12" with
-    | Run run -> Expect.equal run.timeoutSec 12.0 "a valid positive timeout is used"
-    | other -> failtestf "expected run intent, got %A" other
+    Expect.throws
+        (fun () -> toolWith "0.00000001" |> ignore)
+        "a positive number that becomes a zero TimeSpan is invalid"
+
+    Expect.throws (fun () -> toolWith "1e-1000" |> ignore) "decimal underflow cannot turn a positive duration into zero"
+
+    Expect.throws
+        (fun () -> toolWith "86400.0000000000000000000000001" |> ignore)
+        "a value mathematically above the upper bound cannot round into range"
+
+    for value, expected in [ "0.0000001", 0.0000001; "12", 12.0; "8.64e4", 86400.0 ] do
+        match toolWith value with
+        | Run run -> Expect.equal run.timeoutSec expected "a valid positive timeout is used"
+        | other -> failtestf "expected run intent, got %A" other
 
 let ``Config.parseTools keeps MCP stdio command separate from HTTP endpoint url`` () =
     let tools =
@@ -480,6 +532,27 @@ let ``Config.mergeLayers replaces complete top-level authority domains`` () =
              | _ -> false))
         "the run entry contributed only by the later layer is present"
 
+let ``Config.mergeLayers keeps the role skills default and supports override revocation`` () =
+    let ownerDirectory = Path.Combine(tmpDir (), "shared-skills")
+
+    Expect.equal
+        (Config.mergeLayers [ "{}" ] |> Config.parseSkills)
+        SkillConfig.RoleDirectory
+        "without a skills domain the role convention remains the default"
+
+    let lowerLayer =
+        sprintf """{"skills":%s}""" (JsonSerializer.Serialize ownerDirectory)
+
+    Expect.equal
+        (Config.mergeLayers [ lowerLayer; "{}" ] |> Config.parseSkills)
+        (SkillConfig.OwnerDirectory ownerDirectory)
+        "an omitted higher layer does not erase the selected owner directory"
+
+    Expect.equal
+        (Config.mergeLayers [ lowerLayer; """{"skills":null}""" ] |> Config.parseSkills)
+        SkillConfig.Disabled
+        "null explicitly disables both the lower-layer override and the role convention"
+
 let ``Config.mergeLayers cannot synthesize a provider authority tuple across layers`` () =
     let merged =
         Config.mergeLayers
@@ -598,14 +671,86 @@ let ``Layout.roleNameAndDir + derivedStore resolve a name under configHome and a
 
 // ================= Genesis (constitution as a seeded given) =================
 
+let private runApp (configRoot: string) (workingDirectory: string) (args: string list) =
+    let startInfo = Diagnostics.ProcessStartInfo("dotnet")
+    startInfo.UseShellExecute <- false
+    startInfo.RedirectStandardInput <- true
+    startInfo.RedirectStandardOutput <- true
+    startInfo.RedirectStandardError <- true
+    startInfo.WorkingDirectory <- workingDirectory
+    startInfo.Environment.["XDG_CONFIG_HOME"] <- configRoot
+    startInfo.Environment.["XDG_STATE_HOME"] <- Path.Combine(configRoot, "state")
+    startInfo.ArgumentList.Add(typeof<Program.CliOptions>.Assembly.Location)
+
+    for arg in args do
+        startInfo.ArgumentList.Add arg
+
+    use child = new Diagnostics.Process(StartInfo = startInfo)
+    Expect.isTrue (child.Start()) "the App process starts"
+    child.StandardInput.Close()
+    let stdout = child.StandardOutput.ReadToEndAsync()
+    let stderr = child.StandardError.ReadToEndAsync()
+
+    if not (child.WaitForExit 10_000) then
+        child.Kill true
+        failtest "the App process did not stop after stdin closed"
+
+    child.ExitCode, stdout.Result, stderr.Result
+
+let ``an existing explicit store reopens without a current role or project`` () =
+    let root = tmpDir ()
+    let configRoot = Path.Combine(root, "config")
+    let roleDir = Path.Combine(root, "role")
+    let originalProject = Path.Combine(root, "original-project")
+    let otherCwd = Path.Combine(root, "other-cwd")
+    let store = Path.Combine(root, "store")
+    Directory.CreateDirectory roleDir |> ignore
+    Directory.CreateDirectory originalProject |> ignore
+    Directory.CreateDirectory otherCwd |> ignore
+    File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "recorded")
+
+    let firstExit, _, firstError =
+        runApp configRoot originalProject [ "--role"; roleDir; "--project"; originalProject; "--store"; store ]
+
+    Expect.equal firstExit 0 ("creating the explicit store succeeds: " + firstError)
+    File.Delete(Path.Combine(roleDir, "constitution.md"))
+
+    let reopenedExit, _, reopenedError = runApp configRoot otherCwd [ "--store"; store ]
+
+    Expect.equal
+        reopenedExit
+        0
+        ("genesis supplies identity and the recorded seed after the original role file is gone: "
+         + reopenedError)
+
+    Expect.stringContains
+        reopenedError
+        ("project " + Path.GetFullPath originalProject)
+        "the recorded project, not the reopening cwd, remains the run baseline"
+
 let ``Genesis requires the seed constitution — a missing seed fails before starting without a constitution`` () =
     let roleDir = tmpDir () // empty: no constitution.md
     let store = tmpDir ()
     Store.init store
 
     Expect.throws
-        (fun () -> Genesis.openOrCreate false "role" "project" roleDir store now0 ignore |> ignore)
+        (fun () -> Genesis.openOrCreate "role" "project" roleDir store now0 ignore |> ignore)
         "creating genesis without a constitution must fail loudly"
+
+let ``Genesis accepts role text only as bounded strict UTF-8`` () =
+    let roleDir = tmpDir ()
+    let store = tmpDir ()
+    let constitution = Path.Combine(roleDir, "constitution.md")
+
+    let bytes =
+        Array.append (Text.Encoding.Unicode.GetPreamble()) (Text.Encoding.Unicode.GetBytes "not UTF-8")
+
+    File.WriteAllBytes(constitution, bytes)
+    Store.init store
+
+    Expect.throws
+        (fun () -> Genesis.openOrCreate "role" "project" roleDir store now0 ignore |> ignore)
+        "role material is not silently transcoded from UTF-16"
 
 let ``Genesis admission runs before the authoritative record is created`` () =
     let roleDir = tmpDir ()
@@ -615,8 +760,7 @@ let ``Genesis admission runs before the authoritative record is created`` () =
 
     Expect.throws
         (fun () ->
-            Genesis.openOrCreate false "role" "project" roleDir store now0 (fun _ ->
-                invalidOp "FrameFit refused genesis")
+            Genesis.openOrCreate "role" "project" roleDir store now0 (fun _ -> invalidOp "FrameFit refused genesis")
             |> ignore)
         "admission refusal aborts genesis"
 
@@ -627,7 +771,7 @@ let ``Genesis records the constitution once in SQLite and projects it without re
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I tell the truth.")
     Store.init store
-    let first = Genesis.openOrCreate false "role" "project" roleDir store now0 ignore
+    let first = Genesis.openOrCreate "role" "project" roleDir store now0 ignore
     Genesis.project store first
     let dest = Path.Combine(store, "constitution.md")
     Expect.isTrue (File.Exists dest) "should hold"
@@ -643,18 +787,24 @@ let ``Genesis records the constitution once in SQLite and projects it without re
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "a different constitution")
 
     let reopened =
-        Genesis.openOrCreate false "other-role" "other-project" roleDir store (Instant 2000L) ignore
+        Genesis.openOrCreate "role" "project" roleDir store (Instant 2000L) ignore
 
     Genesis.project store reopened
     Expect.equal (File.ReadAllText dest) "I tell the truth." "should be equal"
     Expect.equal reopened first "the SQLite genesis remains authoritative"
+
+    Expect.throws
+        (fun () ->
+            Genesis.openOrCreate "other-role" "project" roleDir store (Instant 2000L) ignore
+            |> ignore)
+        "opening a store under a different identity must fail"
 
 let ``Genesis.core exposes the immutable seeded constitution`` () =
     let roleDir = tmpDir ()
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "---\nI am free.\n---")
     Store.init store
-    let authority = Genesis.openOrCreate true "role" "project" roleDir store now0 ignore
+    let authority = Genesis.openOrCreate "role" "project" roleDir store now0 ignore
 
     Expect.equal (Genesis.core authority) { constitution = [ Text "---\nI am free.\n---" ] } "genesis is immutable"
 
@@ -663,7 +813,7 @@ let ``memory/ starts empty at genesis — no memory item is seeded`` () =
     let store = tmpDir ()
     File.WriteAllText(Path.Combine(roleDir, "constitution.md"), "I belong to no one.")
     Store.init store
-    Genesis.openOrCreate false "role" "project" roleDir store now0 ignore |> ignore
+    Genesis.openOrCreate "role" "project" roleDir store now0 ignore |> ignore
     let mem = FileMemory.create store clock
     Expect.isEmpty (mem.readAll ()).Result "should be empty" // no memory is seeded at genesis; the constitution is not a memory item
 
@@ -889,11 +1039,14 @@ let tests =
                     "Config requires openai-chatgpt keyEnv to be absent"
                     ``Config requires openai-chatgpt keyEnv to be absent``
                 testCase
-                    "Config.parse accepts an integral JSON number for maxTokens"
-                    ``Config.parse accepts an integral JSON number for maxTokens``
+                    "Config.parse accepts a whole-valued JSON number for maxTokens"
+                    ``Config.parse accepts a whole-valued JSON number for maxTokens``
                 testCase
                     "Config.parse rejects invalid maxTokens instead of silently removing the cap"
                     ``Config.parse rejects invalid maxTokens instead of silently removing the cap``
+                testCase
+                    "Config.parse reports the accepted whole-number range for bounded counts"
+                    ``Config.parse reports the accepted whole-number range for bounded counts``
                 testCase
                     "Config.parse accepts an empty config and rejects malformed JSON"
                     ``Config.parse accepts an empty config and rejects malformed JSON``
@@ -934,6 +1087,9 @@ let tests =
                     "Config.mergeLayers replaces complete top-level authority domains"
                     ``Config.mergeLayers replaces complete top-level authority domains``
                 testCase
+                    "Config.mergeLayers keeps the role skills default and supports override revocation"
+                    ``Config.mergeLayers keeps the role skills default and supports override revocation``
+                testCase
                     "Config.mergeLayers cannot synthesize a provider authority tuple across layers"
                     ``Config.mergeLayers cannot synthesize a provider authority tuple across layers``
                 testCase
@@ -963,6 +1119,9 @@ let tests =
           testList
               "integration"
               [ testCase
+                    "an existing explicit store reopens without a current role or project"
+                    ``an existing explicit store reopens without a current role or project``
+                testCase
                     "Config.loadOwnerFiles distinguishes missing discovered, empty-object, and blank files"
                     ``Config.loadOwnerFiles distinguishes missing discovered, empty-object, and blank files``
                 testCase

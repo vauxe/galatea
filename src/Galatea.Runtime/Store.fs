@@ -3,7 +3,6 @@ namespace Galatea.Runtime
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text
 open Galatea.Core
 open Microsoft.Data.Sqlite
 
@@ -12,6 +11,16 @@ module Store =
     type ProviderArtifactWindow =
         { availableNewestFirst: ProviderArtifact list
           cutoff: (SemanticSeq * int64) option }
+
+    type BoundedStoredScan<'Record> =
+        { records: 'Record list
+          materializedUtf8Bytes: int64
+          sourceExists: bool
+          nextBefore: SemanticSeq option }
+
+    type private StoredValueSize =
+        { sequence: SemanticSeq
+          utf8Bytes: int64 }
 
     type private ProviderArtifactMetadata =
         { replySeq: SemanticSeq
@@ -24,7 +33,7 @@ module Store =
           authorityRevision: AuthorityRevision
           catalogRevision: CatalogRevision
           artifactDigest: Digest
-          artifactUnits: int64 }
+          artifactUtf8Bytes: int64 }
 
     type private StoredModelAttempt =
         { frameDigest: Digest
@@ -36,7 +45,7 @@ module Store =
           catalogRevision: CatalogRevision
           toolAuthorityRevision: AuthorityRevision
           bindingSetDigest: Digest
-          budgetCodeUnits: int }
+          admissionCapacityUnits: int }
 
     type private StoredEffectAttempt =
         { contract: ToolContractRef
@@ -74,6 +83,52 @@ module Store =
     let private authorityRevisionValue (AuthorityRevision revision) = revision
     let private catalogRevisionValue (CatalogRevision revision) = revision
     let private digestValue (Digest value) = value
+
+    let private addStoredSize total value =
+        if value < 0L then
+            failwith "state.sqlite contains a negative stored-value byte length"
+        elif total > Int64.MaxValue - value then
+            Int64.MaxValue
+        else
+            total + value
+
+    let private validateStoredScanBounds maxRecords maxUtf8Bytes =
+        if maxRecords < 1 || maxRecords > 4096 then
+            invalidArg (nameof maxRecords) "the stored scan record limit must be between 1 and 4096"
+
+        if maxUtf8Bytes < 1L || maxUtf8Bytes > int64 Int32.MaxValue then
+            invalidArg (nameof maxUtf8Bytes) "the stored scan byte limit must be between 1 and 2147483647"
+
+    let private boundedStoredPrefix maxRecords maxUtf8Bytes (candidates: StoredValueSize list) =
+        let selected = Collections.Generic.List<StoredValueSize>()
+        let mutable materializedUtf8Bytes = 0L
+        let mutable accepting = true
+
+        for candidate in candidates |> Seq.truncate maxRecords do
+            if candidate.utf8Bytes < 0L then
+                failwith "state.sqlite contains a negative stored-value byte length"
+
+            if accepting then
+                let fits = candidate.utf8Bytes <= maxUtf8Bytes - materializedUtf8Bytes
+
+                // One durable record is the indivisible minimum. Its own complete-value limit remains authoritative;
+                // the aggregate scan bound prevents a page or result set from multiplying that cost.
+                if selected.Count = 0 || fits then
+                    selected.Add candidate
+                    materializedUtf8Bytes <- addStoredSize materializedUtf8Bytes candidate.utf8Bytes
+                else
+                    accepting <- false
+
+        let selected = List.ofSeq selected
+        let hasMore = List.length selected < List.length candidates
+
+        let nextBefore =
+            if hasMore then
+                selected |> List.tryLast |> Option.map _.sequence
+            else
+                None
+
+        selected, materializedUtf8Bytes, nextBefore
 
     let private callIdText (ToolCallId(SemanticSeq sequence, index)) = sprintf "%d:%d" sequence index
 
@@ -232,8 +287,8 @@ module Store =
             CREATE TABLE provider_artifacts (
                 reply_seq INTEGER NOT NULL PRIMARY KEY REFERENCES semantic_events(seq),
                 artifact_digest TEXT NOT NULL CHECK (length(trim(artifact_digest)) > 0),
-                artifact_units INTEGER NOT NULL CHECK (artifact_units >= 0 AND artifact_units <= 2147483647),
-                artifact TEXT NOT NULL
+                artifact_utf8_bytes INTEGER NOT NULL CHECK (artifact_utf8_bytes >= 0 AND artifact_utf8_bytes <= 2147483647),
+                artifact BLOB NOT NULL
             );
             CREATE TABLE genesis (
                 id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
@@ -329,7 +384,7 @@ module Store =
         let artifactColumns = columnNames connection "provider_artifacts"
 
         let expectedArtifactColumns =
-            set [ "reply_seq"; "artifact_digest"; "artifact_units"; "artifact" ]
+            set [ "reply_seq"; "artifact_digest"; "artifact_utf8_bytes"; "artifact" ]
 
         if artifactColumns <> expectedArtifactColumns then
             failwith "state.sqlite uses an unsupported development provider-artifact schema; choose a new store"
@@ -382,7 +437,7 @@ module Store =
             Error error
 
     let private digest (text: string) =
-        SHA256.HashData(Encoding.UTF8.GetBytes text)
+        SHA256.HashData(Utf8.encode text)
         |> Array.map (fun (value: byte) -> value.ToString "x2")
         |> String.concat ""
 
@@ -575,6 +630,9 @@ module Store =
         (transaction: SqliteTransaction)
         (records: SemanticRecord list)
         =
+        let recordsBySequence =
+            records |> List.map (fun record -> record.sequence, record) |> Map.ofList
+
         let replySequences =
             records
             |> List.choose (fun record ->
@@ -584,78 +642,140 @@ module Store =
                 | Reply _ -> None)
             |> Set.ofList
 
+        let mutable additionalUtf8Bytes = 0L
+
         let toolByCall =
             (Map.empty, replySequences)
             ||> Set.fold (fun known replySequence ->
-                use command = connection.CreateCommand()
-                command.Transaction <- transaction
-                command.CommandText <- "SELECT event_json FROM semantic_events WHERE seq=@seq;"
-                parameter command "@seq" (sequenceValue replySequence)
+                let event =
+                    match Map.tryFind replySequence recordsBySequence with
+                    | Some record -> record.event
+                    | None ->
+                        use command = connection.CreateCommand()
+                        command.Transaction <- transaction
 
-                match command.ExecuteScalar() with
-                | :? string as eventJson ->
-                    match Json.deserialize<Event> eventJson with
-                    | Reply parts ->
-                        (known, ReplyPart.calls replySequence parts)
-                        ||> List.fold (fun calls call -> Map.add call.id call.contract.name calls)
-                    | _ -> failwithf "tool result references non-reply semantic event %A" replySequence
-                | _ -> failwithf "tool result references missing semantic reply %A" replySequence)
+                        command.CommandText <-
+                            "SELECT event_json, octet_length(event_json) FROM semantic_events WHERE seq=@seq;"
 
-        records
-        |> List.map (fun record ->
-            let tool =
-                match record.event with
-                | ToolResolved(callId, _) ->
-                    toolByCall
-                    |> Map.tryFind callId
-                    |> Option.defaultWith (fun () -> failwithf "tool result %A has no recorded call" callId)
-                    |> Some
-                | Input _
-                | Reply _ -> None
+                        parameter command "@seq" (sequenceValue replySequence)
+                        use reader = command.ExecuteReader()
 
-            { record = record; tool = tool })
+                        if not (reader.Read()) then
+                            failwithf "tool result references missing semantic reply %A" replySequence
 
-    let readSemanticBefore (dir: string) (before: SemanticSeq option) (limit: int) : SemanticHistoryRecord list =
-        if limit < 1 || limit > 256 then
-            invalidArg (nameof limit) "semantic history page size must be between 1 and 256"
+                        additionalUtf8Bytes <- addStoredSize additionalUtf8Bytes (reader.GetInt64 1)
+                        Json.deserialize<Event> (reader.GetString 0)
 
+                match event with
+                | Reply parts ->
+                    (known, ReplyPart.calls replySequence parts)
+                    ||> List.fold (fun calls call -> Map.add call.id call.contract.name calls)
+                | _ -> failwithf "tool result references non-reply semantic event %A" replySequence)
+
+        let attributed =
+            records
+            |> List.map (fun record ->
+                let tool =
+                    match record.event with
+                    | ToolResolved(callId, _) ->
+                        toolByCall
+                        |> Map.tryFind callId
+                        |> Option.defaultWith (fun () -> failwithf "tool result %A has no recorded call" callId)
+                        |> Some
+                    | Input _
+                    | Reply _ -> None
+
+                { record = record; tool = tool })
+
+        attributed, additionalUtf8Bytes
+
+    let scanSemanticBefore
+        (dir: string)
+        (before: SemanticSeq option)
+        (maxRecords: int)
+        (maxUtf8Bytes: int64)
+        : BoundedStoredScan<SemanticHistoryRecord> =
         before
         |> Option.iter (fun (SemanticSeq sequence) ->
             if sequence < 1L then
                 invalidArg (nameof before) "semantic history cursor must be positive")
 
+        validateStoredScanBounds maxRecords maxUtf8Bytes
+
         use connection = openConnection dir
         use transaction = connection.BeginTransaction()
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
 
-        command.CommandText <-
-            match before with
-            | Some sequence ->
-                parameter command "@before" (sequenceValue sequence)
-                "SELECT seq, ts, event_json FROM semantic_events WHERE seq < @before ORDER BY seq DESC LIMIT @limit;"
-            | None -> "SELECT seq, ts, event_json FROM semantic_events ORDER BY seq DESC LIMIT @limit;"
+        let sourceExists =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            command.CommandText <- "SELECT EXISTS(SELECT 1 FROM semantic_events);"
+            Convert.ToInt64(command.ExecuteScalar()) <> 0L
 
-        parameter command "@limit" limit
-        use reader = command.ExecuteReader()
-        let records = ResizeArray<SemanticRecord>()
+        let candidates =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
 
-        while reader.Read() do
-            records.Add
-                { sequence = SemanticSeq(reader.GetInt64 0)
-                  timestamp = reader.GetInt64 1
-                  event = Json.deserialize<Event> (reader.GetString 2) }
+            command.CommandText <-
+                match before with
+                | Some sequence ->
+                    parameter command "@before" (sequenceValue sequence)
 
-        reader.Close()
+                    "SELECT seq, octet_length(event_json) FROM semantic_events WHERE seq < @before ORDER BY seq DESC LIMIT @limit;"
+                | None -> "SELECT seq, octet_length(event_json) FROM semantic_events ORDER BY seq DESC LIMIT @limit;"
 
-        let attributed =
-            records |> List.ofSeq |> attributeHistoryPage connection transaction
+            parameter command "@limit" (maxRecords + 1)
+            use reader = command.ExecuteReader()
+            let values = ResizeArray<StoredValueSize>()
+
+            while reader.Read() do
+                values.Add
+                    { sequence = SemanticSeq(reader.GetInt64 0)
+                      utf8Bytes = reader.GetInt64 1 }
+
+            List.ofSeq values
+
+        let selected, selectedUtf8Bytes, nextBefore =
+            boundedStoredPrefix maxRecords maxUtf8Bytes candidates
+
+        let records, attributionUtf8Bytes =
+            match selected with
+            | [] -> [], 0L
+            | _ ->
+                let newest = selected.Head.sequence
+                let oldest = (List.last selected).sequence
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+
+                command.CommandText <-
+                    "SELECT seq, ts, event_json FROM semantic_events WHERE seq <= @newest AND seq >= @oldest ORDER BY seq DESC;"
+
+                parameter command "@newest" (sequenceValue newest)
+                parameter command "@oldest" (sequenceValue oldest)
+                use reader = command.ExecuteReader()
+                let values = ResizeArray<SemanticRecord>()
+
+                while reader.Read() do
+                    values.Add(readSemanticRecord reader)
+
+                let values: SemanticRecord list = List.ofSeq values
+
+                if
+                    List.map (fun (value: SemanticRecord) -> value.sequence) values
+                    <> List.map _.sequence selected
+                then
+                    failwith "semantic history scan changed between metadata selection and event materialization"
+
+                attributeHistoryPage connection transaction values
 
         transaction.Commit()
-        attributed
 
-    let private inputIdentityAndDigest (input: AuthenticatedInput) =
-        match AuthenticatedInput.validate input with
+        { records = records
+          materializedUtf8Bytes = addStoredSize selectedUtf8Bytes attributionUtf8Bytes
+          sourceExists = sourceExists
+          nextBefore = nextBefore }
+
+    let private inputIdentityAndDigest (input: AttributedInput) =
+        match AttributedInput.validate input with
         | Ok() -> ()
         | Error reason -> invalidArg "input" reason
 
@@ -762,7 +882,7 @@ module Store =
           catalogRevision = attempt.toolActivation.catalogRevision
           toolAuthorityRevision = attempt.toolActivation.authorityRevision
           bindingSetDigest = attempt.toolActivation.bindingSetDigest
-          budgetCodeUnits = attempt.budgetCodeUnits }
+          admissionCapacityUnits = attempt.admissionCapacityUnits }
 
     let private modelProgressColumns progress =
         match progress with
@@ -778,8 +898,8 @@ module Store =
         if sequenceValue attempt.basedOn < 0L then
             invalidOp (sprintf "model attempt %s has a negative semantic frontier" attempt.id)
 
-        if attempt.budgetCodeUnits <= 0 then
-            invalidOp (sprintf "model attempt %s has a non-positive frame budget" attempt.id)
+        if attempt.admissionCapacityUnits <= 0 then
+            invalidOp (sprintf "model attempt %s has a non-positive admission capacity" attempt.id)
 
         match attempt.progress with
         | ModelAttemptProgress.Failed error
@@ -813,7 +933,7 @@ module Store =
                 { catalogRevision = stored.catalogRevision
                   authorityRevision = stored.toolAuthorityRevision
                   bindingSetDigest = stored.bindingSetDigest }
-              budgetCodeUnits = stored.budgetCodeUnits
+              admissionCapacityUnits = stored.admissionCapacityUnits
               progress = progress }
 
         validateModelAttemptShape attempt
@@ -876,7 +996,7 @@ module Store =
         if not (inputAdmissionAvailableInTransaction connection transaction) then
             failwith "semantic input admission requires rest or a durable model pause"
 
-    let checkInput (dir: string) (input: AuthenticatedInput) : ExistingInput option =
+    let checkInput (dir: string) (input: AttributedInput) : ExistingInput option =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
         use connection = openConnection dir
         use command = connection.CreateCommand()
@@ -902,14 +1022,14 @@ module Store =
     let commitInput
         (dir: string)
         (timestamp: int64)
-        (input: AuthenticatedInput)
+        (input: AttributedInput)
         (admittedContent: ContentPart list)
         (state: State)
         : InputCommit =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
 
         let admittedEvent =
-            AuthenticatedInput.admittedEvent input admittedContent
+            AttributedInput.admittedEvent input admittedContent
             |> Result.defaultWith (invalidArg "admittedContent")
 
         use connection = openConnection dir
@@ -1393,8 +1513,8 @@ module Store =
 
         artifact
         |> Option.iter (fun value ->
-            if value.Length > attempt.budgetCodeUnits then
-                invalidOp "provider artifact exceeds the frame budget recorded by its model attempt")
+            if Utf8.byteCount value > attempt.admissionCapacityUnits then
+                invalidOp "provider artifact exceeds the admission capacity recorded by its model attempt")
 
         requireNoBlockingEffect connection transaction
 
@@ -1438,12 +1558,12 @@ module Store =
             command.Transaction <- transaction
 
             command.CommandText <-
-                "INSERT INTO provider_artifacts(reply_seq, artifact_digest, artifact_units, artifact) VALUES (@seq, @digest, @units, @artifact);"
+                "INSERT INTO provider_artifacts(reply_seq, artifact_digest, artifact_utf8_bytes, artifact) VALUES (@seq, @digest, @utf8_bytes, @artifact);"
 
             parameter command "@seq" (sequenceValue sequence)
             parameter command "@digest" (digestValue artifactDigest)
-            parameter command "@units" value.Length
-            parameter command "@artifact" value
+            parameter command "@utf8_bytes" (Utf8.byteCount value)
+            parameter command "@artifact" (Utf8.encode value)
             command.ExecuteNonQuery() |> ignore
         | None -> ()
 
@@ -1871,7 +1991,7 @@ module Store =
         storedReplySequence
         attemptJson
         artifactDigest
-        artifactUnits
+        artifactUtf8Bytes
         =
         let attempt =
             parseModelAttempt storedId storedBasedOn storedStatus storedError (Some storedReplySequence) attemptJson
@@ -1881,8 +2001,8 @@ module Store =
         | _ ->
             failwithf "provider artifact at reply %d has no accepted model lineage" (sequenceValue storedReplySequence)
 
-        if artifactUnits < 0L || artifactUnits > int64 Int32.MaxValue then
-            failwith "provider artifact has invalid UTF-16 length metadata"
+        if artifactUtf8Bytes < 0L || artifactUtf8Bytes > int64 Int32.MaxValue then
+            failwith "provider artifact has invalid UTF-8 byte metadata"
 
         if String.IsNullOrWhiteSpace artifactDigest then
             failwith "provider artifact has a blank digest"
@@ -1897,7 +2017,7 @@ module Store =
           authorityRevision = attempt.binding.authorityRevision
           catalogRevision = attempt.toolActivation.catalogRevision
           artifactDigest = Digest artifactDigest
-          artifactUnits = artifactUnits }
+          artifactUtf8Bytes = artifactUtf8Bytes }
 
     let private readProviderArtifactMetadataRow (reader: SqliteDataReader) =
         if
@@ -1922,8 +2042,8 @@ module Store =
             (reader.GetInt64 1)
 
     let private materializeProviderArtifact (metadata: ProviderArtifactMetadata) (artifact: string) : ProviderArtifact =
-        if int64 artifact.Length <> metadata.artifactUnits then
-            failwith "provider artifact UTF-16 length mismatch"
+        if int64 (Utf8.byteCount artifact) <> metadata.artifactUtf8Bytes then
+            failwith "provider artifact UTF-8 byte length mismatch"
 
         if metadata.artifactDigest <> Digest(digest artifact) then
             failwith "provider artifact digest mismatch"
@@ -1940,21 +2060,29 @@ module Store =
           artifactDigest = metadata.artifactDigest
           artifact = artifact }
 
+    let private materializeProviderArtifactBytes metadata (bytes: byte[]) =
+        let artifact =
+            try
+                Utf8.decode bytes
+            with :? System.Text.DecoderFallbackException as error ->
+                raise (InvalidDataException("provider artifact payload is not valid UTF-8", error))
+
+        materializeProviderArtifact metadata artifact
+
     let private readProviderArtifactRow (reader: SqliteDataReader) =
         let metadata = readProviderArtifactMetadataRow reader
 
         if reader.IsDBNull 8 then
             failwith "provider artifact payload is missing"
 
-        materializeProviderArtifact metadata (reader.GetString 8)
+        materializeProviderArtifactBytes metadata (reader.GetFieldValue<byte[]> 8)
 
     let private readProviderArtifactPayload (connection: SqliteConnection) metadata =
         use command = connection.CreateCommand()
-        // SQLite substr counts Unicode scalars. A valid payload has at most artifactUnits scalars because the persisted
-        // bound counts UTF-16 units, so artifactUnits + 1 cannot truncate valid data and bounds a corrupt row before it
-        // becomes a managed string.
+        // Persist and slice the payload as UTF-8 bytes. The extra byte makes corrupt length metadata visible without
+        // materializing an unbounded value; strict decoding happens only after the bounded read.
         command.CommandText <-
-            "SELECT substr(artifact, 1, artifact_units + 1) FROM provider_artifacts WHERE reply_seq=@seq;"
+            "SELECT substr(CAST(artifact AS BLOB), 1, artifact_utf8_bytes + 1) FROM provider_artifacts WHERE reply_seq=@seq;"
 
         parameter command "@seq" (sequenceValue metadata.replySeq)
         use reader = command.ExecuteReader()
@@ -1962,14 +2090,14 @@ module Store =
         if not (reader.Read()) || reader.IsDBNull 0 then
             failwithf "provider artifact payload at reply %d is missing" (sequenceValue metadata.replySeq)
 
-        materializeProviderArtifact metadata (reader.GetString 0)
+        materializeProviderArtifactBytes metadata (reader.GetFieldValue<byte[]> 0)
 
     let tryReadProviderArtifact (dir: string) (replySeq: SemanticSeq) : ProviderArtifact option =
         use connection = openConnection dir
         use command = connection.CreateCommand()
 
         command.CommandText <-
-            "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
+            "SELECT p.artifact_digest, p.artifact_utf8_bytes, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(CAST(p.artifact AS BLOB), 1, p.artifact_utf8_bytes + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq=@seq;"
 
         parameter command "@seq" (sequenceValue replySeq)
         use reader = command.ExecuteReader()
@@ -1979,13 +2107,114 @@ module Store =
         else
             Some(readProviderArtifactRow reader)
 
-    // Read payload-free lineage and length metadata before touching payloads. A frame can retain only a newest complete-group
-    // suffix, so the first compatible artifact that crosses the aggregate envelope is an exact cutoff: Core charges its
-    // recorded length, and neither that group nor an older one can be rendered without the unavailable payload.
+    let providerArtifactsExist (dir: string) =
+        use connection = openConnection dir
+
+        Convert.ToInt64(scalar connection "SELECT EXISTS(SELECT 1 FROM provider_artifacts);")
+        <> 0L
+
+    let scanProviderArtifactsBefore
+        (dir: string)
+        (before: SemanticSeq option)
+        (maxRecords: int)
+        (maxUtf8Bytes: int64)
+        : BoundedStoredScan<ProviderArtifact> =
+        before
+        |> Option.iter (fun (SemanticSeq sequence) ->
+            if sequence < 1L then
+                invalidArg (nameof before) "provider artifact cursor must be positive")
+
+        // Validate before constructing maxRecords + 1 for the metadata look-ahead.
+        validateStoredScanBounds maxRecords maxUtf8Bytes
+
+        use connection = openConnection dir
+        use transaction = connection.BeginTransaction()
+
+        let sourceExists =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+            command.CommandText <- "SELECT EXISTS(SELECT 1 FROM provider_artifacts);"
+            Convert.ToInt64(command.ExecuteScalar()) <> 0L
+
+        let candidates =
+            use command = connection.CreateCommand()
+            command.Transaction <- transaction
+
+            command.CommandText <-
+                match before with
+                | Some sequence ->
+                    parameter command "@before" (sequenceValue sequence)
+
+                    "SELECT p.reply_seq, p.artifact_utf8_bytes, octet_length(p.artifact_digest), octet_length(m.id), octet_length(m.status), coalesce(octet_length(m.error), 0), octet_length(m.attempt_json) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq < @before ORDER BY p.reply_seq DESC LIMIT @limit;"
+                | None ->
+                    "SELECT p.reply_seq, p.artifact_utf8_bytes, octet_length(p.artifact_digest), octet_length(m.id), octet_length(m.status), coalesce(octet_length(m.error), 0), octet_length(m.attempt_json) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq DESC LIMIT @limit;"
+
+            parameter command "@limit" (maxRecords + 1)
+            use reader = command.ExecuteReader()
+            let values = ResizeArray<StoredValueSize>()
+
+            while reader.Read() do
+                let mutable utf8Bytes = 0L
+
+                for index in 1..6 do
+                    if reader.IsDBNull index then
+                        failwith "provider artifact has incomplete model-attempt lineage"
+
+                    utf8Bytes <- addStoredSize utf8Bytes (reader.GetInt64 index)
+
+                values.Add
+                    { sequence = SemanticSeq(reader.GetInt64 0)
+                      utf8Bytes = utf8Bytes }
+
+            List.ofSeq values
+
+        let selected, materializedUtf8Bytes, nextBefore =
+            boundedStoredPrefix maxRecords maxUtf8Bytes candidates
+
+        let records =
+            match selected with
+            | [] -> []
+            | _ ->
+                let newest = selected.Head.sequence
+                let oldest = (List.last selected).sequence
+                use command = connection.CreateCommand()
+                command.Transaction <- transaction
+
+                command.CommandText <-
+                    "SELECT p.artifact_digest, p.artifact_utf8_bytes, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(CAST(p.artifact AS BLOB), 1, p.artifact_utf8_bytes + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq <= @newest AND p.reply_seq >= @oldest ORDER BY p.reply_seq DESC;"
+
+                parameter command "@newest" (sequenceValue newest)
+                parameter command "@oldest" (sequenceValue oldest)
+                use reader = command.ExecuteReader()
+                let values = ResizeArray<ProviderArtifact>()
+
+                while reader.Read() do
+                    values.Add(readProviderArtifactRow reader)
+
+                let values: ProviderArtifact list = List.ofSeq values
+
+                if
+                    List.map (fun (value: ProviderArtifact) -> value.replySeq) values
+                    <> List.map _.sequence selected
+                then
+                    failwith "provider artifact scan changed between metadata selection and payload materialization"
+
+                values
+
+        transaction.Commit()
+
+        { records = records
+          materializedUtf8Bytes = materializedUtf8Bytes
+          sourceExists = sourceExists
+          nextBefore = nextBefore }
+
+    // Read payload-free lineage and length metadata before touching payloads. A frame can retain only a newest
+    // complete-group suffix, so the first compatible artifact that crosses the aggregate capacity is an exact cutoff:
+    // Core measures its recorded length, and neither that group nor an older one can be rendered without the payload.
     let readProviderArtifactWindow
         (dir: string)
         (first: SemanticSeq)
-        (maxArtifactUnits: int64)
+        (maxArtifactUtf8Bytes: int64)
         (binding: ModelBinding)
         (providerAuthorityRevision: AuthorityRevision)
         (catalogRevision: CatalogRevision)
@@ -1995,8 +2224,10 @@ module Store =
         if firstSequence < 1L then
             invalidArg (nameof first) "the first provider artifact sequence must be positive"
 
-        if maxArtifactUnits < 0L || maxArtifactUnits > int64 Int32.MaxValue then
-            invalidArg (nameof maxArtifactUnits) "the provider artifact aggregate budget is outside the frame envelope"
+        if maxArtifactUtf8Bytes < 0L || maxArtifactUtf8Bytes > int64 Int32.MaxValue then
+            invalidArg
+                (nameof maxArtifactUtf8Bytes)
+                "the provider artifact UTF-8 byte budget is outside the frame capacity"
 
         use connection = openConnection dir
 
@@ -2012,7 +2243,7 @@ module Store =
             use command = connection.CreateCommand()
 
             command.CommandText <-
-                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq DESC;"
+                "SELECT p.artifact_digest, p.artifact_utf8_bytes, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq >= @first ORDER BY p.reply_seq DESC;"
 
             parameter command "@first" firstSequence
             use reader = command.ExecuteReader()
@@ -2026,47 +2257,18 @@ module Store =
                     if not (compatible artifact) then
                         scan remaining selectedReversed
                     else
-                        // Empty artifacts still occupy a map entry and have non-zero canonical frame charge.
-                        let chargedUnits = max 1L artifact.artifactUnits
+                        // Empty artifacts still occupy a map entry and have non-zero canonical frame measure.
+                        let measuredBytes = max 1L artifact.artifactUtf8Bytes
 
-                        if chargedUnits > remaining then
-                            List.rev selectedReversed, Some(artifact.replySeq, artifact.artifactUnits)
+                        if measuredBytes > remaining then
+                            List.rev selectedReversed, Some(artifact.replySeq, artifact.artifactUtf8Bytes)
                         else
-                            scan (remaining - chargedUnits) (artifact :: selectedReversed)
+                            scan (remaining - measuredBytes) (artifact :: selectedReversed)
 
-            scan maxArtifactUnits []
+            scan maxArtifactUtf8Bytes []
 
         { availableNewestFirst = selected |> List.map (readProviderArtifactPayload connection)
           cutoff = cutoff }
-
-    let readProviderArtifactsBefore (dir: string) (before: SemanticSeq option) (limit: int) =
-        if limit < 1 || limit > 256 then
-            invalidArg (nameof limit) "provider artifact page size must be between 1 and 256"
-
-        before
-        |> Option.iter (fun (SemanticSeq sequence) ->
-            if sequence < 1L then
-                invalidArg (nameof before) "provider artifact cursor must be positive")
-
-        use connection = openConnection dir
-        use command = connection.CreateCommand()
-
-        command.CommandText <-
-            match before with
-            | Some sequence ->
-                parameter command "@before" (sequenceValue sequence)
-                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq WHERE p.reply_seq < @before ORDER BY p.reply_seq DESC LIMIT @limit;"
-            | None ->
-                "SELECT p.artifact_digest, p.artifact_units, m.id, m.based_on, m.status, m.error, m.reply_seq, m.attempt_json, substr(p.artifact, 1, p.artifact_units + 1) FROM provider_artifacts p LEFT JOIN model_attempts m ON m.reply_seq=p.reply_seq ORDER BY p.reply_seq DESC LIMIT @limit;"
-
-        parameter command "@limit" limit
-        use reader = command.ExecuteReader()
-        let artifacts = ResizeArray<ProviderArtifact>()
-
-        while reader.Read() do
-            artifacts.Add(readProviderArtifactRow reader)
-
-        List.ofSeq artifacts
 
     let private pendingDeliveriesInTransaction
         (connection: SqliteConnection)

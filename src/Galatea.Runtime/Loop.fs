@@ -12,7 +12,9 @@ type LoopEnv =
       tools: ToolRuntime
       output: OutputSink
       clock: Clock
-      budget: FrameBudget
+      admissionCapacity: FrameBudget
+      preferredCapacity: unit -> FrameBudget
+      observeUsage: ModelFrame -> ModelUsage option -> unit
       genesis: Genesis
       standing: unit -> StandingMaterial
       providerAuthorityRevision: AuthorityRevision
@@ -99,7 +101,7 @@ module Loop =
                 Store.readProviderArtifactWindow
                     env.storeDir
                     source
-                    (int64 (max 0 budget.codeUnits))
+                    (int64 (max 0 budget.units))
                     binding
                     env.providerAuthorityRevision
                     catalog.revision
@@ -111,7 +113,8 @@ module Loop =
                 |> Assemble.ArtifactWindow.ofMap
 
             match stored.cutoff with
-            | Some(source, codeUnits) -> available |> Assemble.ArtifactWindow.withCutoff source codeUnits
+            | Some(source, artifactUtf8Bytes) ->
+                available |> Assemble.ArtifactWindow.withCutoff source artifactUtf8Bytes
             | None -> available
 
     let private prepareFrame env live standing =
@@ -127,9 +130,9 @@ module Loop =
         match prepareFrame env live standing with
         | Ok projection ->
             let artifacts =
-                compatibleArtifacts env env.model.binding env.tools.catalog env.budget projection
+                compatibleArtifacts env env.model.binding env.tools.catalog env.admissionCapacity projection
 
-            Assemble.fitsAppendedWithArtifacts env.budget artifacts projection
+            Assemble.fitsAppendedWithArtifacts env.admissionCapacity artifacts projection
         | Error _ -> fun _ -> false
 
     let private fitCandidates env live =
@@ -161,7 +164,7 @@ module Loop =
     let private openModelAttempt
         (env: LoopEnv)
         (binding: ModelBinding)
-        (budget: FrameBudget)
+        (admissionCapacity: FrameBudget)
         (frame: ModelFrame)
         : ModelAttempt =
         let toolActivation = env.tools.activation
@@ -181,7 +184,7 @@ module Loop =
               frameDigest = frame.frameDigest
               binding = binding
               toolActivation = toolActivation
-              budgetCodeUnits = budget.codeUnits
+              admissionCapacityUnits = admissionCapacity.units
               progress = ModelAttemptProgress.Open }
 
         Store.openModelAttempt env.storeDir attempt
@@ -190,18 +193,30 @@ module Loop =
     let private callModel (env: LoopEnv) (live: LoopState) =
         task {
             let binding = env.model.binding
-            let budget = env.budget
+            let admissionCapacity = env.admissionCapacity
+
+            let preferredCapacity =
+                let proposed = env.preferredCapacity ()
+
+                { units = min (max 0 proposed.units) (max 0 admissionCapacity.units) }
+
             let standing = env.standing ()
 
             let prepared =
                 match prepareFrame env live standing with
                 | Error overflow -> Error overflow
                 | Ok projection ->
-                    let artifacts = compatibleArtifacts env binding env.tools.catalog budget projection
+                    let tryBudget budget =
+                        let artifacts = compatibleArtifacts env binding env.tools.catalog budget projection
 
-                    match assemble budget artifacts projection with
-                    | Overflow overflow -> Error overflow
-                    | Fit frame -> Ok(projection, artifacts, frame)
+                        match assemble budget artifacts projection with
+                        | Overflow overflow -> Error overflow
+                        | Fit frame -> Ok(projection, artifacts, frame)
+
+                    match tryBudget preferredCapacity with
+                    | Ok fit -> Ok fit
+                    | Error _ when preferredCapacity <> admissionCapacity -> tryBudget admissionCapacity
+                    | Error overflow -> Error overflow
 
             match prepared with
             | Error overflow ->
@@ -211,7 +226,7 @@ module Loop =
                     { live with
                         block = OperationalBlock.ModelPaused }
             | Ok(projection, artifacts, frame) ->
-                let attempt = openModelAttempt env binding budget frame
+                let attempt = openModelAttempt env binding admissionCapacity frame
 
                 let! committed =
                     task {
@@ -220,6 +235,11 @@ module Loop =
                             cancellation.CancelAfter env.modelTimeout
 
                             let! raw = (env.model.respond frame cancellation.Token).WaitAsync env.modelTimeout
+
+                            try
+                                env.observeUsage frame raw.usage
+                            with _ ->
+                                ()
 
                             match raw.termination with
                             | ModelTermination.Complete -> ()
@@ -254,7 +274,7 @@ module Loop =
                                         | None -> artifacts
 
                                     Assemble.fitsAppendedWithArtifacts
-                                        budget
+                                        admissionCapacity
                                         candidateArtifacts
                                         projection
                                         (Reply parts :: placeholders)
@@ -710,8 +730,8 @@ module Loop =
         | OperationalBlock.ModelPaused -> Store.inputAdmissionAvailable env.storeDir
         | _ -> false
 
-    let private acceptInput env live (input: AuthenticatedInput) =
-        match AuthenticatedInput.validate input with
+    let private acceptInput env live (input: AttributedInput) =
+        match AttributedInput.validate input with
         | Error reason ->
             task {
                 do! env.output.notify (InputRefused reason)
@@ -754,7 +774,7 @@ module Loop =
                             do! env.output.notify (InputRefused reason)
                             return live
                         | Ok content ->
-                            match AuthenticatedInput.admittedEvent input content with
+                            match AttributedInput.admittedEvent input content with
                             | Error reason ->
                                 do! env.output.notify (InputRefused reason)
                                 return live
@@ -786,7 +806,7 @@ module Loop =
                 Store.foldSemantic
                     env.storeDir
                     (fun window record -> Assemble.HistoryWindow.append record.event window)
-                    (Assemble.HistoryWindow.empty env.budget)
+                    (Assemble.HistoryWindow.empty env.admissionCapacity)
 
             do! deliver env recovered.pendingDeliveries
 
@@ -881,7 +901,7 @@ module Loop =
         |> List.tryHead
         |> Option.map (fun (Instant wake) -> wakeDelay now wake)
 
-    let private runFrom env (initial: LoopState) (inbox: ChannelReader<AuthenticatedInput>) =
+    let private runFrom env (initial: LoopState) (inbox: ChannelReader<AttributedInput>) =
         task {
             let mutable live = initial
             let mutable running = true
@@ -935,7 +955,7 @@ module Loop =
 
                         match readReady with
                         | Some true ->
-                            let mutable ingress = Unchecked.defaultof<AuthenticatedInput>
+                            let mutable ingress = Unchecked.defaultof<AttributedInput>
 
                             if inbox.TryRead(&ingress) then
                                 let! accepted = acceptInput env live ingress

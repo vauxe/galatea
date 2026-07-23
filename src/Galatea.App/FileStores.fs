@@ -49,7 +49,7 @@ module internal AtomicFile =
                 use stream =
                     new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
 
-                let bytes = Text.Encoding.UTF8.GetBytes text
+                let bytes = Utf8.encode text
                 stream.Write(bytes, 0, bytes.Length)
                 stream.Flush true
 
@@ -120,10 +120,10 @@ module FileBlobStore =
     let private magic = Text.Encoding.ASCII.GetBytes "GALATEA-BLOB\000"
 
     let private envelope (mediaType: string) (bytes: byte[]) =
-        if String.IsNullOrWhiteSpace mediaType || mediaType.Length > 1024 then
-            invalidArg "mediaType" "blob media type must contain 1-1024 characters"
+        let media = Utf8.encode mediaType
 
-        let media = Text.Encoding.UTF8.GetBytes mediaType
+        if String.IsNullOrWhiteSpace mediaType || media.Length > 1024 then
+            invalidArg "mediaType" "blob media type must contain 1-1024 UTF-8 bytes"
 
         let encoded =
             Array.zeroCreate<byte> (magic.Length + 4 + media.Length + bytes.Length)
@@ -149,7 +149,12 @@ module FileBlobStore =
         if mediaLength < 1 || mediaLength > 1024 || contentOffset > encoded.Length then
             raise (InvalidDataException "blob envelope media type is invalid")
 
-        let mediaType = Text.Encoding.UTF8.GetString(encoded, magic.Length + 4, mediaLength)
+        let mediaType =
+            try
+                Utf8.decode encoded.[magic.Length + 4 .. contentOffset - 1]
+            with :? Text.DecoderFallbackException as error ->
+                raise (InvalidDataException("blob envelope media type is not valid UTF-8", error))
+
         let bytes = encoded.[contentOffset..]
         mediaType, bytes
 
@@ -447,7 +452,7 @@ module FileMemory =
     let private idOf (content: ContentPart list) : MemoryId =
         let material = content |> List.map canonicalContent |> Canonical.fields
 
-        MemoryId(Format.sha256Hex (Text.Encoding.UTF8.GetBytes material))
+        MemoryId(Format.sha256Hex (Utf8.encode material))
 
     let private validateAddress id content =
         let (MemoryId value) = id
@@ -459,12 +464,6 @@ module FileMemory =
 
     let private fileOf (dir: string) id =
         Path.Combine(memDir dir, requireId id + ".md")
-
-    let private readItem (path: string) =
-        try
-            Some(ofMarkdown (File.ReadAllText path))
-        with _ ->
-            None
 
     let private parseObject
         (tool: string)
@@ -775,13 +774,12 @@ module FileMemory =
             |> Set.ofList
 
         let agreesWith (expected: MemoryItem) (path: string) =
-            match readItem path with
-            | Some current ->
-                current.id = expected.id
-                && current.content = expected.content
-                && current.committedAt = expected.committedAt
-                && current.pinned = expected.pinned
-            | None -> false
+            let markdown = toMarkdown expected
+
+            try
+                BoundedIO.readDirectUtf8File (max 1 (Utf8.byteCount markdown)) "memory projection" path = markdown
+            with _ ->
+                false
 
         let repaired =
             [ for item in expectedHeads do

@@ -3,6 +3,7 @@ module Galatea.App.BuiltInToolTests
 open Expecto
 open Galatea.TestSupport
 
+open System
 open System.IO
 open System.Threading.Tasks
 open Galatea.Core
@@ -559,33 +560,174 @@ let ``renderHistory: a memory edit's content is reachable via the called channel
         "my cat is named Pixel"
         "query reaches the edit content"
 
-let ``recallHistory scans rare matches through fixed-size store pages`` () =
+let ``recallHistory finds a rare match inside one bounded store scan`` () =
     let rows =
         [ for index in 1L .. 130L ->
               index, Input(Principal "tester", [ Text(if index = 1L then "needle" else sprintf "ordinary-%d" index) ]) ]
         |> records
         |> historyRows
 
-    let reads = ResizeArray<int>()
+    let reads = ResizeArray<int * int64>()
 
-    let readPage (before: SemanticSeq option) (limit: int) =
-        reads.Add limit
+    let readScan
+        (before: SemanticSeq option)
+        (maxRecords: int)
+        (maxUtf8Bytes: int64)
+        : Store.BoundedStoredScan<Store.SemanticHistoryRecord> =
+        reads.Add(maxRecords, maxUtf8Bytes)
 
-        rows
-        |> List.filter (fun row -> before |> Option.forall (fun cursor -> row.record.sequence < cursor))
-        |> List.truncate limit
+        let candidates =
+            rows
+            |> List.filter (fun row -> before |> Option.forall (fun cursor -> row.record.sequence < cursor))
+
+        let selected = candidates |> List.truncate maxRecords
+
+        { records = selected
+          materializedUtf8Bytes = min maxUtf8Bytes (int64 selected.Length)
+          sourceExists = not (List.isEmpty rows)
+          nextBefore =
+            if selected.Length < candidates.Length then
+                selected |> List.tryLast |> Option.map (_.record.sequence)
+            else
+                None }
 
     let filter =
         { histAll with
             query = Some "needle"
             limit = Some 1 }
 
-    match BuiltinTools.recallHistory readPage filter with
+    match BuiltinTools.recallHistory readScan filter with
     | Returned returned ->
         Expect.stringContains (Format.partsText returned.content) "needle" "the exact old match is found"
-        Expect.isTrue (reads.Count >= 3) "the query crossed more than one store page"
-        Expect.isTrue (reads |> Seq.forall (fun size -> size <= 64)) "no read asks the store for an unbounded page"
+        Expect.equal reads.Count 1 "App delegates one bounded source scan to Store"
+
+        let maxRecords, maxUtf8Bytes = reads[0]
+        Expect.equal maxRecords 4096 "the source scan has the documented record envelope"
+        Expect.equal maxUtf8Bytes (1024L * 1024L) "the source scan has the documented UTF-8 byte envelope"
     | outcome -> failwithf "unexpected history recall outcome: %A" outcome
+
+let ``filtered stored recall exposes a continuation when its total scan bound is reached`` () =
+    let rows =
+        [ for index in 1L .. 5000L ->
+              index, Input(Principal "tester", [ Text(if index = 1L then "needle" else sprintf "ordinary-%d" index) ]) ]
+        |> records
+        |> historyRows
+
+    let historyReads = ResizeArray<int * int64>()
+
+    let readHistory before maxRecords maxUtf8Bytes : Store.BoundedStoredScan<Store.SemanticHistoryRecord> =
+        historyReads.Add(maxRecords, maxUtf8Bytes)
+
+        let candidates =
+            rows
+            |> List.filter (fun row -> before |> Option.forall (fun cursor -> row.record.sequence < cursor))
+
+        let selected = candidates |> List.truncate maxRecords
+
+        { records = selected
+          materializedUtf8Bytes = min maxUtf8Bytes (int64 selected.Length)
+          sourceExists = not (List.isEmpty rows)
+          nextBefore =
+            if selected.Length < candidates.Length then
+                selected |> List.tryLast |> Option.map (_.record.sequence)
+            else
+                None }
+
+    let history =
+        match BuiltinTools.recallHistory readHistory { histAll with query = Some "needle" } with
+        | Refused refusal -> failwith (refusalText refusal)
+        | Returned returned -> Format.partsText returned.content
+
+    Expect.equal historyReads.Count 1 "one recall performs one record-and-byte-bounded Store scan"
+    Expect.stringContains history "scan limit reached" "finite exhaustion is visible"
+    Expect.stringContains history "nextBeforeSeq:" "the omitted source remains reachable"
+
+    let historyCursor =
+        Text.RegularExpressions.Regex.Match(history, "nextBeforeSeq: ([0-9]+)").Groups.[1].Value
+        |> int64
+
+    match
+        BuiltinTools.recallHistory
+            readHistory
+            { histAll with
+                query = Some "needle"
+                beforeSeq = Some historyCursor }
+    with
+    | Refused refusal -> failwith (refusalText refusal)
+    | Returned returned ->
+        Expect.stringContains (Format.partsText returned.content) "needle" "continuation reaches the older match"
+
+    let artifact sequence : ProviderArtifact =
+        { replySeq = SemanticSeq sequence
+          basedOn = SemanticSeq(sequence - 1L)
+          frameDigest = Digest(sprintf "frame-%d" sequence)
+          model = ModelIdentity "model"
+          provider = "provider"
+          endpoint = "endpoint"
+          credentialPrincipal = "principal"
+          authorityRevision = AuthorityRevision "authority"
+          catalogRevision = CatalogRevision "catalog"
+          artifactDigest = Digest(String.replicate 64 "a")
+          artifact =
+            if sequence = 1L then
+                "needle"
+            else
+                sprintf "ordinary-%d" sequence }
+
+    let artifacts = [ for sequence in 1L .. 5000L -> artifact sequence ] |> List.rev
+    let artifactReads = ResizeArray<int * int64>()
+
+    let readArtifacts before maxRecords maxUtf8Bytes : Store.BoundedStoredScan<ProviderArtifact> =
+        artifactReads.Add(maxRecords, maxUtf8Bytes)
+
+        let candidates =
+            artifacts
+            |> List.filter (fun value -> before |> Option.forall (fun cursor -> value.replySeq < cursor))
+
+        let selected = candidates |> List.truncate maxRecords
+
+        { records = selected
+          materializedUtf8Bytes = min maxUtf8Bytes (int64 selected.Length)
+          sourceExists = not (List.isEmpty artifacts)
+          nextBefore =
+            if selected.Length < candidates.Length then
+                selected |> List.tryLast |> Option.map _.replySeq
+            else
+                None }
+
+    let artifactFilter: BuiltinTools.ArtifactRecall =
+        { query = Some "needle"
+          limit = None
+          beforeSeq = None
+          replySeq = None }
+
+    let artifactText =
+        match BuiltinTools.recallArtifacts readArtifacts (fun _ -> None) (fun () -> true) artifactFilter with
+        | Refused refusal -> failwith (refusalText refusal)
+        | Returned returned -> Format.partsText returned.content
+
+    Expect.equal artifactReads.Count 1 "artifact search has the same record-and-byte-bounded Store scan"
+    Expect.stringContains artifactText "scan limit reached" "artifact scan exhaustion is visible"
+    Expect.stringContains artifactText "nextBeforeSeq:" "artifact continuation preserves reachability"
+
+    let artifactCursor =
+        Text.RegularExpressions.Regex.Match(artifactText, "nextBeforeSeq: ([0-9]+)").Groups.[1].Value
+        |> int64
+
+    match
+        BuiltinTools.recallArtifacts
+            readArtifacts
+            (fun _ -> None)
+            (fun () -> true)
+            { artifactFilter with
+                beforeSeq = Some artifactCursor }
+    with
+    | Refused refusal -> failwith (refusalText refusal)
+    | Returned returned ->
+        Expect.stringContains
+            (Format.partsText returned.content)
+            "needle"
+            "artifact continuation reaches the older match"
 
 let ``recall scope:history routes to the wired reader; absent refuses; no scope means memories`` () =
     let mem: CuratedMemory =
@@ -815,17 +957,28 @@ let ``provider artifact recall is bounded and carries complete lineage`` () =
 
     let artifacts = [ artifact 4L "second"; artifact 2L "first" ]
 
-    let readPage before limit =
-        artifacts
-        |> List.filter (fun artifact ->
-            let (SemanticSeq sequence) = artifact.replySeq
-            before |> Option.forall (fun (SemanticSeq cursor) -> sequence < cursor))
-        |> List.truncate limit
+    let readScan before maxRecords maxUtf8Bytes : Store.BoundedStoredScan<ProviderArtifact> =
+        let candidates =
+            artifacts
+            |> List.filter (fun artifact ->
+                let (SemanticSeq sequence) = artifact.replySeq
+                before |> Option.forall (fun (SemanticSeq cursor) -> sequence < cursor))
+
+        let selected = candidates |> List.truncate maxRecords
+
+        { records = selected
+          materializedUtf8Bytes = min maxUtf8Bytes (int64 selected.Length)
+          sourceExists = not (List.isEmpty artifacts)
+          nextBefore =
+            if selected.Length < candidates.Length then
+                selected |> List.tryLast |> Option.map _.replySeq
+            else
+                None }
 
     let readExact sequence =
         artifacts |> List.tryFind (fun artifact -> artifact.replySeq = sequence)
 
-    match BuiltinTools.recallArtifacts readPage readExact filter with
+    match BuiltinTools.recallArtifacts readScan readExact (fun () -> not (List.isEmpty artifacts)) filter with
     | Refused refusal -> failwith (refusalText refusal)
     | Returned parts ->
         let text = Format.partsText parts.content
@@ -901,9 +1054,9 @@ let ``status is always an un-gateable inward built-in and reports when no reader
         | Refused refusal -> Expect.equal refusal.code "invalid_args" "invalid status input is explicit"
         | outcome -> failwithf "invalid status args %s unexpectedly produced %A" invalid outcome
 
-// ---- skill: the procedure-documents — discovered, read, confined to the directory ----
+// ---- skill: procedure documents selected from one resolved directory ----
 
-let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined`` () =
+let ``Skills.handle lists with a when-to-use hint reads one and accepts only flat names`` () =
     let dir = tmpDir ()
     let skills = Path.Combine(dir, "skills")
     Directory.CreateDirectory skills |> ignore
@@ -937,7 +1090,7 @@ let ``Skills.handle lists with a when-to-use hint, reads one in, is honestly emp
         "REFUSED:"
         "a named read cannot succeed without provisioned skills"
 
-    // confined — a single file in the directory only: no traversal, no absolute path, no nested path
+    // The request contract names one flat entry: no traversal, absolute path, or nested path.
     for name in [ "../secret"; "/etc/passwd"; "sub/x"; ".." ] do
         Expect.stringStarts
             (text (
@@ -992,8 +1145,96 @@ let ``Skills.handle rejects malformed arguments before configuration and reports
     let missing = Path.Combine(tmpDir (), "missing-skills")
 
     match Skills.handle (Some missing) "{}" with
-    | Refused refusal -> Expect.equal refusal.code "skills_unavailable" "a configured missing directory is a failure"
-    | outcome -> failwithf "a missing configured skills directory unexpectedly produced %A" outcome
+    | Refused refusal ->
+        Expect.equal refusal.code "skills_unavailable" "a selected missing directory is a failure"
+        Expect.isFalse (refusal.detail.Contains missing) "owner-local absolute paths are not model-visible diagnostics"
+    | outcome -> failwithf "a missing selected skills directory unexpectedly produced %A" outcome
+
+let ``Skills.handle refuses a directory whose entry count exceeds its finite listing envelope`` () =
+    let skills = Path.Combine(tmpDir (), "skills")
+    Directory.CreateDirectory skills |> ignore
+
+    for index in 1..257 do
+        let path = Path.Combine(skills, sprintf "entry-%03d" index)
+
+        if index % 2 = 0 then
+            Directory.CreateDirectory path |> ignore
+        else
+            File.WriteAllText(path + ".md", "Use this skill.")
+
+    match Skills.handle (Some skills) "{}" with
+    | Refused refusal -> Expect.equal refusal.code "resource_limit" "listing overflow is explicit"
+    | outcome -> failwithf "an oversized skills directory unexpectedly produced %A" outcome
+
+let ``Skills.handleBounded refuses an oversized complete file and list result`` () =
+    let skills = Path.Combine(tmpDir (), "skills")
+    Directory.CreateDirectory skills |> ignore
+    File.WriteAllText(Path.Combine(skills, "large.md"), "123456789")
+
+    for raw in [ "{}"; """{"name":"large.md"}""" ] do
+        match Skills.handleBounded 8 (Some skills) raw with
+        | Refused refusal -> Expect.equal refusal.code "resource_limit" "overflow is explicit and returns no prefix"
+        | outcome -> failwithf "an oversized complete skill value unexpectedly produced %A" outcome
+
+let ``Skills.handle refuses malformed UTF-8 without exposing a partial value`` () =
+    for name, bytes in
+        [ "invalid.md", [| 0xC3uy; 0x28uy |]
+          "utf16.md", [| 0xFFuy; 0xFEuy; 0x41uy; 0x00uy |] ] do
+        let skills = Path.Combine(tmpDir (), "skills")
+        Directory.CreateDirectory skills |> ignore
+        File.WriteAllBytes(Path.Combine(skills, name), bytes)
+
+        for raw in [ "{}"; sprintf """{"name":"%s"}""" name ] do
+            match Skills.handle (Some skills) raw with
+            | Refused refusal ->
+                Expect.equal refusal.code "skill_read_failed" "non-UTF-8 input is an explicit read refusal"
+                Expect.isFalse (refusal.detail.Contains "�") "no replacement-character prefix is exposed"
+            | outcome -> failwithf "non-UTF-8 input unexpectedly produced %A" outcome
+
+let ``Skills.handle truncates listing hints on a UTF-8 scalar boundary and says so`` () =
+    let skills = Path.Combine(tmpDir (), "skills")
+    Directory.CreateDirectory skills |> ignore
+    File.WriteAllText(Path.Combine(skills, "unicode.md"), String.replicate 1023 "a" + "😀tail")
+
+    match Skills.handle (Some skills) "{}" with
+    | Refused refusal -> failwith (refusalText refusal)
+    | Returned returned ->
+        let text = Format.partsText returned.content
+        Expect.stringEnds text "…" "a bounded hint marks truncation"
+        Expect.isFalse (text.Contains "�") "a UTF-8 boundary never creates replacement text"
+
+let ``Skills.handle refuses a FIFO without waiting for another process`` () =
+    if OperatingSystem.IsWindows() then
+        skiptest "Unix filesystem entry kinds are required"
+
+    let skills = Path.Combine(tmpDir (), "skills")
+    Directory.CreateDirectory skills |> ignore
+    let fifo = Path.Combine(skills, "blocked.md")
+    let startInfo = Diagnostics.ProcessStartInfo("mkfifo")
+    startInfo.UseShellExecute <- false
+    startInfo.ArgumentList.Add fifo
+
+    use createFifo = new Diagnostics.Process(StartInfo = startInfo)
+    Expect.isTrue (createFifo.Start()) "mkfifo starts"
+    createFifo.WaitForExit()
+    Expect.equal createFifo.ExitCode 0 "the test FIFO is created"
+
+    let invocation =
+        Task.Run(fun () -> Skills.handle (Some skills) """{"name":"blocked.md"}""")
+
+    let completed = invocation.Wait 2000
+    Expect.isTrue completed "an unsupported filesystem entry is refused without waiting for a peer"
+
+    match invocation.Result with
+    | Refused refusal -> Expect.equal refusal.code "not_permitted" "a FIFO is not a skill document"
+    | outcome -> failwithf "a FIFO unexpectedly produced %A" outcome
+
+    match Skills.handle (Some skills) "{}" with
+    | Refused refusal -> failwith (refusalText refusal)
+    | Returned returned ->
+        Expect.isFalse
+            ((Format.partsText returned.content).Contains "blocked.md")
+            "unsupported filesystem entries are absent from the skill catalog"
 
 let ``Skills.schema names the skill tool`` () =
     Expect.equal Skills.schema.tool (ToolName "skill") "should be equal"
@@ -1081,8 +1322,11 @@ let tests =
                     "renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)"
                     ``renderHistory: a memory edit's content is reachable via the called channel (a retired memory recovers)``
                 testCase
-                    "recallHistory scans rare matches through fixed-size store pages"
-                    ``recallHistory scans rare matches through fixed-size store pages``
+                    "recallHistory finds a rare match inside one bounded store scan"
+                    ``recallHistory finds a rare match inside one bounded store scan``
+                testCase
+                    "filtered stored recall exposes a continuation when its total scan bound is reached"
+                    ``filtered stored recall exposes a continuation when its total scan bound is reached``
                 testCase
                     "recall scope:history routes to the wired reader; absent refuses; no scope means memories"
                     ``recall scope:history routes to the wired reader; absent refuses; no scope means memories``
@@ -1129,11 +1373,26 @@ let tests =
                     "the recall tool lists in the catalog and returns the whole memory"
                     ``the recall tool lists in the catalog and returns the whole memory``
                 testCase
-                    "Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined"
-                    ``Skills.handle lists with a when-to-use hint, reads one in, is honestly empty, and is confined``
+                    "Skills.handle lists with a when-to-use hint reads one and accepts only flat names"
+                    ``Skills.handle lists with a when-to-use hint reads one and accepts only flat names``
                 testCase
                     "Skills.handle rejects malformed arguments before configuration and reports an unavailable directory"
                     ``Skills.handle rejects malformed arguments before configuration and reports an unavailable directory``
+                testCase
+                    "Skills.handle refuses a directory whose entry count exceeds its finite listing envelope"
+                    ``Skills.handle refuses a directory whose entry count exceeds its finite listing envelope``
+                testCase
+                    "Skills.handleBounded refuses an oversized complete file and list result"
+                    ``Skills.handleBounded refuses an oversized complete file and list result``
+                testCase
+                    "Skills.handle refuses malformed UTF-8 without exposing a partial value"
+                    ``Skills.handle refuses malformed UTF-8 without exposing a partial value``
+                testCase
+                    "Skills.handle truncates listing hints on a UTF-8 scalar boundary and says so"
+                    ``Skills.handle truncates listing hints on a UTF-8 scalar boundary and says so``
+                testCase
+                    "Skills.handle refuses a FIFO without waiting for another process"
+                    ``Skills.handle refuses a FIFO without waiting for another process``
                 fileSymlinkCase
                     "Skills.handle never reads through a symlink dropped in the directory"
                     ``Skills.handle never reads through a symlink dropped in the directory`` ] ]

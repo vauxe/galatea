@@ -110,6 +110,136 @@ let resolveStore (explicitStore: string option) (roleIdentity: string) (project:
     | Some s -> Path.GetFullPath s
     | None -> Layout.derivedStore roleIdentity project
 
+type InstanceSelection =
+    { roleName: string
+      roleDir: string
+      roleIdentity: string
+      project: string }
+
+let private requireRecordedAbsolutePath (field: string) (path: string) =
+    if String.IsNullOrWhiteSpace path || not (Path.IsPathFullyQualified path) then
+        raise (FormatException(sprintf "Recorded genesis %s must be an absolute path." field))
+
+    let normalized = Path.GetFullPath path
+
+    if not (String.Equals(normalized, path, StringComparison.Ordinal)) then
+        raise (FormatException(sprintf "Recorded genesis %s must be a normalized absolute path." field))
+
+    normalized
+
+let private recordedRoleDirectory (genesis: GenesisRecord) =
+    let source =
+        requireRecordedAbsolutePath "constitutionSource" genesis.constitutionSource
+
+    let roleDir =
+        match Path.GetDirectoryName source with
+        | null
+        | "" -> raise (FormatException "Recorded genesis constitutionSource has no parent directory.")
+        | directory -> directory
+
+    match genesis.profileSource with
+    | Some profileSource ->
+        let profileSource = requireRecordedAbsolutePath "profileSource" profileSource
+
+        if not (String.Equals(Path.GetDirectoryName profileSource, roleDir, StringComparison.Ordinal)) then
+            raise (FormatException "Recorded genesis seed sources do not belong to one role directory.")
+    | None -> ()
+
+    if Layout.looksLikePath genesis.roleIdentity then
+        let recordedIdentity =
+            requireRecordedAbsolutePath "roleIdentity" genesis.roleIdentity
+
+        let identityDir = Path.TrimEndingDirectorySeparator recordedIdentity
+        let sourceDir = Path.TrimEndingDirectorySeparator roleDir
+
+        if not (String.Equals(identityDir, sourceDir, StringComparison.Ordinal)) then
+            raise (FormatException "Recorded genesis roleIdentity conflicts with constitutionSource.")
+
+    roleDir
+
+let resolveNewInstance
+    (cwd: string)
+    (explicitRole: string option)
+    (explicitProject: string option)
+    : InstanceSelection =
+    let project = explicitProject |> Option.defaultValue cwd |> Path.GetFullPath
+
+    let roleName, roleDir =
+        match resolveRole explicitRole with
+        | Some role -> role
+        | None ->
+            raise (
+                FormatException(
+                    sprintf
+                        "No role configured; pass --role <name-or-path> or create %s."
+                        (Path.Combine(Layout.rolesDir (), "default", "constitution.md"))
+                )
+            )
+
+    let roleIdentity =
+        explicitRole |> Option.map Layout.roleIdentity |> Option.defaultValue "default"
+
+    { roleName = roleName
+      roleDir = roleDir
+      roleIdentity = roleIdentity
+      project = project }
+
+let resolveExistingExplicitInstance
+    (assertedRole: string option)
+    (assertedProject: string option)
+    (genesis: GenesisRecord)
+    : InstanceSelection =
+    if String.IsNullOrWhiteSpace genesis.roleIdentity then
+        raise (FormatException "Recorded genesis roleIdentity must not be empty.")
+
+    let roleDir = recordedRoleDirectory genesis
+    let project = requireRecordedAbsolutePath "projectIdentity" genesis.projectIdentity
+
+    assertedRole
+    |> Option.iter (fun role ->
+        let asserted = Layout.roleIdentity role
+
+        if not (String.Equals(asserted, genesis.roleIdentity, StringComparison.Ordinal)) then
+            raise (
+                FormatException(
+                    sprintf "--role asserts '%s', but the existing store records '%s'." asserted genesis.roleIdentity
+                )
+            ))
+
+    assertedProject
+    |> Option.iter (fun selectedProject ->
+        let asserted = Layout.projectIdentity selectedProject
+
+        if not (String.Equals(asserted, genesis.projectIdentity, StringComparison.Ordinal)) then
+            raise (
+                FormatException(
+                    sprintf
+                        "--project asserts '%s', but the existing store records '%s'."
+                        asserted
+                        genesis.projectIdentity
+                )
+            ))
+
+    let roleName =
+        if Layout.looksLikePath genesis.roleIdentity then
+            let leaf = Path.GetFileName(roleDir.TrimEnd(Path.DirectorySeparatorChar, '/'))
+            if leaf = "" then "role" else leaf
+        else
+            genesis.roleIdentity
+
+    { roleName = roleName
+      roleDir = roleDir
+      roleIdentity = genesis.roleIdentity
+      project = project }
+
+let resolveSkillsDirectory (roleDir: string) (config: SkillConfig) : string option =
+    match config with
+    | SkillConfig.RoleDirectory ->
+        let directory = Path.Combine(roleDir, "skills")
+        if Directory.Exists directory then Some directory else None
+    | SkillConfig.Disabled -> None
+    | SkillConfig.OwnerDirectory directory -> Some directory
+
 // Owner authority comes only from the user's config root or a file selected explicitly for this invocation. Project
 // selection chooses instance identity and an already-authorized run baseline; it never grants provider or tool reach.
 let ownerConfigFiles (explicitConfig: string option) : string list * string option =
@@ -136,41 +266,17 @@ let main argv =
             log ("layout rejected — " + ex.Message)
             exit 1
 
-    // The PROJECT this instance works for: --project, else the cwd. It keys the store and is the baseline for an
-    // already-authorized run capability; selecting it grants no authority.
-    let project =
-        match options.project with
-        | Some p -> Path.GetFullPath p
-        | _ -> cwd
-
-    // A role is model-agnostic seed material. A bare name resolves under the config home; a path is literal; absent uses
-    // `default`. The role/project convention keys the store but grants no external reach.
-    let roleName, roleDir =
-        resolveLayout (fun () ->
-            match resolveRole options.role with
-            | Some role -> role
-            | None ->
-                log (
-                    sprintf
-                        "no role configured — pass --role <name-or-path> or create %s"
-                        (Path.Combine(Layout.rolesDir (), "default", "constitution.md"))
-                )
-
-                exit 1)
-
-    let roleIdentity =
-        match options.role with
-        | Some role -> Layout.roleIdentity role
-        | _ -> "default"
-
-    let projectIdentity = Layout.projectIdentity project
-
-    // The STORE (this instance's whole durable state): --store, else the convention-derived per-(role, project) path
-    // under <stateHome>.
+    // Without --store, role and project select a convention-derived store. With --store, an existing genesis selects
+    // them instead; CLI role/project values become assertions. Defer that branch until the store is locked and read.
     let explicitStore = options.store
 
-    let storeDir =
-        resolveLayout (fun () -> resolveStore explicitStore roleIdentity project)
+    let newDerivedInstance, storeDir =
+        resolveLayout (fun () ->
+            match explicitStore with
+            | Some store -> None, Path.GetFullPath store
+            | None ->
+                let selected = resolveNewInstance cwd options.role options.project
+                Some selected, resolveStore None selected.roleIdentity selected.project)
 
     // Merge user config, its local override, then explicit --config; later top-level domains replace earlier ones.
     let loadedConfig =
@@ -183,13 +289,9 @@ let main argv =
 
     let ownerConfig = loadedConfig |> Option.defaultValue Config.defaults
 
-    // Resolve environment-sensitive tool defaults before authority identity or any adapter IO. The selected project is
-    // the run baseline even when --project differs from this process's current directory.
-    let toolResolution = ExternalTools.resolve project ownerConfig.tools
-
     let clock = SystemClock.create ()
     let output = ConsoleUi.create ()
-    let lastUsage = ref "" // Display-only provider usage from the last model call.
+    let lastUsage: ModelUsage option ref = ref None
     let limits = ownerConfig.limits
 
     // Resolve only owner-provided configuration before committing genesis. Provider IO starts only inside a recorded
@@ -213,18 +315,17 @@ let main argv =
 
     let modelConfig = ownerConfig.model
 
-    // A heuristic UTF-16 code-unit envelope derived from the configured input-token limit. This is framing policy,
-    // not a tokenizer claim; the provider remains authoritative and can reject a frame its own accounting cannot accept.
-    let effectiveCodeUnits =
-        let contextTarget = resolvedModel |> Option.bind _.contextTarget
+    let contextTarget = resolvedModel |> Option.bind _.contextTarget
 
+    // The hard capacity is finite from the first call. Provider usage later calibrates only a smaller preferred history
+    // projection; it never expands this admission boundary or claims to reproduce a provider tokenizer.
+    let effectiveUnits =
         match contextTarget with
         | Some target -> int (min (int64 target * 3L) (int64 Int32.MaxValue))
         | None -> 24000
 
-    let budget: FrameBudget = { codeUnits = effectiveCodeUnits }
-
-    log (sprintf "role — %s (%s); project %s" roleName roleDir project)
+    let admissionCapacity: FrameBudget = { units = effectiveUnits }
+    let frameSizing = FrameSizing.create admissionCapacity contextTarget
 
     // Single-writer store lock: one process per store. Held for the whole run; the OS releases it on exit/crash.
     use storeLock =
@@ -234,14 +335,39 @@ let main argv =
             log (sprintf "cannot acquire the store lock %s — %s" storeDir error.Message)
             exit 1
 
-    Store.init storeDir
+    // An explicit state database can be inspected only after the writer lock is held. Avoid creating a new database
+    // until the role required for its genesis has been resolved.
+    let stateExists = File.Exists(Store.statePath storeDir)
+
+    if stateExists then
+        Store.init storeDir
+
+    let existingGenesis =
+        match explicitStore with
+        | Some _ when stateExists -> Store.readGenesis storeDir
+        | _ -> None
+
+    let instance =
+        resolveLayout (fun () ->
+            match newDerivedInstance, existingGenesis with
+            | Some selected, _ -> selected
+            | None, Some genesis -> resolveExistingExplicitInstance options.role options.project genesis
+            | None, None -> resolveNewInstance cwd options.role options.project)
+
+    // Environment-sensitive tool defaults use the selected instance project. For an existing explicit store this is
+    // the recorded project, never the current process directory.
+    let toolResolution = ExternalTools.resolve instance.project ownerConfig.tools
+
+    log (sprintf "role — %s (%s); project %s" instance.roleName instance.roleDir instance.project)
+
+    if not stateExists then
+        Store.init storeDir
 
     let genesisRecord =
         Genesis.openOrCreate
-            explicitStore.IsNone
-            roleIdentity
-            projectIdentity
-            roleDir
+            instance.roleIdentity
+            instance.project
+            instance.roleDir
             storeDir
             (clock.now ())
             (fun candidate ->
@@ -251,18 +377,15 @@ let main argv =
                     |> Option.defaultValue []
 
                 FrameFit.require
-                    budget
+                    admissionCapacity
                     (Genesis.core candidate)
                     (StandingMaterial initialPinned)
                     (ToolCatalog.create []))
 
     let coreGenesis = Genesis.core genesisRecord
 
-    let genesisRoleDir =
-        match Path.GetDirectoryName genesisRecord.constitutionSource with
-        | null
-        | "" -> roleDir
-        | sourceDir -> sourceDir
+    // Every existing store keeps the role-local source fixed by genesis; malformed recorded paths fail closed.
+    let genesisRoleDir = resolveLayout (fun () -> recordedRoleDirectory genesisRecord)
 
     let startupRecovery = Persistence.recover storeDir
     let startupWatermark = startupRecovery.state.head
@@ -320,14 +443,7 @@ let main argv =
         | Some r when r.canUseProvider ->
             log ("model — " + providerLabel ())
 
-            ModelRegistry.sessionFactoryFromResolvedConfig
-                limits.maxResponseBytes
-                modelCallHardCap
-                blobs
-                (fun u ->
-                    lastUsage.Value <- u
-                    ())
-                modelConfig
+            ModelRegistry.sessionFactoryFromResolvedConfig limits.maxResponseBytes modelCallHardCap blobs modelConfig
         | Some _ ->
             log "model — stub (no active provider selected)"
             fun () -> new ModelRegistry.ModelSession(ModelRegistry.stub, ignore)
@@ -340,20 +456,7 @@ let main argv =
     use unboundModelSession = modelSessionFactory ()
     let unboundModel = unboundModelSession.Model
 
-    // Resolve procedure-document reach before deriving tool authority. An absent setting selects the role-owned
-    // directory when it exists; null explicitly revokes that fallback; an owner directory is already absolute and
-    // normalized by Config.
-    let skillsDir =
-        match ownerConfig.skills with
-        | SkillConfig.RoleDefault ->
-            let roleSkills = Path.Combine(genesisRoleDir, "skills")
-
-            if Directory.Exists roleSkills then
-                Some roleSkills
-            else
-                None
-        | SkillConfig.Disabled -> None
-        | SkillConfig.OwnerDirectory path -> Some path
+    let skillsDir = resolveSkillsDirectory genesisRoleDir ownerConfig.skills
 
     let initialBinding = unboundModel.binding
 
@@ -549,8 +652,8 @@ let main argv =
                         (let (SemanticSeq watermark) = rs.watermark in sprintf "watermark: %d" watermark)
                         "tokens (last model call): "
                         + match lastUsage.Value with
-                          | "" -> "n/a"
-                          | u -> u // the provider's own count, observability only
+                          | None -> "n/a"
+                          | Some usage -> ModelCommon.formatUsage usage
                         "substrate: disk " + disk ]
               ) ]
 
@@ -561,7 +664,8 @@ let main argv =
               memory = memory
               spawnModel = spawnModelSession
               clock = clock
-              budget = budget
+              admissionCapacity = admissionCapacity
+              contextTarget = contextTarget
               genesis = coreGenesis
               modelTimeout = modelCallHardCap
               maxCadenceSteps = limits.maxCadenceSteps
@@ -591,7 +695,12 @@ let main argv =
           tools = tools
           output = output
           clock = clock
-          budget = budget
+          admissionCapacity = admissionCapacity
+          preferredCapacity = frameSizing.preferred
+          observeUsage =
+            fun frame usage ->
+                lastUsage.Value <- usage
+                usage |> Option.iter (frameSizing.observe frame)
           genesis = coreGenesis
           standing = FileMemory.standing memory
           providerAuthorityRevision = authorities.providerRevision
@@ -640,7 +749,7 @@ let main argv =
                 if Principal.isValid principal then
                     principal
                 else
-                    invalidOp (sprintf "console principal length must be 1..%d UTF-16 code units" Principal.maxLength)
+                    invalidOp (sprintf "console principal must be 1..%d UTF-8 bytes" Principal.maxUtf8Bytes)
 
             let readLoop () =
                 try

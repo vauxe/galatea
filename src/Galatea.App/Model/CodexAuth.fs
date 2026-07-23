@@ -10,6 +10,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Core
 
 // Uses a ChatGPT session created by `codex login`. Galatea owns no login flow: it reads the selected auth file, refreshes
 // that fixed principal when needed, and never retries a model request. The selected file must have one writer while the
@@ -264,7 +265,8 @@ module CodexAuth =
         |> Option.exists (fun claim -> boolProperty claim "chatgpt_account_is_fedramp")
 
     let private principalKey (tokens: Tokens) (principal: Principal) =
-        let segment (value: string) = sprintf "%d:%s" value.Length value
+        let segment (value: string) =
+            sprintf "%d:%s" (Utf8.byteCount value) value
 
         [ principal.accountId |> Option.defaultValue ""
           principal.userId |> Option.defaultValue ""
@@ -489,8 +491,9 @@ module CodexAuth =
             try
                 use request = new HttpRequestMessage(HttpMethod.Post, tokenUrl)
 
-                request.Content <-
-                    new StringContent(refreshBody current.refreshToken, Encoding.UTF8, "application/json")
+                let content = new ByteArrayContent(Utf8.encode (refreshBody current.refreshToken))
+                content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                request.Content <- content
 
                 request.Headers.UserAgent.ParseAdd userAgent
                 request.Headers.Add("originator", originator)

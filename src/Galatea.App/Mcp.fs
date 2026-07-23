@@ -112,24 +112,28 @@ module Mcp =
         let oversized () =
             InvalidDataException(sprintf "mcp stdio message exceeds the configured %d bytes" maxMessageBytes)
 
-        // Calls may overlap, and a timed-out call can leave its deliberately unawaited send in flight. StandardInput is a
-        // non-thread-safe StreamWriter, so serialize writes to preserve line framing.
+        // Calls may overlap, and a timed-out call can leave its deliberately unawaited send in flight. Serialize raw
+        // UTF-8 writes so the process boundary has one explicit encoding and preserves line framing.
         let sendGate = new SemaphoreSlim(1, 1)
 
         { send =
             fun line ->
                 task {
-                    try
-                        if strictUtf8.GetByteCount line > maxMessageBytes then
-                            raise (oversized ())
-                    with :? EncoderFallbackException as error ->
-                        raise (InvalidDataException("mcp stdio message is not valid UTF-8", error))
+                    let bytes =
+                        try
+                            strictUtf8.GetBytes line
+                        with :? EncoderFallbackException as error ->
+                            raise (InvalidDataException("mcp stdio message is not valid UTF-8", error))
+
+                    if bytes.Length > maxMessageBytes then
+                        raise (oversized ())
 
                     do! sendGate.WaitAsync()
 
                     try
-                        do! proc.StandardInput.WriteLineAsync line
-                        do! proc.StandardInput.FlushAsync()
+                        do! proc.StandardInput.BaseStream.WriteAsync(bytes.AsMemory())
+                        do! proc.StandardInput.BaseStream.WriteAsync([| byte '\n' |].AsMemory())
+                        do! proc.StandardInput.BaseStream.FlushAsync()
                     finally
                         sendGate.Release() |> ignore
                 }
@@ -221,8 +225,8 @@ module Mcp =
                         let raw = error.GetRawText()
 
                         let raw =
-                            if raw.Length > 2000 then
-                                raw.Substring(0, 2000) + "… (truncated)"
+                            if Format.scalarCount raw > 2000 then
+                                Format.prefixScalars 2000 raw + "… (truncated)"
                             else
                                 raw
 
@@ -544,7 +548,9 @@ module Mcp =
                 validateOutboundMessage message
 
                 use request = new HttpRequestMessage(HttpMethod.Post, url)
-                request.Content <- new StringContent(message, Encoding.UTF8, "application/json")
+                let content = new ByteArrayContent(Utf8.encode message)
+                content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                request.Content <- content
 
                 request.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream")
                 |> ignore
@@ -580,7 +586,10 @@ module Mcp =
                         sprintf
                             "mcp HTTP %d: %s"
                             (int response.StatusCode)
-                            (if body.Length > 300 then body.Substring(0, 300) else body)
+                            (if Format.scalarCount body > 300 then
+                                 Format.prefixScalars 300 body
+                             else
+                                 body)
 
                     if expired then
                         raise (SessionExpiredException message)
@@ -1036,8 +1045,8 @@ module Mcp =
     let private maxListItems = 4096
 
     let private cursorForError (cursor: string) =
-        if cursor.Length > 80 then
-            cursor.Substring(0, 80) + "..."
+        if Format.scalarCount cursor > 80 then
+            Format.prefixScalars 80 cursor + "..."
         else
             cursor
 

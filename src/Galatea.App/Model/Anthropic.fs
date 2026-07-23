@@ -259,10 +259,10 @@ module Anthropic =
         | RefusalStop of detail: string
 
     type private AnthropicUsage =
-        { input: int
-          output: int
-          cacheRead: int
-          cacheWrite: int }
+        { uncachedInput: int64
+          output: int64
+          cacheRead: int64
+          cacheWrite: int64 }
 
     type private AnthropicStream =
         { started: bool
@@ -272,7 +272,7 @@ module Anthropic =
           sawMessageDelta: bool
           stop: AnthropicStop option
           stopped: bool
-          usage: AnthropicUsage }
+          usage: AnthropicUsage option }
 
     let private fragments value = if value = "" then [] else [ value ]
 
@@ -388,12 +388,38 @@ module Anthropic =
             | _ -> invalidOp "Anthropic stream event has an invalid content block index"
         | _ -> invalidOp "Anthropic stream event is missing a content block index"
 
-    let private usageValue name current (usage: JsonElement) =
+    let private cumulativeUsageValue name current (usage: JsonElement) =
         match tryProp usage name with
-        | Some value when value.ValueKind = JsonValueKind.Number -> intProp usage name
-        | Some value when value.ValueKind = JsonValueKind.Null -> current
-        | Some _ -> invalidOp ("Anthropic usage field is malformed: " + name)
-        | None -> current
+        | None -> Some current
+        | Some value when value.ValueKind = JsonValueKind.Null -> Some current
+        | Some _ -> tryTokenProp usage name |> Option.map (max current)
+
+    let private updateUsage current (usage: JsonElement) =
+        current
+        |> Option.bind (fun current ->
+            match
+                cumulativeUsageValue "input_tokens" current.uncachedInput usage,
+                cumulativeUsageValue "output_tokens" current.output usage,
+                cumulativeUsageValue "cache_read_input_tokens" current.cacheRead usage,
+                cumulativeUsageValue "cache_creation_input_tokens" current.cacheWrite usage
+            with
+            | Some uncachedInput, Some output, Some cacheRead, Some cacheWrite ->
+                Some
+                    { uncachedInput = uncachedInput
+                      output = output
+                      cacheRead = cacheRead
+                      cacheWrite = cacheWrite }
+            | _ -> None)
+
+    let private totalInputUsage (usage: AnthropicUsage) =
+        let add left right =
+            if right > Int64.MaxValue - left then
+                None
+            else
+                Some(left + right)
+
+        add usage.uncachedInput usage.cacheRead
+        |> Option.bind (fun total -> add total usage.cacheWrite)
 
     let private absentOrNull field (element: JsonElement) =
         match tryProp element field with
@@ -491,12 +517,10 @@ module Anthropic =
 
             let usage =
                 match tryProp message "usage" with
-                | Some value when value.ValueKind = JsonValueKind.Object ->
-                    { input = usageValue "input_tokens" state.usage.input value
-                      output = usageValue "output_tokens" state.usage.output value
-                      cacheRead = usageValue "cache_read_input_tokens" state.usage.cacheRead value
-                      cacheWrite = usageValue "cache_creation_input_tokens" state.usage.cacheWrite value }
-                | _ -> state.usage
+                | None -> state.usage
+                | Some value when value.ValueKind = JsonValueKind.Null -> state.usage
+                | Some value when value.ValueKind = JsonValueKind.Object -> updateUsage state.usage value
+                | Some _ -> None
 
             { state with
                 started = true
@@ -578,12 +602,10 @@ module Anthropic =
 
             let usage =
                 match tryProp root "usage" with
-                | Some value when value.ValueKind = JsonValueKind.Object ->
-                    { input = usageValue "input_tokens" state.usage.input value
-                      output = usageValue "output_tokens" state.usage.output value
-                      cacheRead = usageValue "cache_read_input_tokens" state.usage.cacheRead value
-                      cacheWrite = usageValue "cache_creation_input_tokens" state.usage.cacheWrite value }
-                | _ -> state.usage
+                | None -> state.usage
+                | Some value when value.ValueKind = JsonValueKind.Null -> state.usage
+                | Some value when value.ValueKind = JsonValueKind.Object -> updateUsage state.usage value
+                | Some _ -> None
 
             { state with
                 sawMessageDelta = true
@@ -611,7 +633,6 @@ module Anthropic =
 
     let anthropicStreamReply
         (maxResponseBytes: int)
-        (reportUsage: string -> unit)
         (url: string)
         (headers: (string * string) list)
         (body: string)
@@ -627,10 +648,11 @@ module Anthropic =
                   stop = None
                   stopped = false
                   usage =
-                    { input = 0
-                      output = 0
-                      cacheRead = 0
-                      cacheWrite = 0 } }
+                    Some
+                        { uncachedInput = 0L
+                          output = 0L
+                          cacheRead = 0L
+                          cacheWrite = 0L } }
 
             let onData (payload: string) =
                 use d = JsonDocument.Parse payload
@@ -653,16 +675,6 @@ module Anthropic =
 
             if not stream.stopped then
                 failwith "anthropic stream ended before message_stop"
-
-            let usage = stream.usage
-
-            if
-                usage.input > 0
-                || usage.output > 0
-                || usage.cacheRead > 0
-                || usage.cacheWrite > 0
-            then
-                reportUsage (formatUsage usage.input usage.output usage.cacheRead usage.cacheWrite)
 
             let termination, expectedToolUse, completedBlocks =
                 match stream.stop with
@@ -702,10 +714,34 @@ module Anthropic =
                 invalidOp "Anthropic stop_reason did not agree with client tool_use blocks"
             | _ -> ()
 
-            return
+            let response =
                 { parts = parts
                   artifact = artifact
-                  termination = termination }
+                  termination = termination
+                  usage = None }
+
+            let observedUsage =
+                stream.usage
+                |> Option.bind (fun usage ->
+                    if
+                        usage.uncachedInput > 0L
+                        || usage.output > 0L
+                        || usage.cacheRead > 0L
+                        || usage.cacheWrite > 0L
+                    then
+                        totalInputUsage usage
+                        |> Option.map (fun totalInputTokens ->
+                            { totalInputTokens = totalInputTokens
+                              outputTokens = usage.output
+                              cacheReadTokens = usage.cacheRead
+                              cacheWriteTokens = usage.cacheWrite })
+                    else
+                        None)
+
+            return
+                observedUsage
+                |> Option.map (fun observed -> ModelResponse.withUsage observed response)
+                |> Option.defaultValue response
         }
 
     let anthropicBody
@@ -739,7 +775,6 @@ module Anthropic =
         (blobs: BlobStore)
         (maxTokens: int)
         (reasoningEffort: string option)
-        (reportUsage: string -> unit)
         : ModelClient =
         { binding = modelBinding "anthropic" model baseUrl key
           respond =
@@ -760,7 +795,6 @@ module Anthropic =
                     let! reply =
                         anthropicStreamReply
                             maxResponseBytes
-                            reportUsage
                             (baseUrl.TrimEnd '/' + "/v1/messages")
                             (anthropicAuth key)
                             body
