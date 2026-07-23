@@ -74,24 +74,26 @@ let private spawnWithModelSession (modelSession: unit -> ModelRegistry.ModelSess
     let blobs = blobsIn ()
     let admissionCapacity = { units = 8000 }
 
+    let settings: InstanceRuntime.Settings =
+        { blobs = blobs
+          clock = clock
+          admissionCapacity = admissionCapacity
+          contextTarget = None
+          modelTimeout = TimeSpan.FromSeconds 5.0
+          reconcileTimeout = TimeSpan.FromSeconds 5.0
+          maxCadenceSteps = 100
+          authorities =
+            { providerRevision = providerAuthority
+              providerPayload = "spawn-test-provider-authority"
+              toolRevision = toolAuthority
+              toolPayload = "spawn-test-tool-authority" } }
+
     let rec spawnEntry depth =
         Spawn.entry
             { modelSession = modelSession
-              blobs = blobs
-              clock = clock
-              admissionCapacity = admissionCapacity
-              contextTarget = None
-              modelTimeout = TimeSpan.FromSeconds 5.0
-              reconcileTimeout = TimeSpan.FromSeconds 5.0
-              maxCadenceSteps = 100
-              providerAuthorityRevision = providerAuthority
-              providerAuthorityPayload = "spawn-test-provider-authority"
-              toolAuthorityRevision = toolAuthority
-              toolAuthorityPayload = "spawn-test-tool-authority"
+              settings = settings
               depth = depth
-              childTools =
-                Wiring.childTools blobs admissionCapacity toolAuthority (fun () ->
-                    Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
+              childTools = Wiring.childTools settings (fun () -> Map.ofList [ "spawn", spawnEntry (depth + 1) ]) }
 
     ToolRegistry.createWithAuthority toolAuthority (Map.ofList [ "spawn", spawnEntry 0 ])
 

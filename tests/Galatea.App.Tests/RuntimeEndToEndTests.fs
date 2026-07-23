@@ -100,20 +100,22 @@ let ``whole wired runtime executes an inward tool then delivers the following re
 
     let tools =
         Wiring.buildTools
-            { blobs = FileBlobStore.create dir
+            { settings =
+                { blobs = FileBlobStore.create dir
+                  clock = clock
+                  admissionCapacity = { units = 16000 }
+                  contextTarget = None
+                  modelTimeout = TimeSpan.FromSeconds 5.0
+                  reconcileTimeout = TimeSpan.FromSeconds 5.0
+                  maxCadenceSteps = 100
+                  authorities =
+                    { providerRevision = authority
+                      providerPayload = "e2e-authority"
+                      toolRevision = authority
+                      toolPayload = "e2e-authority" } }
               memory = memory
               spawnModel = fun () -> new ModelRegistry.ModelSession(model, ignore)
-              clock = clock
-              admissionCapacity = { units = 16000 }
-              contextTarget = None
               genesis = { constitution = [] }
-              modelTimeout = TimeSpan.FromSeconds 5.0
-              reconcileTimeout = TimeSpan.FromSeconds 5.0
-              maxCadenceSteps = 100
-              providerAuthorityRevision = authority
-              providerAuthorityPayload = "e2e-authority"
-              toolAuthorityRevision = authority
-              toolAuthorityPayload = "e2e-authority"
               externalTools = Map.empty
               skillsDir = None
               status = None
