@@ -176,9 +176,7 @@ module Assemble =
               elisionCut: ElisionCut option
               messages: Message list
               toolCatalog: ToolCatalogView
-              semanticHead: SemanticSeq
-              systemMeasure: int64
-              catalogMeasure: int64 }
+              semanticHead: SemanticSeq }
 
     type private SemanticGroup =
         { first: SemanticSeq
@@ -642,14 +640,12 @@ module Assemble =
         let mandatory =
             frameMeasureFrom projection.systemMeasure 0 projection.catalogMeasure
 
-        let frameDraft recent elision framedSystemMeasure =
+        let frameDraft recent elision =
             { systemParts = projection.systemParts
               elisionCut = elision
               messages = recent
               toolCatalog = projection.toolCatalog
-              semanticHead = projection.semanticHead
-              systemMeasure = framedSystemMeasure
-              catalogMeasure = projection.catalogMeasure }
+              semanticHead = projection.semanticHead }
 
         if mandatory > budgetUnits then
             Error
@@ -660,12 +656,12 @@ module Assemble =
                 frameMeasureFrom projection.baseSystemMeasure projection.recentMeasure projection.catalogMeasure
 
             if fullMeasure <= budgetUnits then
-                Ok(frameDraft projection.messages projection.baseElisionCut projection.baseSystemMeasure)
+                Ok(frameDraft projection.messages projection.baseElisionCut)
             else
                 let groups = projection.groups
                 let mutable index = groups.Length - 1
                 let mutable suffixMeasure = 0L
-                let mutable best: (int * ElisionCut * int64) option = None
+                let mutable best: (int * ElisionCut) option = None
 
                 let mutable minimumClosed = if groups.Length = 1 then Some fullMeasure else None
 
@@ -683,14 +679,14 @@ module Assemble =
                             minimumClosed <- Some required
 
                         if required <= budgetUnits then
-                            best <- Some(index, cut, framedSystemMeasure)
+                            best <- Some(index, cut)
 
                     index <- index - 1
 
                 match best with
-                | Some(start, cut, framedSystemMeasure) ->
+                | Some(start, cut) ->
                     let recent = groups.[start..] |> Array.toList |> List.collect _.messages
-                    Ok(frameDraft recent (Some cut) framedSystemMeasure)
+                    Ok(frameDraft recent (Some cut))
                 | None ->
                     Error
                         { budgetUnits = budgetUnits
