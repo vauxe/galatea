@@ -245,7 +245,80 @@ let ``input arriving during a model attempt waits until the observed reply commi
             "operational attempts retain exact reply lineage"
     | other -> failwithf "unexpected semantic history: %A" other
 
-let ``prequeued inputs each wait for the preceding semantic cadence to rest`` () =
+let ``queued input joins the next clean frontier within a tool cadence`` () =
+    let dir = tmpDir ()
+    Store.init dir
+    Store.createGenesis dir (genesis now0)
+
+    let firstStarted =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let firstReply =
+        TaskCompletionSource<ModelResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let definition =
+        ToolDefinition.create (ToolName "continue") "continue the model cadence" None
+
+    let handler: ToolRegistry.Handler =
+        fun _ -> Task.FromResult(ToolOutcome.returned [ Text "continued" ])
+
+    let tools =
+        ToolRegistry.createWithAuthority authority (Map.ofList [ "continue", immediateEntry definition handler ])
+
+    let calls = ref 0
+
+    let model: ModelClient =
+        { binding = modelBinding
+          respond =
+            fun _ _ ->
+                calls.Value <- calls.Value + 1
+
+                if calls.Value = 1 then
+                    firstStarted.TrySetResult() |> ignore
+                    firstReply.Task
+                else
+                    Task.FromResult(response "done" [] None) }
+
+    let delivered = ConcurrentQueue<SemanticSeq * string>()
+    let env = createEnv dir model tools delivered
+    let inbox = Channel.CreateUnbounded<AttributedInput>()
+    let running = Loop.run env inbox.Reader
+
+    inbox.Writer.TryWrite
+        { inputId = InputId "source:1"
+          principal = Principal "source"
+          content = [ Text "first" ] }
+    |> ignore
+
+    Expect.isTrue (firstStarted.Task.Wait(TimeSpan.FromSeconds 2.0)) "the first model attempt opened"
+
+    inbox.Writer.TryWrite
+        { inputId = InputId "source:2"
+          principal = Principal "source"
+          content = [ Text "steer the continuation" ] }
+    |> ignore
+
+    firstReply.SetResult(
+        response
+            ""
+            [ { tool = ToolName "continue"
+                args = ToolArgs "{}" } ]
+            None
+    )
+
+    inbox.Writer.Complete()
+    Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.0)) "the steered tool cadence reaches rest"
+    Expect.equal calls.Value 2 "queued steering is observed by the already-due continuation"
+
+    match semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event with
+    | [ Input _; Reply _; ToolResolved _; Input _; Reply _ ] ->
+        Expect.sequenceEqual
+            (modelAttemptRecords dir |> List.map _.basedOn)
+            [ SemanticSeq 1L; SemanticSeq 4L ]
+            "the continuation dispatch follows the admitted steering input"
+    | other -> failwithf "unexpected semantic history: %A" other
+
+let ``prequeued input joins the clean model frontier before dispatch`` () =
     let dir = tmpDir ()
     Store.init dir
     Store.createGenesis dir (genesis now0)
@@ -273,14 +346,14 @@ let ``prequeued inputs each wait for the preceding semantic cadence to rest`` ()
     inbox.Writer.Complete()
     Loop.run env inbox.Reader |> _.GetAwaiter().GetResult() |> ignore
 
-    Expect.equal calls.Value 2 "each admitted input owns one complete model cadence"
+    Expect.equal calls.Value 1 "one physical model attempt observes both already queued inputs"
 
     match semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event with
-    | [ Input _; Reply _; Input _; Reply _ ] ->
+    | [ Input _; Input _; Reply _ ] ->
         Expect.sequenceEqual
             (modelAttemptRecords dir |> List.map _.basedOn)
-            [ SemanticSeq 1L; SemanticSeq 3L ]
-            "queued ingress cannot advance a model-due frontier"
+            [ SemanticSeq 2L ]
+            "dispatch is based on the frontier after queued input admission"
     | other -> failwithf "unexpected semantic history: %A" other
 
 let ``an oversized model reply is committed only as a lossless view that fits the actual frame`` () =
@@ -466,8 +539,11 @@ let tests =
                     "input arriving during a model attempt waits until the observed reply commits"
                     ``input arriving during a model attempt waits until the observed reply commits``
                 testCase
-                    "prequeued inputs each wait for the preceding semantic cadence to rest"
-                    ``prequeued inputs each wait for the preceding semantic cadence to rest``
+                    "queued input joins the next clean frontier within a tool cadence"
+                    ``queued input joins the next clean frontier within a tool cadence``
+                testCase
+                    "prequeued input joins the clean model frontier before dispatch"
+                    ``prequeued input joins the clean model frontier before dispatch``
                 testCase
                     "an oversized model reply is committed only as a lossless view that fits the actual frame"
                     ``an oversized model reply is committed only as a lossless view that fits the actual frame``
