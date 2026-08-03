@@ -966,23 +966,22 @@ module Store =
         if blockingEffectCount connection transaction <> 0L then
             failwith "semantic work cannot overtake a blocking tool effect"
 
+    let private hasOpenModelAttempt (connection: SqliteConnection) (transaction: SqliteTransaction) =
+        use command = connection.CreateCommand()
+        command.Transaction <- transaction
+        command.CommandText <- "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE status='Open');"
+        Convert.ToInt64(command.ExecuteScalar()) = 1L
+
     let private inputAdmissionAvailableInTransaction (connection: SqliteConnection) (transaction: SqliteTransaction) =
         requireGenesis connection transaction
         let head = currentHead connection transaction
         let state = currentState connection transaction head
 
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-
-        command.CommandText <-
-            "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE based_on=@head AND status IN ('Failed','Interrupted'));"
-
-        parameter command "@head" head
-        let hasPause = Convert.ToInt64(command.ExecuteScalar()) = 1L
-
         match state.phase with
-        | Rest -> blockingEffectCount connection transaction = 0L
-        | ModelDue -> hasPause && blockingEffectCount connection transaction = 0L
+        | Rest
+        | ModelDue ->
+            not (hasOpenModelAttempt connection transaction)
+            && blockingEffectCount connection transaction = 0L
         | ToolsDue _ -> false
 
     let internal inputAdmissionAvailable (dir: string) =
@@ -994,7 +993,7 @@ module Store =
 
     let private requireInputAdmissionAvailable (connection: SqliteConnection) (transaction: SqliteTransaction) =
         if not (inputAdmissionAvailableInTransaction connection transaction) then
-            failwith "semantic input admission requires rest or a durable model pause"
+            failwith "semantic input admission requires a clean rest or model frontier"
 
     let checkInput (dir: string) (input: AttributedInput) : ExistingInput option =
         let inputId, principal, payloadDigest = inputIdentityAndDigest input
@@ -1339,11 +1338,7 @@ module Store =
         if blockingEffectCount connection transaction <> 0L then
             failwith "a model attempt cannot overtake a blocking tool effect"
 
-        use openAttempt = connection.CreateCommand()
-        openAttempt.Transaction <- transaction
-        openAttempt.CommandText <- "SELECT COUNT(*) FROM model_attempts WHERE status='Open';"
-
-        if Convert.ToInt64(openAttempt.ExecuteScalar()) <> 0L then
+        if hasOpenModelAttempt connection transaction then
             failwith "the current semantic step already has an open model attempt"
 
         use sameFrontier = connection.CreateCommand()
