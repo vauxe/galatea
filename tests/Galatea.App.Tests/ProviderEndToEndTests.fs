@@ -52,8 +52,8 @@ let private chatText text =
         """{"id":"chatcmpl_text","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":5}}}"""
     + sse "[DONE]"
 
-let private unsupportedChatStreamOptions =
-    """{"error":{"message":"Unsupported parameter: 'stream_options'.","type":"invalid_request_error","param":"stream_options","code":"unsupported_parameter"}}"""
+let private chatValidationFailure =
+    """{"error":{"message":"Invalid request.","type":"invalid_request_error","code":"invalid_request"}}"""
 
 let private chatRefusal text =
     sse (
@@ -686,6 +686,14 @@ let ``OpenAI Chat crosses the real HTTP and SSE boundary`` () =
             Expect.isTrue
                 (request.RootElement.TryGetProperty("messages") |> fst)
                 "the native request body crossed HTTP"
+
+            Expect.isFalse
+                (request.RootElement.TryGetProperty("store") |> fst)
+                "the generic wire omits optional provider storage controls"
+
+            Expect.isFalse
+                (request.RootElement.TryGetProperty("stream_options") |> fst)
+                "the generic wire omits optional stream metadata"
 
             Expect.isFalse
                 (request.RootElement.EnumerateObject()
@@ -1856,7 +1864,7 @@ let ``a transient provider failure does not redispatch an unproven-idempotent re
         Expect.equal requests.Count 1 "the adapter must not redispatch without provider idempotency proof")
 
 let ``OpenAI Chat request validation failure is never redispatched`` () =
-    withServer [ 400, unsupportedChatStreamOptions; 200, chatText "must not retry" ] (fun baseUrl requests ->
+    withServer [ 400, chatValidationFailure; 200, chatText "must not retry" ] (fun baseUrl requests ->
         let model =
             OpenAiChat.create "model" baseUrl "key" responseLimit (blobsIn ()) None None
 
@@ -1867,21 +1875,19 @@ let ``OpenAI Chat request validation failure is never redispatched`` () =
         Expect.equal requests.Count 1 "one model invocation sends exactly one inference request")
 
 let ``OpenAI Chat request validation failure pauses one durable attempt`` () =
-    withWiredChat
-        [ 400, unsupportedChatStreamOptions; 200, chatText "must not retry" ]
-        (fun dir _ delivered requests live ->
-            Expect.equal requests.Count 1 "one durable attempt sends exactly one inference request"
-            Expect.isEmpty delivered "a rejected request commits and delivers no reply"
-            Expect.equal live.block OperationalBlock.ModelPaused "the still-due model step is visibly paused"
+    withWiredChat [ 400, chatValidationFailure; 200, chatText "must not retry" ] (fun dir _ delivered requests live ->
+        Expect.equal requests.Count 1 "one durable attempt sends exactly one inference request"
+        Expect.isEmpty delivered "a rejected request commits and delivers no reply"
+        Expect.equal live.block OperationalBlock.ModelPaused "the still-due model step is visibly paused"
 
-            Expect.equal
-                (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
-                [ Input(Principal "tester", [ Text "remember this" ]) ]
-                "request rejection creates no semantic Reply"
+        Expect.equal
+            (semanticRecordsAfter dir (SemanticSeq 0L) |> List.map _.event)
+            [ Input(Principal "tester", [ Text "remember this" ]) ]
+            "request rejection creates no semantic Reply"
 
-            match (modelAttemptRecords dir |> List.exactlyOne).progress with
-            | ModelAttemptProgress.Failed _ -> ()
-            | progress -> failwithf "expected one failed model attempt, got %A" progress)
+        match (modelAttemptRecords dir |> List.exactlyOne).progress with
+        | ModelAttemptProgress.Failed _ -> ()
+        | progress -> failwithf "expected one failed model attempt, got %A" progress)
 
 let ``provider HTTP errors preserve status and bounded provider details without guessing semantics`` () =
     for status, body in
