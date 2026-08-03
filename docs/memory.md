@@ -1,249 +1,318 @@
-# Memory Design
+# State, Memory, and Context
 
-This note describes current App-owned memory and recall behavior.
-[README.md](../README.md#current-status) lists deferred work. Exact history
-reachability is a substrate invariant; curation and pinning are App policy.
+Durable agent state carries continuity across process, provider, and tool
+sessions. A thread is a persistent stream of related work within that state.
+Each model call receives a bounded context projected from the state.
 
-## Principle
+## Store
 
-The model-view boundary follows F1, F4, and I4 in
-[ARCHITECTURE.md](../ARCHITECTURE.md). Locally:
-
-- omitted frame content must remain reachable from authoritative history;
-- semantic history is the lossless semantic record;
-- the current memory set must rebuild from genesis plus journaled edits;
-- reads return real content or honest emptiness;
-- Runtime does not summarize or rank importance for the model.
-
-## Shape
-
-| representation | purpose |
-|---|---|
-| genesis baseline | Authoritative SQLite copy of the constitution and optional initial profile, including source provenance. |
-| semantic history | Append-only `Input`, `Reply`, and `ToolResolved` events: the agent's experience. |
-| operational records | Attempts, authority and catalog revisions, provider artifacts, delivery, and runtime failures. These are not agent experience. |
-| current memory set | App-owned map folded from the optional genesis profile and successful journaled edits. Pinned entries become standing material. |
-| projected messages | Append-order model view derived from complete semantic groups. |
-| recent window | Bounded tail assembled for the next model call. |
-
-SQLite genesis and semantic history determine the current memory set. Files
-under `memory/` are repairable, human-readable projections. Deleting, corrupting,
-or editing them cannot change the live frame or recall results.
-
-A correction must use a journaled memory tool call, so the previous value stays
-reachable in history. The call records the complete edit intent. The current set
-changes only when a `Returned` `ToolResolved` closes that exact call. App parses
-the recorded arguments with the same function used during execution and applies
-the edit at the terminal semantic record's commit time. This avoids a second
-result type with separate identity and recovery rules. After commit, App updates
-the live map and files; restart rebuilds both from the same fold.
-
-## Tools
-
-| tool | behavior |
-|---|---|
-| `remember` | Creates or updates one entry. Optional `id` selects the entry; optional `pin` controls whether it appears in every frame. |
-| `retire` | Removes an entry and its pin from the current set. History remains intact. |
-| `recall` | Reads current memory, semantic history, blobs, or provider artifacts through exact filters. |
-
-`remember` follows these rules:
-
-- Omitting `pin` preserves the pin of an existing entry. A new non-profile entry
-  defaults to unpinned. `profile` remains pinned.
-- Omitting `id` uses the lowercase SHA-256 address of the complete structured
-  content. Repeating identical content and pin state is a no-op; an explicit pin
-  change still applies.
-- A SHA-256-shaped ID cannot be rebound to different content.
-- Other explicit IDs are mutable opaque keys, not path fragments. They contain
-  only letters, digits, `_`, and `-`, with a bounded length.
-- Reserved ID `profile` is the pinned standing self-entry whenever it exists.
-  `pin:false` can unpin only non-profile entries.
-- If the resulting entry is pinned, App checks `FrameFit` before commit and
-  refuses an edit that would make the frame unschedulable.
-
-Galatea exposes no project-owned raw filesystem tool. Memory tools journal every
-accepted curation change. An owner-mounted MCP adapter is separate external
-reach.
-
-## Recall
-
-`recall` is exact and transparent. Continuations are exclusive positions in the
-current data, not fixed-snapshot cursors:
-
-| scope | order | continuation |
-|---|---|---|
-| current memory | memory ID | `afterId` |
-| semantic history | descending semantic sequence | `beforeSeq` |
-| blob text | Unicode-scalar offset | `offset` / `nextOffset` |
-| blob image | whole immutable image | no paging fields |
-| provider artifact | descending reply sequence | exact `replySeq` or `beforeSeq` |
-
-Concurrent changes may move later pages.
-History and provider-artifact searches make one bounded Store scan per call.
-Store first reads sequence and byte metadata for at most 4,096 candidates plus
-one look-ahead row. It selects the newest prefix under 1,048,576 cumulative
-stored UTF-8 bytes, then materializes only that prefix. These are fixed internal
-work bounds, not owner configuration.
-
-One complete durable record is the minimum progress unit. If the newest record
-alone exceeds the aggregate byte target, Store reads that record under its
-existing per-value admission bound and leaves older records behind the
-continuation. When a selected `ToolResolved` does not include its referenced
-`Reply` in the same prefix, Store may also read that one semantic dependency to
-recover the tool attribution. An exact artifact `replySeq` likewise reads one
-complete record.
-
-When candidates remain, the partial result includes `nextBeforeSeq` and
-`[scan limit reached]`. Repeating the same query with that exclusive
-`beforeSeq` continues from the boundary. Filters never require loading the
-complete ledger.
-
-Current-memory recall currently reads, filters, and orders the complete
-in-memory current set before truncating the result page. This source traversal
-has no finite envelope; a bounded result page alone does not make it bounded.
-[README.md](../README.md#current-status) tracks the corresponding implementation
-gap.
-
-Available filters are scope-specific:
-
-| scope | filters |
-|---|---|
-| current memory | `id`, `query`, `since`, `until`, `limit`, `afterId` |
-| history | `query`, `since`, `until`, `limit`, `beforeSeq`, `kind`, `source` |
-| provider artifact | `query`, `limit`, `beforeSeq`, `replySeq` |
-| blob | `hash`, `length`, `offset` |
-
-Current memory is the default scope. Malformed, unknown, contradictory,
-out-of-range, or scope-inapplicable fields are refused; they are never ignored
-or broadened.
-
-Results follow these rules:
-
-- Current-memory rows are ordered by ID and return exclusive `afterId` and
-  `nextAfterId` positions.
-- History rows are ordered by descending semantic sequence and include that
-  sequence. Filters apply before `limit`; pagination returns exclusive
-  `beforeSeq` and `nextBeforeSeq` positions.
-- Blob-bearing rows retain semantic sequence, part index, and the exact
-  content-addressed handle. `scope:blob` returns a supported image whole when no
-  paging fields are present. Text is bounded and returns `nextOffset`, never a
-  summary. An offset beyond the end is refused.
-- Provider artifacts are recalled separately by exact reply sequence or
-  exclusive cursor. Results include the complete model-view identity inputs and
-  provenance. They are operational artifacts, not semantic reply content.
-- No match returns an honest empty result.
-
-Under `scope:history`, each semantic event becomes one or more attributed
-records. Empty input, reply, and returned result still produce an explicit
-record. `kind` and `source` filters match these values:
-
-| kind | semantic event | source |
-|---|---|---|
-| `heard` | Idempotently accepted input. | Ingress-adapter principal. |
-| `said` | Model reply text. | `I` |
-| `called` | Model-authored tool call; text is its arguments. | Tool name. |
-| `noted` | Tool result. | Tool name. |
-
-Attempts, process lifecycle, authority, and delivery are operational evidence.
-They belong in status or owner diagnostics, not history recall.
-
-This note defines no semantic `search`. Do not add an embedding port without a
-concrete tool, backend, and authority contract.
-
-## Overflow
-
-Invariant I4 in [ARCHITECTURE.md](../ARCHITECTURE.md#invariants) owns elision
-between semantic groups and lossless blob projection. Locally:
-
-- Runtime keeps only the newest suffix of complete semantic groups that can
-  contribute to a frame. It never trims durable semantic history.
-- A trimmed view records the exact omitted prefix in semantic-sequence
-  coordinates.
-- Recovery validates history continuity and model-attempt references in bounded
-  pages; projection rebuilds stream over the store.
-- There is no fixed semantic-content threshold. Every input, model response,
-  and tool result is tested as an actual Core frame candidate before commit.
-
-## Furnishing
-
-App folds every pinned entry into opaque `StandingMaterial`. New and resumed
-model calls therefore receive standing facts without first calling `recall`.
-Core measures and orders this value but does not choose, parse, or edit memory.
-The owner-seeded profile remains pinned; the model controls other pins. Standing
-material is never trimmed or ranked.
-
-`FrameFit` uses one deterministic structural measure before provider IO:
-
-- Text leaves contribute their strict UTF-8 byte length. A length-prefixed field
-  with a value measure `n` contributes `digits(n) + 1 + n`, matching `n:value`.
-  The rule applies recursively to standing content, projected messages,
-  catalogs, tool data, and artifacts.
-- A frame is the sum of its system, elision, recent-history, and catalog
-  measures. Empty attributed structures still contribute their structure.
-- An image contributes its metadata plus the conservative weight
-  `4096 + 4 × byteLength`.
-- Accumulation saturates at `Int32.MaxValue + 1`, one sentinel above every legal
-  `FrameBudget`, so arithmetic overflow cannot look like a fitting frame.
-
-These measure units are neither tokens nor exact provider wire bytes. They are
-stable across platforms and require no provider tokenizer.
-
-For an external provider, `contextWindow × 3` establishes the hard frame
-capacity. After a call returns a valid provider input-token count, App updates
-one session-local cumulative ratio and projects the next preferred capacity as:
+One runtime-owned directory persists agent state. It contains both semantic
+records accepted by transitions and mechanical records needed to recover
+unfinished work:
 
 ```text
-floor(contextWindow × sum(frame measure) / sum(provider input tokens))
+store/
+  state.sqlite
+  content/
+  views/        # optional, generated
 ```
 
-The normalized input count includes provider-reported cache reads and writes;
-the separate cache fields remain an accounting breakdown of that total.
+`state.sqlite` is the store's authoritative index and transaction boundary. It
+stores the agent identity and schema version, the recorded seed and source,
+current profile, goals, and memory, history, pending events, and threads, model
+calls and their contexts, actions and recovery attempts, reminders, stable
+identities and revisions, resource accounting, and references to retained
+content. It does not store working-directory files, secrets, generated views,
+or disposable caches and logs.
 
-The preferred capacity is capped by the hard capacity and only influences how
-much optional recent history is projected. If it cannot contain all required
-material, Runtime retries assembly at the hard capacity. Missing, zero, or
-malformed usage metadata leaves the estimate unchanged; estimation never blocks
-semantic progress. Each spawned instance has its own calibration. The provider
-still decides whether the rendered request fits its actual token rules.
+SQLite lets one transition update related records atomically and concurrent
+runs detect conflicts. Recovery evidence remains distinct from accepted
+observations when runs share a store.
 
-This preferred capacity is volatile projection policy, not attempt lineage. The
-resulting `frameDigest` binds the exact assembled value. Before provider IO, the
-model attempt instead records the hard `admissionCapacityUnits` used to admit
-the response and any provider artifact; response handling cannot expand it.
+Exact retained values outside `state.sqlite` live as immutable
+content-addressed files under `content/`. Galatea durably writes and verifies a
+content file before committing its database reference. Publication and
+collection use one store-owned exclusion rule. A file becomes collectible only
+after it is unreachable at that boundary, protecting files being published or
+referenced by a concurrent commit. A referenced file that is missing or has the
+wrong digest makes recovery fail visibly.
 
-Provider continuation payloads are persisted as strict UTF-8 byte sequences,
-with separate digest and byte-length metadata. Runtime scans payload-free
-metadata newest-first and loads only compatible payloads whose aggregate raw
-length fits the frame capacity. The
-first compatible payload outside the capacity remains as a length-only cutoff.
-Core measures that cutoff while choosing the newest suffix of complete semantic
-groups, so a bounded read cannot silently remove a required continuation.
+Opening a store either supports its recorded schema, completes a verified
+crash-safe migration, or refuses without changing it. A store backup consists
+of a consistent database snapshot and the content it references. Backup
+creation pins that content until it is copied. Restore keeps the agent and
+operation identities and validates all references before any external IO.
 
-The progress reserve measures the canonical minimal lossless content handle,
-maximum semantic and elision coordinates, and maximum bounded `Principal`. It
-then admits the larger of the independently meaningful input and reply
-frontiers. App checks this reserve when admitting genesis, publishing a catalog,
-or changing pinned material. An unschedulable change is refused without changing
-memory.
+`views/` may expose generated Markdown views such as `profile.md`, `goals.md`,
+and selected memory. They are rebuildable projections. A requested edit enters
+through an ordinary event and accepted transition; direct file edits leave
+agent state unchanged.
 
-`FrameFit` does not perform provider-native tokenization or prove
-complete-request fit. Provider rejection leaves the model step due and
-preserves all content.
+SQLite may serialize short local commits; model calls, tool execution, and
+independent threads may still run concurrently.
 
-Only the recent tail shrinks to fit. A multi-tool reply reserves room for a
-minimal result for every accepted call. Each real result must preserve that
-complete semantic group. If even a handle-only candidate cannot fit, the
-operation stops without fabricating semantic history. Recent messages already
-carry the working context; it is not furnished separately.
+## Persistence
 
-For a returned memory edit, App derives the normalized edit from the recorded
-call and tests it against both the prospective pinned frame and the complete
-current candidate semantic group. The live map changes only after that exact
-`ToolResolved` commits. A fixed standing-frame reserve cannot replace this
-check.
+Any input, including a message, startup, reminder delivery, or operation
+change, becomes a pending event only after the runtime assigns a stable event
+identity and source, binds them to the exact content, reserves capacity, and
+durably records it. An external producer is acknowledged only after that
+commit. For input that may be redelivered, the deduplication key is the
+producer's upstream identity plus the runtime-owned identities of its
+interface, channel, and any authenticated principal. Repeating that key with
+the same content returns the existing admission; changing the content is a
+conflict.
 
-Blob address binding and read verification follow I4.
+Each model call, action, reminder, and reminder occurrence also has a stable
+identity. Before model IO, the runtime records the call and its exact context
+without accepting the event. The store's current dispatcher authorizes one
+recorded attempt; only that dispatcher may send it to the provider.
 
-A `spawn` child has separate curated memory. Parent memory is not shared
-implicitly. After successful rest and join, App deletes the scratch store. See
-[Joined Scratch Spawn](layout-and-config.md#joined-scratch-spawn).
+A validated proposal commits one transaction that accepts the event, records
+the state changes and action intents, closes the model call, and advances the
+affected revisions. Actions start only after that commit.
+
+Before accepting the proposal, the runtime verifies that the resulting required
+profile, goal identities, open work, and decision instructions can still fit a
+minimum next context. It also preserves capacity reserved for response,
+failure, uncertainty, and recovery records.
+
+Before external action IO, the current dispatcher validates the exact action
+and, under the shared restriction boundary, its current authority. It durably
+authorizes one attempt and reserves capacity for success, failure, or
+uncertainty. Its observation or uncertainty, status change, and any event
+requiring another decision are committed together.
+
+The exact model context exposes the revision of every current value it may
+change. A proposal that changes or retires an existing value must name that
+revision; a new goal or memory item receives a fresh runtime identity. Every
+commit also checks all revisions it read. Blind or stale changes are rejected,
+leaving the event pending for a new decision from current state.
+
+## History
+
+History records accepted events, committed transitions, actions, and
+observations in durable order. Each record keeps:
+
+- a stable identity;
+- a thread identity when applicable;
+- source;
+- time;
+- kind;
+- exact content, a content reference, or an explicit unavailable disposition.
+
+Source is runtime-owned provenance. It identifies the observing adapter and
+channel and, when available, the authenticated principal and assurance the
+adapter established. A display name or identity asserted inside content remains
+part of that content.
+
+History includes messages, replies, explicit state updates, tool calls, tool
+results, reminder deliveries, and visible failures. Operational diagnostics
+that cannot affect decisions or recovery may remain outside agent state.
+
+The order records commits. It does not imply causality between independent
+threads.
+
+A compact admission record remains for every admitted input even if retention
+later removes its detailed content or result. A repeated identity returns the
+existing status and any retained result; compacted detail is explicitly
+unavailable. It never creates a second logical event.
+
+History need not remain in model context or retain full detail forever.
+Compaction is an explicit state change and may retire detail only after no
+current view, pending event, open operation, active reminder, or recovery record
+depends on it. The committed change retains the event identity, source, kind,
+time, and the fact that detail is unavailable. The runtime may then collect
+exact content that no retained record references. A summary never silently
+replaces removed detail.
+
+## Threads
+
+A thread has a stable identity. It owns one ordered event stream, a default
+working directory, and its open operations. It does not own the agent's
+profile, goals, or memory, which are shared by all threads.
+
+A thread is active while it has due or in-progress work. Otherwise its
+identity, event position, and working directory remain, future input or a due
+reminder can resume it, and it does not consume active-thread capacity.
+
+Opening the same agent and selecting a thread resumes the same conversation or
+work stream. Recovery first restores the whole agent and its unfinished work;
+the next model context then selects the current shared state, bounded thread
+history candidates, unresolved operations, and the event that caused the
+thread to run.
+
+A session names the temporary lifetime of a process, provider conversation, or
+running tool. Provider continuation may be reused when it preserves the same
+logical context, but losing or replacing it does not lose the thread. A resumed
+thread uses the agent's current profile, goals, and memory; exact earlier
+model-call contexts remain recorded while their calls are retained.
+
+A thread accepts events in durable order and has at most one model decision in
+progress. Different threads may overlap; revision checks prevent one from
+silently overwriting shared state changed by another.
+
+A proposal may request one bounded internal continuation action for its thread.
+The resulting event's identity is derived from the committed transition, so
+recovery cannot create a duplicate. Each scheduling turn advances one bounded
+eligible event, action, reminder delivery, or recovery obligation, or records
+its blocker. Work becomes eligible when it is due and unblocked. Work on one
+item cannot consume every turn while another remains eligible. After a
+revision conflict, the event keeps its durable position and becomes eligible
+again from current state.
+
+## Reminders
+
+A reminder retains bounded content, its accepted schedule, and a reference to
+the thread and history position that created it. The runtime assigns its stable
+identity and source.
+
+When due, a reminder occurrence becomes an ordinary sourced input in its
+originating thread. Committing that input consumes a one-time reminder.
+Recurring reminders remain active until cancelled. Their delivery and recovery
+rules are defined by the [reminder tools](tool-interface.md#reminders).
+
+## Profile, Goals, and Memory
+
+Profile, goals, and memory are current views updated by explicit state changes
+in accepted transitions.
+
+- The profile is included in every model call for the persistent agent. A
+  [scratch subagent](subagents.md#scratch-subagents) gets a separate context
+  built from explicitly selected material.
+- Every such call includes current goal identities and a bounded selection of
+  goal content.
+- Memory candidates are selected by a declared bounded policy, exact reference,
+  or agent pinning.
+
+The agent may propose updating its profile and creating, updating, or retiring
+goals and memory. Existing values use the revision rule under
+[Persistence](#persistence). The accepted transition records the change and
+keeps the earlier event in history.
+
+Relationship memory should distinguish direct statements, observations, and
+inferences. Each inference keeps its confidence and uncertainty.
+
+Pinning makes an item a preferred context candidate. It cannot override the
+context limit. Profile and goals must remain compact enough to form an honest
+minimum context.
+
+## Exact Content
+
+Galatea retains exact bytes only when they belong to accepted history, are
+needed to recover unfinished work, or are explicitly retained for later
+recall. A working-directory file enters the store only through one of these
+retention conditions.
+
+Bounded retained content may remain inline in `state.sqlite`. Otherwise its
+exact bytes live under `content/` and state holds a content reference. The
+reference identifies bytes by digest, media type, and length and may carry a
+bounded preview. A preview, summary, OCR result, or transcription never
+impersonates the original content.
+
+Tool and model results remain sourced. Retention proves only that bytes were
+observed; their claims require separate evaluation.
+
+## Recall and Status
+
+`recall` searches retained history, memory, and content. It may filter by
+text, source, kind, identity, or time. Bounded results include a continuation
+cursor when more matches remain.
+
+Each result keeps its source and indicates whether it is exact, a preview, a
+summary, or unavailable after compaction.
+
+`status` reports a bounded current profile view and goal identities, active
+threads with their event positions and working directories, pending events,
+the latest accepted event, open operations, exhausted recovery attempts, active
+reminders, offered tools, and limits near exhaustion.
+
+Recall answers “what happened or was remembered?” Status answers “what is
+happening now?”
+
+## Summaries and Search
+
+A summary is editable memory with exact source references, a stated scope, and
+known omissions. It helps later decisions but does not replace exact content
+when exact content matters.
+
+Text indexes, embeddings, and relevance scores only find candidates. They do
+not change stored content, decide truth, or hide incomplete indexing.
+
+The agent may revise a summary after learning more. Revision does not erase the
+earlier summary or its effect on earlier decisions.
+
+## Model Context
+
+Before each model call, the context builder selects a bounded view containing:
+
+- the decision and proposal format;
+- the thread identity, event position, working directory, current profile, and
+  triggering event;
+- current goal identities, open operations, capabilities, and limits required
+  by the context contract;
+- bounded sourced candidates from goal content, history, and memory;
+- each omitted kind, its known range and count, and any available continuation
+  path.
+
+Selected prior inputs, accepted model outputs, and action results from the
+thread keep their recorded order and sources. Candidates from other threads
+remain explicitly sourced. The triggering event follows them. An adapter may
+resend this sequence or use provider continuation only when it preserves the
+same logical context.
+
+Selection is read-only and follows a declared bounded policy. The policy and
+its completeness metadata are inspectable. It does not change state, decide
+truth, or claim semantic relevance or materiality; the model judges the
+presented candidates and omissions. If it cannot form a valid context within
+the limits, the call does not start and the reason remains visible.
+
+Persisting a summary or other semantic compaction changes state and therefore
+uses the ordinary transition. A later call may use another model, retrieval
+result, or context without changing earlier history.
+
+Every included value keeps its source and kind. Profile and tool definitions
+remain structurally separate from messages, model output, memory, files, and
+tool results. This reduces accidental relabeling but cannot guarantee model
+obedience.
+
+The model-call record identifies the exact context and provider interaction.
+Recovery uses that record and never reconstructs an old call from current
+state.
+
+## Self-Inspection
+
+Every state item and tool definition Galatea supplies to the model keeps its
+source and is inspectable by the agent. This includes profile, goals, memory,
+threads, history, pending events, open operations, active reminders, omissions,
+and current capabilities and limits.
+
+It cannot inspect model weights, provider internals, hidden host secrets, or
+fully explain why a model generated a particular thought. The runtime reports
+these limits explicitly.
+
+## Recovery
+
+Recovery starts from the last committed transition. An incomplete local
+transaction changes nothing. Recovery validates the database, content
+references, current views, pending events, thread positions, resource
+accounting, open operations, and active reminders before another model
+decision.
+
+An unaccepted event remains pending. A rejected or uncommitted proposal changes
+no state. Recovery reconnects or reconciles the recorded model or action
+attempt; that attempt remains the sole recovery target. Recovery reuses
+completed results. Retrying an uncertain invocation or effect that may still
+run requires adapter evidence that doing so is safe. A due reminder occurrence
+creates one logical input; retries reuse its identity.
+
+An unrecoverable model response produces no proposal. Before another attempt,
+Galatea retains the possible provider work and settles the first attempt's
+reserved disclosure and spend at their known or worst-case amounts.
+
+Generated views, indexes, and caches may be rebuilt from retained state.
+Recovery never invents a missing result or replaces exact content with a
+summary.
+
+Context construction loads bounded metadata and selected content. Restarting
+does not require loading all retained history into memory.

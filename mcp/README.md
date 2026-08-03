@@ -1,8 +1,8 @@
 # Project MCP Servers
 
 This directory contains MCP servers shipped with Galatea. They are external
-adapters mounted through an `mcp` tool entry and remain outside both Runtime and
-Core.
+adapters mounted through an `mcp` tool entry and remain outside
+`src/Galatea.Runtime` and `src/Galatea.Core`.
 
 Each entry selects exactly one transport:
 
@@ -10,16 +10,20 @@ Each entry selects exactly one transport:
 - Streamable HTTP: absolute `url`.
 
 A stdio server is an unconfined local process with Galatea's privileges and
-instance-store reach. An HTTP endpoint is owner-trusted and outside Galatea's
-process boundary. Discovery and results are untrusted on both transports. Mount
-only servers, commands, and endpoints you trust.
+store access. An HTTP endpoint is host-configured and outside Galatea's process
+boundary. Discovery and results are untrusted on both transports. Mount only
+servers, commands, and endpoints you trust.
 
-When no durable tool effect awaits reconciliation, Galatea mounts servers
-synchronously at startup and publishes only successful discoveries. Otherwise
-it skips MCP mounting, so new reach cannot overtake the unresolved effect.
-Tools publish as `<prefix>_<tool>` under the
-[tool naming rules](../docs/layout-and-config.md#tool-access).
-The resulting catalog is fixed for the process lifetime.
+Mounting and tool publication follow
+[Tool Configuration](../docs/layout-and-config.md#tool-configuration). New MCP
+reach cannot overtake a conflicting unknown or running tool call, and only
+successful validated discoveries enter the offered tool set. Tools publish
+as `<prefix>_<tool>`.
+
+A provider-specific session exposed by one of these tools is a running tool
+call, not Galatea model continuity or agent state. Its adapter supplies the
+stable identity, limits, conflicts, and recovery rules.
+Core and Runtime do not depend on provider session semantics.
 
 ## Protocol
 
@@ -32,12 +36,12 @@ In-repository servers are standalone stdio JSON-RPC 2.0 processes:
 - each complete stdio request and response is limited to 16 MiB;
 - at most one tool call is active.
 
-Galatea also mounts owner-trusted Streamable HTTP endpoints. Responses may be
+Galatea also mounts host-configured Streamable HTTP endpoints. Responses may be
 JSON or `text/event-stream`. Both transports use the configured MCP call
 deadline. The client-side `maxResponseBytes` limit, 16 MiB by default, applies
 to one stdio message in either direction, one HTTP JSON response body, or the
 aggregate body of one HTTP SSE response. An oversized or malformed value fails
-as a whole; no partial value enters semantic history.
+as a whole; no partial value is accepted as tool evidence.
 
 On either transport, the client:
 
@@ -46,14 +50,11 @@ On either transport, the client:
 - bounds reverse requests and correlates each with its originating call.
 
 If an HTTP server rejects an expired session with 404, Galatea does not replay
-that call. The next owner-initiated call first creates a new session.
-
-Move the reusable module into a shared library when a second in-repository
-server needs it.
+that call. The next model-requested call first creates a new session.
 
 ## `Galatea.Mcp.ClaudeCode`
 
-This server wraps the owner's installed Claude Code CLI:
+This server wraps the Claude Code CLI installed on the host:
 
 - `claude` starts one task and returns the answer plus `session_id` and resolved
   `cwd` lines;
