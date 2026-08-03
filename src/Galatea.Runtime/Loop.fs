@@ -691,7 +691,7 @@ module Loop =
                     | Some binding -> return! invoke env live call binding
         }
 
-    let private drain env live =
+    let private drain env beforeModel live =
         let rec advance steps live =
             task {
                 let head = sequenceValue live.semanticState.head
@@ -715,7 +715,8 @@ module Loop =
                         let! next = executeNext env (report env live)
                         return! advance (steps + 1) next
                     | ModelDue ->
-                        let! next = callModel env (report env live)
+                        let! prepared = beforeModel live
+                        let! next = callModel env (report env prepared)
                         return! advance (steps + 1) next
             }
 
@@ -745,7 +746,7 @@ module Loop =
                     do! env.output.notify (InputRefused "principal/inputId was reused with different content")
                     return live
                 | None when not (inputAdmissionAvailable env live) ->
-                    do! env.output.notify (InputRefused "input cannot overtake active semantic cadence")
+                    do! env.output.notify (InputRefused "input admission requires a clean semantic frontier")
                     return live
                 | None ->
                     match Decide.decide live.semanticState (Input(input.principal, [])) with
@@ -833,6 +834,7 @@ module Loop =
         task {
             let! initial = recover env
             let mutable live = initial
+            let beforeModel live = Task.FromResult live
 
             for event in events do
                 match live.block with
@@ -845,11 +847,11 @@ module Loop =
 
                 let! accepted = acceptInput env live event
                 live <- accepted
-                let! drained = drain env live
+                let! drained = drain env beforeModel live
                 live <- drained
 
             if List.isEmpty events then
-                let! drained = drain env live
+                let! drained = drain env beforeModel live
                 live <- drained
 
             return report env live
@@ -901,14 +903,43 @@ module Loop =
         |> List.tryHead
         |> Option.map (fun (Instant wake) -> wakeDelay now wake)
 
+    let private acceptAvailableInputs env (inbox: ChannelReader<AttributedInput>) live =
+        task {
+            let! wake = dueWake env live
+            let mutable handledAny = Option.isSome wake
+            let mutable current = Option.defaultValue live wake
+            // Batch only the current snapshot so newly arriving input cannot postpone physical model dispatch.
+            let mutable remaining = if inbox.CanCount then inbox.Count else 1
+
+            while remaining > 0 do
+                let mutable ingress = Unchecked.defaultof<AttributedInput>
+
+                if inbox.TryRead(&ingress) then
+                    handledAny <- true
+                    let! accepted = acceptInput env current ingress
+                    current <- accepted
+                    remaining <- remaining - 1
+                else
+                    remaining <- 0
+
+            return if handledAny then Some current else None
+        }
+
     let private runFrom env (initial: LoopState) (inbox: ChannelReader<AttributedInput>) =
         task {
             let mutable live = initial
             let mutable running = true
             let mutable inboxOpen = true
 
+            let beforeModel live =
+                task {
+                    match! acceptAvailableInputs env inbox live with
+                    | Some accepted -> return accepted
+                    | None -> return live
+                }
+
             while running do
-                let! drained = drain env live
+                let! drained = drain env beforeModel live
                 live <- drained
 
                 match live.block with
@@ -916,7 +947,7 @@ module Loop =
                 | OperationalBlock.CadenceLimited _ -> running <- false
                 | OperationalBlock.Ready
                 | OperationalBlock.ModelPaused ->
-                    match! dueWake env live with
+                    match! acceptAvailableInputs env inbox live with
                     | Some accepted -> live <- accepted
                     | None when not inboxOpen -> running <- false
                     | None ->
@@ -954,12 +985,7 @@ module Loop =
                                 }
 
                         match readReady with
-                        | Some true ->
-                            let mutable ingress = Unchecked.defaultof<AttributedInput>
-
-                            if inbox.TryRead(&ingress) then
-                                let! accepted = acceptInput env live ingress
-                                live <- accepted
+                        | Some true -> ()
                         | Some false -> inboxOpen <- false
                         | None -> ()
 

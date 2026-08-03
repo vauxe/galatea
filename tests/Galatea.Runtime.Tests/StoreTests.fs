@@ -439,7 +439,7 @@ let ``input identity is bounded at the runtime boundary`` () =
         (AttributedInput.validate (invalid (String.replicate (InputId.maxUtf8Bytes + 1) "x")))
         "an unbounded input identity cannot become a database key"
 
-let ``input continuation requires a durable model pause`` () =
+let ``a clean model frontier admits attributed input before dispatch`` () =
     let dir = tmpDir ()
     let first = input "one" "first"
     let state1 = accepted State.initial (semanticInput first)
@@ -448,9 +448,10 @@ let ``input continuation requires a durable model pause`` () =
     let second = input "two" "second"
     let state2 = accepted state1 (semanticInput second)
 
-    Expect.throws
-        (fun () -> Store.commitInput dir 1001L second second.content state2 |> ignore)
-        "ModelDue alone is not evidence that input may bypass the owed model step"
+    Expect.equal
+        (Store.commitInput dir 1001L second second.content state2)
+        (InputCommitted(seq 2L))
+        "pending attributed input may join a model frontier that no physical attempt owns"
 
 let ``input identity is bound to the raw payload while semantic history stores the admitted view`` () =
     let dir = tmpDir ()
@@ -1649,8 +1650,8 @@ let tests =
                     "input identity is bounded at the runtime boundary"
                     ``input identity is bounded at the runtime boundary``
                 testCase
-                    "input continuation requires a durable model pause"
-                    ``input continuation requires a durable model pause``
+                    "a clean model frontier admits attributed input before dispatch"
+                    ``a clean model frontier admits attributed input before dispatch``
                 testCase
                     "input identity is bound to the raw payload while semantic history stores the admitted view"
                     ``input identity is bound to the raw payload while semantic history stores the admitted view``
