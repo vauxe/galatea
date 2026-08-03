@@ -1,58 +1,75 @@
 # Sandbox Boundary
 
-Galatea currently has no managed sandbox backend. This note describes the
-implemented trust boundary. [README Current Status](../README.md#current-status)
-alone owns the deferred status of a future backend.
+Sandboxing is a host execution boundary enforced outside the model tool
+interface. Each local execution adapter declares one mode: `managed` when it
+enforces the contract below, or `unconfined` otherwise.
 
-## Current Boundary
+`unconfined` execution is an explicit development mode. It is unsuitable for
+unattended use.
 
-A local process is arbitrary code running with the owner's OS identity. It can
-read files, inherit handles, use local IPC, start descendants, consume
-resources, and outlive a request. A sandbox counts as enforcement only when it
-constrains the complete process set at an OS boundary.
+Permission and confinement answer different questions:
 
-Until that boundary exists:
+- **permission** says which configured tool Galatea may call and what it may
+  disclose;
+- **confinement** limits what the resulting process can reach if it behaves
+  unexpectedly.
 
-- `run`, pipe-backed sessions, and stdio MCP are unconfined. A `run` config must
-  contain literal `unconfined: true`, making the missing boundary explicit.
-- Unconfined adapters can modify the instance store. Strong store integrity
-  begins only at an OS boundary; see I6 in
-  [ARCHITECTURE.md](../ARCHITECTURE.md#invariants).
-- Streamable HTTP MCP sends requests only to one owner-selected absolute
-  `http` or `https` URL and does not follow redirects. Platform DNS, address
-  selection, and TLS validation still apply. Galatea adds deadlines,
-  complete-response byte limits, protocol and session-ID validation, and exact
-  JSON-RPC correlation across initialization, discovery, calls, resources,
-  prompts, and SSE. It adds no IP allowlist, DNS pinning, or application
-  authentication. The endpoint and its effects remain owner-trusted.
-- `skill` reads only flat, direct, seekable files from one owner-selected live
-  directory. Its bounds and entry checks prevent accidental unbounded values;
-  Unix opens additionally refuse the final link atomically and cannot wait on a
-  FIFO peer. These checks do not confine hard links, mounts, filesystem races,
-  or the owner-trusted host.
-- Galatea rejects path-based `fs_*` tools. A path and root check cannot enforce
-  authority across links, hardlinks, mounts, and races. Any future OS boundary
-  must exclude every protected Galatea store through every supported alias.
-- An executor, container CLI, or remote runner is an adapter, not proof of
-  confinement. Its launcher is still either confined or unconfined. Status must
-  distinguish Galatea-enforced controls from controls supplied elsewhere.
+A working directory, normalized path, container command, remote runner, or host
+process identity does not by itself prove confinement.
 
-## Questions For A Future Backend
+## Unconfined Execution
 
-This section is not a design contract. Before implementation, a proposal must
-update `ARCHITECTURE.md` and answer these questions without weakening I2, I3,
-I5, I6, or I7:
+When local tools run with the
+[host process identity](layout-and-config.md), their reach is that identity's
+reach. Host identity defines permission with broad conflict scope. Confinement
+requires a stronger adapter boundary.
 
-- What exact authority profile is enforced, and how does an unsupported row
-  fail without falling back to unconfined execution?
-- How are every protected Galatea store and its supported aliases excluded?
-- What process set belongs to one call or stdio MCP mount, and what evidence
-  proves that the complete set stopped within a bounded cleanup deadline?
-- How do completed output, proven non-start, uncertain execution, partial
-  diagnostics, recovery, and authority changes map to existing attempt,
-  outcome, and quiescence facts?
-- How do `spawn` children and long-lived MCP servers receive separate boundary
-  identities and lifecycles?
+Target state integrity requires every model-invoked filesystem or process
+adapter to exclude the agent directory, runtime state, configuration, and
+credentials through every supported alias. Only adapters that enforce this
+separation provide the target state-integrity guarantee.
 
-Selecting a container CLI, remote runner, or API shape does not answer these
-questions by itself.
+The [model-facing local tools](tool-interface.md#local-tools) keep the same
+names and schemas across execution adapters.
+
+## Managed Execution
+
+An execution adapter may be called managed only when it:
+
+- validates the complete requested boundary before publishing tools;
+- refuses launch when it cannot enforce the requested boundary;
+- constrains the full process set, descendants, inherited handles, filesystem
+  aliases, local IPC, network reach, and retained resources covered by its
+  claim;
+- excludes the agent directory, state, configuration, and credentials through
+  every supported alias;
+- binds the exact boundary and implementation to each tool call;
+- bounds launch, interaction, output capture, stop, cleanup, and recovery;
+- reports uncertain outcomes and effects that may still run honestly;
+- recovers only the same owned resource after interruption.
+
+The adapter refuses every unsupported control. Different adapters may offer
+different boundaries while keeping the same model-facing tool schemas.
+
+## Files, Processes, and Services
+
+Path checks validate requests but do not confine symbolic links, hard links,
+mounts, or races. A managed adapter enforces reach at the actual filesystem
+boundary.
+
+The [`shell` tool](shell.md) and stdio MCP may create process trees. A session
+owns only the process set its adapter can identify and control. Deliberately
+detached work is outside the session unless the adapter still owns it. An
+interpreter exit does not settle such work; it remains `may_still_run`.
+
+A [subagent](subagents.md) follows the same rule. Separate directories, process
+names, or credentials do not prove that two agents cannot affect the same file,
+process, network target, or quota.
+
+HTTP MCP provides an external permission boundary. Managed execution adapters
+provide local confinement. URL validation, deadlines, response limits, and
+request correlation constrain Galatea's calls; they do not constrain the remote
+service or prove its results.
+
+Galatea does not infer protection from a launcher name or report a stronger
+boundary than the adapter proves.
