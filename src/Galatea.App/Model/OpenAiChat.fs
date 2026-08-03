@@ -250,11 +250,7 @@ module OpenAiChat =
                  box {| role = "system"; content = system |} :: msgs)
             |> List.toArray
 
-        [ "model", box model
-          "messages", box messages
-          "stream", box true
-          "stream_options", box {| include_usage = true |}
-          "store", box false ]
+        [ "model", box model; "messages", box messages; "stream", box true ]
         @ (match maxTokens with
            | Some n -> [ "max_tokens", box n ]
            | None -> [])

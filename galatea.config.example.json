@@ -5,7 +5,7 @@
 {
   "model": {
     // The active provider NAME selects a profile below. Each profile's `kind` selects the provider adapter:
-    //   "openai"           = OpenAI-compatible streamed Chat Completions with usage and store: false
+    //   "openai"           = portable OpenAI-compatible streamed Chat Completions
     //   "openai-responses" = OpenAI Responses request/response wire
     //   "anthropic"        = Anthropic Messages
     //   "openai-chatgpt"   = standard Codex Responses wire over an existing ChatGPT subscription session
@@ -35,9 +35,9 @@
       },
       "openai": {
         "kind": "openai",
-        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint. Every request streams, requests
-        // usage, and sends store: false. Galatea does not probe, downgrade, or retry a rejected request. Use
-        // openai-responses when the selected endpoint requires the Responses wire.
+        // Set a model id supported by your OpenAI-compatible Chat Completions endpoint. Every request streams and omits
+        // optional storage and stream-metadata fields; usage is recorded only when the endpoint supplies it. Galatea does
+        // not probe, downgrade, or retry a rejected request. Use openai-responses when the endpoint requires that wire.
         "model": "replace-with-openai-chat-model-id",
         "baseUrl": null,
         "keyEnv": "REPLACE_WITH_OPENAI_API_KEY_ENV",

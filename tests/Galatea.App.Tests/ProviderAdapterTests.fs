@@ -512,7 +512,7 @@ let ``Anthropic preserves adjacent tool-result and input messages for the provid
     Expect.stringContains body "tool_result" "the tool result is preserved"
     Expect.stringContains body "and now?" "the following user text is preserved"
 
-let ``the OpenAI Chat body uses one fixed compatibility contract`` () =
+let ``the OpenAI Chat body uses the portable compatibility contract`` () =
     let blobs = blobsTmp ()
     let msgs = (OpenAiChat.openAiMessages blobs [ userMessage "x" "hi" ]).Result
 
@@ -531,14 +531,18 @@ let ``the OpenAI Chat body uses one fixed compatibility contract`` () =
 
     Expect.equal
         fields
-        (Set.ofList [ "messages"; "model"; "store"; "stream"; "stream_options"; "tools" ])
-        "the request has one predictable streamed compatibility shape"
+        (Set.ofList [ "messages"; "model"; "stream"; "tools" ])
+        "the generic request contains only the portable fields Galatea needs"
 
-    Expect.isFalse (doc.RootElement.GetProperty("store").GetBoolean()) "provider-side storage is explicitly disabled"
+    Expect.isTrue (doc.RootElement.GetProperty("stream").GetBoolean()) "the adapter requests the streamed protocol"
 
-    Expect.isTrue
-        (doc.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean())
-        "streaming usage is requested so the runtime can use provider accounting"
+    Expect.isFalse
+        (doc.RootElement.TryGetProperty("store") |> fst)
+        "the generic compatibility wire does not assume provider-side storage controls"
+
+    Expect.isFalse
+        (doc.RootElement.TryGetProperty("stream_options") |> fst)
+        "the generic compatibility wire does not assume optional stream metadata"
 
     Expect.isFalse
         (doc.RootElement.TryGetProperty("prompt_cache_key") |> fst)
@@ -2566,8 +2570,8 @@ let tests =
                     "Anthropic preserves adjacent tool-result and input messages for the provider to combine"
                     ``Anthropic preserves adjacent tool-result and input messages for the provider to combine``
                 testCase
-                    "the OpenAI Chat body uses one fixed compatibility contract"
-                    ``the OpenAI Chat body uses one fixed compatibility contract``
+                    "the OpenAI Chat body uses the portable compatibility contract"
+                    ``the OpenAI Chat body uses the portable compatibility contract``
                 testCase
                     "tool-result images render natively where supported and stop on a text-only wire"
                     ``tool-result images render natively where supported and stop on a text-only wire``
