@@ -1,368 +1,275 @@
 # Architecture
 
-This is Galatea's design contract. Each kind of statement has one owner:
+This file defines Galatea's intended design.
 
-- This file owns the premises, derivation, progress contract, and numbered
-  invariants.
-- Types and tests own representation: `src/Galatea.Core/Types.fs` defines the
-  semantic algebra; `src/Galatea.Core/Decide.fs` defines transitions.
-- Notes under [docs/](docs/README.md) own subsystem mechanics and tunable limits.
-- [README.md](README.md#current-status) owns implementation status and deferred
-  work.
+- This file owns the goal and shared rules.
+- Subsystem notes under `docs/` own subsystem details.
+- [README Current Status](README.md#current-status) owns implementation status.
+- [SECURITY.md](SECURITY.md) owns current security claims.
 - [AGENTS.md](AGENTS.md) owns contributor workflow.
 
-## Summary
+## Goal
 
-Galatea lets independent model calls participate in one logical agent. Its
-identity and history are stored durably outside model-internal or provider-held
-state.
+Galatea is a persistent autonomous agent. It can form goals, learn from
+experience, keep commitments, understand people, and make sustained progress
+on complex problems. Each message enters as an event. The agent decides what to
+pursue and how to respond.
 
-The model chooses what to say and which offered tools to call. Galatea validates
-additions to semantic history, constructs bounded input for each model call,
-orders durable facts, and performs external work only with explicit owner
-permission while recording outcomes and uncertainty. This is a minimal agent
-substrate, not a workflow engine.
+## Facts
 
-## Terms
+- A model invocation has finite input and output capacity. It may fail or never
+  return.
+- The agent observes and affects the outside world only through interfaces,
+  which may fail. A returned value proves only what its interface guarantees.
+- Execution may stop at any point. A durable state commit and an arbitrary
+  external effect cannot be assumed to share one atomic transaction; the
+  effect may happen or continue without a definite local result.
+- Available storage, compute, and external capacity are finite at any time.
 
-| term | meaning |
-|---|---|
-| semantic history | The append-only `Input`, `Reply`, and `ToolResolved` events that define the agent's experience. |
-| genesis | The immutable initial record created before semantic history. It fixes the instance identity, constitution, and optional initial profile. |
-| operational record | Durable runtime evidence outside that experience, such as attempts, authority revisions, delivery state, and provider artifacts. |
-| instance store | One transaction domain containing one genesis, one semantic history, and their operational records. |
-| semantic frontier | The exact current head of semantic history to which new work and asynchronous results are bound. |
-| principal | A stable, non-secret identifier for a source or credential context presented at a boundary. It is not by itself proof of authentication. |
-| owner authority | Permission to disclose data, spend resources, or reach an external capability. |
-| model view (frame) | The complete attributed, bounded input assembled for one model call from genesis, standing material, the tool catalog, provenance, and projected semantic history. |
-| semantic group | One `Input`, or one `Reply` together with its following `ToolResolved` outcomes, treated as an indivisible unit when projecting a model view. |
-| standing material | Attributed, rebuildable non-history material furnished to every model view. |
-| due work | A model or tool step required by the current semantic state and not yet resolved by an accepted event. |
-| attempt | A durable operational record opened before provider or effectful-tool dispatch. It binds the proposed dispatch to its exact inputs and proves neither dispatch nor success. |
-| quiescence | Evidence that an ordered tool invocation cannot dispatch again or produce another observation. |
-| provider artifact | Operational continuation data bound to one exact provider, model view, and credential context. |
-| loop | The single writer that admits input, records attempts and outcomes, and advances due work. |
+Continuity must therefore survive individual model calls and process restarts.
+The design must operate within available capacity, trust observations only as
+far as their sources justify, and preserve uncertainty when an external effect
+cannot be determined.
 
-Code represents a model view as `ModelFrame`. `FrameBudget` is a deterministic
-upper bound supplied to assembly. A value can fit more than one such bound;
-`frameDigest`, not the bound, identifies the assembled value.
+## Design
 
-## First Principles
+The model makes semantic choices: what matters, what to say, what to pursue,
+and how experience changes its understanding. The runtime owns mechanical
+correctness: durable admission, validation, state commits, dispatch, conflict
+detection, recovery, and limit enforcement. The host supplies models, tools,
+credentials, and hard restrictions. The agent chooses its goals.
 
-### External facts
+Agent state changes only through a durable runtime commit. A validated agent
+transition accepts an event and may change the profile, goals, memory, and
+action intents. The runtime may otherwise advance only mechanical records
+required by committed calls, actions, reminders, limits, and recovery. Such a
+change may create a sourced event; it cannot add an accepted interpretation or
+alter a current semantic view.
 
-Galatea cannot change these boundary conditions:
+The raw store remains outside every model-invoked filesystem or process
+capability. Agent state is exposed only through bounded runtime interfaces. A
+deployment that cannot enforce this separation does not provide the target
+state-integrity boundary.
 
-- **F1 — Model-invocation boundary.** Each model call is conditioned on an
-  explicitly supplied view. Galatea cannot treat additional model-internal or
-  provider-held state as authoritative, portable, or recoverable continuity.
-  Returned content can evidence what crossed the boundary, not the truth of its
-  claims or hidden reasoning. Equivalent calls need not return equivalent
-  output.
-- **F2 — External-effect boundary.** Galatea cannot assume one atomic
-  transaction covering local state and an arbitrary provider, tool, delivery
-  channel, or external target. A request may take effect when its response is
-  lost, may continue after local cancellation, and may be non-idempotent or
-  irreversible. Attempt, observed response, target effect, content truth, and
-  quiescence are distinct facts.
-- **F3 — Execution boundary.** Volatile work can stop outside a successful
-  durable commit. Independently arriving inputs and completions can interleave;
-  local observation or admission order does not establish causality.
-- **F4 — Capacity boundary.** Model context, protocol values, memory, queues,
-  storage, and available execution time are finite, and demand may exceed them.
+Every input and observation keeps runtime-owned source information. The source
+identifies the observing interface and channel, plus any authenticated
+principal and assurance it actually established. An identity asserted only by
+content remains content.
 
-### Assumptions
+## State
 
-The contract is conditional on a small trusted base:
+Agent state is the durable information Galatea must preserve to make future
+decisions or recover unfinished work. If two different pasts could require
+different behavior under the same future `Event` and `Capabilities`, state
+preserves that difference.
 
-- **A1 — Local durability.** The host can provide atomic, durable commits for
-  local state under process interruption or crash within one transaction
-  domain.
-- **A2 — Trusted mechanism.** The local mechanisms that validate transitions,
-  serialize persistence, and guard external IO, together with selected
-  adapters, uphold their stated contracts. Model, provider, tool, and ingress
-  content remains untrusted data. A malicious owner, adapter, kernel, or host
-  is outside this contract.
-- **A3 — Owner control.** The owner controls the process identity,
-  configuration, credential sources, and the principals and grants presented
-  to Galatea. Their authenticity is an input to, not a result of, discovery.
+It has three logical parts:
 
-From these conditions Galatea chooses seven distinct safety obligations. A2
-underwrites all trusted enforcement; the table names the primary boundary each
-obligation protects:
+- **Current understanding and intentions:** profile, goals, and memory.
+- **Retained experience:** history.
+- **Unfinished work:** pending events, open operations, and active reminders.
 
-| obligation | primary boundary |
-|---|---|
-| **I1 — Semantic identity and admission** | F1, F3, and A1: preserve one identity and one retry-safe admission order outside the model. |
-| **I2 — Model dispatch** | F1, F2, F3, and A1: bind non-atomic provider spend and its response to exact durable intent. |
-| **I3 — Ordered tool effects** | F2, F3, and A1: keep result knowledge distinct from quiescence, without replay or overtaking. |
-| **I4 — Bounded, attributable model views** | F1 and F4: fit finite context while keeping every omission exact and reachable. |
-| **I5 — Explicit authority** | A3: prevent configuration, discovery, or one grant from widening another. |
-| **I6 — Durable truth, recovery, and delivery** | F2, F3, and A1: recover and deliver only from committed facts. |
-| **I7 — Visible finite work** | F4: bound growing live work and make exhaustion visible without claiming global quotas. |
+Storage may represent these logical parts differently. Events and current
+capabilities are inputs to a transition, while model context is a bounded
+projection of state.
 
-These obligations constrain mechanism, not semantic choice. Within owner
-authority and mechanical limits, the model chooses what to say, call, remember,
-or leave unfinished. Galatea does not perform semantic approval or completion
-judgment.
+The **profile** is the agent's current understanding of itself: personality,
+values, interests, abilities, limits, and uncertainties. **Goals** are current
+interests, questions, commitments, and work to revisit. A request becomes a
+goal only when the agent accepts it. Completing, deferring, or retiring a goal
+is an explicit agent judgment that retains its reason and relevant evidence.
+Unfinished operations retain their own status and recovery requirements.
 
-## Layers
+**Memory** is information the agent chooses to reuse, including experience,
+relationships, preferences, summaries, and exact references. The agent updates
+profile, goals, and memory explicitly; external content cannot change them
+directly, and the runtime does not decide their semantic meaning.
 
-The preceding responsibilities map to three implementation layers:
+**History** records inputs, replies, state updates, tool calls, results,
+reminder deliveries, and visible failures with stable identities and sources.
+Updating a current view never rewrites retained history.
 
-1. **Core** owns the semantic algebra and pure `decide`, `due`, and
-   `assemble` functions. It contains no IO, clock, provider, persistence, or
-   tool implementation.
-2. **Runtime** owns genesis, semantic and operational records, the recovery
-   snapshot, the single-writer loop, attempts, delivery, and recovery in one
-   transaction domain.
-3. **App** owns configuration, ingress, provider and tool adapters, authority,
-   process wiring, and derived state rebuilt from genesis and semantic history.
+**Pending events** are durably admitted occurrences awaiting acceptance by an
+agent transition. **Open operations** are model calls or actions that await
+dispatch, have an uncertain invocation outcome, or may still be running.
+**Active reminders** are self-authored future inputs whose one-time delivery
+remains pending or whose recurring schedule remains enabled.
 
-An optional management plane may own lifecycle, budgets, approvals, schedules,
-and orchestration. Those concerns do not enter Core.
+A **thread** is a stable relation over history and unfinished work. It groups
+one ordered event stream, a default working directory, and its open operations.
+Threads share the agent's profile, goals, and memory. A thread persists across
+process, provider, and tool sessions; a session is a temporary runtime
+resource. Threads belong to the same agent. Subagents use isolated model
+contexts, and operating-system threads are an implementation detail.
 
-## Runtime Shape
+Observations remain distinct from interpretations. A person's exact words, an
+inferred feeling, and confidence in that inference remain distinct facts.
+
+Large or non-text values may be stored separately as exact content-addressed
+objects. Their references remain part of the logical state. A preview provides
+only a bounded view of the referenced object.
+
+### Seed
+
+A new agent starts from:
 
 ```text
-adapter-attributed input
-  -> durable admission + Input
-  -> assemble model view -> open attempt -> provider IO
-       -> atomically accept Reply
-       -> execute each tool call in order
-            -> validate
-            -> if external IO is required, open attempt before dispatch
-            -> invoke -> atomically accept ToolResolved
-                 may still run -> retain ordering barrier -> reconcile only
-       -> call-free Reply -> no due work -> admit next input
-
-model failure/interruption -> durable pause -> explicit input may continue
+seed.md
 ```
 
-## Invariants
+`seed.md` describes the agent's starting character in free-form text and
+initializes the current profile. Its exact content is recorded in history.
+Requests become goals only through agent acceptance. Current capabilities
+supply permissions. Later profile changes require agent transitions.
 
-These seven safety obligations protect distinct failure domains. Implementations
-may share mechanisms across them, but removing an obligation would narrow the
-current contract. Types and tests own record shapes; README owns status;
-subsystem notes own mechanics and limits.
+Later seed-file edits do not silently change an existing agent. A person may
+propose a change through ordinary interaction; the agent decides whether to
+update its profile.
 
-### I1 — Semantic identity and admission
+## Agent Loop
 
-**Identity.** One agent is one immutable genesis plus one gapless, append-only
-semantic history. Only the pure transition function admits events. Committed
-events are never rewritten. Genesis must exist before semantic or
-recovery-driving records are used.
+Each agent decision is one transition:
 
-**Admission.** Runtime serializes admission and identifies retries by validated
-`(principal, inputId)` supplied by the ingress adapter plus payload digest. The
-admission record and semantic `Input` commit atomically. Ingress may report
-acceptance only after that commit. An exact retry reuses the existing fact;
-conflicting reuse is refused.
+```text
+transition(State, Event, Capabilities) -> Next State + Actions
+```
 
-Input is admitted only while no earlier semantic work is due, or explicitly
-after a persisted model pause. It cannot overtake prior model or tool work.
-Before the atomic commit, it is pending ingress, not accepted input.
+State carries continuity. `Event` is the pending occurrence selected for this
+decision. Capabilities describe the actions, permissions, and limits currently
+available. The model proposes explicit state changes and actions. The runtime
+validates the proposal, builds and commits the complete transition, then
+executes the actions.
 
-Durable sequence records admission order. It does not claim causal order between
-independent senders.
+Actions are committed in `Next State` before dispatch. The `+ Actions` in the
+formula denotes the committed work that the runtime dispatches.
 
-**No hidden history.** Standing material, tool catalogs, attempts, provider
-artifacts, and projections are attributed inputs or operational evidence. They
-never become hidden semantic events.
+A reply is an outbound action. Its committed intent binds the exact content,
+destination, thread, and stable delivery identity. The reply intent and the
+observed delivery outcome are separate facts.
 
-### I2 — Model dispatch
+Galatea repeats one cycle:
 
-**Completion.** A due model step remains due until one `Reply` commits. At most
-one reply advances a semantic frontier.
+```text
+State + Event + Capabilities
+  -> build bounded context
+  -> model proposal
+  -> validate and commit
+  -> Next State + Actions
 
-**Attempt.** Before provider IO, Runtime records a durable attempt bound to:
+Actions -> dispatch, execute, or recover -> Results
+Operation change requiring judgment -> Event
+Explicit continuation -> Event
+State + Event + Capabilities -> next transition
+```
 
-- the current semantic frontier,
-- the exact frame digest and the hard response-admission capacity,
-- the selected model, provider, credential principal, and authority,
-- the offered tool catalog and its selected implementation and authority
-  context.
+An occurrence becomes an event only after the runtime assigns its stable event
+identity, binds its source and bounded exact content, reserves capacity, and
+durably admits it. An external sender is acknowledged only afterwards. For
+input that may be redelivered, the producer's identity is interpreted only
+within the runtime-owned identities of its interface, channel, and any
+authenticated principal recorded in the source. Repeating that scope,
+producer identity, and content returns the existing admission, while changing
+the content is a conflict. A compact admission record remains even if retention
+later removes the detailed content or result.
 
-A session-local projection preference is not a durable dispatch fact. It may
-change which frame is assembled; the frame digest binds that result. The
-recorded admission capacity is fixed before IO and bounds response and provider
-artifact acceptance.
+Before model IO, the runtime records the call and exact context without
+accepting the event. The store's current dispatcher authorizes one recorded
+attempt; only that dispatcher may send it to the provider. If the model fails,
+the runtime records the failure and leaves the event pending. If a proposal is
+rejected, no transition is committed; the reason remains visible and the event
+stays pending for another attempt.
 
-A response commits only against that still-open attempt and an unchanged
-semantic frontier. Every other dispatch fact remains fixed by the attempt.
+A transition is rejected if its resulting required state cannot fit an honest
+minimum next context or if it would consume capacity reserved to record
+failure, uncertainty, and recovery.
 
-**Retry.** Redispatching the same due model step requires durable attempt
-identity, stale-completion rejection, and visible repeated spend. Without them,
-failure or interruption pauses the model step instead of redispatching.
+Any committed operation change that includes an invocation outcome, terminal
+action result, or effect-settlement change creates one deduplicated event.
+Other observations from running work create an event only when they match a
+mechanical notification rule committed with the action; the runtime never
+decides semantic relevance. To continue without outside input, a proposal may
+request one bounded internal action that creates a continuation event for the
+same thread. An unfinished goal alone does not create a busy loop.
 
-**Acceptance.** Runtime accepts a provider response all-or-nothing. The `Reply`,
-attempt closure, and optional provider artifact association commit atomically.
-A response calling an unpresented tool contract is refused.
+A reminder is durable self-authored content scheduled to become a later input.
+When it is due, it becomes an event and leaves the future decision to the agent.
 
-The credential principal is fixed by the recorded dispatch context. A provider
-artifact is valid only for that same provider, model view, and credential
-context.
+On each scheduling turn, the runtime advances one bounded eligible event,
+action, reminder delivery, or recovery obligation, or records why it cannot.
+Repeated work on one item cannot consume every turn while another is eligible.
+Work becomes eligible when it is due and unblocked. This is mechanical
+fairness; it leaves goal priority to agent judgment.
 
-### I3 — Ordered tool effects
+The agent sleeps when no event, action, or recovery work is due. Reaching a
+limit leaves affected work visible. Neither exhaustion nor sleep proves that a
+goal is complete.
 
-**Order.** Every model-authored external action is a `ToolCall` from an accepted
-reply. Calls in one reply are unconditional, non-transactional, and serial.
-No later call or model step overtakes pending work. Provider invocation,
-ingress, delivery, and cleanup are operational work, not fictional tool calls.
+## Model Call
 
-**Classification.** Trusted App code classifies each selected tool
-implementation as immediate or effectful. An immediate handler opens no effect
-attempt and changes at most rebuildable state. An effectful handler performs a
-side-effect-free preflight. Before external IO, Runtime atomically validates the
-recorded call, implementation identity, offered catalog, and authority, then
-opens an attempt.
+Before each model call, Galatea builds a bounded context for one thread from
+the current `State`, `Event`, and `Capabilities`. It states the decision to
+make and the proposal format, applies a declared bounded selection policy, and
+describes each omitted kind, its known range and count, and any available
+continuation path. The runtime does not claim to know semantic relevance or
+materiality.
 
-Trusted adapters must uphold these rules; type signatures alone cannot prove
-adapter behavior.
+Context selection is read-only. Each item keeps its source and kind. Every state
+item and tool definition Galatea supplies to the model is inspectable by the
+agent. External content remains data even when it contains instructions.
 
-**Evidence.**
+The model may propose named state changes and actions. The proposal changes
+nothing until validated against current state and committed. Observations and
+action results enter as sourced events. Goal completion requires separate
+evidence and agent judgment.
 
-- `Returned` proves that the adapter completed and supplied content.
-- `Refused` proves that no effectful target was dispatched. Boundary
-  validation, side-effect-free preflight, or an immediate handler may already
-  have run.
-- `Uncertain` records missing proof after an attempt opened.
+Before provider IO, Galatea reserves bounded context, response, disclosure,
+time, and spend capacity. A lost response produces no proposal. Its possible
+provider work and worst-case charge remain accounted for before another model
+attempt may begin.
 
-No outcome proves returned content true.
+Provider state may optimize calls, but agent continuity and semantic facts do
+not depend on it.
 
-**Quiescence.** The semantic outcome and the operational stop state are
-independent. `MayStillRun` keeps a durable ordering barrier even after
-`ToolResolved` commits. Only adapter-specific evidence establishes
-`ProvenStopped`.
+## Actions
 
-Reconciliation stays bound to the recorded implementation and authority
-context. It never redispatches, substitutes an implementation, or invents
-output. App-owned derived state changes only after the matching semantic
-outcome commits and remains rebuildable from genesis and history.
+Every outward effect proposed by a model is an action, including reply delivery
+and tool calls made inside a subagent. A committed action assigns work to the
+runtime. Evidence of its intended effect comes from observed outcomes.
 
-### I4 — Bounded, attributable model views
+The dispatcher is the runtime role that sends recorded provider calls and
+actions. One dispatcher at a time owns that role for a store, but it may run
+independent work concurrently. A replacement cannot dispatch until the former
+dispatcher is prevented from sending further work.
 
-Every model view contains:
+Before action IO, the dispatcher validates the exact request, conflicts, and
+limits. It checks current permission and durably authorizes one attempt under
+the same boundary that serializes restriction changes, while reserving capacity
+for the result or uncertainty. That authorization is the boundary between
+blocked and possibly sent. Revocation prevents later authorization but cannot
+undo an authorized attempt; recovery remains bound to the authority and adapter
+recorded for that attempt.
 
-- genesis,
-- standing material supplied by App,
-- the offered tool catalog,
-- provenance and elision metadata,
-- the newest complete semantic groups that fit the explicit deterministic
-  budget.
+An action records two separate facts:
 
-Elision happens only between semantic groups. It records the exact omitted
-sequence range and keeps that range available through attributed, bounded
-retrieval.
+- **Invocation outcome:** the interface returned, refused the request before
+  effect, or left the outcome uncertain.
+- **Effect settlement:** the action is proven stopped, or it may still run.
 
-Semantic admission is lossless-or-stop. Oversized content is first published
-and verified as a typed, content-addressed blob. The semantic event then uses an
-attributed preview and exact handle. Publication always precedes a durable
-reference. If verification fails, or even the smallest honest representation
-does not fit, nothing commits.
+A returned value proves only what the interface observed. It does not prove
+that the content is true or that a higher-level goal is complete. A process
+exit, lost response, or exhausted recovery limit does not by itself prove that
+all resulting work stopped.
 
-Provider rendering preserves accepted content, order, and attribution,
-including empty turns. If a provider cannot represent accepted content, the
-attempt fails instead of deleting it.
+Recovery addresses the same action or running handle. Repetition is allowed
+only when the adapter can deduplicate the stable identity or prove it safe.
+Uncertain outcomes and effects that may still run remain sourced and visible
+and keep their conflict scope. Finite recovery may stop automatic polling, but
+it never erases uncertainty or authorizes a replacement.
 
-### I5 — Explicit authority
+A tool is an interface offered through `Capabilities`; a tool call is an
+action. Its contract bounds input and output and declares effects and recovery.
+Safety properties used for permission, concurrency, or repetition come from
+the host or a trusted adapter, never from untrusted discovered content.
 
-Selecting a role furnishes only the local inputs allowed by the
-[documented role layout](docs/layout-and-config.md#boundaries). Choosing a
-project or store location grants no provider disclosure, credential, process,
-general filesystem, or remote reach. Provider authority and tool authority are
-separate owner-selected domains. Configuration and discovery must not widen a
-selected scope implicitly.
-
-Configuration and discovery produce candidates only. App validates the offered
-contract, selected implementation identity, and authority before catalog
-publication and again immediately before external IO. Invalid or ambiguous
-candidates are not published. If any of those facts differ from the accepted
-dispatch context, the call is blocked.
-
-Role-local inputs are bounded by the documented role layout. Any live
-procedure-document source outside that layout requires an explicit absolute
-path in owner configuration.
-
-### I6 — Durable truth, recovery, and delivery
-
-**Store.** The instance store is the only transaction domain for genesis,
-semantic history, and operational facts. Exactly one cooperating writer
-serializes changes, and every state-dependent commit is conditional on the
-current semantic frontier. Creation commits complete schema and identity
-atomically or remains safe to retry.
-
-Immutable blobs may live beside the store. Runtime recovery snapshots and
-App-owned derived state are rebuildable projections; they have no independent
-authority.
-
-**Recovery.** Recovery validates the recorded semantic frontier and operational
-references before work. Repairs are fenced by store identity and semantic
-frontier. Recovery never redispatches an open operation: model attempts become
-interrupted; unresolved effects remain reconcile-only.
-
-**Delivery.** Reply delivery begins only after semantic commit. Delivery is
-at-least-once and uses semantic sequence as its deduplication key.
-
-### I7 — Visible finite work
-
-Every supported live operation whose input, output, wait, or retained working
-set can grow without bound has an explicit finite envelope. These envelopes
-cover at least:
-
-- model-view projection and other traversal of growing derived state,
-- each ingress item and ingress queue,
-- each complete protocol value,
-- each bounded interaction with a provider, tool, or continuing process,
-- due work advanced in one loop pass.
-
-A complete protocol value fails as a whole on overflow or invalid encoding.
-Bounded queues apply backpressure instead of accumulating without limit. A
-bounded result is insufficient if producing it first materializes an unbounded
-source.
-
-Exhaustion appears as backpressure, refusal, failure, a retained barrier, or a
-pause. Due semantic work stays due. These controls provide mechanical safety,
-not semantic approval or total spend, store-growth, or process quotas. A process
-may intentionally continue beyond one bounded interaction only under explicit
-process authority; its lifetime is not misrepresented as the call deadline.
-
-## Progress Contract
-
-Safety does not imply task completion. While the instance store and selected
-adapters remain available and no retained effect barrier applies, the loop must
-either advance due work or expose a refusal, failure, pause, or exhaustion of a
-finite work bound. It must not silently abandon accepted semantic work.
-
-This contract promises visible disposition, not fair external scheduling,
-successful tools, a correct answer, or Runtime judgment that a task is
-complete.
-
-## Trust Boundaries
-
-Owner authority constrains what Galatea may disclose or invoke; it is not an OS
-confinement boundary. Selected adapters remain part of the trusted mechanism
-(A2) and execute within whatever isolation their mechanism actually provides.
-See [SECURITY.md](SECURITY.md), [docs/sandbox.md](docs/sandbox.md), and
-[docs/layout-and-config.md](docs/layout-and-config.md) for current mechanisms
-and enforcement limits.
-
-## Non-Goals and Honest Limits
-
-Galatea does not promise:
-
-- truth of model prose, verified tool claims, or access to model internals;
-- exactly-once external effects, automatic compensation, or blind retry;
-- perfect model recall merely because history remains reachable;
-- semantic approval, hidden summaries, runtime persona, or completion judgment;
-- shared writable history, transparent fork merging, active-active failover,
-  workflows, supervisors, agendas, mailboxes, or implicit parallelism;
-- rollback of a world that has already observed effects;
-- protection from a malicious provider, tool adapter, kernel, owner, or
-  compromised host;
-- infinite capacity or global quotas for total spend, store growth,
-  children, or processes.
-
-Deferred boundary work is tracked in
-[README.md § Current Status](README.md#current-status). Items listed there do not
-extend this contract.
+Only independent, non-conflicting actions may run concurrently within available
+limits.

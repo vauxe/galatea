@@ -2,52 +2,30 @@
 
 This file defines contributor and agent workflow. It is not a design spec.
 
-Read in this order:
+For ordinary implementation and review work, read:
 
-1. [ARCHITECTURE.md](ARCHITECTURE.md) — rationale, terms, and invariants.
+1. [ARCHITECTURE.md](ARCHITECTURE.md) — rationale, state model, and transition contract.
 2. [README.md](README.md) — overview and implementation status.
-3. [docs/README.md](docs/README.md) — subsystem notes.
 
-## Working Contract
+Then read only the relevant subsystem notes under `docs/`.
 
-Architecture has one owner. Before changing `decide`, `due`, `assemble`, the
-store, admission, dispatch, tool effects, authority, or recovery, read and
-preserve the numbered [invariants](ARCHITECTURE.md#invariants).
-
-Do not restate those invariants in another authoritative document. A faithful
-localization mirror may translate them, but must identify English
-`ARCHITECTURE.md` as the sole design contract. Add a new cross-cutting rule to
-`ARCHITECTURE.md` and refer to its number. Put subsystem mechanics and tunable
-limits in the owning note under `docs/`. Put implementation status only in
-[README.md](README.md#current-status).
-
-The architecture's
-[non-goals](ARCHITECTURE.md#non-goals-and-honest-limits) are also binding. Keep
-them out of Core.
-
-## Code Boundaries
+## Current Code Map
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | Semantic algebra and pure `assemble`, `decide`, and `due`. |
-| `src/Galatea.Runtime` | Single-writer loop, instance store, attempts, persistence, and serialization. |
-| `src/Galatea.App` | Owner config, ingress, provider and effect adapters, built-ins, MCP mounting, `spawn`, and process wiring. |
-| `mcp/` | Project-owned external MCP adapters; outside both Runtime and Core. |
-| `seed/` | Runtime seed material; not developer documentation. |
+| `src/Galatea.Core` | Pure record transitions, pending-work rules, and model-context construction. |
+| `src/Galatea.Runtime` | Single-writer loop, store, attempts, persistence, recovery, and serialization. |
+| `src/Galatea.App` | Host configuration, input, provider, tool, and output adapters, permissions, built-ins, MCP mounting, `spawn`, and process wiring. |
+| `mcp/` | Project-owned external MCP adapters; outside `src/Galatea.Runtime` and `src/Galatea.Core`. |
+| `seed/` | Agent seed material; not developer documentation. |
 | `docs/` | Detailed subsystem notes; not first-read entry points. |
-
-Prefer removing a concept to adding machinery. Put each change in the layer
-that owns its behavior.
 
 ## Documentation
 
-- Write authoritative developer docs and code comments in neutral,
-  mechanism-focused English. A localization mirror may translate ordinary
-  prose while preserving exact code, API, config, path, and type identifiers.
-- Use [defined terms](ARCHITECTURE.md#terms). Do not invent synonyms or use
-  gendered or anthropomorphic developer prose.
+- Use plain, direct English in authoritative developer docs and code comments.
+  Prefer short sentences and common words. State the rule before its reason.
 - `seed/constitution.md` may use first-person agent text because it is seed
-  material. It is not an implicit Runtime default.
+  material. It is not an implicit process default.
 - Keep entry points and policy at the repository root. Put secondary design
   notes under `docs/` and subsystem docs beside their subsystem.
 
@@ -111,11 +89,12 @@ servers. If restricted sandboxing causes `TcpListener` to report
   `--treat-as-error`; other findings remain warnings. The same job checks
   Fantomas.
 
-## Secret And Config Rules
+## Secrets And Configuration
 
 Provider API keys come only from environment variables named by `keyEnv`.
 `openai-chatgpt` and `openai-chatgpt-lite` use the non-key authentication path;
-see [Provider Authority](docs/layout-and-config.md#provider-authority).
+see the [Current Quick Start](README.md#current-quick-start) and
+[configuration example](galatea.config.example.json).
 
 Galatea never discovers project-local config implicitly. An explicitly selected
 `--config` file must contain secret names, never raw secrets.

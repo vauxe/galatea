@@ -1,8 +1,9 @@
 # Contributing
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) for the design contract and
-[AGENTS.md](AGENTS.md) for workflow, build, test, and run instructions. Treat a
-code/document mismatch as a bug: correct whichever side is wrong.
+[AGENTS.md](AGENTS.md) for workflow, build, test, and run instructions. Code
+must match implemented contracts. A gap from the target design is valid only
+when [README Current Status](README.md#current-status) records it.
 
 ## Before A Commit
 
