@@ -1,221 +1,126 @@
 module Galatea.Core.PropertyTests
 
+open System.Globalization
 open Expecto
 open FsCheck
-open Galatea.TestSupport
 open Galatea.Core
+open Galatea.TestSupport
 
-let private fitContract name =
-    { name = ToolName name
-      contractDigest = Digest("contract:" + name) }
-
-let private fitCall name =
-    ReplyPart.ToolCall(fitContract name, ToolArgs "{}")
-
-let private fitInput text =
-    Input(Principal "person", [ Text text ])
-
-let private fitReply text = Reply [ ReplyPart.Content(Text text) ]
-
-let private fitResult replySequence callIndex text =
-    ToolResolved(ToolCallId(SemanticSeq replySequence, callIndex), ToolOutcome.returned [ Text text ])
-
-let private candidateHistories oldText newText =
-    [ [ fitInput oldText; fitReply "old reply" ], [ fitInput newText ]
-      [ fitInput oldText ], [ fitReply newText ]
-      [ fitInput "go"; Reply [ fitCall "work" ] ], [ fitResult 2L 0 newText ]
-      [ fitInput "go"
-        Reply [ fitCall "first"; fitCall "second" ]
-        fitResult 2L 0 oldText ],
-      [ fitResult 2L 1 newText ]
-      [ fitInput "go"; Reply [ fitCall "work" ]; fitResult 2L 0 oldText ], [ fitReply newText ] ]
-
-let private emptyCatalog =
-    { revision = CatalogRevision "empty"
-      tools = [] }
-
-let private emptyGenesis = { constitution = [] }
-let private emptyStanding = StandingMaterial []
-
-let private prepare budget genesis standing catalog events =
-    events
-    |> Assemble.HistoryWindow.ofEvents budget
-    |> Assemble.prepareWindow genesis standing catalog
+let private requireOk =
+    function
+    | Ok value -> value
+    | Error error -> failtestf "expected valid identity: %A" error
 
 let tests =
     testList
         "Galatea.Core.PropertyTests"
         [ testList
               "unit"
-              [ testPropertyWithConfig fsConfig "decide is total" (fun (state: State) (event: Event) ->
-                    Decide.decide state event |> ignore
-                    true)
-
-                testPropertyWithConfig
+              [ testPropertyWithConfig
                     fsConfig
-                    "an accepted decision advances exactly one semantic sequence"
-                    (fun (state: State) (event: Event) ->
-                        match Decide.decide state event with
-                        | None -> true
-                        | Some accepted ->
-                            let (SemanticSeq before) = state.head
-                            accepted.head = SemanticSeq(before + 1L))
+                    "stable identity derivation is deterministic"
+                    (fun (first: int64) (second: int64) ->
+                        let material =
+                            [ first.ToString(CultureInfo.InvariantCulture)
+                              second.ToString(CultureInfo.InvariantCulture) ]
 
-                testPropertyWithConfig fsConfig "only ToolsDue projects a tool call" (fun (state: State) ->
-                    match state.phase, Decide.nextToolCall state with
-                    | ToolsDue _, Some _ -> true
-                    | (Rest | ModelDue), None -> true
-                    | _ -> false)
+                        AgentId.derive material = AgentId.derive material)
 
-                testPropertyWithConfig
-                    fsConfig
-                    "every fitted prompt respects its complete budget"
-                    (fun (PositiveInt units) (events: Event list) ->
-                        match Assemble.assemble { units = units } emptyGenesis emptyStanding emptyCatalog events with
-                        | Fit prompt -> Assemble.frameMeasure prompt <= int64 units
-                        | Overflow _ -> true)
+                testCase "identity derivation preserves field boundaries" (fun () ->
+                    let left = AgentId.derive [ "ab"; "c" ] |> requireOk
+                    let right = AgentId.derive [ "a"; "bc" ] |> requireOk
 
-                testPropertyWithConfig
-                    fsConfig
-                    "bounded history assembly is identical to full-history assembly"
-                    (fun (NonNegativeInt budgetSeed) (events: Event list) ->
-                        let budget = { units = budgetSeed % 6000 }
+                    Expect.notEqual
+                        (AgentId.toText left)
+                        (AgentId.toText right)
+                        "different canonical fields cannot collapse to one identity")
 
-                        let window = Assemble.HistoryWindow.ofEvents budget events
-
-                        Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog window = Assemble.assemble
-                            budget
-                            emptyGenesis
-                            emptyStanding
-                            emptyCatalog
-                            events)
-
-                testPropertyWithConfig
-                    fsConfig
-                    "incremental bounded history is identical to one-pass construction"
-                    (fun (NonNegativeInt budgetSeed) (events: Event list) ->
-                        let budget = { units = budgetSeed % 6000 }
-
-                        let incremental =
-                            (Assemble.HistoryWindow.empty budget, events)
-                            ||> List.fold (fun window event -> Assemble.HistoryWindow.append event window)
-
-                        let onePass = Assemble.HistoryWindow.ofEvents budget events
-
-                        let incrementalFrame =
-                            Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog incremental
-
-                        let onePassFrame =
-                            Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog onePass
-
-                        incrementalFrame = onePassFrame)
-
-                testCase "bounded history discards a prefix that can never re-enter a frame" (fun () ->
-                    let budget = { units = 1000 }
-
-                    let events =
-                        List.init 10_000 (fun index -> fitInput (sprintf "%05d-%s" index (String.replicate 1000 "x")))
-
-                    let window = Assemble.HistoryWindow.ofEvents budget events
+                testCase "identity kinds are domain separated" (fun () ->
+                    let material = [ "same-runtime-seed" ]
+                    let agent = AgentId.derive material |> requireOk |> AgentId.toText
+                    let thread = ThreadId.derive material |> requireOk |> ThreadId.toText
+                    let event = EventId.derive material |> requireOk |> EventId.toText
+                    let history = HistoryId.derive material |> requireOk |> HistoryId.toText
+                    let goal = GoalId.derive material |> requireOk |> GoalId.toText
+                    let memory = MemoryItemId.derive material |> requireOk |> MemoryItemId.toText
+                    let action = ActionId.derive material |> requireOk |> ActionId.toText
 
                     Expect.equal
-                        (Assemble.HistoryWindow.retainedEventCount window)
-                        1
-                        "only the newest oversized indivisible group remains"
+                        (Set.ofList [ agent; thread; event; history; goal; memory; action ]).Count
+                        7
+                        "each identity kind has its own domain"
 
-                    match Assemble.assembleWindow emptyGenesis emptyStanding emptyCatalog window with
-                    | Fit _ -> failtest "the newest oversized group must still report its honest overflow"
-                    | Overflow overflow ->
-                        Expect.isGreaterThan
-                            overflow.requiredUnits
-                            overflow.budgetUnits
-                            "discarding the unreachable prefix cannot hide the newest-group overflow")
+                    Expect.isError (ThreadId.tryParse agent) "an agent identity cannot be parsed as a thread identity")
 
-                testPropertyWithConfig
-                    fsConfig
-                    "prepared fit agrees with drafting the appended semantic history"
-                    (fun (NonNegativeInt budgetSeed) (NonNegativeInt oldSizeSeed) (NonNegativeInt newSizeSeed) ->
-                        let budget = { units = budgetSeed % 6000 }
-                        let oldText = String.replicate (oldSizeSeed % 1000) "o"
-                        let newText = String.replicate (newSizeSeed % 1000) "n"
+                testPropertyWithConfig fsConfig "rendered identities parse exactly" (fun (seed: int64) ->
+                    let material = [ seed.ToString(CultureInfo.InvariantCulture) ]
+                    let expected = EventId.derive material |> requireOk
+                    let rendered = EventId.toText expected
 
-                        let genesis = { constitution = [ Text "constitution" ] }
-                        let standing = StandingMaterial [ Text "pinned" ]
+                    EventId.tryParse rendered = Ok expected)
 
-                        candidateHistories oldText newText
-                        |> List.forall (fun (history, extra) ->
-                            let actual =
-                                match prepare budget genesis standing emptyCatalog history with
-                                | Error _ -> false
-                                | Ok projection ->
-                                    Assemble.fitsAppendedWithArtifacts
-                                        budget
-                                        Assemble.ArtifactWindow.empty
-                                        projection
-                                        extra
+                testCase "identity derivation requires runtime material" (fun () ->
+                    Expect.isError (AgentId.derive []) "an identity cannot be derived from an absent runtime seed")
 
-                            let expected =
-                                Assemble.draft budget genesis standing emptyCatalog (history @ extra)
-                                |> Result.isOk
+                testCase "identity derivation bounds runtime material" (fun () ->
+                    let tooManyParts = List.replicate (Identity.maximumMaterialParts + 1) "x"
+                    let tooManyBytes = String.replicate (Identity.maximumMaterialUtf8Bytes + 1) "x"
 
-                            actual = expected))
+                    Expect.isError (AgentId.derive tooManyParts) "identity work has a fixed field-count bound"
+                    Expect.isError (AgentId.derive [ tooManyBytes ]) "identity work has a fixed UTF-8 byte bound")
+
+                testCase "identity parsing rejects non-canonical text" (fun () ->
+                    let canonical = EventId.derive [ "seed" ] |> requireOk |> EventId.toText
+
+                    Expect.isError (EventId.tryParse (canonical.ToUpperInvariant())) "uppercase hex is not canonical"
+                    Expect.isError (EventId.tryParse "event_00") "a truncated digest is invalid"
+                    Expect.isError (EventId.tryParse null) "null is invalid boundary input")
 
                 testPropertyWithConfig
                     fsConfig
-                    "prepared fit agrees across every generated append boundary"
-                    (fun (NonNegativeInt budgetSeed) (NonNegativeInt splitSeed) (events: Event list) ->
-                        let budget = { units = budgetSeed % 6000 }
-                        let splitIndex = splitSeed % (events.Length + 1)
-                        let history, extra = List.splitAt splitIndex events
+                    "event source preserves runtime attribution"
+                    (fun (adapterSeed: int64) (channelSeed: int64) ->
+                        let adapter = "adapter-" + adapterSeed.ToString(CultureInfo.InvariantCulture)
+                        let channel = "channel-" + channelSeed.ToString(CultureInfo.InvariantCulture)
+                        let source = EventSource.tryCreate adapter channel None |> requireOk
 
-                        let actual =
-                            match prepare budget emptyGenesis emptyStanding emptyCatalog history with
-                            | Error _ -> false
-                            | Ok projection ->
-                                Assemble.fitsAppendedWithArtifacts
-                                    budget
-                                    Assemble.ArtifactWindow.empty
-                                    projection
-                                    extra
+                        EventSource.adapter source = adapter
+                        && EventSource.channel source = channel
+                        && EventSource.authenticatedPrincipal source = None)
 
-                        actual = (Assemble.draft budget emptyGenesis emptyStanding emptyCatalog events
-                                  |> Result.isOk))
+                testCase "authenticated source binds principal to established assurance" (fun () ->
+                    let principal =
+                        AuthenticatedPrincipal.tryCreate "principal-42" "mTLS certificate" |> requireOk
 
-                testPropertyWithConfig
-                    fsConfig
-                    "a length-only artifact cutoff is equivalent to its materialized payload"
-                    (fun (NonNegativeInt cutoffSizeSeed) (NonNegativeInt newestSizeSeed) ->
-                        let cutoffArtifact = String.replicate (cutoffSizeSeed % 1000) "界"
-                        let newestArtifact = String.replicate (newestSizeSeed % 1000) "🧠"
+                    let source =
+                        EventSource.tryCreate "peer" "local-agent" (Some principal) |> requireOk
 
-                        let events =
-                            [ fitInput "go"
-                              Reply [ fitCall "work" ]
-                              fitResult 2L 0 "done"
-                              fitInput "again"
-                              fitReply "new reply" ]
+                    let actual = EventSource.authenticatedPrincipal source |> Option.get
 
-                        let projection =
-                            prepare { units = 10000 } emptyGenesis emptyStanding emptyCatalog events
-                            |> Result.defaultWith (fun overflow -> failtestf "projection should fit: %A" overflow)
+                    Expect.equal
+                        (AuthenticatedPrincipal.identity actual)
+                        "principal-42"
+                        "the authenticated identity is explicit"
 
-                        let artifactBytes (value: string) = max 1 (Utf8.byteCount value)
+                    Expect.equal
+                        (AuthenticatedPrincipal.assurance actual)
+                        "mTLS certificate"
+                        "the adapter records only the assurance it established")
 
-                        let shrunkBudget =
-                            { units = artifactBytes cutoffArtifact + artifactBytes newestArtifact - 1 }
+                testCase "source identifiers are non-empty strict UTF-8 with a byte bound" (fun () ->
+                    let atBoundary = String.replicate 85 "界"
+                    let overBoundary = String.replicate 86 "界"
+                    let invalidUtf16 = System.String(char 0xD800, 1)
 
-                        let materialized =
-                            Map.ofList [ SemanticSeq 2L, cutoffArtifact; SemanticSeq 5L, newestArtifact ]
-                            |> Assemble.ArtifactWindow.ofMap
+                    Expect.isOk (EventSource.tryCreate atBoundary "channel" None) "255 UTF-8 bytes fit"
+                    Expect.isError (EventSource.tryCreate overBoundary "channel" None) "258 UTF-8 bytes do not fit"
+                    Expect.isError (EventSource.tryCreate "" "channel" None) "an empty adapter is invalid"
+                    Expect.isError (EventSource.tryCreate "adapter" "" None) "an empty channel is invalid"
 
-                        let bounded =
-                            Map.ofList [ SemanticSeq 5L, newestArtifact ]
-                            |> Assemble.ArtifactWindow.ofMap
-                            |> Assemble.ArtifactWindow.withCutoff
-                                (SemanticSeq 2L)
-                                (int64 (Utf8.byteCount cutoffArtifact))
+                    Expect.isError
+                        (AuthenticatedPrincipal.tryCreate "principal" "")
+                        "authentication cannot omit its assurance"
 
-                        Assemble.draftPreparedWithArtifacts shrunkBudget bounded projection = Assemble.draftPreparedWithArtifacts
-                            shrunkBudget
-                            materialized
-                            projection) ] ]
+                    Expect.isError
+                        (EventSource.tryCreate invalidUtf16 "channel" None)
+                        "ill-formed UTF-16 cannot enter strict UTF-8 state") ] ]

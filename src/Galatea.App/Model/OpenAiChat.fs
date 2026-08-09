@@ -4,6 +4,7 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ProviderProtocol
 
 module OpenAiChat =
 
@@ -98,7 +99,7 @@ module OpenAiChat =
                     |> Option.defaultValue ""
                   tools = tools }
 
-    let openAiMessages (blobs: BlobStore) (recent: Message list) : Task<obj list> =
+    let openAiMessages (blobs: ContentStore) (recent: Message list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
             let callIds = System.Collections.Generic.Dictionary<ToolCallId, string>()
@@ -625,7 +626,7 @@ module OpenAiChat =
         (baseUrl: string)
         (key: string)
         (maxResponseBytes: int)
-        (blobs: BlobStore)
+        (blobs: ContentStore)
         (maxTokens: int option)
         (reasoningEffort: string option)
         : ModelClient =

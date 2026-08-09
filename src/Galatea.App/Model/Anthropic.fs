@@ -5,12 +5,13 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ProviderProtocol
 
 module Anthropic =
 
     open ModelCommon
 
-    let private anthropicToolResultContent (blobs: BlobStore) (o: ToolOutcome) : Task<obj> =
+    let private anthropicToolResultContent (blobs: ContentStore) (o: ToolOutcome) : Task<obj> =
         task {
             let content = ToolOutcome.project o
 
@@ -128,7 +129,7 @@ module Anthropic =
         | AnthropicText text -> AnthropicText text
         | AnthropicCall(_, name, arguments) -> AnthropicCall("", name, arguments)
 
-    let anthropicMessages (blobs: BlobStore) (recent: Message list) : Task<obj list> =
+    let anthropicMessages (blobs: ContentStore) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
             let entries = Collections.Generic.List<string * obj[]>()
@@ -772,7 +773,7 @@ module Anthropic =
         (baseUrl: string)
         (key: string)
         (maxResponseBytes: int)
-        (blobs: BlobStore)
+        (blobs: ContentStore)
         (maxTokens: int)
         (reasoningEffort: string option)
         : ModelClient =

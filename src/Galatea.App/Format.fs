@@ -3,20 +3,11 @@ namespace Galatea.App
 open System
 open System.Text
 open Galatea.Core
+open Galatea.App.ProviderProtocol
 
 // Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
 // multimodal content to a string, for logs and inward reads.
 module Format =
-    // Lowercase-hex of a SHA-256 digest — the one content-address encoding, shared by the blob store + memory ids.
-    let sha256Hex (bytes: byte[]) : string =
-        System.Security.Cryptography.SHA256.HashData bytes
-        |> Array.map (fun b -> b.ToString "x2")
-        |> String.concat ""
-
-    let isSha256Hex (hash: string) =
-        hash.Length = 64
-        && hash |> Seq.forall (fun c -> '0' <= c && c <= '9' || 'a' <= c && c <= 'f')
-
     // The provider-wire tool-name contract. Anthropic and OpenAI both require `^[a-zA-Z0-9_-]{1,64}$` for a
     // published tool/function name; a name outside it fails every model attempt while the catalog is mounted.
     // Validated where catalog names are formed (config prefixes, MCP discovery), not inside provider adapters.

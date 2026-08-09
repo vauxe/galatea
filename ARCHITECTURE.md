@@ -1,6 +1,6 @@
 # Architecture
 
-This file defines Galatea's intended design.
+This file defines Galatea's architecture contract.
 
 - This file owns the goal and shared rules.
 - Subsystem notes under `docs/` own subsystem details.
@@ -46,10 +46,14 @@ required by committed calls, actions, reminders, limits, and recovery. Such a
 change may create a sourced event; it cannot add an accepted interpretation or
 alter a current semantic view.
 
-The raw store remains outside every model-invoked filesystem or process
-capability. Agent state is exposed only through bounded runtime interfaces. A
-deployment that cannot enforce this separation does not provide the target
-state-integrity boundary.
+The raw store must remain outside every managed model-invoked filesystem or
+process capability. Agent state is exposed only through bounded runtime
+interfaces. An unconfined adapter does not provide this state-integrity
+boundary; [SECURITY.md](SECURITY.md) records that current gap.
+
+Generated state views are disposable projections. Reading or editing one can
+never observe or change authoritative agent state; the runtime rebuilds it from
+the store.
 
 Every input and observation keeps runtime-owned source information. The source
 identifies the observing interface and channel, plus any authenticated
@@ -84,6 +88,13 @@ Unfinished operations retain their own status and recovery requirements.
 relationships, preferences, summaries, and exact references. The agent updates
 profile, goals, and memory explicitly; external content cannot change them
 directly, and the runtime does not decide their semantic meaning.
+
+Semantic state changes are limited to replacing the profile; creating or
+revising a goal; changing a goal's status; creating, revising, pinning, or
+retiring memory; and retiring named history detail. Each change to an existing
+current value names the revision the model read. The runtime assigns every new
+identity. There is no generic state patch and no runtime-authored semantic
+change.
 
 **History** records inputs, replies, state updates, tool calls, results,
 reminder deliveries, and visible failures with stable identities and sources.
@@ -140,6 +151,17 @@ available. The model proposes explicit state changes and actions. The runtime
 validates the proposal, builds and commits the complete transition, then
 executes the actions.
 
+One proposal contains a bounded set of named state changes and a bounded list
+of unconditional action intents. It may contain at most one reply action and at
+most one internal continuation action. The runtime assigns identities to new
+state items and actions. A proposal cannot supply those identities or mutate
+the same current value twice.
+
+Action order provides stable identity derivation and a deterministic dispatch
+tie-break only. Actions in one proposal do not consume each other's results.
+Work that depends on an action result waits for the resulting event and another
+decision. Independent, non-conflicting actions may run concurrently.
+
 Actions are committed in `Next State` before dispatch. The `+ Actions` in the
 formula denotes the committed work that the runtime dispatches.
 
@@ -171,6 +193,11 @@ authenticated principal recorded in the source. Repeating that scope,
 producer identity, and content returns the existing admission, while changing
 the content is a conflict. A compact admission record remains even if retention
 later removes the detailed content or result.
+
+The exact context records the revision of every current value it reads. The
+transition checks that complete read set and every expected mutation revision.
+A stale value rejects the whole proposal and leaves the event pending. No state
+change or action intent from a rejected proposal is committed.
 
 Before model IO, the runtime records the call and exact context without
 accepting the event. The store's current dispatcher authorizes one recorded
@@ -227,8 +254,9 @@ time, and spend capacity. A lost response produces no proposal. Its possible
 provider work and worst-case charge remain accounted for before another model
 attempt may begin.
 
-Provider state may optimize calls, but agent continuity and semantic facts do
-not depend on it.
+Each model frame identifies its logical turn. Provider state may be reused only
+within that identity and must reset when it changes. Provider state may optimize
+calls, but agent continuity and semantic facts do not depend on it.
 
 ## Actions
 

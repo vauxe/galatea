@@ -12,24 +12,18 @@
     <Compile Include="..\TestSupport.fs">
       <Link>TestSupport.fs</Link>
     </Compile>
-    <Compile Include="UnitTestSupport.fs" />
-    <Compile Include="UtilityTests.fs" />
-    <Compile Include="ConfigTests.fs" />
-    <Compile Include="MemoryToolTests.fs" />
-    <Compile Include="ProviderAdapterTests.fs" />
-    <Compile Include="PersistenceTests.fs" />
-    <Compile Include="BuiltInToolTests.fs" />
-    <Compile Include="BoundaryTests.fs" />
-    <Compile Include="ExternalToolTests.fs" />
-    <Compile Include="SpawnTests.fs" />
+    <Compile Include="CliTests.fs" />
+    <Compile Include="ToolRegistryTests.fs" />
+    <Compile Include="StateToolTests.fs" />
+    <Compile Include="LocalFileToolTests.fs" />
+    <Compile Include="ShellTests.fs" />
+    <Compile Include="ProviderTests.fs" />
     <Compile Include="McpTests.fs" />
-    <Compile Include="TestSuites.fs" />
-    <Compile Include="PropertyTests.fs" />
+    <Compile Include="SubagentTests.fs" />
+    <Compile Include="PeerMessagingTests.fs" />
     <Compile Include="ConfigExampleTests.fs" />
-    <Compile Include="RuntimeEndToEndTests.fs" />
-    <Compile Include="ProviderEndToEndTests.fs" />
-    <Compile Include="LiveEndToEndTests.fs" />
-    <Compile Include="AgentMcpEndToEndTests.fs" />
+    <Compile Include="ProductionTests.fs" />
+    <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

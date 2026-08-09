@@ -6,8 +6,8 @@ adapters mounted through an `mcp` tool entry and remain outside
 
 Each entry selects exactly one transport:
 
-- stdio: `command` plus optional `args`;
-- Streamable HTTP: absolute `url`.
+- stdio: `command`, `arguments`, and `max_message_bytes`;
+- Streamable HTTP: absolute `url` and `max_response_bytes`.
 
 A stdio server is an unconfined local process with Galatea's privileges and
 store access. An HTTP endpoint is host-configured and outside Galatea's process
@@ -15,7 +15,7 @@ boundary. Discovery and results are untrusted on both transports. Mount only
 servers, commands, and endpoints you trust.
 
 Mounting and tool publication follow
-[Tool Configuration](../docs/layout-and-config.md#tool-configuration). New MCP
+[MCP Configuration](../docs/layout-and-config.md#mcp). New MCP
 reach cannot overtake a conflicting unknown or running tool call, and only
 successful validated discoveries enter the offered tool set. Tools publish
 as `<prefix>_<tool>`.
@@ -38,7 +38,7 @@ In-repository servers are standalone stdio JSON-RPC 2.0 processes:
 
 Galatea also mounts host-configured Streamable HTTP endpoints. Responses may be
 JSON or `text/event-stream`. Both transports use the configured MCP call
-deadline. The client-side `maxResponseBytes` limit, 16 MiB by default, applies
+deadline. The configured transport byte limit applies
 to one stdio message in either direction, one HTTP JSON response body, or the
 aggregate body of one HTTP SSE response. An oversized or malformed value fails
 as a whole; no partial value is accepted as tool evidence.
@@ -73,12 +73,19 @@ them to that child's separate redirected stdin under a decimal 10 MB piped-input
 limit. Stdout and stderr each have a 16 MiB limit. Overflow or malformed UTF-8
 fails the complete result.
 
-```jsonc
+```json
 {
-  "kind": "mcp",
   "prefix": "claude",
-  "command": "dotnet",
-  "args": ["run", "--project", "mcp/Galatea.Mcp.ClaudeCode", "-c", "Release"]
+  "authority": "claude-code",
+  "credential": "host-claude-login",
+  "discovery_timeout_ms": 30000,
+  "call_timeout_ms": 600000,
+  "transport": {
+    "kind": "stdio",
+    "command": "dotnet",
+    "arguments": ["run", "--project", "mcp/Galatea.Mcp.ClaudeCode", "-c", "Release"],
+    "max_message_bytes": 16777216
+  }
 }
 ```
 
@@ -88,21 +95,35 @@ Codex needs no in-repository wrapper. Its MCP server exposes `codex` to start a
 session and a reply/continue tool carrying `threadId`. List mounted tools to get
 the exact reply tool name.
 
-```jsonc
+```json
 {
-  "kind": "mcp",
   "prefix": "codex",
-  "command": "codex",
-  "args": ["mcp-server"]
+  "authority": "codex",
+  "credential": "host-codex-login",
+  "discovery_timeout_ms": 30000,
+  "call_timeout_ms": 600000,
+  "transport": {
+    "kind": "stdio",
+    "command": "codex",
+    "arguments": ["mcp-server"],
+    "max_message_bytes": 16777216
+  }
 }
 ```
 
 Example Streamable HTTP entry:
 
-```jsonc
+```json
 {
-  "kind": "mcp",
   "prefix": "remote",
-  "url": "http://127.0.0.1:8765/mcp"
+  "authority": "remote-service",
+  "credential": "host-configured-remote-principal",
+  "discovery_timeout_ms": 30000,
+  "call_timeout_ms": 600000,
+  "transport": {
+    "kind": "http",
+    "url": "http://127.0.0.1:8765/mcp",
+    "max_response_bytes": 16777216
+  }
 }
 ```

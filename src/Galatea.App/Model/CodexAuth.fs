@@ -25,6 +25,9 @@ module CodexAuth =
     let private refreshTimeout = TimeSpan.FromSeconds 20.0
     let private strictUtf8 = UTF8Encoding(false, true)
 
+    [<Literal>]
+    let private maximumAuthFileBytes = 1024 * 1024
+
     let private authHttp =
         new HttpClient(
             new SocketsHttpHandler(
@@ -82,7 +85,13 @@ module CodexAuth =
         let root =
             match Environment.GetEnvironmentVariable "CODEX_HOME" with
             | null
-            | "" -> Path.Combine(Layout.expandHome "~", ".codex")
+            | "" ->
+                let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+
+                if String.IsNullOrWhiteSpace home then
+                    raise (FormatException "The user profile directory is unavailable.")
+
+                Path.Combine(home, ".codex")
             | value when not (Path.IsPathFullyQualified value) ->
                 raise (FormatException "CODEX_HOME must be an absolute path when set.")
             | value ->
@@ -386,13 +395,13 @@ module CodexAuth =
     let private read path =
         try
             if File.Exists path then
-                parse (strictUtf8.GetString(File.ReadAllBytes path))
+                BoundedIO.readFile maximumAuthFileBytes "Codex auth file" path
+                |> strictUtf8.GetString
+                |> parse
             else
                 None
         with _ ->
             None
-
-    let available path = (read path).IsSome
 
     let refreshBody (refreshToken: string) =
         JsonSerializer.Serialize
@@ -528,7 +537,8 @@ module CodexAuth =
     let private writeBackAsync (path: string) (expected: Tokens) (refreshed: Tokens) =
         task {
             try
-                let! originalBytes = File.ReadAllBytesAsync path
+                let originalBytes = BoundedIO.readFile maximumAuthFileBytes "Codex auth file" path
+
                 let original = strictUtf8.GetString originalBytes
 
                 match parse original, JsonNode.Parse original with
@@ -553,46 +563,49 @@ module CodexAuth =
                                 root.ToJsonString(JsonSerializerOptions(WriteIndented = true))
                                 |> strictUtf8.GetBytes
 
-                            let stream =
-                                if OperatingSystem.IsWindows() then
-                                    let security = FileSystemAclExtensions.GetAccessControl(FileInfo(path))
-
-                                    FileSystemAclExtensions.Create(
-                                        FileInfo(temp),
-                                        FileMode.CreateNew,
-                                        FileSystemRights.Write,
-                                        FileShare.None,
-                                        8192,
-                                        FileOptions.Asynchronous,
-                                        security
-                                    )
-                                else
-                                    let options: FileStreamOptions =
-                                        FileStreamOptions(
-                                            Mode = FileMode.CreateNew,
-                                            Access = FileAccess.Write,
-                                            Share = FileShare.None,
-                                            Options = FileOptions.Asynchronous,
-                                            UnixCreateMode = (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                        )
-
-                                    new FileStream(temp, options)
-
-                            // No cancellation token here: once the token endpoint has rotated a refresh token, this short
-                            // local commit must finish before the model request observes cancellation.
-                            do!
-                                task {
-                                    use stream = stream
-                                    do! stream.WriteAsync(bytes.AsMemory())
-                                    do! stream.FlushAsync()
-                                }
-
-                            if OperatingSystem.IsWindows() then
-                                File.Replace(temp, path, null, false)
+                            if bytes.Length > maximumAuthFileBytes then
+                                return false
                             else
-                                File.Move(temp, path, true)
+                                let stream =
+                                    if OperatingSystem.IsWindows() then
+                                        let security = FileSystemAclExtensions.GetAccessControl(FileInfo(path))
 
-                            return true
+                                        FileSystemAclExtensions.Create(
+                                            FileInfo(temp),
+                                            FileMode.CreateNew,
+                                            FileSystemRights.Write,
+                                            FileShare.None,
+                                            8192,
+                                            FileOptions.Asynchronous,
+                                            security
+                                        )
+                                    else
+                                        let options: FileStreamOptions =
+                                            FileStreamOptions(
+                                                Mode = FileMode.CreateNew,
+                                                Access = FileAccess.Write,
+                                                Share = FileShare.None,
+                                                Options = FileOptions.Asynchronous,
+                                                UnixCreateMode = (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                            )
+
+                                        new FileStream(temp, options)
+
+                                // No cancellation token here: once the token endpoint has rotated a refresh token, this
+                                // short local commit must finish before the model request observes cancellation.
+                                do!
+                                    task {
+                                        use stream = stream
+                                        do! stream.WriteAsync(bytes.AsMemory())
+                                        do! stream.FlushAsync()
+                                    }
+
+                                if OperatingSystem.IsWindows() then
+                                    File.Replace(temp, path, null, false)
+                                else
+                                    File.Move(temp, path, true)
+
+                                return true
                         finally
                             if File.Exists temp then
                                 try
@@ -604,9 +617,6 @@ module CodexAuth =
             with _ ->
                 return false
         }
-
-    let writeBack (path: string) (expected: Tokens) (refreshed: Tokens) =
-        writeBackAsync path expected refreshed |> _.GetAwaiter().GetResult()
 
     let private actionable (detail: string) =
         if String.IsNullOrWhiteSpace detail then
