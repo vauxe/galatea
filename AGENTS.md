@@ -15,7 +15,7 @@ Then read only the relevant subsystem notes under `docs/`.
 |---|---|
 | `src/Galatea.Core` | Pure record transitions, pending-work rules, and model-context construction. |
 | `src/Galatea.Runtime` | Single-writer loop, store, attempts, persistence, recovery, and serialization. |
-| `src/Galatea.App` | Host configuration, input, provider, tool, and output adapters, permissions, built-ins, MCP mounting, `spawn`, and process wiring. |
+| `src/Galatea.App` | Agent-directory configuration, input, provider, tool, output, MCP, subagent, peer, and process adapters. |
 | `mcp/` | Project-owned external MCP adapters; outside `src/Galatea.Runtime` and `src/Galatea.Core`. |
 | `seed/` | Agent seed material; not developer documentation. |
 | `docs/` | Detailed subsystem notes; not first-read entry points. |
@@ -24,7 +24,7 @@ Then read only the relevant subsystem notes under `docs/`.
 
 - Use plain, direct English in authoritative developer docs and code comments.
   Prefer short sentences and common words. State the rule before its reason.
-- `seed/constitution.md` may use first-person agent text because it is seed
+- `seed/seed.md` may use first-person agent text because it is seed
   material. It is not an implicit process default.
 - Keep entry points and policy at the repository root. Put secondary design
   notes under `docs/` and subsystem docs beside their subsystem.
@@ -33,24 +33,24 @@ Then read only the relevant subsystem notes under `docs/`.
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
-dotnet build galatea.slnx --no-restore -v quiet -graphBuild
+dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
 dotnet run --project tests/Galatea.Core.Tests --no-build
 dotnet run --project tests/Galatea.Runtime.Tests --no-build
 dotnet run --project tests/Galatea.App.Tests --no-build
 dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.Runtime.Tests --no-build -- --filter-test-list unit
 dotnet run --project tests/Galatea.App.Tests --no-build -- --filter-test-list unit
-dotnet run --project src/Galatea.App -- --role <role>
-dotnet run --project src/Galatea.App -- --role <role> --store <new-store-dir>
-dotnet run --project src/Galatea.App -- --store <existing-store-dir>
+dotnet run --project src/Galatea.App -- create --agent <agent-directory>
+dotnet run --project src/Galatea.App -- open --agent <agent-directory>
+dotnet run --project src/Galatea.App -- open --agent <agent-directory> --new-thread
 ```
 
 Use the solution graph build as the repository-wide gate. During an edit loop,
 build only the owning project; stale project references remain included:
 
 ```sh
-dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet
-dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v quiet
+dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet -m:1
+dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v quiet -m:1
 ```
 
 | test kind | scope |
@@ -58,13 +58,9 @@ dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v qu
 | `unit` | Fast and CI-suitable. App tests may use temporary files, environment variables, and local process state. |
 | `integration` | Real filesystem, process, or local HTTP behavior. |
 | `e2e` | Fully wired Runtime with a scripted or fake model adapter. |
-| `live` | Disabled unless explicitly enabled; spends real provider usage. |
+| `live` | Reserved for separately authorized real-provider checks; none are in the ordinary suite. |
 
-Enable live providers with `GALATEA_E2E_LLM=1` and
-`GALATEA_E2E_CONFIG=<abs path>`. Enable Claude and Codex MCP tools with
-`GALATEA_E2E_AGENTS=1`.
-
-`run` and session tests use Unix shell commands and are skipped elsewhere;
+Shell tests use Unix commands and are skipped elsewhere;
 shell resolution remains platform-aware. Full App tests bind loopback fake
 servers. If restricted sandboxing causes `TcpListener` to report
 `SocketException (13)`, rerun those tests outside that sandbox.
@@ -91,10 +87,10 @@ servers. If restricted sandboxing causes `TcpListener` to report
 
 ## Secrets And Configuration
 
-Provider API keys come only from environment variables named by `keyEnv`.
+Provider API keys come only from environment variables named by `key_env`.
 `openai-chatgpt` and `openai-chatgpt-lite` use the non-key authentication path;
-see the [Current Quick Start](README.md#current-quick-start) and
+see the [Quick Start](README.md#quick-start) and
 [configuration example](galatea.config.example.json).
 
-Galatea never discovers project-local config implicitly. An explicitly selected
-`--config` file must contain secret names, never raw secrets.
+Galatea never discovers configuration implicitly. `--agent` selects one
+directory whose `config.json` contains credential names, never raw secrets.

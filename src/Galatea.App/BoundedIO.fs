@@ -17,8 +17,6 @@ module internal BoundedIO =
         [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
         extern int openFile(string path, int flags)
 
-    type FilePrefix = { bytes: byte[]; truncated: bool }
-
     let private validateLimit maxBytes =
         if maxBytes <= 0 then
             invalidArg (nameof maxBytes) "the byte limit must be positive"
@@ -124,28 +122,6 @@ module internal BoundedIO =
                         return raise (InvalidDataException(label + " is not valid UTF-8", error))
             }
 
-    let readDirectFilePrefix (maxBytes: int) (label: string) (path: string) : FilePrefix =
-        validateLimit maxBytes
-
-        if String.IsNullOrWhiteSpace label then
-            invalidArg (nameof label) "a bounded input label must not be blank"
-
-        use input = openBoundedFile true path
-        let bytes = Array.zeroCreate<byte> (maxBytes + 1)
-        let mutable total = 0
-        let mutable reading = true
-
-        while reading && total < bytes.Length do
-            let count = input.Read(bytes, total, bytes.Length - total)
-
-            if count = 0 then
-                reading <- false
-            else
-                total <- total + count
-
-        { bytes = bytes.AsSpan(0, min total maxBytes).ToArray()
-          truncated = total > maxBytes }
-
     let private readFileWith refuseFinalLink (maxBytes: int) (label: string) (path: string) : byte[] =
         validateLimit maxBytes
 
@@ -184,9 +160,6 @@ module internal BoundedIO =
             Utf8.decode bytes
         with :? DecoderFallbackException as error ->
             raise (InvalidDataException(label + " is not valid UTF-8", error))
-
-    let readUtf8File maxBytes label path =
-        readFile maxBytes label path |> decodeUtf8 label
 
     let readDirectUtf8File maxBytes label path =
         readDirectFile maxBytes label path |> decodeUtf8 label

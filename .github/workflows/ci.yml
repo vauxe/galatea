@@ -73,7 +73,7 @@ jobs:
       - name: Restore packages (locked)
         run: dotnet restore galatea.slnx --locked-mode
       - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild
+        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
       - name: Run unit suites
         run: |
           dotnet run --project tests/Galatea.Core.Tests --no-build -- --filter-test-list unit
@@ -96,7 +96,7 @@ jobs:
       - name: Restore packages (locked)
         run: dotnet restore galatea.slnx --locked-mode
       - name: Build
-        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild
+        run: dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
       # Unit tests already run on Ubuntu in the matrix above. Cover every remaining non-live kind explicitly so this
       # job does not duplicate them and a future integration/e2e test in any project is still selected automatically.
       - name: Run integration and e2e suites

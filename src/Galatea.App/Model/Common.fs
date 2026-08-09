@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ProviderProtocol
 
 module ModelCommon =
 
@@ -27,7 +28,7 @@ module ModelCommon =
             Timeout = Threading.Timeout.InfiniteTimeSpan
         )
 
-    let wireId (ToolCallId(SemanticSeq sequence, index)) = sprintf "call_%d_%d" sequence index
+    let wireId (ToolCallId(ProviderPosition sequence, index)) = sprintf "call_%d_%d" sequence index
 
     let tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then
@@ -59,20 +60,6 @@ module ModelCommon =
         | None -> Some 0L
         | Some value when value.ValueKind = JsonValueKind.Null -> Some 0L
         | Some _ -> tryTokenProp el name
-
-    let formatUsage (usage: ModelUsage) : string =
-        sprintf
-            "in=%d out=%d%s%s"
-            usage.totalInputTokens
-            usage.outputTokens
-            (if usage.cacheReadTokens > 0L then
-                 sprintf " cache_read=%d" usage.cacheReadTokens
-             else
-                 "")
-            (if usage.cacheWriteTokens > 0L then
-                 sprintf " cache_write=%d" usage.cacheWriteTokens
-             else
-                 "")
 
     let private objectJson kind (json: string) : obj =
         match MachineJson.parseObject kind json with
@@ -107,7 +94,7 @@ module ModelCommon =
     let imageMarker (b: BlobRef) =
         sprintf "[image %s %s %d]" b.hash b.mediaType b.byteLength
 
-    let private imageBytes (blobs: BlobStore) (b: BlobRef) =
+    let private imageBytes (blobs: ContentStore) (b: BlobRef) =
         task {
             match! blobs.get b with
             | Some bytes -> return bytes
@@ -116,9 +103,9 @@ module ModelCommon =
 
     // A reference is an exact-recall promise, not decorative text. Verify every frame blob before provider IO so a
     // missing or corrupt handle pauses the model step instead of disclosing a frame that claims unreachable content.
-    let validateFrameBlobs (blobs: BlobStore) (frame: ModelFrame) =
+    let validateFrameBlobs (blobs: ContentStore) (frame: ModelFrame) =
         let content =
-            Assemble.systemParts frame
+            frame.system
             @ (frame.recent
                |> List.collect (fun message ->
                    message.content
@@ -181,7 +168,7 @@ module ModelCommon =
     let nativeInputText (x: string) : obj =
         box {| ``type`` = "input_text"; text = x |}
 
-    let openAiImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
+    let openAiImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -191,7 +178,7 @@ module ModelCommon =
                        image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
         }
 
-    let anthropicImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
+    let anthropicImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -204,7 +191,7 @@ module ModelCommon =
                            data = Convert.ToBase64String bytes |} |}
         }
 
-    let responsesImg (blobs: BlobStore) (b: BlobRef) : Task<obj> =
+    let responsesImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -408,7 +395,7 @@ module ModelCommon =
         readSseWithHeaders maxResponseBytes url authorize body compress ignore onData ct
 
     let renderSystem (frame: ModelFrame) : string =
-        let parts = Assemble.systemParts frame
+        let parts = frame.system
 
         if
             parts
@@ -431,7 +418,7 @@ module ModelCommon =
     // the key, so this is safe to store in the ledger. Folded into the reasoning binding below.
     let credFingerprint (baseUrl: string) (key: string) : string = cacheKeyOf (baseUrl + "\n" + key)
 
-    let modelBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : ModelBinding =
+    let modelBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : ProviderBinding =
         { identity = ModelIdentity model
           provider = dialect
           endpoint = baseUrl.TrimEnd '/'

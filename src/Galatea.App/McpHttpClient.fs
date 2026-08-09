@@ -1,0 +1,385 @@
+namespace Galatea.App
+
+open System
+open System.IO
+open System.Diagnostics
+open System.Collections.Generic
+open System.Collections.Concurrent
+open System.Net.Http
+open System.Runtime.ExceptionServices
+open System.Text
+open System.Text.Json
+open System.Text.Json.Nodes
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Core
+open Galatea.Runtime
+
+module internal McpHttpClient =
+
+    open McpHandshake
+    open McpJsonRpcClient
+
+    // Streamable HTTP is request/response, not a long-lived duplex byte pipe. Each call owns exactly one POST and
+    // disposes its response as soon as the matching JSON-RPC id arrives, even when the server keeps an SSE body open.
+    let internal connectHttp (callTimeout: TimeSpan) (maxResponseBytes: int) (url: string) : McpClient =
+        if callTimeout <= TimeSpan.Zero then
+            invalidArg (nameof callTimeout) "MCP call timeout must be positive"
+
+        if maxResponseBytes <= 0 then
+            invalidArg (nameof maxResponseBytes) "MCP response limit must be positive"
+
+        match Uri.TryCreate(url, UriKind.Absolute) with
+        | true, uri when
+            (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+            && not (String.IsNullOrWhiteSpace uri.Host)
+            ->
+            ()
+        | _ -> invalidArg (nameof url) "MCP URL must be an absolute http or https URI"
+
+        let http =
+            new HttpClient(
+                new SocketsHttpHandler(
+                    PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
+                    ConnectTimeout = TimeSpan.FromSeconds 10.0,
+                    AllowAutoRedirect = false,
+                    UseCookies = false,
+                    AutomaticDecompression = Net.DecompressionMethods.All
+                ),
+                Timeout = Timeout.InfiniteTimeSpan
+            )
+
+        let lifetime = new CancellationTokenSource()
+        // Owner-initiated calls stay ordered so session assignment cannot race. A response to a server request bypasses
+        // this gate so it can be posted while the originating SSE call is still active.
+        let gate = new SemaphoreSlim(1, 1)
+        let mutable nextId = 0
+        let mutable sessionId: string option = None
+        let mutable initializeParams: obj option = None
+        let mutable sessionExpired = false
+        let mutable disposed = 0
+        let strictUtf8 = UTF8Encoding(false, true)
+
+        let closeHttp () =
+            if Interlocked.Exchange(&disposed, 1) = 0 then
+                sessionId <- None
+                lifetime.Cancel()
+                http.Dispose()
+
+        let nextRequestId () =
+            let id = Interlocked.Increment(&nextId)
+
+            if id <= 0 then
+                closeHttp ()
+                raise (InvalidOperationException "mcp request id space was exhausted")
+
+            id
+
+        let validateOutboundMessage (message: string) =
+            try
+                if strictUtf8.GetByteCount message > maxResponseBytes then
+                    raise (
+                        InvalidDataException(
+                            sprintf "mcp HTTP message exceeds the configured %d bytes" maxResponseBytes
+                        )
+                    )
+            with :? EncoderFallbackException as error ->
+                raise (InvalidDataException("mcp HTTP message is not valid UTF-8", error))
+
+        let resultFor
+            expectedId
+            (onServerRequest: JsonElement -> string -> unit)
+            (message: string)
+            : JsonElement option =
+            try
+                use doc = JsonDocument.Parse message
+
+                match classifyRpcMessage doc.RootElement with
+                | RpcUnrelated -> None
+                | RpcServerRequest(id, method) ->
+                    onServerRequest id method
+                    None
+                | RpcResponse(id, _) when id <> expectedId -> None
+                | RpcResponse(_, Ok result) -> Some result
+                | RpcResponse(_, Error reason) -> raise reason
+            with :? JsonException as error ->
+                raise (InvalidDataException("mcp response is not valid JSON", error))
+
+        let acceptSession allowNewSession (response: HttpResponseMessage) =
+            let mutable values: IEnumerable<string> = null
+
+            if response.Headers.TryGetValues("Mcp-Session-Id", &values) then
+                let ids = List.ofSeq values
+
+                match ids with
+                | [ id ] when
+                    not (String.IsNullOrWhiteSpace id)
+                    && (id |> Seq.forall (fun c -> c >= '\u0021' && c <= '\u007e'))
+                    ->
+                    match sessionId with
+                    | None when allowNewSession -> sessionId <- Some id
+                    | None ->
+                        raise (InvalidDataException "mcp server assigned a session outside the initialize response")
+                    | Some current when current = id -> ()
+                    | Some _ -> raise (InvalidDataException "mcp server changed its session id")
+                | _ -> raise (InvalidDataException "mcp session id must be one visible-ASCII header value")
+
+        let rec sendRequest (expectedId: int option) (allowNewSession: bool) (message: string) (ct: CancellationToken) =
+            task {
+                if Volatile.Read(&disposed) <> 0 then
+                    raise (ObjectDisposedException "MCP HTTP client")
+
+                validateOutboundMessage message
+
+                use request = new HttpRequestMessage(HttpMethod.Post, url)
+                let content = new ByteArrayContent(Utf8.encode message)
+                content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                request.Content <- content
+
+                request.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream")
+                |> ignore
+
+                request.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
+                |> ignore
+
+                match sessionId with
+                | Some id -> request.Headers.TryAddWithoutValidation("Mcp-Session-Id", id) |> ignore
+                | None -> ()
+
+                use! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+
+                if not response.IsSuccessStatusCode then
+                    let expired = response.StatusCode = Net.HttpStatusCode.NotFound && sessionId.IsSome
+
+                    if expired then
+                        sessionId <- None
+                        sessionExpired <- true
+
+                    let! body =
+                        if expired then
+                            task {
+                                try
+                                    return! HttpBody.readUtf8 maxResponseBytes response.Content ct
+                                with _ ->
+                                    return ""
+                            }
+                        else
+                            HttpBody.readUtf8 maxResponseBytes response.Content ct
+
+                    let message =
+                        sprintf
+                            "mcp HTTP %d: %s"
+                            (int response.StatusCode)
+                            (if Format.scalarCount body > 300 then
+                                 Format.prefixScalars 300 body
+                             else
+                                 body)
+
+                    if expired then
+                        raise (McpSessionExpiredException message)
+                    else
+                        raise (Exception message)
+
+                acceptSession allowNewSession response
+
+                match expectedId with
+                | None ->
+                    let! body = HttpBody.readUtf8 maxResponseBytes response.Content ct
+
+                    if response.StatusCode <> Net.HttpStatusCode.Accepted || body.Length <> 0 then
+                        raise (InvalidDataException "mcp reverse response was not accepted with an empty HTTP 202")
+
+                    return None
+                | Some id ->
+                    let mediaType =
+                        match response.Content.Headers.ContentType with
+                        | null -> ""
+                        | contentType -> contentType.MediaType
+
+                    if String.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) then
+                        let! body = HttpBody.readUtf8 maxResponseBytes response.Content ct
+
+                        if String.IsNullOrWhiteSpace body then
+                            raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
+
+                        match
+                            resultFor
+                                id
+                                (fun _ _ ->
+                                    raise (
+                                        InvalidDataException(
+                                            "mcp HTTP application/json response cannot carry a server request"
+                                        )
+                                    ))
+                                body
+                        with
+                        | Some result -> return Some result
+                        | None ->
+                            return
+                                raise (InvalidDataException "mcp HTTP response contained no matching JSON-RPC response")
+                    elif String.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase) then
+                        let mutable result: JsonElement option = None
+                        let reversePosts = System.Collections.Generic.List<Task>()
+
+                        do!
+                            HttpBody.readSse
+                                maxResponseBytes
+                                response.Content
+                                (fun data ->
+                                    if String.IsNullOrWhiteSpace data then
+                                        true
+                                    else
+                                        match
+                                            resultFor
+                                                id
+                                                (fun requestId method ->
+                                                    if reversePosts.Count >= 16 then
+                                                        invalidOp
+                                                            "mcp server exceeded 16 reverse requests in one call"
+
+                                                    reversePosts.Add(
+                                                        task {
+                                                            let! _ =
+                                                                sendRequest
+                                                                    None
+                                                                    false
+                                                                    (clientRequestResponse requestId method)
+                                                                    ct
+
+                                                            return ()
+                                                        }
+                                                    ))
+                                                data
+                                        with
+                                        | Some value ->
+                                            result <- Some value
+                                            false
+                                        | None -> true)
+                                ct
+
+                        match result with
+                        | Some value ->
+                            try
+                                do! Task.WhenAll reversePosts
+                                return Some value
+                            with
+                            | :? McpSessionExpiredException as error -> return raise error
+                            | error ->
+                                closeHttp ()
+                                return raise error
+                        | None -> return raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message")
+                    else
+                        return
+                            raise (
+                                InvalidDataException(
+                                    sprintf "mcp HTTP response has unsupported content type '%s'" mediaType
+                                )
+                            )
+            }
+
+        let execute (method: string) (expectedId: int option) (message: string) : Task<JsonElement option> =
+            task {
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
+                deadline.CancelAfter callTimeout
+                let mutable acquired = false
+
+                try
+                    do! gate.WaitAsync deadline.Token
+                    acquired <- true
+
+                    // A 404 for an established session proves that request failed and is never retried here. Before a
+                    // later Runtime-owned call, start the new session required by Streamable HTTP and keep the mounted
+                    // catalog frozen; the subsequent exact tool name remains the owner-authorized contract.
+                    if sessionExpired && method <> "initialize" then
+                        match initializeParams with
+                        | None -> invalidOp "mcp HTTP session expired before initialization was recorded"
+                        | Some parameters ->
+                            try
+                                let id = nextRequestId ()
+
+                                let initializeMessage =
+                                    JsonSerializer.Serialize
+                                        {| jsonrpc = "2.0"
+                                           id = id
+                                           method = "initialize"
+                                           ``params`` = parameters |}
+
+                                match! sendRequest (Some id) true initializeMessage deadline.Token with
+                                | Some result -> validateInitializeResult result |> ignore
+                                | None -> invalidOp "mcp initialize produced no response"
+
+                                let initializedMessage =
+                                    JsonSerializer.Serialize
+                                        {| jsonrpc = "2.0"
+                                           method = "notifications/initialized"
+                                           ``params`` = emptyObj |}
+
+                                let! _ = sendRequest None false initializedMessage deadline.Token
+                                sessionExpired <- false
+                            with error ->
+                                sessionId <- None
+                                raise error
+
+                    let! result = sendRequest expectedId (method = "initialize") message deadline.Token
+                    gate.Release() |> ignore
+                    acquired <- false
+                    return result
+                with error ->
+                    if acquired then
+                        gate.Release() |> ignore
+
+                    match error with
+                    | :? OperationCanceledException when lifetime.IsCancellationRequested ->
+                        return raise (ObjectDisposedException "MCP HTTP client")
+                    | :? OperationCanceledException ->
+                        return
+                            raise (
+                                TimeoutException(
+                                    sprintf "mcp call '%s' timed out after %gs" method callTimeout.TotalSeconds
+                                )
+                            )
+                    | _ ->
+                        let original = ExceptionDispatchInfo.Capture error
+                        original.Throw()
+                        return Unchecked.defaultof<JsonElement option>
+            }
+
+        let call method params' =
+            task {
+                let id = nextRequestId ()
+
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           id = id
+                           method = method
+                           ``params`` = params' |}
+
+                match! execute method (Some id) message with
+                | Some result ->
+                    if method = "initialize" then
+                        initializeParams <- Some params'
+
+                    return result
+                | None -> return raise (InvalidDataException "mcp call produced no response")
+            }
+
+        let notify method params' =
+            task {
+                let message =
+                    JsonSerializer.Serialize
+                        {| jsonrpc = "2.0"
+                           method = method
+                           ``params`` = params' |}
+
+                let! _ = execute method None message
+                return ()
+            }
+
+        let dispose () =
+            closeHttp ()
+            lifetime.Dispose()
+
+        { call = call
+          notify = notify
+          dispose = dispose }
