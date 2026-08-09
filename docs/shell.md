@@ -3,6 +3,15 @@
 `shell` runs short commands and controls commands that continue after the first
 tool call.
 
+The implemented adapter is a Linux durable-pipe adapter. It is
+explicitly `unconfined`. It creates a fresh process group with
+`/usr/bin/setsid`, makes the worker a Linux child subreaper, binds supervisor
+identity to stable `/proc` start ticks, and stores bounded session state beside
+the agent store. The subreaper adopts descendants that leave the original
+process group. The adapter refuses publication when that ownership boundary is
+unavailable at activation, and no command starts unless its worker establishes
+the subreaper boundary. It does not provide a PTY.
+
 The model sees one stable session handle. PIDs, panes, containers, and backend
 execution IDs remain implementation details.
 
@@ -63,19 +72,24 @@ server and continue through its handle.
 
 A session owns only resources its backend can identify and control:
 
-- one process set;
+- one descendant process set, including reparented descendants;
 - pipes or a PTY;
 - retained output;
 - current command state;
 - committed output-consumption position.
 
-Calls on one session are ordered. Calls on separate sessions overlap only when
-conflict analysis proves their effects can safely overlap. An unconfined shell
-normally has a broad filesystem and process scope.
+The run action keeps a broad filesystem and process scope while its process
+may still run. `interact` and `terminate` are short control operations on that
+already-authorized session. Their trusted request-specific scope is empty, and
+the durable worker orders them within the session. The open run action still
+blocks unrelated conflicting effects. Separate run actions overlap only when a
+future trusted adapter can prove disjoint scopes; this unconfined adapter
+cannot.
 
-An interpreter exit proves only that interpreter's state. Settlement becomes
-`proven_stopped` only when the backend owns and proves termination of the full
-process set covered by the action. Detached or otherwise unowned work remains
+An interpreter exit proves only that interpreter's state. Changing process
+group or session does not leave the Linux worker's descendant ownership.
+Settlement becomes `proven_stopped` only when the backend proves that the full
+owned descendant set stopped. Work whose ownership was lost remains
 `may_still_run` and retains its conflict scope.
 
 Each session has finite lifetime, retained output, interaction, and termination

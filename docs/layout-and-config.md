@@ -1,209 +1,320 @@
 # Layout and Configuration
 
-One agent directory contains a persistent agent's configuration, seed, skills,
-and durable store. Configuration selects the models, tools, credential
-identities, skills, and finite limits available to a run. Goals and profile
-remain agent state.
-
-The **host** is the process launcher and operating environment that opens the
-agent directory and supplies credentials, adapters, and hard resource limits.
-The agent chooses its goals.
-
-All threads in one store share the agent's profile, goals, and memory. The
-agent can choose what to disclose within that shared state. Mechanical
-isolation between principals requires separate agent directories and
-capability bindings.
+One agent directory contains one persistent agent's host configuration, seed,
+skills, and durable store. The host selects this directory explicitly. Galatea
+does not search the working directory, parent directories, or a user-wide
+configuration location.
 
 ## Agent Directory
 
-The host explicitly selects whether to create or open an agent and selects its
-directory:
-
 ```text
 <agent-directory>/
-  config.json                    # models, tools, credentials, and limits
-  seed.md                        # used only when creating the agent
-  skills/                        # optional
-  store/                         # runtime-owned durable storage
+  config.json
+  seed.md
+  skills/
+  store/
 ```
 
-Galatea loads no other configuration directory and does not search a working
-directory or its parents. Each run validates the directory's `config.json`
-once. That snapshot selects what the run may offer. Effective capabilities are
-the configured capabilities reduced by current restrictions from the host; a
-restriction never adds a capability.
-`config.json` names credential identities, never secret values. Credential
-stores supply those values without changing configuration or granting
-permission. Ordinary content and model names grant nothing.
+- `config.json` is required on every run.
+- `seed.md` is required only by `create`. Its exact content initializes the
+  profile and is recorded in the store.
+- `skills/` is optional Agent Skills content.
+- `store/` is owned by Runtime. Do not edit it while Galatea is running.
 
-The agent directory, runtime state, configuration, and credential stores remain
-outside every model-invoked filesystem or process capability, including through
-aliases. An adapter that cannot enforce this separation does not satisfy the
-target state-integrity boundary.
+All threads in one store share the profile, goals, and memory. Use separate
+agent directories and explicit peer bindings when principals require
+mechanical state separation.
 
-Changing `config.json` affects later runs. Live restrictions come from a
-host-owned gate shared by all runs.
+## Create and Open
 
-One dispatcher at a time owns provider calls and action dispatch for a store.
-It may run independent work concurrently. Other runs may admit input and start
-or resume threads, but all provider calls and action dispatch pass through the
-current dispatcher. A replacement cannot dispatch until the former dispatcher
-is prevented from sending further work.
+```sh
+dotnet run --project src/Galatea.App -- create --agent <agent-directory> [--cwd <directory>]
+dotnet run --project src/Galatea.App -- open --agent <agent-directory> [--thread <id> | --new-thread] [--cwd <directory>]
+```
 
-The dispatcher checks restrictions and records authorization under the same
-serialization boundary used for restriction changes. That authorization is the
-boundary between blocked and possibly sent. Revocation prevents later
-authorization but does not erase an authorized attempt or its recovery
-requirements.
+`create` requires no existing store and never falls back to open. It records
+the seed, creates the stable default thread, and admits a startup event.
+`open` requires the exact current store and never creates one. It does not read
+`seed.md`.
 
-A credential identity denotes one stable external principal and authority
-scope. Its secret may rotate while that binding remains the same. Each attempt
-records a non-secret authority binding sufficient to reconcile the same
-external principal; rebinding the identity cannot retarget open work.
+Omitting both thread options opens the default thread. `--new-thread` creates a
+thread and reports its identity on stderr. `--thread` opens that exact identity.
+`--cwd` sets the selected thread's normalized default working directory; it
+does not grant authority or select configuration.
 
-Another run may open the same agent directory and start or resume a thread. The
-runtime checks that each proposal's context is still current as defined by the
-agent loop.
+Unknown, duplicate, positional, conflicting, or incomplete arguments reject
+the whole invocation. There is no alternate CLI or compatibility path.
 
-## Creating and Opening an Agent
+Each non-blank stdin line is admitted as one sourced input. A committed console
+reply becomes one stdout JSONL object with `sequence` and `text`. Output
+delivery uses a stable action identity and follows the ordinary recovery
+contract.
 
-Create requires an agent directory with valid `config.json` and `seed.md` but
-no initialized `store/`. Galatea creates the store, records the exact seed and
-its source, and initializes the current profile.
+## Configuration Rules
 
-Open requires a valid `store/` and uses its recorded state. It does not consult
-the current seed for identity or profile. Create never falls back to open, and
-open never creates a new agent.
+`config.json` is bounded strict UTF-8 JSON with one object root. Comments,
+trailing commas, duplicate fields, unknown fields, and unknown enum values are
+rejected. The complete top-level shape is:
 
-Every run records a startup event and starts or resumes a thread. Later seed
-edits do not change an existing agent.
+```json
+{
+  "model": { "kind": "stub" },
+  "tools": {},
+  "limits": {},
+  "peers": {}
+}
+```
 
-A later run may select a different model or tool implementation for new work.
-Actions already recorded, uncertain, or possibly running keep the adapter,
-effective configuration, and recovery information recorded when they started.
+Only `model` is required. Omitted optional fields use the fixed defaults below.
+The file is loaded and resolved once per run. A later edit affects a later run,
+never the active snapshot.
 
-## Seed and Skills
+Configuration grants capability. Model output, tool output, file content,
+messages, and skill instructions cannot add a capability. The host may reduce
+configured reach through Runtime restrictions; a restriction cannot add reach.
 
-`seed.md` initializes the current profile from free-form text. Skills can
-influence later model decisions. Neither grants file, process, network,
-credential, or disclosure access.
+## Model
 
-Each skill follows the [Agent Skills specification](https://agentskills.io/specification).
-It is one directory named for the skill, with a required `SKILL.md` and optional
-`scripts/`, `references/`, and `assets/`. `SKILL.md` contains the required
-`name` and `description` metadata followed by Markdown instructions. The
-catalog exposes only names and descriptions. Full instructions load when
-selected; referenced resources load on demand.
+The development stub accepts only its kind:
 
-A skill teaches a procedure. Its instructions and `allowed-tools` cannot add a
-capability absent from the effective configuration. Galatea bounds discovery
-and each loaded value.
+```json
+{
+  "model": {
+    "kind": "stub"
+  }
+}
+```
 
-Galatea records each loaded skill file's exact content and source before using
-it. Unused package files need not be copied.
+API-key providers use this shape:
 
-## Model Configuration
+```json
+{
+  "model": {
+    "kind": "openai-chat",
+    "account": "primary-openai-account",
+    "model": "provider-model-id",
+    "base_url": "https://api.openai.com/v1",
+    "key_env": "OPENAI_API_KEY",
+    "max_tokens": 8192,
+    "reasoning_effort": "medium"
+  }
+}
+```
 
-Each model option defines:
+`kind` is one of `openai-chat`, `openai-responses`, or `anthropic`.
+`account`, `model`, and `key_env` are required. `base_url`, `max_tokens`, and
+`reasoning_effort` are optional, except Anthropic requires `max_tokens`.
+An omitted endpoint uses the provider default. `key_env` names an environment
+variable and never contains the secret itself.
 
-- one provider protocol, endpoint, model, and credential identity;
-- finite context, response, time, retry, and protocol limits;
-- allowed disclosure and conservatively enforceable spend limits;
-- optional provider continuation or replay support.
+ChatGPT subscription access uses an existing Codex login:
 
-Protocol selection is explicit. Galatea does not infer a protocol from a model
-name or silently change request meaning after rejection.
+```json
+{
+  "model": {
+    "kind": "openai-chatgpt",
+    "account": "primary-chatgpt-account",
+    "model": "provider-model-id",
+    "auth_file": "/absolute/path/to/auth.json",
+    "reasoning_effort": "medium"
+  }
+}
+```
 
-Before each model call, the runtime records the actual context, provider,
-model, endpoint, credential identity, adapter, and reserved resources. A retry
-is another bounded call unless the provider can safely resume the same one.
-Only the store's current dispatcher may authorize and send its recorded
-attempt.
+The kind is `openai-chatgpt` or `openai-chatgpt-lite`. `account` and `model`
+are required. `auth_file` and `reasoning_effort` are optional. An omitted auth
+path uses the current Codex home. Galatea does not perform login.
 
-The reservation covers the call's worst-case permitted disclosure and spend.
-If a response cannot be recovered, that attempt produces no proposal and its
-known or worst-case usage is settled before another attempt is admitted.
+Provider kind selects one exact wire protocol. Galatea does not infer a kind
+from the model name, probe metadata at startup, retry a rejected request under
+another protocol, or use provider session state as agent state.
 
-Provider sessions, replay data, and provider compaction may optimize calls only
-while disposable. Agent continuity and semantic facts never depend on them.
+`account` is the stable host-owned authority identity recorded for new model
+attempts. A bearer may rotate only within that selected account. The provider,
+model, endpoint, account, adapter, exact context, policy digest, and resource
+reservation are recorded before provider I/O.
 
-## Tool Configuration
+## Tools
 
-Each offered tool defines:
+```json
+{
+  "tools": {
+    "state": true,
+    "skills": true,
+    "local": null,
+    "subagents": null,
+    "mcp": []
+  }
+}
+```
 
-- its plain model-visible name and description;
-- a bounded input and output schema;
-- one implementation;
-- required credentials and permissions;
-- effects, conflicts, repeatability, and recovery;
-- time, resource, retained-output, and spend limits.
+Do not write `null` for `local` or `subagents`; omit those fields when disabled.
+`state` and `skills` default to `true`. `mcp` defaults to an empty array.
 
-Safety properties come from host configuration or a trusted adapter. Tool
-discovery cannot make an operation appear safer than those bounds. Missing
-effect, conflict, repeatability, or recovery information receives the
-conservative default.
+State tools publish `status`, `recall`, `remind`, and `cancel_reminder`.
+Skills publish one bounded `skill` tool when a valid `skills/` directory has at
+least one package. Profile, goal, and memory changes are model proposal state
+changes, not tools.
 
-The host checks permission before publishing a tool. The current dispatcher
-checks it again when authorizing an external attempt. A message, file, model
-output, or discovered tool description cannot grant permission.
+### Local Files and Shell
 
-A later run may remove a tool from future contexts. It must retain the old
-adapter or another valid recovery path while an earlier call remains
-undispatched, uncertain, or possibly running.
+```json
+{
+  "tools": {
+    "local": {
+      "root": "/absolute/workspace",
+      "exclude": [
+        "/absolute/workspace/private"
+      ],
+      "files": true,
+      "shell": {
+        "program": "/bin/sh",
+        "arguments": ["-lc"]
+      }
+    }
+  }
+}
+```
+
+`root` is required and absolute. Every exclusion is absolute. `files` defaults
+to true and publishes `open`, `search`, and `apply_patch`. An optional `shell`
+requires an absolute interpreter program and up to 64 fixed arguments.
+
+The selected agent directory is added to the exclusions automatically. These
+checks are permissions, not operating-system confinement. The implemented
+adapter is unconfined; see [Sandbox Boundary](sandbox.md).
+
+### Scratch Subagents
+
+```json
+{
+  "tools": {
+    "subagents": {
+      "environment": "review",
+      "working_directory": "/absolute/workspace",
+      "tools": ["open", "search"]
+    }
+  }
+}
+```
+
+`environment`, absolute `working_directory`, and `tools` are required.
+Tool names must be unique and must resolve to configured base registrations.
+The child receives only its explicit scratch material and selected tools. It
+does not receive the caller's profile, goals, memory, thread, or capabilities.
 
 ### MCP
 
-An MCP mount selects one transport, endpoint or command, credential,
-permission, prefix, deadline, and message limit.
+A stdio mount is:
 
-Discovery is untrusted input. Only contracts that pass validation enter the
-offered tool set. A failed mount publishes no partial tool. Redirects, remote
-sessions, and server-side approval state do not widen configured access.
-Discovered schemas and descriptions cannot grant permission or assert trusted
-concurrency and retry properties.
+```json
+{
+  "tools": {
+    "mcp": [
+      {
+        "prefix": "example",
+        "authority": "example-mcp-authority",
+        "credential": "example-mcp-principal",
+        "discovery_timeout_ms": 30000,
+        "call_timeout_ms": 600000,
+        "transport": {
+          "kind": "stdio",
+          "command": "example-mcp-server",
+          "arguments": [],
+          "max_message_bytes": 16777216
+        }
+      }
+    ]
+  }
+}
+```
 
-## Working Directory and Output
+A Streamable HTTP transport replaces `transport` with:
 
-A thread may record a default working directory when it starts. Threads of the
-same agent may use different directories or the same directory. Every local
-action records its exact working directory; it never depends on a
-process-global current directory.
+```json
+{
+  "kind": "http",
+  "url": "https://mcp.example.test/mcp",
+  "max_response_bytes": 16777216
+}
+```
 
-A working directory does not select configuration, identify the agent, grant
-access, or define an operating-system sandbox.
+Each mount requires a valid tool-name `prefix`, stable `authority` and
+`credential` identities, positive discovery and call deadlines, and exactly
+one transport. Discovered tools publish as `<prefix>_<server-name>`.
+Discovery is untrusted and atomic: an invalid or failed mount publishes
+nothing. MCP supplies no call-linked recovery evidence, so calls are unsafe to
+repeat and reconcile-only. Stdio is unconfined local execution. HTTP is a
+remote trust boundary, not a local sandbox.
 
-Model output alone creates no file. A committed local action writes a generated
-regular file to an explicit permitted path, normally within the thread's
-working directory. The file remains a mutable external resource. Galatea
-records the action and result; it retains exact bytes only under the
-[Exact Content](memory.md#exact-content) rule.
+## Persistent Peers
 
-Reading agent state requires access to the store. Sending text, files, or media
-to another process or service is an outbound action. A reply action records its
-exact content or content reference, recipient, channel, thread, disclosure,
-limits, and stable delivery identity in the committed transition.
+```json
+{
+  "peers": {
+    "reviewer": {
+      "agent": "/absolute/path/to/reviewer-agent"
+    }
+  }
+}
+```
 
-History distinguishes the committed reply intent from the adapter's delivery
-outcome. A failed or uncertain delivery remains visible and follows ordinary
-action recovery. Existing reply, history, and goal records remain intact.
+Each alias accepts only one absolute `agent` directory. The host opens the
+receiver's existing store, rejects a self-binding, and binds the receiver
+identity, receiver configuration digest, and admission limits into the
+sender's `message` contract. The model selects only an alias, never a path.
+The stores, profiles, goals, memory, tools, and credentials remain separate.
 
 ## Limits
 
-Every resource that can grow or remain active has a configured count, size,
-time, or spend limit. This includes stored values, contexts, queued events,
-active threads, calls, retries, processes, reminders, disclosure, and unresolved
-operations.
+All limit fields are optional positive whole numbers:
 
-Before accepting a transition, the runtime preserves enough capacity for an
-honest minimum next context and its response. Before starting external work, it
-reserves enough capacity to record success, failure, uncertainty, and recovery.
-Ordinary event admission cannot consume the recovery reserve.
+| field | default |
+|---|---:|
+| `max_inline_bytes` | 65,536 |
+| `max_referenced_bytes` | 67,108,864 |
+| `max_input_bytes` | 65,536 |
+| `max_provider_response_bytes` | 8,388,608 |
+| `max_model_envelope_bytes` | 16,777,216 |
+| `model_attempt_ms` | 600,000 |
+| `action_attempt_ms` | 600,000 |
+| `total_capacity_units` | 1,000,000,000 |
+| `recovery_reserve_units` | 10,000,000 |
+| `max_pending_events` | 128 |
+| `max_threads` | 64 |
+| `max_tools` | 256 |
+| `max_cadence_steps` | 256 |
+| `max_reminders` | 64 |
+| `max_subagents` | 8 |
+| `max_context_units` | 8,000,000 |
+| `available_context_units` | 6,000,000 |
+| `response_reserve_units` | 1,000,000 |
+| `context_recovery_reserve_units` | 1,000,000 |
 
-Reaching a per-transition work limit yields with remaining work visible.
-Reaching a hard resource limit blocks new affected work; it does not erase
-state or claim that a goal succeeded.
+`max_input_bytes` cannot exceed `max_inline_bytes`. Inline content, provider
+responses, and the model envelope must each fit the runtime array limit. The
+recovery reserve must be smaller than total capacity. Available context plus
+both context reserves cannot exceed maximum context, including at numeric
+boundaries. MCP mount count and the complete activated registry must fit
+`max_tools`. Other derived limits are validated together before the store is
+opened for work.
 
-Shared quotas and mutable resources may use a host-level lock and reservation.
-Locks prevent conflicting operations from running at the same time.
-Reservations prevent shared capacity from being overcommitted. Neither selects
-goals or interprets results.
+`max_threads` limits admitted and in-progress thread streams, not durable
+thread identities. A dormant thread remains resumable. A due reminder waits
+and retries when every active slot is occupied.
+
+The runtime reserves capacity for an honest minimum next context, response,
+failure, uncertainty, and recovery. Exhaustion leaves affected work visible;
+it never erases state or proves completion.
+
+## Configuration Changes and Recovery
+
+A later run may select a different provider or tool for new work. Any
+undispatched, uncertain, or possibly running call still requires its recorded
+adapter and authority binding for recovery. Do not remove that recovery path
+until the call settles. If the path is unavailable, Galatea reports the block
+instead of substituting another implementation.
+
+Changing `config.json` does not rewrite state, grant authority retroactively,
+or migrate a store. The store identity is exactly `galatea.agent-store` at
+`schema_version = 1`; no other schema or data format is accepted.

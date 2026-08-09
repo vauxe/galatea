@@ -5,13 +5,14 @@ open Expecto
 let tests =
     testList
         "Galatea.App.TestSuites"
-        [ UtilityTests.tests
-          ConfigTests.tests
-          MemoryToolTests.tests
-          ProviderAdapterTests.tests
-          PersistenceTests.tests
-          BuiltInToolTests.tests
-          BoundaryTests.tests
-          ExternalToolTests.tests
-          SpawnTests.tests
-          McpTests.tests ]
+        [ CliTests.tests
+          ToolRegistryTests.tests
+          StateToolTests.tests
+          LocalFileToolTests.tests
+          ShellTests.tests
+          ProviderTests.tests
+          McpTests.tests
+          SubagentTests.tests
+          PeerMessagingTests.tests
+          ConfigExampleTests.tests
+          ProductionTests.tests ]

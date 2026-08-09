@@ -1,71 +1,106 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
+open System.IO
+open System.Text.Json
+open System.Text.Json.Nodes
+open System.Threading
+open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ProviderProtocol
 
-// Shared tool-surface assembly for Program, tests, and spawned children. Callers supply external entries and inward
-// readers; this module layers built-ins, binds authority, and checks the standing frame against the live catalog.
 module Wiring =
 
-    type ToolDependencies =
-        { settings: InstanceRuntime.Settings
-          memory: CuratedMemory
-          spawnModel: unit -> ModelRegistry.ModelSession
-          genesis: Genesis
-          externalTools: Map<string, ToolRegistry.Entry> // provisioned run (+ mcp), merged by the caller
-          skillsDir: string option
-          status: (unit -> ToolOutcome) option // the live-situation reader (the status built-in)
-          recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option }
+    open LimitWiring
+    open ProviderWiring
+    open Activation
 
-    // Guard memory against the live catalog before activating the complete tool surface.
-    let private assemble
-        (settings: InstanceRuntime.Settings)
-        (status: (unit -> ToolOutcome) option)
-        (recall: (BuiltinTools.StoredRecallRequest -> Threading.Tasks.Task<ToolOutcome>) option)
-        (entries: Map<string, ToolRegistry.Entry>)
-        (genesis: Genesis)
-        (memory: CuratedMemory)
-        : ToolRuntime =
-        let catalog = ref None
+    let private requiredLimits (limits: ResolvedLimits) (settings: LimitSettings) =
+        let json =
+            JsonSerializer.Serialize
+                {| max_inline_bytes = settings.maximumInlineUtf8Bytes
+                   max_referenced_bytes = settings.maximumReferencedBytes
+                   max_pending_events = settings.maximumPendingEvents
+                   max_threads = settings.maximumThreads
+                   max_tools = settings.maximumTools
+                   max_cadence_steps = settings.maximumCadenceSteps
+                   max_context_units = settings.maximumContextUnits
+                   response_reserve_units = settings.responseReserveUnits
+                   recovery_reserve_units = settings.recoveryReserveUnits |}
 
-        let guardedMemory =
-            FrameFit.guardMemory settings.blobs settings.admissionCapacity genesis (fun () -> catalog.Value) memory
+        exactContent limits.content json
+        |> Result.mapError (fun issue -> "host limit context is invalid: " + issue)
+        |> Result.bind (fun content ->
+            ProposalItemName.tryCreate "host_limits"
+            |> Result.mapError (fun issue -> sprintf "host limit identity is invalid: %A" issue)
+            |> Result.map (fun name ->
+                RequiredContextItem.create (RequiredContextRef.Limit name) Revision.initial content))
 
-        let tools =
-            BuiltinTools.handlers guardedMemory status recall entries
-            |> ToolRegistry.createWithAuthority settings.authorities.toolRevision
+    let private runConfiguration
+        (config: AgentConfig)
+        (host: HostConfig)
+        (limits: ResolvedLimits)
+        (peerHostBindings: PeerHostBinding list)
+        =
+        let source = AgentConfig.source config
+        let agentDirectory = Path.GetDirectoryName source
 
-        catalog.Value <- Some tools.catalog
+        if String.IsNullOrWhiteSpace agentDirectory then
+            Error "the selected agent configuration has no directory"
+        else
+            let decision =
+                exactContent
+                    limits.content
+                    "Decide one complete atomic transition from the current event and selected state. Preserve uncertainty and leave work explicit."
 
-        let pinned = memory.readAll().GetAwaiter().GetResult() |> FileMemory.pinnedParts
-        FrameFit.require settings.admissionCapacity genesis (StandingMaterial pinned) tools.catalog
-        tools
+            let proposalFormat = exactContent limits.content ProposalProjection.format
 
-    // A child has no live shell status, but its semantic store and shared durable blobs remain exactly recallable.
-    let childTools (settings: InstanceRuntime.Settings) (entries: unit -> Map<string, ToolRegistry.Entry>) =
-        fun childDir (genesis: Genesis) (memory: CuratedMemory) ->
-            let recall = BuiltinTools.recallStored childDir settings.blobs
-            assemble settings None (Some recall) (entries ()) genesis memory
+            let policyName =
+                nonBlank 256L "ordered goal, history, and memory prefixes"
+                |> Result.bind (fun name ->
+                    SelectionPolicy.tryCreate name [ CandidateKind.Goal; CandidateKind.History; CandidateKind.Memory ]
+                    |> Result.mapError (fun issue -> sprintf "%A" issue))
 
-    let buildTools (t: ToolDependencies) : ToolRuntime =
-        let withSkill =
-            Map.add
-                "skill"
-                (ToolRegistry.immediate "builtin/skill:v1" Skills.schema (fun (ToolArgs raw) ->
-                    task { return Skills.handle t.skillsDir raw }))
-                t.externalTools
+            let limitsContext = requiredLimits limits host.limits
 
-        // The thunk closes the recursive registry without making tool resolution dynamic: every parent and child gets
-        // its own immutable ToolRuntime snapshot, while the rebuilt spawn entry retains the same contract/implementation.
-        // Each child surface is constructed one spawn level deeper, so the depth bound is a construction fact.
-        let rec spawnEntry depth =
-            Spawn.entry
-                { modelSession = t.spawnModel
-                  settings = t.settings
-                  depth = depth
-                  childTools = childTools t.settings (fun () -> Map.add "spawn" (spawnEntry (depth + 1)) withSkill) }
+            match decision, proposalFormat, policyName, limitsContext with
+            | Ok decision, Ok proposalFormat, Ok selectionPolicy, Ok limitsContext ->
+                let policyDigest = configDigest config
 
-        let withSpawn = Map.add "spawn" (spawnEntry 0) withSkill
+                Ok
+                    { contentLimits = limits.content
+                      threadLimits = limits.threads
+                      admissionLimits = limits.admission
+                      loopLimits = limits.loop
+                      reminderLimits = limits.reminders
+                      schedulerLimits = limits.scheduler
+                      workLimits = limits.work
+                      contextSelectionLimits = limits.contextSelection
+                      collectionLimits = limits.collection
+                      contextCapacity = limits.contextCapacity
+                      decision = decision
+                      proposalFormat = proposalFormat
+                      requiredItems = [ limitsContext ]
+                      selectionPolicy = selectionPolicy
+                      maximumInputUtf8Bytes = host.limits.maximumInputUtf8Bytes
+                      maximumCadenceSteps = host.limits.maximumCadenceSteps
+                      activate = activate host limits agentDirectory policyDigest peerHostBindings }
+            | Error issue, _, _, _
+            | _, Error issue, _, _
+            | _, _, Error issue, _
+            | _, _, _, Error issue -> Error issue
 
-        assemble t.settings t.status t.recall withSpawn t.genesis t.memory
+    let resolveConfiguration (config: AgentConfig) =
+        HostConfig.parse config
+        |> Result.bind (fun host ->
+            resolveLimits host.limits
+            |> Result.bind (fun limits ->
+                peerBindings limits host.limits.maximumTools config
+                |> Result.bind (runConfiguration config host limits)))
+
+    let services () : AppServices =
+        { clock = fun () -> DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() |> Instant
+          newRunIdentity = fun () -> Guid.NewGuid().ToString "N"
+          resolveConfiguration = resolveConfiguration }

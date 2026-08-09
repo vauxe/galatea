@@ -4,7 +4,6 @@ module Galatea.TestSupport
 // the FsCheck configuration. Assertions are native Expecto `Expect.*` at the call sites.
 
 open System
-open System.IO
 open Expecto
 open FsCheck
 open FsCheck.FSharp
@@ -21,48 +20,6 @@ let unixCase (name: string) (body: unit -> unit) : Test =
             body ()
         else
             skiptest "Unix-only: drives a Unix shell command")
-
-let private probeSymlink (createTarget: string -> unit) (createLink: string -> string -> unit) =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-symlink-probe-" + Guid.NewGuid().ToString "N")
-
-    try
-        try
-            Directory.CreateDirectory root |> ignore
-            let target = Path.Combine(root, "target")
-            let link = Path.Combine(root, "link")
-            createTarget target
-            createLink link target
-            true
-        with _ ->
-            false
-    finally
-        try
-            Directory.Delete(root, true)
-        with _ ->
-            ()
-
-let private canCreateDirectorySymlink () =
-    probeSymlink (fun target -> Directory.CreateDirectory target |> ignore) (fun link target ->
-        Directory.CreateSymbolicLink(link, target) |> ignore)
-
-let private canCreateFileSymlink () =
-    probeSymlink (fun target -> File.WriteAllText(target, "probe")) (fun link target ->
-        File.CreateSymbolicLink(link, target) |> ignore)
-
-let directorySymlinkCase (name: string) (body: unit -> unit) : Test =
-    testCase name (fun () ->
-        if canCreateDirectorySymlink () then
-            body ()
-        else
-            skiptest "Symlink creation is not permitted on this host")
-
-let fileSymlinkCase (name: string) (body: unit -> unit) : Test =
-    testCase name (fun () ->
-        if canCreateFileSymlink () then
-            body ()
-        else
-            skiptest "Symlink creation is not permitted on this host")
 
 let validateKnownTestFilter (argv: string[]) : int option =
     let known = set [ "unit"; "integration"; "e2e"; "live" ]

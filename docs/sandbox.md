@@ -19,15 +19,21 @@ process identity does not by itself prove confinement.
 
 ## Unconfined Execution
 
+The implemented local-file adapter and durable-pipe shell
+adapter are `unconfined`. Local-file root, exclusion, normalized-path, and
+detected-link checks enforce configured permissions only. The shell process
+group and child-subreaper worker form a recovery and lifecycle boundary, not a
+filesystem, network, IPC, or credential sandbox.
+
 When local tools run with the
 [host process identity](layout-and-config.md), their reach is that identity's
 reach. Host identity defines permission with broad conflict scope. Confinement
 requires a stronger adapter boundary.
 
-Target state integrity requires every model-invoked filesystem or process
-adapter to exclude the agent directory, runtime state, configuration, and
-credentials through every supported alias. Only adapters that enforce this
-separation provide the target state-integrity guarantee.
+Authoritative state protection requires every model-invoked filesystem or
+process adapter to exclude the agent directory, runtime state, configuration,
+and credentials through every supported alias. The current unconfined adapters
+do not provide that guarantee.
 
 The [model-facing local tools](tool-interface.md#local-tools) keep the same
 names and schemas across execution adapters.
@@ -58,9 +64,10 @@ mounts, or races. A managed adapter enforces reach at the actual filesystem
 boundary.
 
 The [`shell` tool](shell.md) and stdio MCP may create process trees. A session
-owns only the process set its adapter can identify and control. Deliberately
-detached work is outside the session unless the adapter still owns it. An
-interpreter exit does not settle such work; it remains `may_still_run`.
+owns only the process set its adapter can identify and control. The Linux shell
+worker adopts descendants that detach from its process group, so detachment
+alone does not escape lifecycle ownership. Loss of the worker loses that proof;
+an interpreter exit alone never settles work the adapter cannot still own.
 
 A [subagent](subagents.md) follows the same rule. Separate directories, process
 names, or credentials do not prove that two agents cannot affect the same file,

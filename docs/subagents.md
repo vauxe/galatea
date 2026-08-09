@@ -52,6 +52,37 @@ a visible subagent failure becomes a caller event.
 The report provides sourced evidence. The caller evaluates it before accepting
 a fact or completing a goal.
 
+### Implemented Scratch Boundary
+
+The implementation represents a scratch subagent as a dedicated child
+thread in the caller's store. This is a persistence choice, not shared model
+state. The child model adapter receives only the explicit initial material,
+child history and current event, the configured scratch environment and working
+directory, finite limits, and the selected tool publications. The caller's
+profile, goals, memory, working directory, and capability set are not projected
+into that model context.
+
+The action that starts a child deterministically owns its stable handle. Each
+steer or cancel command is also keyed by its committed action identity, so
+recovery reopens the same record. A child tool request is committed as an
+ordinary action on the child thread. It keeps its own authority decision,
+attempt, result, conflict scope, and recovery state after the child reports or
+stops.
+
+Terminal delivery has two durable steps. The runtime first records exactly one
+completed, failed, lost, or cancelled child result. It then settles the original
+start action with that same evidence, which creates the caller event. Recovery
+repeats only the settlement check. It cannot create another child or duplicate
+the caller event.
+
+Cancellation is observed at a child turn boundary. Before recording a cancelled
+terminal result, the runtime closes any recorded but uncommitted child model
+call. A call not yet sent is recorded as not started. An authorized call with no
+response is recorded as lost at worst-case usage. A returned but uncommitted
+decision is discarded. No case starts a replacement call. Actions already
+committed by an earlier child turn keep their recorded state and are not claimed
+to be undone.
+
 ## Persistent Agents
 
 A persistent agent is a separate agent with its own state, history, goals,
@@ -60,6 +91,29 @@ memory, tools, and reminders.
 Communication between persistent agents is ordinary messaging. Each message is
 an event in the receiving agent's state. Shared files or credentials do not
 create shared memory or permission.
+
+### Implemented Peer Boundary
+
+The host may bind a peer alias to one absolute agent directory. The model can
+select only that alias and bounded message content. It cannot supply a store
+path, discover another store, or grant peer authority. At startup, the host
+resolves each configured directory to one receiver agent identity and binds the
+receiver configuration and admission limits to the sender's tool contract.
+
+Sending a message is an ordinary mutating action. Its committed `ActionId` is
+the stable upstream identity at the receiving ingress. The receiver admits the
+message through its normal event boundary, authenticates the source as the
+configured sender agent, and targets its own default thread. Repeating the
+same delivery returns the existing receiver event. Reusing that identity with
+different content conflicts instead of replacing the event.
+
+The two stores remain independent. No receiver profile, goal, memory, tool,
+credential, or capability enters the sender context, and no sender state enters
+the receiver beyond the explicit message and authenticated source identity.
+An outage, receiver replacement, or admission failure after dispatch leaves the
+sender invocation uncertain. Recovery repeats only the same delivery identity.
+A later receiver observation may prove that no work remains, but it does not
+rewrite the original invocation as returned.
 
 ## Tool Lifecycle
 

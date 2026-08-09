@@ -1,100 +1,184 @@
 namespace Galatea.App
 
-open System.Threading.Tasks
+open System
+open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 
+type ToolSafetyClaims =
+    { effect: ActionEffectKind option
+      repeatability: Repeatability option
+      conflicts: ConflictScope option
+      recovery: RecoveryRule option }
+
+type ToolGrant =
+    { binding: ActionBinding
+      limits: ActionAttemptLimits
+      resources: ActionResourceLimits
+      reservation: ActionReservation
+      notificationRule: StateContent option
+      safety: ToolSafetyClaims }
+
+type DiscoveredTool =
+    { name: string
+      description: string
+      inputSchema: string
+      adapter: ToolAdapter }
+
+[<RequireQualifiedAccess>]
+type ToolAvailability =
+    | Published
+    | RecoveryOnly
+
+type ToolRegistration =
+    { discovery: DiscoveredTool
+      grant: ToolGrant
+      availability: ToolAvailability }
+
+[<RequireQualifiedAccess>]
+type ToolRegistryFailure =
+    | InvalidLimit
+    | LimitExceeded
+    | InvalidPublication of ToolPublicationError
+    | InvalidSchema
+    | InvalidPolicy of ToolPolicyError
+    | ImplementationMismatch
+    | DuplicateName of string
+    | DuplicateContract of ToolContractKey
+
+type ToolRegistry =
+    private
+        { publicationsValue: ToolPublication list
+          bindingsValue: Map<ToolContractKey, ToolBinding>
+          maximumEntriesValue: int }
+
 module ToolRegistry =
-    type Handler = ToolArgs -> Task<ToolOutcome>
 
-    type Entry =
-        { definition: ToolDefinition
-          binding: ToolBinding }
+    let private validSchema (value: string) =
+        try
+            use document = JsonDocument.Parse value
+            document.RootElement.ValueKind = JsonValueKind.Object
+        with
+        | :? JsonException
+        | :? ArgumentException -> false
 
-    let private implementationDigest mode implementationId contract =
-        let (Digest contractDigest) = contract.contractDigest
+    let private publicName publication =
+        publication
+        |> ToolPublication.contract
+        |> ToolContractKey.name
+        |> NonBlankText.text
+        |> ExactText.value
 
-        let material =
-            Canonical.fields [ "tool-implementation"; mode; implementationId; contractDigest ]
+    let tryCreate publicationLimits maximumEntries registrations =
+        if maximumEntries < 0 then
+            Error ToolRegistryFailure.InvalidLimit
+        elif List.length registrations > maximumEntries then
+            Error ToolRegistryFailure.LimitExceeded
+        else
+            let rec collect names contracts publications bindings =
+                function
+                | [] ->
+                    let ordered =
+                        publications
+                        |> List.sortBy (fun publication ->
+                            let contract = ToolPublication.contract publication
 
-        Digest(Format.sha256Hex (Utf8.encode material))
+                            publicName publication, (contract |> ToolContractKey.digest |> ContentDigest.toText))
 
-    let immediate implementationId definition handler =
-        { definition = definition
-          binding =
-            Immediate
-                { contract = definition.contract
-                  implementationDigest = implementationDigest "immediate" implementationId definition.contract
-                  invoke = handler } }
+                    Ok
+                        { publicationsValue = ordered
+                          bindingsValue = bindings
+                          maximumEntriesValue = maximumEntries }
+                | registration :: tail ->
+                    let discovered = registration.discovery
 
-    let effectfulWith implementationId definition preflight reconcile =
-        { definition = definition
-          binding =
-            Effectful
-                { contract = definition.contract
-                  implementationDigest = implementationDigest "effectful" implementationId definition.contract
-                  preflight = preflight
-                  reconcile = reconcile } }
+                    match
+                        ToolPublication.tryCreate
+                            publicationLimits
+                            discovered.name
+                            discovered.description
+                            discovered.inputSchema
+                    with
+                    | Error failure -> Error(ToolRegistryFailure.InvalidPublication failure)
+                    | Ok publication when not (validSchema discovered.inputSchema) ->
+                        Error ToolRegistryFailure.InvalidSchema
+                    | Ok publication ->
+                        let name = publicName publication
+                        let contractKey = ToolPublication.contract publication
 
-    let createWithAuthority (authorityRevision: AuthorityRevision) (entries: Map<string, Entry>) : ToolRuntime =
-        for KeyValue(publicName, entry) in entries do
-            let (ToolName declaredName) = entry.definition.tool
+                        if Set.contains contractKey contracts then
+                            Error(ToolRegistryFailure.DuplicateContract contractKey)
+                        elif
+                            registration.availability = ToolAvailability.Published
+                            && Set.contains name names
+                        then
+                            Error(ToolRegistryFailure.DuplicateName name)
+                        else
+                            let safety = registration.grant.safety
+                            let effect = safety.effect |> Option.defaultValue ActionEffectKind.Mutating
 
-            if publicName <> declaredName then
-                invalidArg
-                    "entries"
-                    (sprintf "tool registry key '%s' does not match declared public name '%s'" publicName declaredName)
+                            let repeatability =
+                                safety.repeatability |> Option.defaultValue Repeatability.unsafeToRepeat
 
-            if ToolBinding.contract entry.binding <> entry.definition.contract then
-                invalidArg "entries" (sprintf "tool '%s' binding does not match its published contract" declaredName)
+                            let conflicts = safety.conflicts |> Option.defaultValue ConflictScope.broad
 
-            match entry.definition.schema with
-            | None -> ()
-            | Some schema ->
-                match MachineJson.parseObject (sprintf "tool schema for '%s'" declaredName) schema with
-                | Ok _ -> ()
-                | Error reason -> invalidArg "entries" reason
+                            let recovery = safety.recovery |> Option.defaultValue RecoveryRule.ReconcileOnly
 
-        let publicCatalog =
-            entries
-            |> Map.toList
-            |> List.map (fun (_, entry) -> entry.definition)
-            |> ToolCatalog.create
+                            match
+                                ToolPolicy.tryCreate
+                                    effect
+                                    registration.grant.binding
+                                    repeatability
+                                    conflicts
+                                    recovery
+                                    registration.grant.limits
+                                    registration.grant.resources
+                                    registration.grant.reservation
+                                    registration.grant.notificationRule
+                            with
+                            | Error failure -> Error(ToolRegistryFailure.InvalidPolicy failure)
+                            | Ok policy ->
+                                let contract = ToolContract.create (ToolPublication.contract publication) policy
 
-        let bindings =
-            entries
-            |> Map.toList
-            |> List.map (fun (_, entry) -> entry.definition.contract, entry.binding)
-            |> Map.ofList
+                                match ToolBinding.tryCreate contract discovered.adapter with
+                                | Error ToolBindingError.ImplementationMismatch ->
+                                    Error ToolRegistryFailure.ImplementationMismatch
+                                | Ok binding ->
+                                    let nextNames, nextPublications =
+                                        match registration.availability with
+                                        | ToolAvailability.Published -> Set.add name names, publication :: publications
+                                        | ToolAvailability.RecoveryOnly -> names, publications
 
-        let (CatalogRevision publicRevision) = publicCatalog.revision
-        let (AuthorityRevision authority) = authorityRevision
+                                    collect
+                                        nextNames
+                                        (Set.add contractKey contracts)
+                                        nextPublications
+                                        (Map.add contractKey binding bindings)
+                                        tail
 
-        let activationMaterial =
-            [ "tool-binding-set"; authority; publicRevision ]
-            @ (bindings
-               |> Map.toList
-               |> List.map (fun (contract, binding) ->
-                   let (Digest contractDigest) = contract.contractDigest
-                   let (Digest implementation) = ToolBinding.implementationDigest binding
-                   Canonical.fields [ contractDigest; implementation ]))
-            |> Canonical.fields
+            collect Set.empty Set.empty [] Map.empty registrations
 
-        let activation =
-            { catalogRevision = publicCatalog.revision
-              authorityRevision = authorityRevision
-              bindingSetDigest = Digest(Format.sha256Hex (Utf8.encode activationMaterial)) }
+    let publications registry = registry.publicationsValue
 
-        { catalog = publicCatalog
-          activation = activation
-          bindings = bindings }
+    let resolve contract registry =
+        Map.tryFind contract registry.bindingsValue
 
-    let create handlers =
-        createWithAuthority (AuthorityRevision "unbound") handlers
+    let authorities registry =
+        registry.bindingsValue
+        |> Map.values
+        |> Seq.map (
+            ToolBinding.contract
+            >> ToolContract.policy
+            >> ToolPolicy.binding
+            >> ActionBinding.authority
+        )
+        |> Seq.distinct
+        |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
+        |> Seq.toList
 
-    let bindings (tools: ToolRuntime) : (ToolContractRef * Digest) list =
-        tools.catalog.tools
-        |> List.map (fun definition ->
-            match ToolRuntime.resolve definition.contract tools with
-            | Some binding -> definition.contract, ToolBinding.implementationDigest binding
-            | None -> failwith "an activated catalog tool has no implementation binding")
+    let capabilities registry =
+        registry.publicationsValue
+        |> List.map (ToolPublication.contract >> ActionCapability.Tool)
+        |> ActionCapabilities.tryCreate registry.maximumEntriesValue
+        |> Result.defaultWith (fun failure ->
+            invalidOp (sprintf "validated tool registry has invalid capabilities: %A" failure))

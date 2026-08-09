@@ -13,21 +13,28 @@ unfinished work:
 ```text
 store/
   state.sqlite
+  dispatcher.lock  # physical dispatcher fence; contains no semantic state
   content/
   views/        # optional, generated
 ```
 
-`state.sqlite` is the store's authoritative index and transaction boundary. It
-stores the agent identity and schema version, the recorded seed and source,
-current profile, goals, and memory, history, pending events, and threads, model
-calls and their contexts, actions and recovery attempts, reminders, stable
-identities and revisions, resource accounting, and references to retained
-content. It does not store working-directory files, secrets, generated views,
-or disposable caches and logs.
+`state.sqlite` is the store's authoritative index and transaction boundary. The
+store records schema identity `galatea.agent-store` and
+`schema_version = 1`. It also stores the agent identity, the recorded seed and
+source, current profile, goals, and memory, history, pending events, and
+threads, model calls and their contexts, actions and recovery attempts,
+reminders, stable identities and revisions, resource accounting, and
+references to retained content. It does not store working-directory files,
+secrets, generated views, or disposable caches and logs.
 
 SQLite lets one transition update related records atomically and concurrent
 runs detect conflicts. Recovery evidence remains distinct from accepted
 observations when runs share a store.
+
+`dispatcher.lock` physically excludes a second dispatcher until the current
+one can no longer send. Its owner and generation are recorded in
+`state.sqlite`; the lock file itself is not durable evidence and may remain
+after fencing.
 
 Exact retained values outside `state.sqlite` live as immutable
 content-addressed files under `content/`. Galatea durably writes and verifies a
@@ -37,16 +44,31 @@ after it is unreachable at that boundary, protecting files being published or
 referenced by a concurrent commit. A referenced file that is missing or has the
 wrong digest makes recovery fail visibly.
 
-Opening a store either supports its recorded schema, completes a verified
-crash-safe migration, or refuses without changing it. A store backup consists
-of a consistent database snapshot and the content it references. Backup
-creation pins that content until it is copied. Restore keeps the agent and
-operation identities and validates all references before any external IO.
+Collection is a bounded mechanical pass. It removes unreferenced content
+values and catalog entries in one store transaction, then removes their files
+only after rechecking the catalog under the same store writer boundary. A later
+pass also removes bounded crash orphans. It does not summarize content or
+decide what is important.
 
-`views/` may expose generated Markdown views such as `profile.md`, `goals.md`,
-and selected memory. They are rebuildable projections. A requested edit enters
-through an ordinary event and accepted transition; direct file edits leave
-agent state unchanged.
+Opening a store requires that exact schema identity, version, and
+structure. A missing or different identity is unsupported even when the store
+also records version 1. Galatea refuses every unsupported or malformed store
+without changing it. There is no legacy reader, migration, or import
+path. A store backup consists of a consistent database snapshot and the
+content it references. Backup creation pins that content until it is copied.
+Restore keeps the agent and operation identities and validates all references
+before any external IO. The artifact contains `manifest.json`, `state.sqlite`,
+and the exact cataloged files under `content/`. Restore accepts only that exact
+layout and schema. It publishes a private validated copy
+atomically and fences any dispatcher state that was active in the snapshot.
+
+`views/profile.md`, `views/goals.md`, and `views/memory.md` are generated from
+`state.sqlite`. Each file identifies itself as non-authoritative and is replaced
+atomically. An accepted semantic transition attempts to refresh all three, and
+an explicit rebuild can restore deleted or edited files. Projection failure does
+not change the committed state. Reads ignore `views/` completely. A requested
+edit enters through an ordinary event and accepted transition; direct file edits
+leave agent state unchanged.
 
 SQLite may serialize short local commits; model calls, tool execution, and
 independent threads may still run concurrently.
@@ -66,11 +88,37 @@ conflict.
 Each model call, action, reminder, and reminder occurrence also has a stable
 identity. Before model IO, the runtime records the call and its exact context
 without accepting the event. The store's current dispatcher authorizes one
-recorded attempt; only that dispatcher may send it to the provider.
+recorded attempt; only that dispatcher may send it to the provider. The attempt
+binds the provider, account, model, transport, credential, dispatcher generation,
+and exact live-restriction revision and policy digest.
+
+After model IO, the runtime stores the bounded provider observation before it
+decodes a proposal. The OpenAI Chat, Anthropic, OpenAI Responses, and
+standard/Lite ChatGPT bridges bind that observation to the call and both
+authority and wire provider bindings. They retain normalized usage and
+termination, native response parts, and opaque provider artifacts. A response
+for another call or binding is refused. Output-limited text remains evidence
+and never becomes a partial reply. The dispatcher send lease remains held
+until the provider outcome is durable. An adapter exception inside that
+boundary is recorded as lost, not as a proven failure.
 
 A validated proposal commits one transaction that accepts the event, records
 the state changes and action intents, closes the model call, and advances the
 affected revisions. Actions start only after that commit.
+
+The scheduler arbitrates a bounded snapshot of event, action, reminder,
+and recovery source records. It persists one selected turn, a category cursor,
+and one finite-sweep cursor per category; it does not duplicate the source
+records. Each turn advances one item or records its exact bounded blocker.
+Items appended during a category sweep wait for the next sweep, so neither a
+repeated head nor a growing tail can starve stable eligible work. A blocker
+applies to one source version, and an optional retry time keeps that version
+ineligible until it is due.
+
+Only the current dispatcher generation may mutate scheduler state. A restart
+recovers the exact selected turn before rebuilding candidates, then continues
+from the persisted fairness position. With no due, unblocked candidate, the
+scheduler creates no turn.
 
 Before accepting the proposal, the runtime verifies that the resulting required
 profile, goal identities, open work, and decision instructions can still fit a
@@ -82,6 +130,14 @@ and, under the shared restriction boundary, its current authority. It durably
 authorizes one attempt and reserves capacity for success, failure, or
 uncertainty. Its observation or uncertainty, status change, and any event
 requiring another decision are committed together.
+
+The store keeps logical storage separate from external quotas. Logical
+storage distinguishes pending input, retained records, open-result reserves,
+and protected next-decision capacity. External balances distinguish consumed,
+ordinary-reserved, and recovery-reserved disclosure, time, retry, and spend.
+Every model or tool reservation names its exact attempt. A known observation
+releases unused capacity; an unknown outcome settles at the stored worst case
+before another attempt is admitted.
 
 The exact model context exposes the revision of every current value it may
 change. A proposal that changes or retires an existing value must name that
@@ -95,11 +151,12 @@ History records accepted events, committed transitions, actions, and
 observations in durable order. Each record keeps:
 
 - a stable identity;
+- a unique durable position and recorded time;
 - a thread identity when applicable;
 - source;
-- time;
 - kind;
-- exact content, a content reference, or an explicit unavailable disposition.
+- a revisioned detail containing exact content, an exact empty value, a content
+  reference, or an explicit unavailable disposition.
 
 Source is runtime-owned provenance. It identifies the observing adapter and
 channel and, when available, the authenticated principal and assurance the
@@ -120,11 +177,18 @@ unavailable. It never creates a second logical event.
 
 History need not remain in model context or retain full detail forever.
 Compaction is an explicit state change and may retire detail only after no
-current view, pending event, open operation, active reminder, or recovery record
-depends on it. The committed change retains the event identity, source, kind,
-time, and the fact that detail is unavailable. The runtime may then collect
-exact content that no retained record references. A summary never silently
-replaces removed detail.
+current view, pending event, open operation, active reminder, other recorded
+model-call context, recovery record, or retained goal or memory evidence
+depends on it. The model call committing the retirement closes atomically with
+that transition. The committed change retains the event identity, source,
+kind, time, and the fact that detail is unavailable. The runtime may then
+collect exact content that no retained record references. A summary never
+silently replaces removed detail.
+
+Compaction names the expected revision of each history detail. A stale detail
+rejects the whole transition. Accepted retirement advances that revision, so
+concurrent context construction and repeated retirement cannot silently
+overwrite each other.
 
 ## Threads
 
@@ -132,9 +196,11 @@ A thread has a stable identity. It owns one ordered event stream, a default
 working directory, and its open operations. It does not own the agent's
 profile, goals, or memory, which are shared by all threads.
 
-A thread is active while it has due or in-progress work. Otherwise its
-identity, event position, and working directory remain, future input or a due
-reminder can resume it, and it does not consume active-thread capacity.
+A thread is visible as active while it has due or in-progress work. Capacity
+guards admitted and in-progress streams. A due reminder that cannot acquire a
+slot remains visible and is retried; it is never dropped. Otherwise the thread
+identity, event position, and working directory remain without consuming a
+slot, and future input or a reminder can resume it.
 
 Opening the same agent and selecting a thread resumes the same conversation or
 work stream. Recovery first restores the whole agent and its unfinished work;
@@ -143,14 +209,19 @@ history candidates, unresolved operations, and the event that caused the
 thread to run.
 
 A session names the temporary lifetime of a process, provider conversation, or
-running tool. Provider continuation may be reused when it preserves the same
-logical context, but losing or replacing it does not lose the thread. A resumed
-thread uses the agent's current profile, goals, and memory; exact earlier
-model-call contexts remain recorded while their calls are retained.
+running tool. Each model frame names its logical turn. Current semantic frames
+derive that identity from the active user event. Target frames derive it from
+the runtime-owned event identity, so different threads cannot share ChatGPT
+turn state. Provider continuation may be reused within that boundary, but
+losing or replacing it does not lose the thread. A resumed thread uses the
+agent's current profile, goals, and memory; exact earlier model-call contexts
+remain recorded while their calls are retained.
 
 A thread accepts events in durable order and has at most one model decision in
-progress. Different threads may overlap; revision checks prevent one from
-silently overwriting shared state changed by another.
+progress. Only its earliest pending event may start that decision. Different
+threads may overlap; revision checks prevent one from silently overwriting
+shared state changed by another. Rejecting a stale decision closes that attempt
+but leaves its event at the FIFO head for a new decision from current state.
 
 A proposal may request one bounded internal continuation action for its thread.
 The resulting event's identity is derived from the committed transition, so
@@ -168,9 +239,17 @@ the thread and history position that created it. The runtime assigns its stable
 identity and source.
 
 When due, a reminder occurrence becomes an ordinary sourced input in its
-originating thread. Committing that input consumes a one-time reminder.
-Recurring reminders remain active until cancelled. Their delivery and recovery
-rules are defined by the [reminder tools](tool-interface.md#reminders).
+originating thread. Admitting that input consumes a one-time reminder. A
+recurring reminder stores its next sequence and resolved UTC instant before the
+occurrence is eligible. Once recorded, that instant remains fixed.
+
+At most one occurrence per reminder remains pending. Later due sequences are
+retained as one exact range until the pending input is accepted. Creation and
+cancellation write their effect with an atomic action-keyed command result, so
+recovery can settle without repeating the command. Cancellation removes future
+eligibility but retains admitted inputs and occurrence history. The full
+schedule and recovery rules are defined by the
+[reminder tools](tool-interface.md#reminders).
 
 ## Profile, Goals, and Memory
 
@@ -219,13 +298,28 @@ observed; their claims require separate evaluation.
 text, source, kind, identity, or time. Bounded results include a continuation
 cursor when more matches remain.
 
-Each result keeps its source and indicates whether it is exact, a preview, a
-summary, or unavailable after compaction.
+The first page fixes high-water positions for history, memory, and content.
+Continuation follows those positions in canonical scope order. A row assigned
+a later position cannot enter the old search or displace an earlier retained
+row. The opaque cursor is bound to the exact filter. Current memory may still be
+revised or retired between pages; each page reports the retained state it read.
+Stable `history_position`, `memory_position`, and `content_position` values are
+monotonic and are not semantic identities.
+
+Each result keeps bounded source evidence and reports `exact`, `reference`,
+`summary`, or `unavailable`. Available values also expose a stable
+`content_identity`. Delivery is separately inline, by reference, or
+unavailable. Result-capacity pressure reduces the page before omitting the
+single remaining value behind that explicit reference.
 
 `status` reports a bounded current profile view and goal identities, active
 threads with their event positions and working directories, pending events,
-the latest accepted event, open operations, exhausted recovery attempts, active
-reminders, offered tools, and limits near exhaustion.
+the latest accepted event, recorded and rejected model calls, undispatched and
+open actions, uncertain outcomes, effects that may still run, exhausted
+recovery, active reminders, current scheduler blockers, offered tools, and
+storage, disclosure, time, retry, and spend balances. Rejected calls include
+their bounded failure or rejection reason. Every list reports its total and
+truncation.
 
 Recall answers “what happened or was remembered?” Status answers “what is
 happening now?”
@@ -266,6 +360,12 @@ its completeness metadata are inspectable. It does not change state, decide
 truth, or claim semantic relevance or materiality; the model judges the
 presented candidates and omissions. If it cannot form a valid context within
 the limits, the call does not start and the reason remains visible.
+
+The context records its selection mode and measurement-policy version. Each
+declared candidate kind has a bounded page, even when that page is empty. The
+complete revision set covers the thread, capabilities, required current items,
+and every materialized current-state candidate considered by selection.
+Unloaded remainder metadata carries no invented revision.
 
 Persisting a summary or other semantic compaction changes state and therefore
 uses the ordinary transition. A later call may use another model, retrieval
