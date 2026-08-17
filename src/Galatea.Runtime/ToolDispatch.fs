@@ -233,25 +233,34 @@ module ToolDispatch =
                                         use attemptCancellation =
                                             CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                                        attemptCancellation.CancelAfter(
-                                            TimeSpan.FromMilliseconds(
-                                                float (
-                                                    policy
-                                                    |> ToolPolicy.resources
-                                                    |> ActionResourceLimits.maximumAttemptMilliseconds
-                                                )
-                                            )
-                                        )
+                                        let timeout =
+                                            policy
+                                            |> ToolPolicy.resources
+                                            |> ActionResourceLimits.maximumAttemptMilliseconds
+                                            |> float
+                                            |> TimeSpan.FromMilliseconds
+
+                                        attemptCancellation.CancelAfter timeout
 
                                         try
-                                            return!
+                                            let pending =
                                                 prepared
                                                     (ToolInvocationRequest.create attempt)
                                                     attemptCancellation.Token
+
+                                            return! pending.WaitAsync(attemptCancellation.Token)
                                         with failure ->
+                                            let message =
+                                                if
+                                                    Diagnostics.isAttemptTimeout cancellation attemptCancellation.Token
+                                                then
+                                                    "tool invocation exceeded its time limit"
+                                                else
+                                                    failure.Message
+
                                             return
                                                 ToolInvocation.Uncertain(
-                                                    diagnosticContent limits policy failure.Message
+                                                    diagnosticContent limits policy message
                                                     |> Option.defaultWith (fun () ->
                                                         invalidOp "tool diagnostic capacity disappeared"),
                                                     None
@@ -344,9 +353,7 @@ module ToolDispatch =
                                     let authorizedAt = clock ()
                                     let spec = attemptSpec authorizedAt policy conflicts
 
-                                    match
-                                        AuthorityGate.authorizeRecovery limits dispatcher actionId spec authorizedAt
-                                    with
+                                    match AuthorityGate.authorizeRecovery limits dispatcher actionId spec with
                                     | Error failure -> return error actionId (ToolDispatchFailure.Authority failure)
                                     | Ok record ->
                                         let attempt = ActionAttemptRecord.attempt record
@@ -362,29 +369,40 @@ module ToolDispatch =
                                                     use attemptCancellation =
                                                         CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                                                    attemptCancellation.CancelAfter(
-                                                        TimeSpan.FromMilliseconds(
-                                                            float (
-                                                                attempt
-                                                                |> ActionAttempt.spec
-                                                                |> _.resources
-                                                                |> ActionResourceLimits.maximumAttemptMilliseconds
-                                                            )
-                                                        )
-                                                    )
+                                                    let timeout =
+                                                        attempt
+                                                        |> ActionAttempt.spec
+                                                        |> _.resources
+                                                        |> ActionResourceLimits.maximumAttemptMilliseconds
+                                                        |> float
+                                                        |> TimeSpan.FromMilliseconds
+
+                                                    attemptCancellation.CancelAfter timeout
 
                                                     try
-                                                        return!
+                                                        let pending =
                                                             ToolAdapter.reconcile
                                                                 (ToolRecoveryRequest.create
                                                                     attempt
                                                                     (ActionState.runningHandle current))
                                                                 attemptCancellation.Token
                                                                 adapter
+
+                                                        return! pending.WaitAsync(attemptCancellation.Token)
                                                     with failure ->
+                                                        let message =
+                                                            if
+                                                                Diagnostics.isAttemptTimeout
+                                                                    cancellation
+                                                                    attemptCancellation.Token
+                                                            then
+                                                                "tool reconciliation exceeded its time limit"
+                                                            else
+                                                                failure.Message
+
                                                         return
                                                             ToolReconciliation.StillUnknown(
-                                                                diagnosticContent limits policy failure.Message,
+                                                                diagnosticContent limits policy message,
                                                                 None
                                                             )
                                                 }

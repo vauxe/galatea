@@ -92,9 +92,13 @@ module internal ActionStateStore =
 
         let addText value = add (int64 (Utf8.byteCount value))
         addText (ActionId.toText actionId)
-        addText (HistoryId.toText historyId)
+        historyId |> Option.iter (HistoryId.toText >> addText)
         addText draft.identity
         addText draft.kind
+
+        if not draft.publishEvent then
+            add (contentSize draft.content)
+
         draft.runningHandle |> Option.iter (contentSize >> add)
 
         if overflowed then
@@ -267,10 +271,10 @@ module internal ActionStateStore =
 
         let statusIsValid =
             match latestAttempt, invocation, settlement with
-            | None, None, None -> statusIs "recorded" || statusIs "delivered"
+            | None, None, None -> statusIs "recorded"
             | Some _, None, None -> statusIs "authorized"
             | Some _, Some _, Some EffectSettlement.MayStillRun -> statusIs "open"
-            | Some _, Some _, Some EffectSettlement.ProvenStopped -> statusIs "settled"
+            | Some _, Some _, Some EffectSettlement.ProvenStopped -> statusIs "settled" || statusIs "delivered"
             | _ -> false
 
         if not statusIsValid then
@@ -323,9 +327,7 @@ module internal ActionStateStore =
         (transaction: SqliteTransaction)
         actionId
         expectedSpec
-        authorizedAt
-        dispatcherOwner
-        dispatcherGeneration
+        authorization
         =
         protect actionId (fun () ->
             let state = actionStateInTransaction limits agent connection transaction actionId
@@ -380,18 +382,19 @@ module internal ActionStateStore =
 
             let sourceAuthorization = ActionAttempt.authorization initial
 
-            let authorization =
-                DispatchAuthorization.create
-                    (Agent.id agent)
-                    dispatcherOwner
-                    dispatcherGeneration
-                    (DispatchAuthorization.authority sourceAuthorization)
-                    (DispatchAuthorization.restrictionRevision sourceAuthorization)
-                    (DispatchAuthorization.restrictionDigest sourceAuthorization)
+            if
+                DispatchAuthorization.agent authorization <> Agent.id agent
+                || not (
+                    String.Equals(
+                        DispatchAuthorization.authority authorization,
+                        DispatchAuthorization.authority sourceAuthorization,
+                        StringComparison.Ordinal
+                    )
+                )
+            then
+                abort OperationFailure.AttemptMismatch
 
-            let recoverySpec =
-                { expectedSpec with
-                    authorizedAt = authorizedAt }
+            let recoverySpec = expectedSpec
 
             match ActionState.latestAttempt state with
             | Some latest when
@@ -409,7 +412,7 @@ module internal ActionStateStore =
                         actionId
                         (ActionAttempt.number latest)
                         ResourceSettlement.WorstCase
-                        authorizedAt
+                        recoverySpec.authorizedAt
                 with
                 | Ok() -> ()
                 | Error failure ->

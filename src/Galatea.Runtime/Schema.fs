@@ -6,16 +6,6 @@ open Microsoft.Data.Sqlite
 module internal Schema =
 
     [<Literal>]
-    let identity = "galatea.agent-store"
-
-    [<Literal>]
-    let version = 1L
-
-    [<Literal>]
-    let private createMetadata =
-        "CREATE TABLE store_metadata (singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1), schema_identity TEXT NOT NULL CHECK (schema_identity = 'galatea.agent-store'), schema_version INTEGER NOT NULL CHECK (schema_version = 1)) STRICT"
-
-    [<Literal>]
     let private createContentObjects =
         "CREATE TABLE content_objects (digest TEXT NOT NULL PRIMARY KEY CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'), media_type TEXT NOT NULL CHECK (length(CAST(media_type AS BLOB)) BETWEEN 1 AND 256 AND length(trim(media_type)) > 0), byte_length INTEGER NOT NULL CHECK (byte_length >= 0)) STRICT"
 
@@ -137,11 +127,7 @@ module internal Schema =
 
     [<Literal>]
     let private createActionChanges =
-        "CREATE TABLE action_changes (action_id TEXT NOT NULL REFERENCES actions(action_id) ON DELETE CASCADE, change_number INTEGER NOT NULL CHECK (change_number > 0), attempt_number INTEGER NOT NULL, change_identity TEXT NOT NULL CHECK (length(CAST(change_identity AS BLOB)) BETWEEN 1 AND 256), kind TEXT NOT NULL CHECK (kind IN ('invocation', 'settlement', 'notification', 'recovery_exhausted')), invocation_outcome TEXT CHECK (invocation_outcome IN ('returned', 'refused', 'uncertain')), effect_settlement TEXT CHECK (effect_settlement IN ('proven_stopped', 'may_still_run')), content_id TEXT NOT NULL REFERENCES content_values(content_id), running_handle_content_id TEXT REFERENCES content_values(content_id), capacity_units INTEGER NOT NULL CHECK (capacity_units > 0), recorded_at INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE REFERENCES events(event_id), history_position INTEGER NOT NULL UNIQUE REFERENCES history(history_position), PRIMARY KEY (action_id, change_number), UNIQUE (action_id, change_identity), FOREIGN KEY (action_id, attempt_number) REFERENCES action_attempts(action_id, attempt_number), CHECK ((kind = 'invocation' AND ((invocation_outcome = 'returned' AND effect_settlement IN ('proven_stopped', 'may_still_run')) OR (invocation_outcome = 'refused' AND effect_settlement = 'proven_stopped') OR (invocation_outcome = 'uncertain' AND effect_settlement = 'may_still_run')) AND (running_handle_content_id IS NULL OR (invocation_outcome = 'returned' AND effect_settlement = 'may_still_run'))) OR (kind = 'settlement' AND invocation_outcome IS NULL AND effect_settlement = 'proven_stopped' AND running_handle_content_id IS NULL) OR (kind IN ('notification', 'recovery_exhausted') AND invocation_outcome IS NULL AND effect_settlement IS NULL AND running_handle_content_id IS NULL))) STRICT"
-
-    [<Literal>]
-    let private createReplyDeliveryAttempts =
-        "CREATE TABLE reply_delivery_attempts (action_id TEXT NOT NULL PRIMARY KEY REFERENCES actions(action_id) ON DELETE CASCADE, dispatcher_generation INTEGER NOT NULL CHECK (dispatcher_generation > 0), dispatcher_owner TEXT NOT NULL CHECK (length(CAST(dispatcher_owner AS BLOB)) BETWEEN 1 AND 256), authorized_at INTEGER NOT NULL, status TEXT NOT NULL CHECK (status IN ('authorized', 'delivered', 'uncertain')), completed_at INTEGER, diagnostic TEXT, diagnostic_utf8_bytes INTEGER, CHECK ((status = 'authorized' AND completed_at IS NULL AND diagnostic IS NULL AND diagnostic_utf8_bytes IS NULL) OR (status = 'delivered' AND completed_at IS NOT NULL AND diagnostic IS NULL AND diagnostic_utf8_bytes IS NULL) OR (status = 'uncertain' AND completed_at IS NOT NULL AND diagnostic IS NOT NULL AND length(diagnostic) > 0 AND diagnostic_utf8_bytes IS NOT NULL AND diagnostic_utf8_bytes > 0 AND diagnostic_utf8_bytes = length(CAST(diagnostic AS BLOB))))) STRICT"
+        "CREATE TABLE action_changes (action_id TEXT NOT NULL REFERENCES actions(action_id) ON DELETE CASCADE, change_number INTEGER NOT NULL CHECK (change_number > 0), attempt_number INTEGER NOT NULL, change_identity TEXT NOT NULL CHECK (length(CAST(change_identity AS BLOB)) BETWEEN 1 AND 256), kind TEXT NOT NULL CHECK (kind IN ('invocation', 'settlement', 'notification', 'recovery_exhausted')), invocation_outcome TEXT CHECK (invocation_outcome IN ('returned', 'refused', 'uncertain')), effect_settlement TEXT CHECK (effect_settlement IN ('proven_stopped', 'may_still_run')), content_id TEXT NOT NULL REFERENCES content_values(content_id), running_handle_content_id TEXT REFERENCES content_values(content_id), capacity_units INTEGER NOT NULL CHECK (capacity_units > 0), recorded_at INTEGER NOT NULL, event_id TEXT UNIQUE REFERENCES events(event_id), history_position INTEGER UNIQUE REFERENCES history(history_position), PRIMARY KEY (action_id, change_number), UNIQUE (action_id, change_identity), FOREIGN KEY (action_id, attempt_number) REFERENCES action_attempts(action_id, attempt_number), CHECK ((event_id IS NULL AND history_position IS NULL) OR (event_id IS NOT NULL AND history_position IS NOT NULL)), CHECK ((kind = 'invocation' AND ((invocation_outcome = 'returned' AND effect_settlement IN ('proven_stopped', 'may_still_run')) OR (invocation_outcome = 'refused' AND effect_settlement = 'proven_stopped') OR (invocation_outcome = 'uncertain' AND effect_settlement = 'may_still_run')) AND (running_handle_content_id IS NULL OR (invocation_outcome = 'returned' AND effect_settlement = 'may_still_run'))) OR (kind = 'settlement' AND invocation_outcome IS NULL AND effect_settlement = 'proven_stopped' AND running_handle_content_id IS NULL) OR (kind IN ('notification', 'recovery_exhausted') AND invocation_outcome IS NULL AND effect_settlement IS NULL AND running_handle_content_id IS NULL))) STRICT"
 
     [<Literal>]
     let private createSubagents =
@@ -236,8 +222,7 @@ module internal Schema =
         "CREATE INDEX history_by_thread ON history(thread_id, history_position)"
 
     let private createStatements =
-        [ createMetadata
-          createContentObjects
+        [ createContentObjects
           createContentValues
           createContentParts
           createAgents
@@ -266,7 +251,6 @@ module internal Schema =
           createActionAttempts
           createActionAttemptConflicts
           createActionChanges
-          createReplyDeliveryAttempts
           createSubagents
           createSubagentTools
           createSubagentCommands
@@ -322,15 +306,6 @@ module internal Schema =
             schema.CommandText <- statement
             schema.ExecuteNonQuery() |> ignore
 
-        use metadata = connection.CreateCommand()
-        metadata.Transaction <- transaction
-
-        metadata.CommandText <-
-            "INSERT INTO store_metadata(singleton, schema_identity, schema_version) VALUES (1, @identity, @version);"
-
-        metadata.Parameters.AddWithValue("@identity", identity) |> ignore
-        metadata.Parameters.AddWithValue("@version", version) |> ignore
-        metadata.ExecuteNonQuery() |> ignore
         transaction.Commit()
 
     let private expectedObjects =
@@ -376,7 +351,6 @@ module internal Schema =
           "table", "reminder_commands", Some createReminderCommands
           "table", "reminder_occurrences", Some createReminderOccurrences
           "table", "reminders", Some createReminders
-          "table", "reply_delivery_attempts", Some createReplyDeliveryAttempts
           "table", "resource_balances", Some createResourceBalances
           "table", "resource_reservations", Some createResourceReservations
           "table", "resource_usage", Some createResourceUsage
@@ -384,7 +358,6 @@ module internal Schema =
           "table", "scheduler_state", Some createSchedulerState
           "table", "scheduler_turns", Some createSchedulerTurns
           "table", "state_changes", Some createStateChanges
-          "table", "store_metadata", Some createMetadata
           "table", "subagent_commands", Some createSubagentCommands
           "table", "subagent_tools", Some createSubagentTools
           "table", "subagents", Some createSubagents
@@ -406,25 +379,6 @@ module internal Schema =
             && (if reader.IsDBNull 2 then None else Some(reader.GetString 2)) = expectedSql
 
         List.forall matches expectedObjects && not (reader.Read())
-
-    let private hasExactMetadata (connection: SqliteConnection) =
-        use command = connection.CreateCommand()
-
-        command.CommandText <-
-            "SELECT singleton, schema_identity, schema_version, typeof(singleton), typeof(schema_identity), typeof(schema_version) FROM store_metadata ORDER BY singleton;"
-
-        use reader = command.ExecuteReader()
-
-        let exact =
-            reader.Read()
-            && reader.GetInt64(0) = 1L
-            && String.Equals(reader.GetString(1), identity, StringComparison.Ordinal)
-            && reader.GetInt64(2) = version
-            && String.Equals(reader.GetString(3), "integer", StringComparison.Ordinal)
-            && String.Equals(reader.GetString(4), "text", StringComparison.Ordinal)
-            && String.Equals(reader.GetString(5), "integer", StringComparison.Ordinal)
-
-        exact && not (reader.Read())
 
     let private passesIntegrityCheck (connection: SqliteConnection) =
         use command = connection.CreateCommand()
@@ -450,6 +404,5 @@ module internal Schema =
         execute connection "PRAGMA foreign_keys=ON;"
 
         hasExactObjects connection
-        && hasExactMetadata connection
         && passesIntegrityCheck connection
         && passesForeignKeyCheck connection

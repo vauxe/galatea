@@ -43,12 +43,12 @@ thread and reports its identity on stderr. `--thread` opens that exact identity.
 does not grant authority or select configuration.
 
 Unknown, duplicate, positional, conflicting, or incomplete arguments reject
-the whole invocation. There is no alternate CLI or compatibility path.
+the whole invocation. These commands define the complete CLI.
 
 Each non-blank stdin line is admitted as one sourced input. A committed console
 reply becomes one stdout JSONL object with `sequence` and `text`. Output
-delivery uses a stable action identity and follows the ordinary recovery
-contract.
+delivery uses a stable action identity and the ordinary action-attempt,
+authority, resource, timeout, uncertainty, and recovery contract.
 
 ## Configuration Rules
 
@@ -133,6 +133,11 @@ another protocol, or use provider session state as agent state.
 attempts. A bearer may rotate only within that selected account. The provider,
 model, endpoint, account, adapter, exact context, policy digest, and resource
 reservation are recorded before provider I/O.
+
+The selected Codex `auth.json` file has a single-writer contract while Galatea
+runs. Credential refresh may prepare a later Runtime-owned model attempt but
+never resends the rejected request. See [Provider Boundary](providers.md) for
+the proposal, continuation, transport, and credential contracts.
 
 ## Tools
 
@@ -315,6 +320,7 @@ adapter and authority binding for recovery. Do not remove that recovery path
 until the call settles. If the path is unavailable, Galatea reports the block
 instead of substituting another implementation.
 
-Changing `config.json` does not rewrite state, grant authority retroactively,
-or migrate a store. The store identity is exactly `galatea.agent-store` at
-`schema_version = 1`; no other schema or data format is accepted.
+Changing `config.json` affects later work while stored state and existing
+authority facts remain unchanged. Opening validates the exact SQLite tables,
+indexes, constraints, integrity, and foreign keys and accepts the matching
+structure.

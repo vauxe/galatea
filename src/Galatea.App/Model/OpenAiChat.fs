@@ -410,8 +410,8 @@ module OpenAiChat =
 
                 match tryProp delta "function_call" with
                 | None -> ()
-                | Some legacy when legacy.ValueKind = JsonValueKind.Null -> ()
-                | Some _ -> invalidOp "OpenAI Chat legacy function_call deltas are unsupported"
+                | Some functionCall when functionCall.ValueKind = JsonValueKind.Null -> ()
+                | Some _ -> invalidOp "OpenAI Chat function_call deltas are unsupported"
 
                 let content =
                     appendFragment

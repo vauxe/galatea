@@ -326,7 +326,7 @@ module CodexAuth =
             then
                 invalidOp "Codex auth contains duplicate modeled fields"
 
-            // Match Codex's resolved-mode precedence. An absent auth_mode is legacy managed ChatGPT only when no
+            // Match Codex's resolved-mode precedence. A missing auth_mode selects ChatGPT tokens only when no
             // separately selected PAT, Bedrock, or API-key credential is present. Externally supplied
             // chatgptAuthTokens are ephemeral authority owned by their host and must never be refreshed or persisted here.
             let activeModeAllowsTokens =

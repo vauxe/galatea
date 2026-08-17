@@ -10,4 +10,6 @@ type internal ActionChangeDraft =
       content: StateContent
       runningHandle: StateContent option
       resourceSettlement: ResourceSettlement option
+      publishEvent: bool
+      markDelivered: bool
       recordedAt: Instant }

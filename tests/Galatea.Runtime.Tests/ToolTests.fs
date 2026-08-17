@@ -29,7 +29,7 @@ let private actionResourceLimits =
 let private owner =
     DispatcherOwner.tryCreate "tool-dispatcher" |> requireOk "dispatcher owner"
 
-let private toolPolicy () =
+let private toolPolicyWithResources resources =
     let actionBinding =
         ActionBinding.tryCreate "fake-tool" (digest "b") "test-authority" "test-credential"
         |> requireOk "action binding"
@@ -53,10 +53,24 @@ let private toolPolicy () =
         conflicts
         RecoveryRule.ReconcileOnly
         attemptLimits
-        actionResourceLimits
+        resources
         reservation
         None
     |> requireOk "tool policy"
+
+let private toolPolicy () =
+    toolPolicyWithResources actionResourceLimits
+
+let private toolPolicyWithAttemptTimeout maximumAttemptMilliseconds =
+    ActionResourceLimits.tryCreate
+        (resourceLimit 100_000_000L 1_000_000L)
+        (resourceLimit 3_600_000L 600_000L)
+        (resourceLimit 100L 16L)
+        (resourceLimit 100_000_000L 1_000_000L)
+        maximumAttemptMilliseconds
+        100_000L
+    |> requireOk "bounded action resources"
+    |> toolPolicyWithResources
 
 let private firstText value =
     match StateContent.content value with
@@ -211,12 +225,15 @@ let ``generic dispatch records exact outcomes and reconciles the same running ac
         dispatcher
         actions[5]
         (ToolPolicy.attemptSpec interruptedRecoveryAt policy)
-        interruptedRecoveryAt
     |> requireOk "interrupted recovery authorization"
     |> ignore
 
     AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Revoked (digest "d") (clock ())
     |> requireOk "post-authorization revocation"
+    |> ignore
+
+    AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Allowed (digest "e") (clock ())
+    |> requireOk "re-enabled recovery authority"
     |> ignore
 
     let reconciledState =
@@ -253,6 +270,23 @@ let ``generic dispatch records exact outcomes and reconciles the same running ac
         (ActionState.settlement recoveredGap)
         (Some EffectSettlement.ProvenStopped)
         "recovery can settle the gap without rewriting its uncertain outcome"
+
+    for state in [ reconciledState; recoveredGap ] do
+        let authorization =
+            state
+            |> ActionState.latestAttempt
+            |> Option.defaultWith (fun () -> failtest "recovery attempt is missing")
+            |> ActionAttempt.authorization
+
+        Expect.equal
+            (DispatchAuthorization.restrictionRevision authorization)
+            3L
+            "recovery records the current restriction revision"
+
+        Expect.equal
+            (DispatchAuthorization.restrictionDigest authorization)
+            (digest "e")
+            "recovery records the current policy digest"
 
     Expect.isTrue
         (ActionState.recoveryExhausted exhaustedRecovery)
@@ -291,6 +325,180 @@ let ``generic dispatch records exact outcomes and reconciles the same running ac
     |> fun work -> work.GetAwaiter().GetResult()
     |> requireOk "dispatcher fence"
 
+let ``revoked authority blocks a new recovery attempt`` () =
+    let agent, actions = createToolActionsFor [ "running" ]
+    let action = List.exactlyOne actions
+    let policy = toolPolicy ()
+
+    AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Allowed (digest "c") (Instant 30L)
+    |> requireOk "allowed authority restriction"
+    |> ignore
+
+    let dispatcher =
+        Dispatcher.acquire agent owner CancellationToken.None
+        |> fun work -> work.GetAwaiter().GetResult()
+        |> requireOk "dispatcher acquisition"
+
+    let initial =
+        AuthorityGate.authorizeAction contentLimits dispatcher action (ToolPolicy.attemptSpec (Instant 40L) policy)
+        |> requireOk "initial action authorization"
+        |> ActionAttemptRecord.attempt
+
+    let running =
+        InvocationObservation.tryCreate
+            InvocationOutcome.Returned
+            EffectSettlement.MayStillRun
+            (content "started")
+            (Some(content "handle-1"))
+        |> requireOk "running invocation"
+
+    Operations.recordInvocation contentLimits agent initial running (Some ResourceUsage.zero) (Instant 41L)
+    |> requireOk "running invocation record"
+    |> ignore
+
+    AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Revoked (digest "d") (Instant 42L)
+    |> requireOk "revoked authority restriction"
+    |> ignore
+
+    match
+        AuthorityGate.authorizeRecovery contentLimits dispatcher action (ToolPolicy.attemptSpec (Instant 43L) policy)
+    with
+    | Error { reason = AuthorityFailure.Revoked } -> ()
+    | other -> failtestf "expected revoked recovery authorization, got %A" other
+
+    let state =
+        Operations.openState contentLimits agent action |> requireOk "open action state"
+
+    Expect.equal
+        (state |> ActionState.latestAttempt |> Option.map ActionAttempt.number)
+        (Some 1L)
+        "revocation prevents a recovery attempt from being persisted"
+
+    Dispatcher.fence dispatcher
+    |> fun work -> work.GetAwaiter().GetResult()
+    |> requireOk "dispatcher fence"
+
+let ``tool timeouts do not depend on adapter cancellation cooperation`` () =
+    let agent, actions = createToolActionsFor [ "invoke-timeout"; "reconcile-timeout" ]
+    let policy = toolPolicyWithAttemptTimeout 25L
+
+    let contractKey =
+        ToolContractKey.create
+            (ExactText.tryCreate 256L "test.run"
+             |> requireOk "tool name"
+             |> NonBlankText.tryCreate
+             |> requireOk "non-blank tool name")
+            (digest "a")
+
+    let invocationRelease =
+        TaskCompletionSource<ToolInvocation>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let reconciliationRelease =
+        TaskCompletionSource<ToolReconciliation>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let prepare input =
+        match firstText input with
+        | "invoke-timeout" -> Ok(fun _ _ -> invocationRelease.Task)
+        | "reconcile-timeout" ->
+            Ok(fun _ _ ->
+                Task.FromResult(
+                    ToolInvocation.ReturnedOpen(
+                        content "started",
+                        Some(content "handle-timeout"),
+                        Some ResourceUsage.zero
+                    )
+                ))
+        | other -> failtestf "unexpected timeout input %s" other
+
+    let adapter =
+        ToolAdapter.create (digest "b") prepare (fun _ _ -> reconciliationRelease.Task)
+
+    let tool =
+        ToolBinding.tryCreate (ToolContract.create contractKey policy) adapter
+        |> requireOk "bounded tool binding"
+
+    AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Allowed (digest "c") (Instant 30L)
+    |> requireOk "authority restriction"
+    |> ignore
+
+    let dispatcher =
+        Dispatcher.acquire agent owner CancellationToken.None
+        |> fun work -> work.GetAwaiter().GetResult()
+        |> requireOk "dispatcher acquisition"
+
+    let clock =
+        let mutable instant = 40L
+
+        fun () ->
+            instant <- instant + 1L
+            Instant instant
+
+    let invocation =
+        ToolDispatch.execute contentLimits clock dispatcher tool actions[0] CancellationToken.None
+
+    let invocationWinner =
+        Task.WhenAny(invocation :> Task, Task.Delay(TimeSpan.FromSeconds 2.0))
+        |> fun pending -> pending.GetAwaiter().GetResult()
+
+    let invocationCompletedInTime = Object.ReferenceEquals(invocationWinner, invocation)
+
+    invocationRelease.TrySetResult(ToolInvocation.Completed(content "late result", Some ResourceUsage.zero))
+    |> ignore
+
+    let invocationState =
+        invocation.GetAwaiter().GetResult()
+        |> requireOk "timed invocation"
+        |> ToolDispatchResult.state
+
+    Expect.isTrue
+        invocationCompletedInTime
+        "the runtime enforces invocation time even when the tool adapter ignores cancellation"
+
+    Expect.equal
+        (ActionState.invocation invocationState)
+        (Some InvocationOutcome.Uncertain)
+        "the timed-out invocation remains uncertain"
+
+    ToolDispatch.execute contentLimits clock dispatcher tool actions[1] CancellationToken.None
+    |> fun work -> work.GetAwaiter().GetResult()
+    |> requireOk "running invocation"
+    |> ignore
+
+    let reconciliation =
+        ToolDispatch.recover contentLimits clock dispatcher tool actions[1] CancellationToken.None
+
+    let reconciliationWinner =
+        Task.WhenAny(reconciliation :> Task, Task.Delay(TimeSpan.FromSeconds 2.0))
+        |> fun pending -> pending.GetAwaiter().GetResult()
+
+    let reconciliationCompletedInTime =
+        Object.ReferenceEquals(reconciliationWinner, reconciliation)
+
+    reconciliationRelease.TrySetResult(ToolReconciliation.ProvenStopped(content "late evidence", None))
+    |> ignore
+
+    let reconciliationState =
+        reconciliation.GetAwaiter().GetResult()
+        |> requireOk "timed reconciliation"
+        |> ToolDispatchResult.state
+
+    Expect.isTrue
+        reconciliationCompletedInTime
+        "the runtime enforces reconciliation time even when the tool adapter ignores cancellation"
+
+    Expect.isTrue
+        (ActionState.recoveryExhausted reconciliationState)
+        "an unknown final reconciliation remains visibly exhausted"
+
+    Expect.equal
+        (ActionState.settlement reconciliationState)
+        (Some EffectSettlement.MayStillRun)
+        "the timeout never invents proof that the effect stopped"
+
+    Dispatcher.fence dispatcher
+    |> fun work -> work.GetAwaiter().GetResult()
+    |> requireOk "dispatcher fence"
+
 let tests =
     testList
         "Galatea.Runtime.ToolTests"
@@ -298,4 +506,10 @@ let tests =
               "e2e"
               [ testCase
                     "generic dispatch records exact outcomes and reconciles the same running action"
-                    ``generic dispatch records exact outcomes and reconciles the same running action`` ] ]
+                    ``generic dispatch records exact outcomes and reconciles the same running action``
+                testCase
+                    "revoked authority blocks a new recovery attempt"
+                    ``revoked authority blocks a new recovery attempt``
+                testCase
+                    "tool timeouts do not depend on adapter cancellation cooperation"
+                    ``tool timeouts do not depend on adapter cancellation cooperation`` ] ]

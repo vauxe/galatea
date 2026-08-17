@@ -82,9 +82,8 @@ The run action keeps a broad filesystem and process scope while its process
 may still run. `interact` and `terminate` are short control operations on that
 already-authorized session. Their trusted request-specific scope is empty, and
 the durable worker orders them within the session. The open run action still
-blocks unrelated conflicting effects. Separate run actions overlap only when a
-future trusted adapter can prove disjoint scopes; this unconfined adapter
-cannot.
+blocks unrelated conflicting effects. The unconfined adapter assigns every run
+a broad conflict scope, so separate run actions serialize.
 
 An interpreter exit proves only that interpreter's state. Changing process
 group or session does not leave the Linux worker's descendant ownership.
@@ -156,10 +155,10 @@ Recovery never launches a replacement, invents an exit code, or skips accepted
 output. A call may be retried only when the backend can deduplicate its stable
 identity or prove that repetition is safe.
 
-## Deliberate Scope
+## Scope
 
-The minimal shell has no terminal resize, panes, windows, screen snapshots,
-job-control protocol, or PID operations.
+The minimal shell exposes a stable session handle, retained stream output,
+input, and termination through pipe or terminal mode.
 
 [Tool Interface](tool-interface.md) defines the common lifecycle.
 [Sandbox Boundary](sandbox.md) defines confinement separately.

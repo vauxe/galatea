@@ -349,19 +349,19 @@ let ``scratch model sees only explicit material and its child action survives te
                     frames.Add frame
                     providerCall <- providerCall + 1
 
-                    let arguments =
-                        if providerCall = 1 then
-                            sprintf
-                                """{"state_changes":[],"actions":[{"type":"tool","name":"inspect","digest":"%s","input":{"target":"restart-boundary"}}]}"""
-                                (inspectContract |> ToolContractKey.digest |> ContentDigest.toText)
-                        else
-                            """{"state_changes":[],"actions":[{"type":"reply","content":[{"type":"text","text":"report: explicit material reviewed; child action remains independently recoverable"}]}]}"""
-
-                    ModelResponse.ofParts
-                        [ ModelToolCall
-                              { tool = ToolName ProposalProjection.toolName
-                                args = ToolArgs arguments } ]
-                        None
+                    if providerCall = 1 then
+                        ModelResponse.ofParts
+                            [ ModelToolCall
+                                  { tool = ToolName "inspect"
+                                    args = ToolArgs "{\"target\":\"restart-boundary\"}" } ]
+                            None
+                    else
+                        ModelResponse.ofParts
+                            [ ModelContent(
+                                  ContentPart.Text
+                                      "report: explicit material reviewed; child action remains independently recoverable"
+                              ) ]
+                            None
                     |> Task.FromResult }
 
         let bridge =
@@ -508,10 +508,20 @@ let ``scratch model sees only explicit material and its child action survives te
             (providerSystemText.Contains("PARENT SECRET PROFILE", StringComparison.Ordinal))
             "the provider frame never receives the caller profile"
 
-        Expect.stringContains
-            providerSystemText
-            "Inspect one explicitly selected target."
-            "the provider receives the selected child tool publication"
+        Expect.isFalse
+            (providerSystemText.Contains("Inspect one explicitly selected target.", StringComparison.Ordinal))
+            "the system text does not duplicate provider catalog definitions"
+
+        for frame in frames do
+            let tools = frame.catalog.tools
+
+            Expect.equal
+                (tools
+                 |> List.map (fun definition ->
+                     let (ToolName name) = definition.tool
+                     name, definition.description))
+                [ "inspect", "Inspect one explicitly selected target." ]
+                "the provider catalog receives exactly the selected child tool publication"
 
         let providerRecentText =
             frames

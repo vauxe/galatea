@@ -1,6 +1,6 @@
 # Security
 
-Galatea is self-hosted and has no shared service or repository telemetry.
+Galatea is self-hosted. The host owns operational logging and telemetry.
 Security depends on the host, configured providers and tools, credentials, and
 the execution boundary around the process.
 
@@ -24,6 +24,23 @@ the execution boundary around the process.
   agent directories and explicit peer bindings when principals require
   mechanical state separation.
 
+## Provider Credentials
+
+Galatea binds each model attempt to one configured provider, endpoint, account,
+model, transport, and credential principal. Provider HTTP clients do not
+follow redirects. Credential headers are resolved and validated at the last
+application-controlled boundary before network I/O.
+
+A provider 401 marks the credential used by that exact request. Refresh may
+prepare a later Runtime-owned attempt but never redispatches the rejected model
+request inside the transport. ChatGPT subscription access keeps the selected
+Codex principal fixed, rejects duplicate authority-bearing fields and principal
+changes, and atomically writes a rotated credential. The selected `auth.json`
+file must have one writer while Galatea runs.
+
+See [Provider Boundary](docs/providers.md) for the complete provider-wire and
+credential contract.
+
 ## Local Execution
 
 The implemented local-file and shell adapters are explicitly unconfined.
@@ -34,18 +51,17 @@ credentials.
 
 The App automatically excludes its selected agent directory from configured
 local-file reach. Because the current adapter cannot exclude every possible
-alias mechanically, this is not a managed state-integrity boundary. Do not run
-untrusted or unattended local actions without an external container, virtual
-machine, service account, or equivalent boundary that enforces the required
-reach.
+alias mechanically, untrusted or unattended local actions require an external
+container, virtual machine, service account, or equivalent boundary that
+enforces the required reach.
 
 Stdio MCP servers are also unconfined child processes with Galatea's OS
 privileges. Streamable HTTP MCP endpoints are remote services trusted for their
 configured reach; URL validation and response limits do not constrain the
 remote service.
 
-The exact managed-adapter requirements and the deliberate implementation gap
-are in [Sandbox Boundary](docs/sandbox.md).
+The current execution boundary is defined in
+[Sandbox Boundary](docs/sandbox.md).
 
 ## External Effects
 

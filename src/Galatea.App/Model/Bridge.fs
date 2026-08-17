@@ -183,8 +183,6 @@ module ProviderBridge =
         | ActionCapability.Tool contract ->
             "tool:"
             + (contract |> ToolContractKey.name |> NonBlankText.text |> ExactText.value)
-            + "@"
-            + (contract |> ToolContractKey.digest |> ContentDigest.toText)
 
     let private systemText context =
         let thread = ModelContext.thread context
@@ -256,28 +254,8 @@ module ProviderBridge =
               "[required]\n" + required
               "[omissions]\n" + omissions ]
 
-    let private toolPublicationText publication =
-        let contract = ToolPublication.contract publication
-
-        sprintf
-            "tool name=%s digest=%s\ndescription=%s\ninput_schema=%s"
-            (contract
-             |> ToolContractKey.name
-             |> NonBlankText.text
-             |> ExactText.value
-             |> quoted)
-            (contract |> ToolContractKey.digest |> ContentDigest.toText |> quoted)
-            (publication |> ToolPublication.description |> ExactText.value |> quoted)
-            (publication |> ToolPublication.inputSchema |> ExactText.value |> quoted)
-
     let private scratchSystemText context =
         let thread = SubagentModelContext.thread context
-
-        let tools =
-            context
-            |> SubagentModelContext.tools
-            |> List.map toolPublicationText
-            |> String.concat "\n\n"
 
         String.concat
             "\n\n"
@@ -302,8 +280,7 @@ module ProviderBridge =
                   (SubagentModelContext.turn context)
                   (SubagentModelContext.maximumTurns context)
                   (SubagentModelContext.maximumActionsPerTurn context)
-                  (SubagentModelContext.maximumDurationMilliseconds context)
-              "[tools]\n" + tools ]
+                  (SubagentModelContext.maximumDurationMilliseconds context) ]
 
     let private blobRef reference =
         { hash = reference |> ExactContentRef.digest |> ContentDigest.toText
@@ -434,7 +411,15 @@ module ProviderBridge =
     let private frameFor identity publications context =
         let offered = offeredTools publications context
 
-        let catalog = ToolCatalog.create [ ProposalProjection.definition ]
+        let allowContinuation =
+            context
+            |> ModelContext.capabilities
+            |> ContextCapabilities.values
+            |> ActionCapabilities.contains ActionCapability.InternalContinuation
+
+        let catalog =
+            ProposalProjection.targetDefinitions allowContinuation offered
+            |> ToolCatalog.create
 
         { system = [ Text(systemText context) ]
           recent =
@@ -442,11 +427,13 @@ module ProviderBridge =
             @ [ eventMessage (ModelContext.event context) ]
           catalog = catalog
           turn = identity |> ModelTurnId.fromIdentity |> Some },
-        offered
+        offered,
+        allowContinuation
 
     let private scratchFrame identity context =
         let offered = SubagentModelContext.tools context
-        let catalog = ToolCatalog.create [ ProposalProjection.definition ]
+
+        let catalog = ProposalProjection.scratchDefinitions offered |> ToolCatalog.create
 
         { system = [ Text(scratchSystemText context) ]
           recent =
@@ -464,16 +451,6 @@ module ProviderBridge =
         let identity = context |> ModelContext.event |> AgentEvent.id |> EventId.toText
 
         frameFor identity publications context
-
-    let private mapProposal contentLimits proposalLimits offered response =
-        if response.termination = ModelTermination.OutputLimit then
-            Error "provider output ended at its output limit"
-        else
-            match response.parts with
-            | [ ModelToolCall request ] when request.tool = ToolName ProposalProjection.toolName ->
-                let (ToolArgs arguments) = request.args
-                ProposalProjection.decode contentLimits proposalLimits offered arguments
-            | _ -> Error "provider response must contain exactly one galatea_transition call"
 
     let private deserialize (bytes: byte[]) =
         try
@@ -531,7 +508,7 @@ module ProviderBridge =
                 |> ToolContractKey.name
                 |> NonBlankText.text
                 |> ExactText.value
-                |> fun name -> String.Equals(name, ProposalProjection.toolName, StringComparison.Ordinal))
+                |> ProposalProjection.isReservedToolName)
         then
             Error ProviderBridgeFailure.ReservedToolName
         else
@@ -553,18 +530,25 @@ module ProviderBridge =
                         let! response = client.respond modelFrame cancellation
                         let modelUsage = usage response
 
-                        match mapProposal contentLimits proposalLimits offered response with
+                        match ProposalProjection.decodeScratch contentLimits proposalLimits offered response with
                         | Ok proposal -> return ProviderDecision.Proposed(proposal, modelUsage)
                         | Error reason -> return ProviderDecision.Rejected(diagnostic reason, modelUsage)
                     }
 
                 let invoke request cancellation =
                     task {
-                        let modelFrame, offered = frame publications request
+                        let modelFrame, offered, allowContinuation = frame publications request
                         let! response = client.respond modelFrame cancellation
 
                         let proposal, rejection =
-                            match mapProposal contentLimits proposalLimits offered response with
+                            match
+                                ProposalProjection.decodeTarget
+                                    contentLimits
+                                    proposalLimits
+                                    allowContinuation
+                                    offered
+                                    response
+                            with
                             | Ok value -> Some value, None
                             | Error reason -> None, Some reason
 

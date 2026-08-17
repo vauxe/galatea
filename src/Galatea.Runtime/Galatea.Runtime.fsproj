@@ -35,6 +35,7 @@
     <Compile Include="TransitionRecords.fs" />
     <Compile Include="TransitionCommit.fs" />
     <Compile Include="OperationContracts.fs" />
+    <Compile Include="OutputContracts.fs" />
     <Compile Include="ReminderContracts.fs" />
     <Compile Include="ToolContracts.fs" />
     <Compile Include="ActionAttempts.fs" />

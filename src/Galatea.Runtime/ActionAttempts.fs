@@ -10,8 +10,6 @@ module internal ActionAttempts =
 
     exception private OperationAbort of OperationFailure
 
-    let internal operationRecordOverheadUnits = 1024L
-
     let internal abort failure = raise (OperationAbort failure)
 
     let internal error actionId reason =
@@ -108,40 +106,8 @@ module internal ActionAttempts =
         else
             Some(left + right)
 
-    let internal checkedMultiply left right =
-        if left < 0L || right < 0L || (left <> 0L && right > Int64.MaxValue / left) then
-            None
-        else
-            Some(left * right)
-
     let internal reservationIsSufficient (spec: ActionAttemptSpec) =
-        let reservation = spec.reservation
-        let resultMaximum = ActionAttemptLimits.maximumResultBytes spec.limits
-
-        let resultRequired =
-            checkedAdd operationRecordOverheadUnits resultMaximum
-            |> Option.bind (fun value -> checkedAdd value (ActionAttemptLimits.maximumRunningHandleBytes spec.limits))
-
-        let recoveryRequired = checkedAdd operationRecordOverheadUnits resultMaximum
-
-        let notificationRequired =
-            match spec.notificationRule, recoveryRequired with
-            | None, _ -> Some 0L
-            | Some _, Some perNotification ->
-                checkedMultiply (ActionAttemptLimits.maximumNotifications spec.limits) perNotification
-            | Some _, None -> None
-
-        let notificationReserve =
-            ActionReservation.total reservation
-            - ActionReservation.result reservation
-            - ActionReservation.recovery reservation
-
-        match resultRequired, recoveryRequired, notificationRequired with
-        | Some result, Some recovery, Some notifications ->
-            ActionReservation.result reservation >= result
-            && ActionReservation.recovery reservation >= recovery
-            && notificationReserve >= notifications
-        | _ -> false
+        ActionReservation.supports spec.limits spec.notificationRule spec.reservation
 
     let internal attemptCapacity actionId (spec: ActionAttemptSpec) authorization =
         let mutable total = 256L

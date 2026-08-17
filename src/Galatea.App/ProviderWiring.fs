@@ -3,8 +3,6 @@ namespace Galatea.App
 open System
 open System.Globalization
 open System.IO
-open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -161,9 +159,7 @@ module internal ProviderWiring =
             | AgentContent.Reference reference -> reference |> ExactContentRef.preview |> Option.map ExactText.value)
         |> String.concat "\n"
 
-    let internal stubProposal context =
-        let actions = JsonArray()
-
+    let internal stubResponse context =
         let canReply =
             context
             |> ModelContext.capabilities
@@ -178,20 +174,9 @@ module internal ProviderWiring =
             && canReply
             && not (String.IsNullOrEmpty text)
         then
-            let part = JsonObject()
-            part["type"] <- JsonValue.Create "text"
-            part["text"] <- JsonValue.Create text
-            let content = JsonArray()
-            content.Add part
-            let reply = JsonObject()
-            reply["type"] <- JsonValue.Create "reply"
-            reply["content"] <- content
-            actions.Add reply
-
-        let root = JsonObject()
-        root["state_changes"] <- JsonArray()
-        root["actions"] <- actions
-        root.ToJsonString()
+            text
+        else
+            ""
 
     let internal invalidSubagent contentLimits value =
         exactContent contentLimits value
@@ -255,13 +240,20 @@ module internal ProviderWiring =
         | ProviderBase.Stub binding ->
             let decode _ bytes =
                 try
-                    ProposalProjection.decode
-                        limits.content
-                        limits.proposal
-                        (ToolRegistry.publications registry)
-                        (Utf8.decode bytes)
+                    let text = Utf8.decode bytes
+
+                    let actions =
+                        if String.IsNullOrEmpty text then
+                            []
+                        else
+                            [ text
+                              |> exactContent limits.content
+                              |> Result.defaultWith (fun issue -> invalidOp ("invalid stub reply: " + issue))
+                              |> ActionIntent.Reply ]
+
+                    Proposal.tryCreate limits.proposal [] actions
                     |> Result.mapError (fun issue ->
-                        ExactText.tryCreate 4096L issue
+                        ExactText.tryCreate 4096L (sprintf "invalid stub proposal: %A" issue)
                         |> Result.defaultWith (fun failure ->
                             invalidOp (sprintf "could not bound stub diagnostic: %A" failure)))
                 with failure ->
@@ -273,8 +265,8 @@ module internal ProviderWiring =
 
             let model =
                 ModelAdapter.create binding (fun request _ ->
-                    let json = request |> ModelRequest.context |> stubProposal
-                    Task.FromResult(ModelOutcome.Returned(Utf8.encode json, Some ResourceUsage.zero)))
+                    let response = request |> ModelRequest.context |> stubResponse
+                    Task.FromResult(ModelOutcome.Returned(Utf8.encode response, Some ResourceUsage.zero)))
 
             let child context _ =
                 let report =

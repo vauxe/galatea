@@ -42,9 +42,15 @@ State tools:
 | `remind` | Send bounded content to the agent at a future time. |
 | `cancel_reminder` | Stop future delivery of a reminder. |
 
-Profile, goal, and memory updates use the state-change part of the model
-proposal. The transition validates and commits them. Tool requests use the
-action part of the proposal.
+Profile, goal, and memory updates use one-purpose `galatea_*` state functions
+on the provider wire. These calls project to the state-change part of one
+atomic proposal as semantic changes. Configured tool calls keep their
+provider-native name and arguments and project to the action part. The
+host-owned offered contract supplies their identity. Ordinary assistant
+content projects to the reply action.
+
+The exact state-function catalog, field semantics, response ordering, and
+reserved-name rule are defined by [Provider Boundary](providers.md#target-proposal).
 
 Instruction tool:
 
@@ -95,7 +101,8 @@ complete validated mount or nothing. Host configuration owns authority and
 safety claims; server declarations cannot narrow them. Calls are unsafe to
 repeat and reconcile-only. HTTP session expiry is a proven refusal and is not
 replayed. Other lost responses remain uncertain. Stdio MCP is explicitly
-unconfined; HTTP is a remote boundary, not a managed sandbox.
+unconfined. HTTP remains outside the local process boundary and does not
+confine local adapters.
 
 ## Content
 

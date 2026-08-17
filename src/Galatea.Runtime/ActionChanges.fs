@@ -29,7 +29,7 @@ module internal ActionChanges =
         command.Transaction <- transaction
 
         command.CommandText <-
-            "SELECT c.attempt_number, c.kind, c.invocation_outcome, c.effect_settlement, c.content_id, c.running_handle_content_id, c.event_id, e.thread_id, e.source_adapter, e.source_channel, e.reply_adapter, e.reply_channel, e.reply_principal, e.reply_assurance, e.kind, e.content_id FROM action_changes c JOIN events e ON e.event_id = c.event_id WHERE c.action_id = @action_id AND c.change_identity = @change_identity;"
+            "SELECT c.attempt_number, c.kind, c.invocation_outcome, c.effect_settlement, c.content_id, c.running_handle_content_id, c.event_id, c.history_position, e.thread_id, e.source_adapter, e.source_channel, e.reply_adapter, e.reply_channel, e.reply_principal, e.reply_assurance, e.kind, e.content_id FROM action_changes c LEFT JOIN events e ON e.event_id = c.event_id WHERE c.action_id = @action_id AND c.change_identity = @change_identity;"
 
         Rows.parameter command "@action_id" (attempt |> ActionAttempt.action |> ActionId.toText)
         Rows.parameter command "@change_identity" draft.identity
@@ -61,27 +61,44 @@ module internal ActionChanges =
                 else
                     Some(reader.GetString(5))
 
-            let storedEvent = reader.GetString(6)
-            let storedThread = reader.GetString(7)
-            let storedAdapter = reader.GetString(8)
-            let storedChannel = reader.GetString(9)
-
-            let storedReplyPrincipal =
-                if reader.IsDBNull(12) then
+            let storedEvent =
+                if reader.IsDBNull(6) then
                     None
                 else
-                    AuthenticatedPrincipal.tryCreate (reader.GetString(12)) (reader.GetString(13))
-                    |> Result.defaultWith (fun failure ->
-                        invalidOp (sprintf "stored action change reply principal is invalid: %A" failure))
-                    |> Some
+                    Some(reader.GetString(6))
 
-            let storedReplyDestination =
-                EventSource.tryCreate (reader.GetString(10)) (reader.GetString(11)) storedReplyPrincipal
-                |> Result.defaultWith (fun failure ->
-                    invalidOp (sprintf "stored action change reply destination is invalid: %A" failure))
+            let storedHistory =
+                if reader.IsDBNull(7) then
+                    None
+                else
+                    Some(reader.GetInt64(7))
 
-            let storedEventKind = reader.GetString(14)
-            let storedEventContent = reader.GetString(15)
+            let storedEventDetails =
+                if draft.publishEvent then
+                    let principal =
+                        if reader.IsDBNull(13) then
+                            None
+                        else
+                            AuthenticatedPrincipal.tryCreate (reader.GetString(13)) (reader.GetString(14))
+                            |> Result.defaultWith (fun failure ->
+                                invalidOp (sprintf "stored action change reply principal is invalid: %A" failure))
+                            |> Some
+
+                    let destination =
+                        EventSource.tryCreate (reader.GetString(11)) (reader.GetString(12)) principal
+                        |> Result.defaultWith (fun failure ->
+                            invalidOp (sprintf "stored action change reply destination is invalid: %A" failure))
+
+                    Some(
+                        reader.GetString(8),
+                        reader.GetString(9),
+                        reader.GetString(10),
+                        destination,
+                        reader.GetString(15),
+                        reader.GetString(16)
+                    )
+                else
+                    None
 
             if reader.Read() then
                 invalidOp "an action change identity has duplicate rows"
@@ -98,15 +115,20 @@ module internal ActionChanges =
                 || storedHandle <> runningHandleContentId
             then
                 Some(error (ActionAttempt.action attempt) OperationFailure.ChangeConflict)
-            else
+            else if draft.publishEvent then
+                let storedThread, storedAdapter, storedChannel, storedReplyDestination, storedKind, storedContent =
+                    storedEventDetails
+                    |> Option.defaultWith (fun () -> invalidOp "stored action change event is missing")
+
                 if
-                    not (String.Equals(storedEvent, EventId.toText eventId, StringComparison.Ordinal))
+                    storedEvent <> Some(EventId.toText eventId)
+                    || Option.isNone storedHistory
                     || not (String.Equals(storedThread, ThreadId.toText threadId, StringComparison.Ordinal))
                     || not (String.Equals(storedAdapter, EventSource.adapter source, StringComparison.Ordinal))
                     || not (String.Equals(storedChannel, EventSource.channel source, StringComparison.Ordinal))
                     || storedReplyDestination <> replyDestination
-                    || not (String.Equals(storedEventKind, "operation_change", StringComparison.Ordinal))
-                    || not (String.Equals(storedEventContent, contentId, StringComparison.Ordinal))
+                    || not (String.Equals(storedKind, "operation_change", StringComparison.Ordinal))
+                    || not (String.Equals(storedContent, contentId, StringComparison.Ordinal))
                 then
                     invalidOp "stored action change event does not match its change"
 
@@ -121,9 +143,22 @@ module internal ActionChanges =
                     |> Result.defaultWith (fun failure ->
                         invalidOp (sprintf "invalid stored action change event: %A" failure))
 
-                Some(Ok(ActionChangeRecord.create event ActionChangeDisposition.Existing))
+                Some(Ok(Some(ActionChangeRecord.create event ActionChangeDisposition.Existing)))
+            else
+                if Option.isSome storedEvent || Option.isSome storedHistory then
+                    invalidOp "a silent action change unexpectedly published an event"
+
+                Some(Ok None)
 
     let private validateChange recoveryAttempts state attempt draft =
+        if
+            draft.markDelivered
+            && (draft.publishEvent
+                || not (String.Equals(draft.kind, "invocation", StringComparison.Ordinal))
+                || draft.settlement <> Some EffectSettlement.ProvenStopped)
+        then
+            invalidOp "only a silent terminal invocation can mark an action delivered"
+
         match draft.kind with
         | "invocation" ->
             if Option.isSome (ActionState.invocation state) then
@@ -310,27 +345,34 @@ module internal ActionChanges =
                 if nextChange = Int64.MaxValue then
                     invalidOp "action change identity is exhausted"
 
-                let historyPosition =
-                    Rows.scalarInt64
-                        connection
-                        transaction
-                        "SELECT COALESCE(MAX(history_position), 0) FROM history;"
-                        []
+                let history =
+                    if draft.publishEvent then
+                        let historyPosition =
+                            Rows.scalarInt64
+                                connection
+                                transaction
+                                "SELECT COALESCE(MAX(history_position), 0) FROM history;"
+                                []
 
-                if historyPosition = Int64.MaxValue then
-                    invalidOp "action history position is exhausted"
+                        if historyPosition = Int64.MaxValue then
+                            invalidOp "action history position is exhausted"
 
-                let nextHistory = historyPosition + 1L
+                        let historyId =
+                            HistoryId.derive [ ActionId.toText actionId; "operation-change"; draft.identity ]
+                            |> Result.defaultWith (fun failure ->
+                                invalidOp (sprintf "could not derive action change history identity: %A" failure))
 
-                let historyId =
-                    HistoryId.derive [ ActionId.toText actionId; "operation-change"; draft.identity ]
-                    |> Result.defaultWith (fun failure ->
-                        invalidOp (sprintf "could not derive action change history identity: %A" failure))
+                        Some(historyPosition + 1L, historyId)
+                    else
+                        None
 
                 let eventUnits =
-                    eventCapacity eventId threadId source replyDestination draft.content
+                    if draft.publishEvent then
+                        eventCapacity eventId threadId source replyDestination draft.content
+                    else
+                        0L
 
-                let recordUnits = changeRecordCapacity actionId historyId draft
+                let recordUnits = changeRecordCapacity actionId (history |> Option.map snd) draft
                 let currentOpen, currentRecovery = actionReserves connection transaction actionId
 
                 if
@@ -345,70 +387,73 @@ module internal ActionChanges =
 
                 let (Instant recordedAt) = draft.recordedAt
 
-                let historyKind =
-                    if String.Equals(draft.kind, "recovery_exhausted", StringComparison.Ordinal) then
-                        "failure"
-                    else
-                        "action_result"
+                match history with
+                | None -> ()
+                | Some(nextHistory, historyId) ->
+                    let historyKind =
+                        if String.Equals(draft.kind, "recovery_exhausted", StringComparison.Ordinal) then
+                            "failure"
+                        else
+                            "action_result"
 
-                Rows.execute
-                    connection
-                    transaction
-                    "INSERT INTO history(history_position, history_id, thread_id, revision, recorded_at, source_kind, source_identity, source_adapter, source_channel, source_principal, source_assurance, kind, event_kind, detail_kind, content_id, unavailable_reason, unavailable_reason_utf8_bytes) VALUES (@history_position, @history_id, @thread_id, @revision, @recorded_at, 'action', @action_id, NULL, NULL, NULL, NULL, @kind, NULL, 'available', @content_id, NULL, NULL);"
-                    [ "@history_position", box nextHistory
-                      "@history_id", box (HistoryId.toText historyId)
-                      "@thread_id", box (ThreadId.toText threadId)
-                      "@revision", box (Revision.toInt64 revision)
-                      "@recorded_at", box recordedAt
-                      "@action_id", box (ActionId.toText actionId)
-                      "@kind", box historyKind
-                      "@content_id", box contentId ]
-                |> ignore
-
-                let historyCountUpdated =
                     Rows.execute
                         connection
                         transaction
-                        "UPDATE threads SET history_count = history_count + 1 WHERE thread_id = @thread_id AND history_count < @maximum;"
-                        [ "@thread_id", box (ThreadId.toText threadId); "@maximum", box Int64.MaxValue ]
+                        "INSERT INTO history(history_position, history_id, thread_id, revision, recorded_at, source_kind, source_identity, source_adapter, source_channel, source_principal, source_assurance, kind, event_kind, detail_kind, content_id, unavailable_reason, unavailable_reason_utf8_bytes) VALUES (@history_position, @history_id, @thread_id, @revision, @recorded_at, 'action', @action_id, NULL, NULL, NULL, NULL, @kind, NULL, 'available', @content_id, NULL, NULL);"
+                        [ "@history_position", box nextHistory
+                          "@history_id", box (HistoryId.toText historyId)
+                          "@thread_id", box (ThreadId.toText threadId)
+                          "@revision", box (Revision.toInt64 revision)
+                          "@recorded_at", box recordedAt
+                          "@action_id", box (ActionId.toText actionId)
+                          "@kind", box historyKind
+                          "@content_id", box contentId ]
+                    |> ignore
 
-                if historyCountUpdated <> 1 then
-                    invalidOp "action history count could not be advanced"
+                    let historyCountUpdated =
+                        Rows.execute
+                            connection
+                            transaction
+                            "UPDATE threads SET history_count = history_count + 1 WHERE thread_id = @thread_id AND history_count < @maximum;"
+                            [ "@thread_id", box (ThreadId.toText threadId); "@maximum", box Int64.MaxValue ]
 
-                let admissionPosition =
-                    Rows.scalarInt64
+                    if historyCountUpdated <> 1 then
+                        invalidOp "action history count could not be advanced"
+
+                    let admissionPosition =
+                        Rows.scalarInt64
+                            connection
+                            transaction
+                            "SELECT COALESCE(MAX(admission_position), 0) FROM events;"
+                            []
+
+                    if admissionPosition = Int64.MaxValue then
+                        invalidOp "operation event admission position is exhausted"
+
+                    let replyPrincipal, replyAssurance =
+                        match EventSource.authenticatedPrincipal replyDestination with
+                        | None -> box DBNull.Value, box DBNull.Value
+                        | Some principal ->
+                            box (AuthenticatedPrincipal.identity principal),
+                            box (AuthenticatedPrincipal.assurance principal)
+
+                    Rows.execute
                         connection
                         transaction
-                        "SELECT COALESCE(MAX(admission_position), 0) FROM events;"
-                        []
-
-                if admissionPosition = Int64.MaxValue then
-                    invalidOp "operation event admission position is exhausted"
-
-                let replyPrincipal, replyAssurance =
-                    match EventSource.authenticatedPrincipal replyDestination with
-                    | None -> box DBNull.Value, box DBNull.Value
-                    | Some principal ->
-                        box (AuthenticatedPrincipal.identity principal),
-                        box (AuthenticatedPrincipal.assurance principal)
-
-                Rows.execute
-                    connection
-                    transaction
-                    "INSERT INTO events(admission_position, event_id, thread_id, source_adapter, source_channel, source_principal, source_assurance, reply_adapter, reply_channel, reply_principal, reply_assurance, kind, content_id, admitted_at, capacity_units, status, accepted_event_position, accepted_history_position) VALUES (@admission_position, @event_id, @thread_id, @source_adapter, @source_channel, NULL, NULL, @reply_adapter, @reply_channel, @reply_principal, @reply_assurance, 'operation_change', @content_id, @admitted_at, @capacity_units, 'pending', NULL, NULL);"
-                    [ "@admission_position", box (admissionPosition + 1L)
-                      "@event_id", box (EventId.toText eventId)
-                      "@thread_id", box (ThreadId.toText threadId)
-                      "@source_adapter", box (EventSource.adapter source)
-                      "@source_channel", box (EventSource.channel source)
-                      "@reply_adapter", box (EventSource.adapter replyDestination)
-                      "@reply_channel", box (EventSource.channel replyDestination)
-                      "@reply_principal", replyPrincipal
-                      "@reply_assurance", replyAssurance
-                      "@content_id", box contentId
-                      "@admitted_at", box recordedAt
-                      "@capacity_units", box eventUnits ]
-                |> ignore
+                        "INSERT INTO events(admission_position, event_id, thread_id, source_adapter, source_channel, source_principal, source_assurance, reply_adapter, reply_channel, reply_principal, reply_assurance, kind, content_id, admitted_at, capacity_units, status, accepted_event_position, accepted_history_position) VALUES (@admission_position, @event_id, @thread_id, @source_adapter, @source_channel, NULL, NULL, @reply_adapter, @reply_channel, @reply_principal, @reply_assurance, 'operation_change', @content_id, @admitted_at, @capacity_units, 'pending', NULL, NULL);"
+                        [ "@admission_position", box (admissionPosition + 1L)
+                          "@event_id", box (EventId.toText eventId)
+                          "@thread_id", box (ThreadId.toText threadId)
+                          "@source_adapter", box (EventSource.adapter source)
+                          "@source_channel", box (EventSource.channel source)
+                          "@reply_adapter", box (EventSource.adapter replyDestination)
+                          "@reply_channel", box (EventSource.channel replyDestination)
+                          "@reply_principal", replyPrincipal
+                          "@reply_assurance", replyAssurance
+                          "@content_id", box contentId
+                          "@admitted_at", box recordedAt
+                          "@capacity_units", box eventUnits ]
+                    |> ignore
 
                 let outcome =
                     draft.outcome
@@ -438,12 +483,17 @@ module internal ActionChanges =
                       |> Option.defaultValue (box DBNull.Value)
                       "@capacity_units", box recordUnits
                       "@recorded_at", box recordedAt
-                      "@event_id", box (EventId.toText eventId)
-                      "@history_position", box nextHistory ]
+                      "@event_id",
+                      if draft.publishEvent then
+                          box (EventId.toText eventId)
+                      else
+                          box DBNull.Value
+                      "@history_position", history |> Option.map (fst >> box) |> Option.defaultValue (box DBNull.Value) ]
                 |> ignore
 
                 let nextStatus =
                     match draft.kind, draft.settlement with
+                    | "invocation", Some EffectSettlement.ProvenStopped when draft.markDelivered -> "delivered"
                     | "invocation", Some EffectSettlement.ProvenStopped
                     | "settlement", _ -> "settled"
                     | "invocation", Some EffectSettlement.MayStillRun -> "open"
@@ -455,7 +505,12 @@ module internal ActionChanges =
                     Rows.execute
                         connection
                         transaction
-                        "UPDATE actions SET status = @next_status, open_reserve_units = @next_open, recovery_reserve_units = @next_recovery WHERE action_id = @action_id AND status = @expected_status AND open_reserve_units = @current_open AND recovery_reserve_units = @current_recovery;"
+                        ("UPDATE actions SET status = @next_status, open_reserve_units = @next_open, recovery_reserve_units = @next_recovery WHERE action_id = @action_id AND status = @expected_status AND open_reserve_units = @current_open AND recovery_reserve_units = @current_recovery"
+                         + (if draft.markDelivered then
+                                " AND intent_kind = 'reply'"
+                            else
+                                "")
+                         + ";")
                         [ "@next_status", box nextStatus
                           "@next_open", box nextOpen
                           "@next_recovery", box nextRecovery
@@ -467,42 +522,57 @@ module internal ActionChanges =
                 if statusUpdated <> 1 then
                     invalidOp "action operation status changed during its change commit"
 
-                if String.Equals(nextStatus, "settled", StringComparison.Ordinal) then
+                if
+                    String.Equals(nextStatus, "settled", StringComparison.Ordinal)
+                    || String.Equals(nextStatus, "delivered", StringComparison.Ordinal)
+                then
                     CurrentInputs.removeOpenOperationInTransaction connection transaction actionId
 
                 applyChangeUsage connection transaction eventUnits recordUnits openReduction
 
                 let event =
-                    AgentEvent.tryAdmit
-                        limits
-                        eventId
-                        threadId
-                        source
-                        EventKind.OperationChange
-                        (StateContent.content draft.content)
-                    |> Result.defaultWith (fun failure ->
-                        invalidOp (sprintf "invalid action change event: %A" failure))
+                    if draft.publishEvent then
+                        let admitted =
+                            AgentEvent.tryAdmit
+                                limits
+                                eventId
+                                threadId
+                                source
+                                EventKind.OperationChange
+                                (StateContent.content draft.content)
+                            |> Result.defaultWith (fun failure ->
+                                invalidOp (sprintf "invalid action change event: %A" failure))
+
+                        Some(ActionChangeRecord.create admitted ActionChangeDisposition.Created)
+                    else
+                        None
 
                 transaction.Commit()
-                Ok(ActionChangeRecord.create event ActionChangeDisposition.Created))
+                Ok event)
 
-    let private recordInvocationWithSettlement limits agent attempt observation settlement recordedAt =
+    let private published result =
+        result
+        |> Result.map (Option.defaultWith (fun () -> invalidOp "a published action change has no event"))
+
+    let private invocationDraft attempt observation settlement publishEvent markDelivered recordedAt =
         let identity =
             "invocation:"
             + (ActionAttempt.number attempt).ToString(CultureInfo.InvariantCulture)
 
-        recordChange
-            limits
-            agent
-            attempt
-            { identity = identity
-              kind = "invocation"
-              outcome = Some(InvocationObservation.outcome observation)
-              settlement = Some(InvocationObservation.settlement observation)
-              content = InvocationObservation.result observation
-              runningHandle = InvocationObservation.runningHandle observation
-              resourceSettlement = Some settlement
-              recordedAt = recordedAt }
+        { identity = identity
+          kind = "invocation"
+          outcome = Some(InvocationObservation.outcome observation)
+          settlement = Some(InvocationObservation.settlement observation)
+          content = InvocationObservation.result observation
+          runningHandle = InvocationObservation.runningHandle observation
+          resourceSettlement = Some settlement
+          publishEvent = publishEvent
+          markDelivered = markDelivered
+          recordedAt = recordedAt }
+
+    let private recordInvocationWithSettlement limits agent attempt observation settlement recordedAt =
+        recordChange limits agent attempt (invocationDraft attempt observation settlement true false recordedAt)
+        |> published
 
     let recordInvocation limits agent attempt observation usage recordedAt =
         let settlement =
@@ -514,6 +584,23 @@ module internal ActionChanges =
 
     let internal recordUnsentInvocation limits agent attempt observation recordedAt =
         recordInvocationWithSettlement limits agent attempt observation ResourceSettlement.NotStarted recordedAt
+
+    let internal recordSilentInvocation limits agent attempt observation usage markDelivered recordedAt =
+        let settlement =
+            match InvocationObservation.outcome observation, usage with
+            | InvocationOutcome.Uncertain, None -> ResourceSettlement.WorstCase
+            | _, value -> value |> Option.map ResourceUsage.spendUnits |> ResourceSettlement.Observed
+
+        recordChange
+            limits
+            agent
+            attempt
+            (invocationDraft attempt observation settlement false markDelivered recordedAt)
+        |> Result.map (fun change ->
+            if Option.isSome change then
+                invalidOp "a silent action invocation published an event"
+
+            ())
 
     let recordNotification limits agent attempt notificationIdentity content recordedAt =
         let identity =
@@ -531,7 +618,10 @@ module internal ActionChanges =
               content = content
               runningHandle = None
               resourceSettlement = None
+              publishEvent = true
+              markDelivered = false
               recordedAt = recordedAt }
+        |> published
 
     let recordRecoveryExhausted limits agent attempt evidence recordedAt =
         recordChange
@@ -545,7 +635,10 @@ module internal ActionChanges =
               content = evidence
               runningHandle = None
               resourceSettlement = None
+              publishEvent = true
+              markDelivered = false
               recordedAt = recordedAt }
+        |> published
 
     let internal recordRecoveryExhaustedWithResources limits agent attempt evidence settlement recordedAt =
         recordChange
@@ -559,7 +652,10 @@ module internal ActionChanges =
               content = evidence
               runningHandle = None
               resourceSettlement = Some settlement
+              publishEvent = true
+              markDelivered = false
               recordedAt = recordedAt }
+        |> published
 
     let recordProvenStopped limits agent attempt evidence recordedAt =
         recordChange
@@ -573,7 +669,10 @@ module internal ActionChanges =
               content = evidence
               runningHandle = None
               resourceSettlement = None
+              publishEvent = true
+              markDelivered = false
               recordedAt = recordedAt }
+        |> published
 
     let internal recordProvenStoppedWithResources limits agent attempt evidence usage recordedAt =
         recordChange
@@ -587,7 +686,10 @@ module internal ActionChanges =
               content = evidence
               runningHandle = None
               resourceSettlement = Some(usage |> Option.map ResourceUsage.spendUnits |> ResourceSettlement.Observed)
+              publishEvent = true
+              markDelivered = false
               recordedAt = recordedAt }
+        |> published
 
     let internal settleRecoveryAttempt limits agent attempt settlement completedAt =
         let actionId = ActionAttempt.action attempt
