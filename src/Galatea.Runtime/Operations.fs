@@ -14,6 +14,7 @@ module Operations =
 
     let recordInvocation = ActionChanges.recordInvocation
     let internal recordUnsentInvocation = ActionChanges.recordUnsentInvocation
+    let internal recordSilentInvocation = ActionChanges.recordSilentInvocation
     let recordNotification = ActionChanges.recordNotification
     let recordRecoveryExhausted = ActionChanges.recordRecoveryExhausted
 

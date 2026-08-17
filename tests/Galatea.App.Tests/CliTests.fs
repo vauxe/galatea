@@ -10,6 +10,7 @@ open Expecto
 open Galatea.App
 open Galatea.Core
 open Galatea.Runtime
+open Microsoft.Data.Sqlite
 
 let private requireOk label =
     function
@@ -68,6 +69,23 @@ let private actionResourceLimits =
         60_000L
         100_000L
     |> requireOk "action resource limits"
+
+let private outputPolicyDigest = digest "e"
+
+let private outputPolicy =
+    let binding =
+        ActionBinding.tryCreate "console" (digest "d") "test-output" "test-output-credential"
+        |> requireOk "output binding"
+
+    let attempts =
+        ActionAttemptLimits.tryCreate 4096L 0L 0L 0L
+        |> requireOk "output attempt limits"
+
+    let reservation =
+        ActionReservation.tryCreate 8192L 8192L 0L |> requireOk "output reservation"
+
+    OutputPolicy.tryCreate binding attempts actionResourceLimits reservation
+    |> requireOk "output policy"
 
 let private reminderLimits =
     ReminderLimits.tryCreate admissionLimits 8 4096L |> requireOk "reminder limits"
@@ -187,6 +205,8 @@ let private runConfiguration () =
       contextCapacity = capacity
       decision = content "decide one transition"
       proposalFormat = content "return explicit state changes and actions"
+      outputPolicy = outputPolicy
+      outputPolicyDigest = outputPolicyDigest
       requiredItems = [ required ]
       selectionPolicy = policy
       maximumInputUtf8Bytes = 4096
@@ -400,6 +420,100 @@ let private toolServices () =
 
     value, (fun () -> configurations), invocations, operationCalls, selectedActionResult, invokedInput
 
+let private retryableReplyServices () =
+    let baseConfiguration = runConfiguration ()
+    let mutable currentAgent: Agent option = None
+    let mutable outputAuthorityRevoked = false
+    let mutable now = 1_725_000_000_000L
+    let mutable run = 0
+
+    let replyIsBlocked agent =
+        let builder = SqliteConnectionStringBuilder()
+        builder.DataSource <- Store.databasePath (Agent.store agent)
+        builder.Mode <- SqliteOpenMode.ReadOnly
+        builder.Pooling <- false
+        use connection = new SqliteConnection(builder.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "SELECT EXISTS (SELECT 1 FROM scheduler_turns s JOIN actions a ON a.action_id = s.work_identity WHERE s.work_kind = 'action' AND s.status = 'blocked' AND a.intent_kind = 'reply' AND a.status = 'recorded');"
+
+        command.ExecuteScalar() |> Convert.ToInt64 |> (=) 1L
+
+    let clock () =
+        now <- now + 1001L
+
+        match currentAgent with
+        | Some agent when outputAuthorityRevoked && replyIsBlocked agent ->
+            AuthorityGate.setRestriction
+                agent
+                "test-output"
+                RestrictionDecision.Allowed
+                outputPolicyDigest
+                (Instant now)
+            |> requireOk "restore output authority"
+            |> ignore
+
+            outputAuthorityRevoked <- false
+        | _ -> ()
+
+        Instant now
+
+    let model =
+        ModelAdapter.create binding (fun request _ ->
+            let response =
+                match request |> ModelRequest.context |> ModelContext.event |> AgentEvent.kind with
+                | EventKind.Startup -> "quiet"
+                | EventKind.Input -> "reply"
+                | other -> failwithf "unexpected retryable-reply event: %A" other
+
+            Task.FromResult(ModelOutcome.Returned(Utf8.encode response, None)))
+
+    let decode _ bytes =
+        match Utf8.decode bytes with
+        | "quiet" -> Ok quietProposal
+        | "reply" ->
+            let agent =
+                currentAgent
+                |> Option.defaultWith (fun () -> failtest "retryable-reply activation did not capture the agent")
+
+            AuthorityGate.setRestriction
+                agent
+                "test-output"
+                RestrictionDecision.Revoked
+                outputPolicyDigest
+                (Instant now)
+            |> requireOk "revoke output authority"
+            |> ignore
+
+            outputAuthorityRevoked <- true
+            Ok(replyProposal "retried reply")
+        | other -> failtestf "unexpected retryable-reply response: %s" other
+
+    let configuration =
+        { baseConfiguration with
+            activate =
+                fun agent dispatcher cancellation ->
+                    task {
+                        currentAgent <- Some agent
+                        let! activated = baseConfiguration.activate agent dispatcher cancellation
+
+                        return
+                            activated
+                            |> Result.map (fun value ->
+                                { value with
+                                    model = model
+                                    decode = decode })
+                    } }
+
+    { clock = clock
+      newRunIdentity =
+        fun () ->
+            run <- run + 1
+            "retryable-reply-run-" + run.ToString(CultureInfo.InvariantCulture)
+      resolveConfiguration = fun _ -> Ok configuration }
+
 let private run services hostWorkingDirectory arguments input =
     let options = Cli.parse arguments |> requireOk "target CLI"
     use stdin = new MemoryStream(Utf8.encode input)
@@ -571,6 +685,23 @@ let ``target cadence dispatches a tool and returns its result through selected h
 
     Expect.equal (configurationCount ()) 1 "the selected agent config is resolved once"
 
+let ``target cadence retries a reply refused before output IO`` () =
+    let agentDirectory = freshDirectory ()
+    Directory.CreateDirectory agentDirectory |> ignore
+
+    try
+        File.WriteAllText(Path.Combine(agentDirectory, "config.json"), "{\"model\":\"fake-retry\"}")
+        File.WriteAllText(Path.Combine(agentDirectory, "seed.md"), "Retry only unsent output.")
+
+        let _, output, _ =
+            run (retryableReplyServices ()) agentDirectory [| "create"; "--agent"; agentDirectory |] "retry\n"
+
+        let _, text = outputRecord output
+        Expect.equal text "retried reply" "restored authority retries the reply that never reached output IO"
+    finally
+        if Directory.Exists agentDirectory then
+            Directory.Delete(agentDirectory, true)
+
 let tests =
     testList
         "Galatea.App.CliTests"
@@ -586,4 +717,7 @@ let tests =
                     ``target create and open use one selected directory and complete the fake reply path``
                 testCase
                     "target cadence dispatches a tool and returns its result through selected history"
-                    ``target cadence dispatches a tool and returns its result through selected history`` ] ]
+                    ``target cadence dispatches a tool and returns its result through selected history``
+                testCase
+                    "target cadence retries a reply refused before output IO"
+                    ``target cadence retries a reply refused before output IO`` ] ]

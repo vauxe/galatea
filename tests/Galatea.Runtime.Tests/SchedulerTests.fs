@@ -26,6 +26,13 @@ let private limits =
 
 let private workLimits = WorkLimits.tryCreate 16 |> requireOk "work limits"
 
+let private admissionLimits =
+    AdmissionLimits.tryCreate contentLimits 16 16 10_000_000L 100_000L
+    |> requireOk "admission limits"
+
+let private reminderLimits =
+    ReminderLimits.tryCreate admissionLimits 8 1024L |> requireOk "reminder limits"
+
 let private exact value =
     ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value
     |> requireOk "exact text"
@@ -86,12 +93,6 @@ let private scalarInt64 agent sql =
     use command = connection.CreateCommand()
     command.CommandText <- sql
     command.ExecuteScalar() |> Convert.ToInt64
-
-let private scalarText agent sql =
-    use connection = openReadOnly agent
-    use command = connection.CreateCommand()
-    command.CommandText <- sql
-    command.ExecuteScalar() |> Convert.ToString
 
 let ``category and item cursors cannot starve stable eligible work``
     (PositiveInt eventSeed)
@@ -233,7 +234,7 @@ let ``scheduler persists one fair turn with blockers due time and restart`` () =
         Expect.equal
             (key (SchedulerClaim.candidate changedEventTurn))
             (key (event 1L))
-            "a changed work version becomes eligible without deleting its blocker record"
+            "a changed work version replaces its obsolete blocker"
 
         Scheduler.complete dispatcher changedEventTurn (Instant 151L)
         |> requireOk "complete changed event turn"
@@ -266,13 +267,8 @@ let ``scheduler persists one fair turn with blockers due time and restart`` () =
 
         Expect.equal
             (scalarInt64 restartedAgain "SELECT COUNT(*) FROM scheduler_turns WHERE status = 'blocked';")
-            1L
-            "the blocker remains visible"
-
-        Expect.equal
-            (scalarText restartedAgain "SELECT blocker FROM scheduler_turns WHERE status = 'blocked';")
-            "waiting for a changed event view"
-            "the exact bounded blocker is durable"
+            0L
+            "a blocker disappears after that work version advances"
 
         Expect.equal
             (scalarInt64 restartedAgain "SELECT COUNT(*) FROM scheduler_turns WHERE status = 'selected';")
@@ -302,6 +298,47 @@ let ``a retry wake disappears when its work source disappears`` () =
         Expect.isNone
             (Work.nextWakeAt workLimits agent |> requireOk "next wake after source removal")
             "a durable blocker cannot wake the host after its source disappears"
+
+        Expect.isEmpty
+            (Work.candidates workLimits reminderLimits dispatcher (Instant 102L)
+             |> requireOk "work collection after source removal")
+            "removed work cannot be selected"
+
+        Expect.equal
+            (scalarInt64 agent "SELECT COUNT(*) FROM scheduler_turns;")
+            0L
+            "the next poll discards the vanished work blocker"
+    finally
+        fenceDispatcher dispatcher
+
+let ``closed scheduler turns are bounded by the live candidate set`` () =
+    let _, agent = createAgent ()
+    let dispatcher = acquireDispatcher agent "bounded-turns"
+
+    try
+        for index in 1L .. 64L do
+            let work =
+                candidate
+                    ScheduledWorkKind.Event
+                    ("event-" + index.ToString(Globalization.CultureInfo.InvariantCulture))
+                    index
+                    0L
+                    None
+
+            let selected = claim dispatcher (Instant(100L + index)) [ work ]
+
+            Scheduler.complete dispatcher selected (Instant(200L + index))
+            |> requireOk "complete scheduler turn"
+
+        Expect.isNone
+            (Scheduler.claim limits dispatcher (Instant 300L) []
+             |> requireOk "empty scheduler poll")
+            "an empty live set has no work"
+
+        Expect.equal
+            (scalarInt64 agent "SELECT COUNT(*) FROM scheduler_turns;")
+            0L
+            "the empty live set leaves no scheduler turn records"
     finally
         fenceDispatcher dispatcher
 
@@ -321,4 +358,7 @@ let tests =
                     ``scheduler persists one fair turn with blockers due time and restart``
                 testCase
                     "a retry wake disappears when its work source disappears"
-                    ``a retry wake disappears when its work source disappears`` ] ]
+                    ``a retry wake disappears when its work source disappears``
+                testCase
+                    "closed scheduler turns are bounded by the live candidate set"
+                    ``closed scheduler turns are bounded by the live candidate set`` ] ]

@@ -203,8 +203,7 @@ module internal McpJsonRpcClient =
                 close reason |> ignore
             }
 
-        reader |> ignore // hot background loop; tied to the transport's lifetime (dispose closes the transport →
-        // `receive` returns None → this loop ends; no separate join needed)
+        reader |> ignore // Hot loop ends after transport disposal makes `receive` return None.
 
         let call (method: string) (params': obj) : Task<JsonElement> =
             task {

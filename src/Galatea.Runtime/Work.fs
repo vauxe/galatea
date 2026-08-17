@@ -23,6 +23,7 @@ module WorkLimits =
 type WorkFailure =
     | CandidateLimitExceeded
     | Reminder of ReminderError
+    | Dispatcher of DispatcherFailure
     | CorruptStore of message: string
     | StorageFailure of message: string
 
@@ -59,7 +60,7 @@ module Work =
 
     [<Literal>]
     let private actionWorkSql =
-        "SELECT action_id AS work_identity, history_position AS work_position, COALESCE((SELECT MAX(history_position) FROM action_changes), 0) AS work_version FROM actions WHERE status = 'recorded'"
+        "SELECT action_id AS work_identity, history_position AS work_position, 0 AS work_version FROM actions WHERE status = 'recorded'"
 
     [<Literal>]
     let private reminderWorkSql =
@@ -68,6 +69,14 @@ module Work =
     [<Literal>]
     let private recoveryWorkSql =
         "SELECT a.action_id AS work_identity, a.history_position AS work_position, COALESCE((SELECT MAX(t.attempt_number) FROM action_attempts t WHERE t.action_id = a.action_id), 0) AS work_version FROM actions a WHERE a.status IN ('authorized', 'open') AND NOT EXISTS (SELECT 1 FROM action_changes c WHERE c.action_id = a.action_id AND c.kind = 'recovery_exhausted')"
+
+    let private pruneStaleBlockers connection transaction =
+        Rows.execute
+            connection
+            transaction
+            "DELETE FROM scheduler_turns WHERE status = 'blocked' AND NOT EXISTS (SELECT 1 FROM reminder_occurrences WHERE scheduler_turn_number = scheduler_turns.turn_number) AND NOT ((work_kind = 'event' AND EXISTS (SELECT 1 FROM events e WHERE e.event_id = scheduler_turns.work_identity AND e.admission_position = scheduler_turns.work_position AND e.status = 'pending' AND COALESCE((SELECT MAX(m.attempt_number) FROM model_calls m WHERE m.event_id = e.event_id), 0) = scheduler_turns.work_version)) OR (work_kind = 'action' AND scheduler_turns.work_version = 0 AND EXISTS (SELECT 1 FROM actions a WHERE a.action_id = scheduler_turns.work_identity AND a.history_position = scheduler_turns.work_position AND a.status = 'recorded')) OR (work_kind = 'reminder' AND EXISTS (SELECT 1 FROM reminders r WHERE r.reminder_id = scheduler_turns.work_identity AND r.reminder_position = scheduler_turns.work_position AND r.revision = scheduler_turns.work_version AND r.status = 'active' AND r.backlog_first_sequence IS NOT NULL AND NOT EXISTS (SELECT 1 FROM reminder_occurrences o WHERE o.reminder_id = r.reminder_id AND o.status = 'pending'))) OR (work_kind = 'recovery' AND EXISTS (SELECT 1 FROM actions a WHERE a.action_id = scheduler_turns.work_identity AND a.history_position = scheduler_turns.work_position AND a.status IN ('authorized', 'open') AND COALESCE((SELECT MAX(t.attempt_number) FROM action_attempts t WHERE t.action_id = a.action_id), 0) = scheduler_turns.work_version AND NOT EXISTS (SELECT 1 FROM action_changes c WHERE c.action_id = a.action_id AND c.kind = 'recovery_exhausted'))));"
+            []
+        |> ignore
 
     let private actionStatus =
         function
@@ -296,52 +305,61 @@ module Work =
               offset <- offset + 1 ]
 
     let candidates limits reminderLimits dispatcher now =
-        match Reminders.refresh reminderLimits dispatcher now with
-        | Error failure -> error (WorkFailure.Reminder failure)
-        | Ok reminders ->
-            try
-                let agent = Dispatcher.agent dispatcher
+        match Dispatcher.beginAuthorization dispatcher with
+        | Error failure -> error (WorkFailure.Dispatcher failure.reason)
+        | Ok operationLease ->
+            use _operationLease = operationLease
 
-                use connection = Store.openConnection SqliteOpenMode.ReadOnly (Agent.store agent)
+            match Reminders.refresh reminderLimits dispatcher now with
+            | Error failure -> error (WorkFailure.Reminder failure)
+            | Ok reminders ->
+                try
+                    let agent = Dispatcher.agent dispatcher
 
-                use transaction = connection.BeginTransaction(true)
+                    use connection = Store.openConnection SqliteOpenMode.ReadWrite (Agent.store agent)
 
-                let cursor = Scheduler.collectionCursorInTransaction connection transaction
-                let maximum = WorkLimits.maximumCandidates limits
+                    use transaction = connection.BeginTransaction(false)
 
-                let collect kind sourceSql =
-                    let kindCursor = Map.find kind cursor.byKind
+                    if not (Dispatcher.isCurrentInTransaction connection transaction dispatcher) then
+                        error (WorkFailure.Dispatcher DispatcherFailure.NotActive)
+                    else
+                        pruneStaleBlockers connection transaction
+                        let cursor = Scheduler.collectionCursorInTransaction connection transaction
+                        let maximum = WorkLimits.maximumCandidates limits
 
-                    candidateWindow
-                        maximum
-                        (fun limit lower upper ->
-                            readCandidates maximum limit connection transaction kind sourceSql lower upper)
-                        kindCursor
+                        let collect kind sourceSql =
+                            let kindCursor = Map.find kind cursor.byKind
 
-                let events = collect ScheduledWorkKind.Event eventWorkSql
+                            candidateWindow
+                                maximum
+                                (fun limit lower upper ->
+                                    readCandidates maximum limit connection transaction kind sourceSql lower upper)
+                                kindCursor
 
-                let actions = collect ScheduledWorkKind.Action actionWorkSql
+                        let events = collect ScheduledWorkKind.Event eventWorkSql
 
-                let recovery = collect ScheduledWorkKind.Recovery recoveryWorkSql
+                        let actions = collect ScheduledWorkKind.Action actionWorkSql
 
-                let reminderCursor = Map.find ScheduledWorkKind.Reminder cursor.byKind
-                let reminders = inMemoryWindow maximum reminderCursor reminders
+                        let recovery = collect ScheduledWorkKind.Recovery recoveryWorkSql
 
-                let combined =
-                    Map.ofList
-                        [ ScheduledWorkKind.Event, events
-                          ScheduledWorkKind.Action, actions
-                          ScheduledWorkKind.Reminder, reminders
-                          ScheduledWorkKind.Recovery, recovery ]
-                    |> interleave maximum cursor
+                        let reminderCursor = Map.find ScheduledWorkKind.Reminder cursor.byKind
+                        let reminders = inMemoryWindow maximum reminderCursor reminders
 
-                transaction.Commit()
-                Ok combined
-            with
-            | :? InvalidOperationException as failure -> error (WorkFailure.CorruptStore failure.Message)
-            | :? SqliteException as failure -> error (WorkFailure.StorageFailure failure.Message)
-            | :? IOException as failure -> error (WorkFailure.StorageFailure failure.Message)
-            | :? UnauthorizedAccessException as failure -> error (WorkFailure.StorageFailure failure.Message)
+                        let combined =
+                            Map.ofList
+                                [ ScheduledWorkKind.Event, events
+                                  ScheduledWorkKind.Action, actions
+                                  ScheduledWorkKind.Reminder, reminders
+                                  ScheduledWorkKind.Recovery, recovery ]
+                            |> interleave maximum cursor
+
+                        transaction.Commit()
+                        Ok combined
+                with
+                | :? InvalidOperationException as failure -> error (WorkFailure.CorruptStore failure.Message)
+                | :? SqliteException as failure -> error (WorkFailure.StorageFailure failure.Message)
+                | :? IOException as failure -> error (WorkFailure.StorageFailure failure.Message)
+                | :? UnauthorizedAccessException as failure -> error (WorkFailure.StorageFailure failure.Message)
 
     let nextWakeAt limits agent =
         try

@@ -324,6 +324,25 @@ let ``invocation observations admit only reachable initial outcome and settlemen
         (ConflictScope.overlaps ConflictScope.broad noConflict)
         "work with no conflict scope remains independent of broad effects"
 
+let ``notification capacity remains reserved when automatic recovery is disabled`` () =
+    let limits =
+        ActionAttemptLimits.tryCreate 4096L 4096L 4L 0L
+        |> requireOk "notification attempt limits"
+
+    let resultUnits = ActionReservation.operationRecordOverheadUnits + 4096L + 4096L
+
+    let resultOnly =
+        ActionReservation.tryCreate resultUnits resultUnits 0L
+        |> requireOk "result-only reservation"
+
+    Expect.isTrue
+        (ActionReservation.supports limits None resultOnly)
+        "the reservation covers an action without notifications"
+
+    Expect.isFalse
+        (ActionReservation.supports limits (Some(content "publish matching output")) resultOnly)
+        "configured notifications require their own retained capacity"
+
 let ``open action content remains required until settlement`` () =
     let agent, actions = createToolActionsFor [ "only" ]
     let action = actions |> List.exactlyOne
@@ -406,6 +425,60 @@ let ``open action content remains required until settlement`` () =
 
     fenceDispatcher dispatcher
 
+let ``current inputs discard obsolete capability and limit identities`` () =
+    let agent, actions = createToolActionsFor [ "only" ]
+    let action = List.exactlyOne actions
+    let dispatcher = acquireDispatcher agent
+    let thread = Agent.defaultThread agent
+
+    let required reference value =
+        RequiredContextItem.create reference Revision.initial (content value)
+
+    let openOperation = required (RequiredContextRef.OpenOperation action) "only"
+
+    let oldCapability =
+        required
+            (RequiredContextRef.Capability(ProposalItemName.tryCreate "old-capability" |> requireOk "old capability"))
+            "old capability"
+
+    let oldLimit =
+        required (RequiredContextRef.Limit(ProposalItemName.tryCreate "old-limit" |> requireOk "old limit")) "old limit"
+
+    let values = ActionCapabilities.tryCreate 0 [] |> requireOk "empty capabilities"
+
+    CurrentInputs.synchronize dispatcher thread values [ openOperation; oldCapability; oldLimit ]
+    |> requireOk "initial current inputs"
+    |> ignore
+
+    let newCapability =
+        required
+            (RequiredContextRef.Capability(ProposalItemName.tryCreate "new-capability" |> requireOk "new capability"))
+            "new capability"
+
+    let newLimit =
+        required (RequiredContextRef.Limit(ProposalItemName.tryCreate "new-limit" |> requireOk "new limit")) "new limit"
+
+    CurrentInputs.synchronize dispatcher thread values [ openOperation; newCapability; newLimit ]
+    |> requireOk "replacement current inputs"
+    |> ignore
+
+    Expect.equal
+        (scalarInt64 agent "SELECT COUNT(*) FROM current_inputs WHERE target_kind = 'required_open_operation';")
+        1L
+        "synchronization does not discard open operations"
+
+    Expect.equal
+        (scalarInt64 agent "SELECT COUNT(*) FROM current_inputs WHERE target_kind = 'required_capability';")
+        1L
+        "only the current capability identity remains"
+
+    Expect.equal
+        (scalarInt64 agent "SELECT COUNT(*) FROM current_inputs WHERE target_kind = 'required_limit';")
+        1L
+        "only the current limit identity remains"
+
+    fenceDispatcher dispatcher
+
 let ``empty conflict scope remains independent of broad work`` () =
     let agent, emptyAction, broadAction = createToolActions ()
     allowAuthority agent
@@ -433,6 +506,75 @@ let ``empty conflict scope remains independent of broad work`` () =
     AuthorityGate.authorizeAction contentLimits dispatcher broadAction (attemptSpec ConflictScope.broad None)
     |> requireOk "broad work independent of the empty scope"
     |> ignore
+
+    fenceDispatcher dispatcher
+
+let ``an unrelated action result does not invalidate a recorded action blocker`` () =
+    let agent, blockedAction, completedAction = createToolActions ()
+    let dispatcher = acquireDispatcher agent
+
+    let candidates =
+        Work.candidates workLimits reminderLimits dispatcher (Instant 20L)
+        |> requireOk "initial work candidates"
+
+    let blockedCandidate =
+        candidates
+        |> List.find (fun value ->
+            SchedulerCandidate.kind value = ScheduledWorkKind.Action
+            && String.Equals(
+                SchedulerCandidate.identity value,
+                ActionId.toText blockedAction,
+                StringComparison.Ordinal
+            ))
+
+    let schedulerLimits =
+        SchedulerLimits.tryCreate 16 1024L |> requireOk "scheduler limits"
+
+    let claim =
+        Scheduler.claim schedulerLimits dispatcher (Instant 21L) [ blockedCandidate ]
+        |> requireOk "recorded action claim"
+        |> Option.defaultWith (fun () -> failtest "the recorded action was not selected")
+
+    SchedulerBlocker.tryCreate schedulerLimits "adapter unavailable" None
+    |> requireOk "recorded action blocker"
+    |> Scheduler.block dispatcher claim (Instant 22L)
+    |> requireOk "block recorded action"
+
+    allowAuthority agent
+
+    let attempt =
+        AuthorityGate.authorizeAction contentLimits dispatcher completedAction (attemptSpec ConflictScope.empty None)
+        |> requireOk "unrelated action authorization"
+        |> ActionAttemptRecord.attempt
+
+    InvocationObservation.tryCreate
+        InvocationOutcome.Returned
+        EffectSettlement.ProvenStopped
+        (content "unrelated result")
+        None
+    |> requireOk "unrelated action result"
+    |> fun observation -> Operations.recordInvocation contentLimits agent attempt observation None (Instant 23L)
+    |> requireOk "record unrelated action result"
+    |> ignore
+
+    let afterUnrelatedResult =
+        Work.candidates workLimits reminderLimits dispatcher (Instant 24L)
+        |> requireOk "work after unrelated action result"
+
+    let stillBlocked =
+        afterUnrelatedResult
+        |> List.find (fun value ->
+            SchedulerCandidate.kind value = ScheduledWorkKind.Action
+            && String.Equals(
+                SchedulerCandidate.identity value,
+                ActionId.toText blockedAction,
+                StringComparison.Ordinal
+            ))
+
+    Expect.isNone
+        (Scheduler.claim schedulerLimits dispatcher (Instant 25L) [ stillBlocked ]
+         |> requireOk "reclaim blocked action")
+        "a recorded action blocker depends only on that action"
 
     fenceDispatcher dispatcher
 
@@ -663,11 +805,20 @@ let tests =
                     "invocation observations admit only reachable initial outcome and settlement pairs"
                     ``invocation observations admit only reachable initial outcome and settlement pairs``
                 testCase
+                    "notification capacity remains reserved when automatic recovery is disabled"
+                    ``notification capacity remains reserved when automatic recovery is disabled``
+                testCase
                     "open action content remains required until settlement"
                     ``open action content remains required until settlement``
                 testCase
+                    "current inputs discard obsolete capability and limit identities"
+                    ``current inputs discard obsolete capability and limit identities``
+                testCase
                     "empty conflict scope remains independent of broad work"
                     ``empty conflict scope remains independent of broad work``
+                testCase
+                    "an unrelated action result does not invalidate a recorded action blocker"
+                    ``an unrelated action result does not invalidate a recorded action blocker``
                 testCase
                     "action changes persist one event and retain only their exact conflict scope"
                     ``action changes persist one event and retain only their exact conflict scope`` ] ]

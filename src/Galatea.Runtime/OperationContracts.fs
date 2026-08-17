@@ -165,6 +165,7 @@ type ConflictScope =
 module ConflictScope =
 
     let broad = ConflictScope.Broad
+    let empty = ConflictScope.Known Set.empty
 
     let tryKnown maximumScopes values =
         if maximumScopes < 0 then
@@ -256,6 +257,9 @@ type ActionReservation =
 
 module ActionReservation =
 
+    [<Literal>]
+    let internal operationRecordOverheadUnits = 1024L
+
     let tryCreate total result recovery =
         if total < 0L || result < 0L || recovery < 0L then
             Error ActionReservationError.Negative
@@ -270,6 +274,49 @@ module ActionReservation =
     let total reservation = reservation.totalValue
     let result reservation = reservation.resultValue
     let recovery reservation = reservation.recoveryValue
+
+    let internal supports limits notificationRule reservation =
+        let checkedAdd left right =
+            if left < 0L || right < 0L || left > Int64.MaxValue - right then
+                None
+            else
+                Some(left + right)
+
+        let checkedMultiply left right =
+            if left < 0L || right < 0L || (left <> 0L && right > Int64.MaxValue / left) then
+                None
+            else
+                Some(left * right)
+
+        let observationRequired =
+            checkedAdd operationRecordOverheadUnits (ActionAttemptLimits.maximumResultBytes limits)
+
+        let resultRequired =
+            observationRequired
+            |> Option.bind (fun value -> checkedAdd value (ActionAttemptLimits.maximumRunningHandleBytes limits))
+
+        let recoveryRequired =
+            if ActionAttemptLimits.maximumRecoveryAttempts limits = 0L then
+                Some 0L
+            else
+                observationRequired
+
+        let notificationRequired =
+            match notificationRule, observationRequired with
+            | None, _ -> Some 0L
+            | Some _, Some perNotification ->
+                checkedMultiply (ActionAttemptLimits.maximumNotifications limits) perNotification
+            | Some _, None -> None
+
+        let notificationReserve =
+            total reservation - result reservation - recovery reservation
+
+        match resultRequired, recoveryRequired, notificationRequired with
+        | Some resultUnits, Some recoveryUnits, Some notificationUnits ->
+            result reservation >= resultUnits
+            && recovery reservation >= recoveryUnits
+            && notificationReserve >= notificationUnits
+        | _ -> false
 
 [<RequireQualifiedAccess>]
 type ActionEffectKind =

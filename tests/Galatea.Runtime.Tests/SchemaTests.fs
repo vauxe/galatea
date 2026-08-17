@@ -21,19 +21,6 @@ let private openReadWrite directory =
     connection.Open()
     connection
 
-let private schemaMetadata directory =
-    use connection = openReadWrite directory
-    use command = connection.CreateCommand()
-
-    command.CommandText <-
-        "SELECT schema_identity, schema_version, typeof(schema_version) FROM store_metadata WHERE singleton = 1;"
-
-    use reader = command.ExecuteReader()
-    Expect.isTrue (reader.Read()) "the singleton schema metadata row exists"
-    let result = reader.GetString(0), reader.GetInt64(1), reader.GetString(2)
-    Expect.isFalse (reader.Read()) "there is exactly one schema metadata row"
-    result
-
 let private expectFailure operation reason directory =
     function
     | Ok _ -> failtestf "%A unexpectedly succeeded" operation
@@ -50,7 +37,6 @@ let ``create publishes one valid target database`` () =
         |> Result.defaultWith (fun error -> failtestf "target create failed: %A" error)
 
     Expect.equal (Store.databasePath created) (statePath directory) "the handle names the published database"
-    Expect.equal (schemaMetadata directory) ("galatea.agent-store", 1L, "integer") "identity and version are exact"
 
     let opened =
         Store.openExisting directory

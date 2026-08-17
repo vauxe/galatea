@@ -376,7 +376,7 @@ module Status =
             transaction
             maximum
             ("SELECT COUNT(*) FROM action_changes c WHERE " + current + ";")
-            ("SELECT c.action_id, a.thread_id, c.change_number, c.recorded_at, c.content_id FROM action_changes c JOIN actions a ON a.action_id = c.action_id WHERE "
+            ("SELECT c.action_id, a.thread_id, c.change_number, c.recorded_at, CASE WHEN p.kind = 'text' AND (SELECT COUNT(*) FROM content_parts parts WHERE parts.content_id = c.content_id) = 1 THEN p.text_value ELSE 'content:' || c.content_id END FROM action_changes c JOIN actions a ON a.action_id = c.action_id LEFT JOIN content_parts p ON p.content_id = c.content_id AND p.part_index = 0 WHERE "
              + current
              + " ORDER BY c.recorded_at, c.action_id LIMIT @limit;")
             (fun reader ->
@@ -386,44 +386,17 @@ module Status =
                     (Some(reader.GetInt64(2)))
                     None
                     state
-                    (Some("content:" + reader.GetString(4)))
+                    (Some(reader.GetString(4)))
                     (Some(Instant(reader.GetInt64(3))))
                     None)
 
     let private uncertainOutcomes connection transaction maximum =
-        let tools =
-            currentActionChanges
-                connection
-                transaction
-                maximum
-                "c.kind = 'invocation' AND c.invocation_outcome = 'uncertain'"
-                "uncertain"
-
-        let replies =
-            readPage
-                connection
-                transaction
-                maximum
-                "SELECT COUNT(*) FROM reply_delivery_attempts WHERE status = 'uncertain';"
-                "SELECT r.action_id, a.thread_id, a.action_order, r.completed_at, r.diagnostic FROM reply_delivery_attempts r JOIN actions a ON a.action_id = r.action_id WHERE r.status = 'uncertain' ORDER BY r.completed_at, r.action_id LIMIT @limit;"
-                (fun reader ->
-                    item
-                        (reader.GetString(0))
-                        (Some(reader.GetString(1)))
-                        (Some(reader.GetInt64(2)))
-                        None
-                        "uncertain"
-                        (Some(reader.GetString(4)))
-                        (Some(Instant(reader.GetInt64(3))))
-                        None)
-
-        let items =
-            tools.itemValues @ replies.itemValues
-            |> List.sortBy (fun value -> value.atValue, value.identityValue)
-            |> List.truncate maximum
-
-        { totalValue = tools.totalValue + replies.totalValue
-          itemValues = items }
+        currentActionChanges
+            connection
+            transaction
+            maximum
+            "c.kind = 'invocation' AND c.invocation_outcome = 'uncertain'"
+            "uncertain"
 
     let private exhaustedRecovery connection transaction maximum =
         let predicate =
@@ -434,7 +407,7 @@ module Status =
             transaction
             maximum
             ("SELECT COUNT(*) FROM action_changes c WHERE " + predicate + ";")
-            ("SELECT c.action_id, a.thread_id, c.change_number, c.recorded_at, c.content_id FROM action_changes c JOIN actions a ON a.action_id = c.action_id WHERE "
+            ("SELECT c.action_id, a.thread_id, c.change_number, c.recorded_at, CASE WHEN p.kind = 'text' AND (SELECT COUNT(*) FROM content_parts parts WHERE parts.content_id = c.content_id) = 1 THEN p.text_value ELSE 'content:' || c.content_id END FROM action_changes c JOIN actions a ON a.action_id = c.action_id LEFT JOIN content_parts p ON p.content_id = c.content_id AND p.part_index = 0 WHERE "
              + predicate
              + " ORDER BY c.recorded_at, c.action_id LIMIT @limit;")
             (fun reader ->
@@ -444,7 +417,7 @@ module Status =
                     (Some(reader.GetInt64(2)))
                     None
                     "recovery_exhausted"
-                    (Some("content:" + reader.GetString(4)))
+                    (Some(reader.GetString(4)))
                     (Some(Instant(reader.GetInt64(3))))
                     None)
 

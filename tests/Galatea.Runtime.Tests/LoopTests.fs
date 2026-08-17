@@ -65,6 +65,25 @@ let private loopLimits =
     LoopLimits.tryCreate stateLimits callCapacity 100_000L 1024L
     |> requireOk "loop limits"
 
+let private loopLimitsWithAttemptTimeout maximumAttemptMilliseconds =
+    let resources =
+        ModelResourceLimits.tryCreate
+            (resourceLimit 100_000_000L 1_000_000L)
+            (resourceLimit 3_600_000L 600_000L)
+            (resourceLimit 100L 16L)
+            (resourceLimit 100_000_000L 1_000_000L)
+            maximumAttemptMilliseconds
+            100_000L
+            16L
+        |> requireOk "bounded model resources"
+
+    let capacity =
+        ModelCallCapacity.tryCreate 10_000_000L resources
+        |> requireOk "bounded model-call capacity"
+
+    LoopLimits.tryCreate stateLimits capacity 100_000L 1024L
+    |> requireOk "bounded loop limits"
+
 let private exact value =
     ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value
     |> requireOk "exact text"
@@ -176,6 +195,46 @@ let private modelPolicyDigest =
     ContentDigest.tryParse (String.replicate 64 "f")
     |> requireOk "model policy digest"
 
+let private outputPolicyDigest =
+    ContentDigest.tryParse (String.replicate 64 "e")
+    |> requireOk "output policy digest"
+
+let private outputPolicy =
+    let binding =
+        ActionBinding.tryCreate "console" outputPolicyDigest "test-output" "test-output-credential"
+        |> requireOk "output binding"
+
+    let limits =
+        ActionAttemptLimits.tryCreate 1024L 0L 0L 0L
+        |> requireOk "output attempt limits"
+
+    let reservation =
+        ActionReservation.tryCreate 4096L 4096L 0L |> requireOk "output reservation"
+
+    OutputPolicy.tryCreate binding limits actionResourceLimits reservation
+    |> requireOk "output policy"
+
+let private outputAdapter deliver =
+    OutputAdapter.create outputPolicy deliver
+
+let private outputPolicyWithAttemptTimeout maximumAttemptMilliseconds =
+    let resources =
+        ActionResourceLimits.tryCreate
+            (resourceLimit 100_000_000L 1_000_000L)
+            (resourceLimit 3_600_000L 600_000L)
+            (resourceLimit 100L 16L)
+            (resourceLimit 100_000_000L 1_000_000L)
+            maximumAttemptMilliseconds
+            100_000L
+        |> requireOk "bounded output resources"
+
+    OutputPolicy.tryCreate
+        (OutputPolicy.binding outputPolicy)
+        (OutputPolicy.limits outputPolicy)
+        resources
+        (OutputPolicy.reservation outputPolicy)
+    |> requireOk "bounded output policy"
+
 let private acquireDispatcher agent label =
     AuthorityGate.setRestriction
         agent
@@ -184,6 +243,15 @@ let private acquireDispatcher agent label =
         modelPolicyDigest
         (Instant 90L)
     |> requireOk "model restriction"
+    |> ignore
+
+    AuthorityGate.setRestriction
+        agent
+        (outputPolicy |> OutputPolicy.binding |> ActionBinding.authority)
+        RestrictionDecision.Allowed
+        outputPolicyDigest
+        (Instant 90L)
+    |> requireOk "output restriction"
     |> ignore
 
     let owner = DispatcherOwner.tryCreate label |> requireOk "dispatcher owner"
@@ -232,8 +300,6 @@ let private scalarText agent sql =
     use command = connection.CreateCommand()
     command.CommandText <- sql
     command.ExecuteScalar() |> Convert.ToString
-
-let private noOutput = OutputAdapter.create (fun _ _ -> Task.CompletedTask)
 
 let ``transition storage failure remains a runtime failure`` () =
     let _, agent = createAgent ()
@@ -308,8 +374,38 @@ let ``model IO follows durable authorization and reply delivery follows commit``
             })
 
     let output =
-        OutputAdapter.create (fun delivery _ ->
+        outputAdapter (fun request _ ->
             task {
+                let attempt = OutputRequest.attempt request
+                let delivery = OutputRequest.delivery request
+
+                Expect.equal
+                    (ActionAttempt.action attempt)
+                    (ReplyDelivery.id delivery)
+                    "the request carries the reply attempt"
+
+                Expect.equal
+                    (attempt |> ActionAttempt.spec |> _.binding)
+                    (OutputPolicy.binding outputPolicy)
+                    "the request carries the exact output binding"
+
+                let authorization = ActionAttempt.authorization attempt
+
+                Expect.equal
+                    (DispatchAuthorization.authority authorization)
+                    "test-output"
+                    "the request carries the output authority"
+
+                Expect.equal
+                    (DispatchAuthorization.restrictionRevision authorization)
+                    1L
+                    "the request carries the current restriction revision"
+
+                Expect.equal
+                    (DispatchAuthorization.restrictionDigest authorization)
+                    outputPolicyDigest
+                    "the request carries the current restriction policy"
+
                 Expect.equal
                     (scalarInt64 agent "SELECT COUNT(*) FROM transitions;")
                     1L
@@ -321,7 +417,12 @@ let ``model IO follows durable authorization and reply delivery follows commit``
                     "the reply attempt is authorized before output IO"
 
                 Expect.equal
-                    (scalarText agent "SELECT dispatcher_owner FROM reply_delivery_attempts;")
+                    (scalarInt64 agent "SELECT COUNT(*) FROM action_attempts;")
+                    1L
+                    "reply output uses the common action-attempt protocol"
+
+                Expect.equal
+                    (scalarText agent "SELECT dispatcher_owner FROM action_attempts;")
                     "model-io"
                     "the reply attempt binds the current dispatcher before output IO"
 
@@ -338,7 +439,15 @@ let ``model IO follows durable authorization and reply delivery follows commit``
 
     let result =
         withDispatcher agent "model-io" (fun dispatcher ->
-            Loop.advance loopLimits (clock ()) decode dispatcher model output modelContext CancellationToken.None
+            Loop.advance
+                loopLimits
+                (clock ())
+                decode
+                dispatcher
+                model
+                (Some output)
+                modelContext
+                CancellationToken.None
             |> Async.AwaitTask
             |> Async.RunSynchronously)
 
@@ -372,7 +481,7 @@ let ``model failure records the attempt and leaves the event pending`` () =
 
     let result =
         withDispatcher agent "model-failure" (fun dispatcher ->
-            Loop.advance loopLimits (clock ()) decode dispatcher model noOutput modelContext CancellationToken.None
+            Loop.advance loopLimits (clock ()) decode dispatcher model None modelContext CancellationToken.None
             |> Async.AwaitTask
             |> Async.RunSynchronously)
 
@@ -439,7 +548,7 @@ let ``model exception stays lost and fencing waits for its durable observation``
             (fun _ _ -> Ok(replyProposal "must not commit"))
             dispatcher
             model
-            noOutput
+            None
             modelContext
             CancellationToken.None
 
@@ -470,6 +579,56 @@ let ``model exception stays lost and fencing waits for its durable observation``
     Expect.notEqual early (fencing :> Task) "fencing cannot overtake durable model outcome recording"
     Expect.equal result LoopResult.ModelLost "an exception after entering send remains uncertain"
     Expect.equal (scalarText agent "SELECT status FROM model_attempts;") "lost" "the uncertain outcome is durable"
+
+let ``model attempt timeout does not depend on adapter cancellation cooperation`` () =
+    let _, agent = createAgent ()
+    let event = admit agent "message-model-timeout" "bound provider time" (Instant 28L)
+    let modelContext = context agent event
+
+    let release =
+        TaskCompletionSource<ModelOutcome>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let model = ModelAdapter.create binding (fun _ _ -> release.Task)
+    let dispatcher = acquireDispatcher agent "timed-model"
+
+    let advance =
+        Loop.advance
+            (loopLimitsWithAttemptTimeout 25L)
+            (clock ())
+            (fun _ _ -> Ok(replyProposal "must not commit"))
+            dispatcher
+            model
+            None
+            modelContext
+            CancellationToken.None
+
+    let winner =
+        Task.WhenAny(advance :> Task, Task.Delay(TimeSpan.FromSeconds 2.0))
+        |> fun pending -> pending.GetAwaiter().GetResult()
+
+    let completedInTime = Object.ReferenceEquals(winner, advance)
+
+    release.TrySetResult(ModelOutcome.Returned(Utf8.encode "late response", None))
+    |> ignore
+
+    let result = advance.GetAwaiter().GetResult()
+    fenceDispatcher dispatcher
+
+    Expect.isTrue completedInTime "the runtime enforces the deadline even when the model adapter ignores cancellation"
+    Expect.equal result LoopResult.ModelLost "the timed-out provider outcome remains uncertain"
+    Expect.equal (scalarText agent "SELECT status FROM model_attempts;") "lost" "the timeout is durable"
+
+    let failure =
+        Status.read statusLimits stateLimits (Instant 1000L) agent
+        |> requireOk "status after model timeout"
+        |> StatusSnapshot.rejectedModelCalls
+        |> StatusPage.items
+        |> List.exactlyOne
+
+    Expect.equal
+        (StatusItem.detail failure)
+        (Some "model call exceeded its time limit")
+        "status exposes the enforced timeout"
 
 let ``authorized call found after restart becomes lost and is never resent`` () =
     let directory, agent = createAgent ()
@@ -505,7 +664,7 @@ let ``authorized call found after restart becomes lost and is never resent`` () 
                 (fun _ _ -> Ok(replyProposal "no"))
                 dispatcher
                 model
-                noOutput
+                None
                 modelContext
                 CancellationToken.None
             |> Async.AwaitTask
@@ -563,7 +722,7 @@ let ``lost provider work settles worst-case spend before retry admission`` () =
                     (fun _ _ -> Ok(replyProposal "must not commit"))
                     dispatcher
                     model
-                    noOutput
+                    None
                     modelContext
                     CancellationToken.None
                 |> Async.AwaitTask
@@ -612,7 +771,7 @@ let ``invalid returned proposal changes no semantic state`` () =
                 (fun _ _ -> Error(diagnostic "invalid proposal"))
                 dispatcher
                 model
-                noOutput
+                None
                 modelContext
                 CancellationToken.None
             |> Async.AwaitTask
@@ -655,7 +814,8 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
     let attempts = ResizeArray<ActionId>()
 
     let failingOutput =
-        OutputAdapter.create (fun delivery _ ->
+        outputAdapter (fun request _ ->
+            let delivery = OutputRequest.delivery request
             attempts.Add(ReplyDelivery.id delivery)
             Task.FromException(IOException "simulated output loss"))
 
@@ -667,7 +827,7 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
                 (fun _ _ -> Ok(replyProposal "recoverable"))
                 dispatcher
                 model
-                failingOutput
+                (Some failingOutput)
                 modelContext
                 CancellationToken.None
             |> Async.AwaitTask
@@ -675,13 +835,13 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
 
     let reply =
         match first with
-        | LoopResult.Committed(_, ReplyDispatch.Pending id) -> id
-        | other -> failtestf "expected one pending committed reply, got %A" other
+        | LoopResult.Committed(_, ReplyDispatch.Uncertain id) -> id
+        | other -> failtestf "expected one uncertain committed reply, got %A" other
 
     Expect.equal (List.ofSeq attempts) [ reply ] "the first call may already have produced the external effect"
 
     Expect.equal
-        (scalarText agent "SELECT status FROM reply_delivery_attempts;")
+        (scalarText agent "SELECT invocation_outcome FROM action_changes WHERE kind = 'invocation';")
         "uncertain"
         "an exception after output IO starts has an uncertain outcome"
 
@@ -701,7 +861,8 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
     let reopened = Agent.openExisting directory |> requireOk "agent reopen"
 
     let output =
-        OutputAdapter.create (fun delivery _ ->
+        outputAdapter (fun request _ ->
+            let delivery = OutputRequest.delivery request
             attempts.Add(ReplyDelivery.id delivery)
             Task.CompletedTask)
 
@@ -711,7 +872,7 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
             |> Async.AwaitTask
             |> Async.RunSynchronously)
 
-    Expect.equal recovered (ReplyDispatch.Pending reply) "recovery preserves the unknown outcome"
+    Expect.equal recovered (ReplyDispatch.Uncertain reply) "recovery preserves the unknown outcome"
     Expect.equal (List.ofSeq attempts) [ reply ] "recovery never repeats output with an unknown outcome"
 
     Expect.equal (scalarText reopened "SELECT status FROM actions;") "open" "recovery keeps the reply open"
@@ -720,6 +881,141 @@ let ``delivery with an unknown outcome is never resent after restart`` () =
         (scalarInt64 reopened "SELECT COUNT(*) FROM transitions;")
         1L
         "reply recovery never repeats the model transition"
+
+let ``reply authorization uses the current restriction before output IO`` () =
+    let _, agent = createAgent ()
+
+    let event =
+        admit agent "message-output-revoked" "do not bypass output authority" (Instant 60L)
+
+    let modelContext = context agent event
+
+    let model =
+        ModelAdapter.create binding (fun _ _ -> Task.FromResult(ModelOutcome.Returned(Utf8.encode "reply", None)))
+
+    let mutable outputCalls = 0
+
+    let output =
+        outputAdapter (fun _ _ ->
+            outputCalls <- outputCalls + 1
+            Task.CompletedTask)
+
+    let decode _ _ =
+        AuthorityGate.setRestriction agent "test-output" RestrictionDecision.Revoked modelPolicyDigest (Instant 95L)
+        |> requireOk "revoke output restriction"
+        |> ignore
+
+        Ok(replyProposal "held reply")
+
+    let first =
+        withDispatcher agent "revoked-output" (fun dispatcher ->
+            Loop.advance
+                loopLimits
+                (clock ())
+                decode
+                dispatcher
+                model
+                (Some output)
+                modelContext
+                CancellationToken.None
+            |> Async.AwaitTask
+            |> Async.RunSynchronously)
+
+    let reply =
+        match first with
+        | LoopResult.Committed(_, ReplyDispatch.Unsent id) -> id
+        | other -> failtestf "expected a committed reply held before output IO, got %A" other
+
+    Expect.equal outputCalls 0 "revoked output authority prevents adapter IO"
+    Expect.equal (scalarInt64 agent "SELECT COUNT(*) FROM action_attempts;") 0L "revocation prevents authorization"
+    Expect.equal (scalarText agent "SELECT status FROM actions;") "recorded" "the unsent reply remains retryable"
+
+    let recovered =
+        withDispatcher agent "allowed-output" (fun dispatcher ->
+            let recoveredOutput =
+                outputAdapter (fun request _ ->
+                    outputCalls <- outputCalls + 1
+                    let authorization = request |> OutputRequest.attempt |> ActionAttempt.authorization
+
+                    Expect.equal
+                        (DispatchAuthorization.restrictionRevision authorization)
+                        3L
+                        "retry authorization uses the new allowed revision"
+
+                    Expect.equal
+                        (DispatchAuthorization.restrictionDigest authorization)
+                        outputPolicyDigest
+                        "retry authorization uses the new allowed policy"
+
+                    Task.CompletedTask)
+
+            ReplyDispatcher.deliverAction loopLimits (clock ()) dispatcher recoveredOutput reply CancellationToken.None
+            |> Async.AwaitTask
+            |> Async.RunSynchronously)
+
+    Expect.equal recovered (ReplyDispatch.Delivered reply) "the reply sends after authority is explicitly allowed"
+    Expect.equal outputCalls 1 "only the authorized retry reaches output IO"
+    Expect.equal (scalarText agent "SELECT status FROM actions;") "delivered" "the authorized retry closes the reply"
+
+let ``reply attempt timeout does not depend on adapter cancellation cooperation`` () =
+    let _, agent = createAgent ()
+    let event = admit agent "message-output-timeout" "bound output time" (Instant 70L)
+    let modelContext = context agent event
+
+    let release =
+        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let model =
+        ModelAdapter.create binding (fun _ _ -> Task.FromResult(ModelOutcome.Returned(Utf8.encode "reply", None)))
+
+    let boundedPolicy = outputPolicyWithAttemptTimeout 25L
+
+    let output = OutputAdapter.create boundedPolicy (fun _ _ -> release.Task :> Task)
+
+    let dispatcher = acquireDispatcher agent "timed-output"
+
+    let advance =
+        Loop.advance
+            loopLimits
+            (clock ())
+            (fun _ _ -> Ok(replyProposal "bounded reply"))
+            dispatcher
+            model
+            (Some output)
+            modelContext
+            CancellationToken.None
+
+    let winner =
+        Task.WhenAny(advance :> Task, Task.Delay(TimeSpan.FromSeconds 2.0))
+        |> fun pending -> pending.GetAwaiter().GetResult()
+
+    let completedInTime = Object.ReferenceEquals(winner, advance)
+    release.TrySetResult(()) |> ignore
+    let result = advance.GetAwaiter().GetResult()
+    fenceDispatcher dispatcher
+
+    Expect.isTrue completedInTime "the runtime enforces the deadline even when the adapter ignores cancellation"
+
+    match result with
+    | LoopResult.Committed(_, ReplyDispatch.Uncertain _) -> ()
+    | other -> failtestf "expected a timed-out uncertain reply, got %A" other
+
+    Expect.equal
+        (scalarText agent "SELECT invocation_outcome FROM action_changes WHERE kind = 'invocation';")
+        "uncertain"
+        "the timeout records an uncertain external outcome"
+
+    let uncertain =
+        Status.read statusLimits stateLimits (Instant 1000L) agent
+        |> requireOk "status after output timeout"
+        |> StatusSnapshot.uncertainOutcomes
+        |> StatusPage.items
+        |> List.exactlyOne
+
+    Expect.equal
+        (StatusItem.detail uncertain)
+        (Some "reply delivery exceeded its time limit")
+        "status exposes the enforced timeout"
 
 let tests =
     testList
@@ -741,6 +1037,9 @@ let tests =
                     "model exception stays lost and fencing waits for its durable observation"
                     ``model exception stays lost and fencing waits for its durable observation``
                 testCase
+                    "model attempt timeout does not depend on adapter cancellation cooperation"
+                    ``model attempt timeout does not depend on adapter cancellation cooperation``
+                testCase
                     "authorized call found after restart becomes lost and is never resent"
                     ``authorized call found after restart becomes lost and is never resent``
                 testCase
@@ -751,4 +1050,10 @@ let tests =
                     ``invalid returned proposal changes no semantic state``
                 testCase
                     "delivery with an unknown outcome is never resent after restart"
-                    ``delivery with an unknown outcome is never resent after restart`` ] ]
+                    ``delivery with an unknown outcome is never resent after restart``
+                testCase
+                    "reply authorization uses the current restriction before output IO"
+                    ``reply authorization uses the current restriction before output IO``
+                testCase
+                    "reply attempt timeout does not depend on adapter cancellation cooperation"
+                    ``reply attempt timeout does not depend on adapter cancellation cooperation`` ] ]

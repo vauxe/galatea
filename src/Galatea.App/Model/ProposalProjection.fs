@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Globalization
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
@@ -9,67 +10,47 @@ open Galatea.App.ProviderProtocol
 module ProposalProjection =
 
     [<Literal>]
-    let toolName = "galatea_transition"
-
-    let format =
-        """Call galatea_transition exactly once with one JSON object containing state_changes and actions arrays. The proposal is atomic. Use only identities, revisions, capabilities, tool names, and 64-hex contract digests present in this context.
-
-Every state change requires a unique non-blank name and one type:
-- replace_profile: expected_revision, content
-- create_goal: content
-- revise_goal: goal_id, expected_revision, content
-- change_goal_status: goal_id, expected_revision, status
-- create_memory: content, evidence, memory_kind, pin
-- revise_memory: memory_id, expected_revision, content, evidence, memory_kind
-- set_memory_pin: memory_id, expected_revision, pin
-- retire_memory: memory_id, expected_revision
-- retire_history_detail: history=[{id,expected_revision}]
-
-content is an array of exact parts. A text part is {"type":"text","text":"..."}. A media part is {"type":"media","digest":"64 lowercase hex","media_type":"...","byte_length":N}. A reference part has type reference and the same fields plus optional preview.
-
-evidence is an array of {"kind":"event|history|content","id":"..."}. pin is pinned or unpinned. memory_kind is {"kind":"note|direct_statement|observation"}, {"kind":"inference","confidence":0..1,"uncertainty":"..."}, or {"kind":"summary","scope":"...","known_omissions":"..."}. Goal status is {"kind":"active"}, {"kind":"deferred|retired","reason":"..."}, or {"kind":"completed","reason":"...","evidence":[...]}.
-
-Each action has one type. reply requires content made only of text parts because console output is text-only. internal_continuation accepts exact content. tool requires name, digest, and input, where input is the exact JSON object accepted by that published tool contract. Do not emit an action whose capability is absent. Empty arrays are valid when no change or action is warranted."""
+    let internal replaceProfileToolName = "galatea_replace_profile"
 
     [<Literal>]
-    let private schema =
-        """{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["state_changes", "actions"],
-  "properties": {
-    "state_changes": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["name", "type"],
-        "properties": {
-          "name": {"type": "string", "minLength": 1},
-          "type": {
-            "type": "string",
-            "enum": ["replace_profile", "create_goal", "revise_goal", "change_goal_status", "create_memory", "revise_memory", "set_memory_pin", "retire_memory", "retire_history_detail"]
-          }
-        }
-      }
-    },
-    "actions": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["type"],
-        "properties": {
-          "type": {"type": "string", "enum": ["reply", "internal_continuation", "tool"]},
-          "content": {"type": "array", "items": {"type": "object"}},
-          "name": {"type": "string"},
-          "digest": {"type": "string"},
-          "input": {"type": "object"}
-        }
-      }
-    }
-  }
-}"""
+    let internal createGoalToolName = "galatea_create_goal"
+
+    [<Literal>]
+    let internal reviseGoalToolName = "galatea_revise_goal"
+
+    [<Literal>]
+    let internal changeGoalStatusToolName = "galatea_change_goal_status"
+
+    [<Literal>]
+    let internal createMemoryToolName = "galatea_create_memory"
+
+    [<Literal>]
+    let internal reviseMemoryToolName = "galatea_revise_memory"
+
+    [<Literal>]
+    let internal setMemoryPinToolName = "galatea_set_memory_pin"
+
+    [<Literal>]
+    let internal retireMemoryToolName = "galatea_retire_memory"
+
+    [<Literal>]
+    let internal retireHistoryToolName = "galatea_retire_history_detail"
+
+    [<Literal>]
+    let internal continuationToolName = "galatea_continue"
+
+    let format =
+        """Write user-facing replies as ordinary assistant content. Call each offered external tool directly with its native arguments. Do not wrap replies or external calls in another tool.
+
+The galatea_* state functions propose one state change each. They do not execute an external effect. Galatea validates every state function, reply, continuation, and external tool call together and commits the complete proposal atomically. Use only identities and revisions present in the context. A state function may be called more than once only when the calls mutate different existing targets. Galatea derives identities for newly created state.
+
+Call galatea_continue only when it is offered and another internal model turn is required. It is not a user reply. Ordinary assistant content is a reply and must be text because the configured console output is text-only. Empty output is valid when no change or action is warranted."""
 
     exception private ProjectionFailure of string
+
+    type private ProjectedAction =
+        | ReplyMarker
+        | Intent of ActionIntent
 
     let private reject path message =
         raise (ProjectionFailure(sprintf "%s %s" path message))
@@ -146,7 +127,7 @@ Each action has one type. reply requires content made only of text parts because
         |> Revision.tryCreate
         |> require path (fun failure -> sprintf "is invalid: %A" failure)
 
-    let private contentPart limits path value =
+    let private jsonContentPart limits path value =
         let root = objectValue path value
         let kind = required path "type" root |> stringValue (path + ".type")
 
@@ -203,22 +184,9 @@ Each action has one type. reply requires content made only of text parts because
     let private stateContent limits path value =
         value
         |> arrayValue path
-        |> List.mapi (fun index part -> contentPart limits (sprintf "%s[%d]" path index) part)
+        |> List.mapi (fun index part -> jsonContentPart limits (sprintf "%s[%d]" path index) part)
         |> StateContent.tryCreate limits
         |> require path (fun failure -> sprintf "is invalid: %A" failure)
-
-    let private replyContent limits path value =
-        let content = stateContent limits path value
-
-        content
-        |> StateContent.content
-        |> List.iteri (fun index ->
-            function
-            | AgentContent.Text _ -> ()
-            | AgentContent.Media _
-            | AgentContent.Reference _ -> reject (sprintf "%s[%d].type" path index) "reply content must use text parts")
-
-        content
 
     let private evidenceReference path value =
         let root = objectValue path value
@@ -368,95 +336,80 @@ Each action has one type. reply requires content made only of text parts because
         |> HistoryId.tryParse
         |> require path (fun failure -> sprintf "is invalid: %A" failure)
 
-    let private namedStateChange limits path value =
-        let root = objectValue path value
-        let kind = required path "type" root |> stringValue (path + ".type")
+    let private localName index =
+        ProposalItemName.tryCreate (sprintf "state_%d" index)
+        |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid derived state-change name: %A" failure))
 
-        let name =
-            required path "name" root
-            |> stringValue (path + ".name")
-            |> ProposalItemName.tryCreate
-            |> require (path + ".name") (fun failure -> sprintf "is invalid: %A" failure)
-
+    let private stateChange limits index path tool root =
         let change =
-            match kind with
-            | "replace_profile" ->
-                allowed path (set [ "name"; "type"; "expected_revision"; "content" ]) root
+            match tool with
+            | value when String.Equals(value, replaceProfileToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "expected_revision"; "content" ]) root
 
                 StateChange.ReplaceProfile(
                     required path "expected_revision" root |> revision (path + ".expected_revision"),
                     required path "content" root |> stateContent limits (path + ".content")
                 )
-            | "create_goal" ->
-                allowed path (set [ "name"; "type"; "content" ]) root
+            | value when String.Equals(value, createGoalToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "content" ]) root
 
                 required path "content" root
                 |> stateContent limits (path + ".content")
                 |> StateChange.CreateGoal
-            | "revise_goal" ->
-                allowed path (set [ "name"; "type"; "goal_id"; "expected_revision"; "content" ]) root
+            | value when String.Equals(value, reviseGoalToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "goal_id"; "expected_revision"; "content" ]) root
 
                 StateChange.ReviseGoal(
                     required path "goal_id" root |> goalId (path + ".goal_id"),
                     required path "expected_revision" root |> revision (path + ".expected_revision"),
                     required path "content" root |> stateContent limits (path + ".content")
                 )
-            | "change_goal_status" ->
-                allowed path (set [ "name"; "type"; "goal_id"; "expected_revision"; "status" ]) root
+            | value when String.Equals(value, changeGoalStatusToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "goal_id"; "expected_revision"; "status" ]) root
 
                 StateChange.ChangeGoalStatus(
                     required path "goal_id" root |> goalId (path + ".goal_id"),
                     required path "expected_revision" root |> revision (path + ".expected_revision"),
                     required path "status" root |> goalStatus (path + ".status")
                 )
-            | "create_memory" ->
-                allowed path (set [ "name"; "type"; "content"; "evidence"; "memory_kind"; "pin" ]) root
+            | value when String.Equals(value, createMemoryToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "content"; "evidence"; "memory_kind"; "pin" ]) root
 
                 StateChange.CreateMemory(
                     memoryBody limits path root,
                     required path "pin" root |> memoryPin (path + ".pin")
                 )
-            | "revise_memory" ->
-                allowed
-                    path
-                    (set
-                        [ "name"
-                          "type"
-                          "memory_id"
-                          "expected_revision"
-                          "content"
-                          "evidence"
-                          "memory_kind" ])
-                    root
+            | value when String.Equals(value, reviseMemoryToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "memory_id"; "expected_revision"; "content"; "evidence"; "memory_kind" ]) root
 
                 StateChange.ReviseMemory(
                     required path "memory_id" root |> memoryId (path + ".memory_id"),
                     required path "expected_revision" root |> revision (path + ".expected_revision"),
                     memoryBody limits path root
                 )
-            | "set_memory_pin" ->
-                allowed path (set [ "name"; "type"; "memory_id"; "expected_revision"; "pin" ]) root
+            | value when String.Equals(value, setMemoryPinToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "memory_id"; "expected_revision"; "pin" ]) root
 
                 StateChange.SetMemoryPin(
                     required path "memory_id" root |> memoryId (path + ".memory_id"),
                     required path "expected_revision" root |> revision (path + ".expected_revision"),
                     required path "pin" root |> memoryPin (path + ".pin")
                 )
-            | "retire_memory" ->
-                allowed path (set [ "name"; "type"; "memory_id"; "expected_revision" ]) root
+            | value when String.Equals(value, retireMemoryToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "memory_id"; "expected_revision" ]) root
 
                 StateChange.RetireMemory(
                     required path "memory_id" root |> memoryId (path + ".memory_id"),
                     required path "expected_revision" root |> revision (path + ".expected_revision")
                 )
-            | "retire_history_detail" ->
-                allowed path (set [ "name"; "type"; "history" ]) root
+            | value when String.Equals(value, retireHistoryToolName, StringComparison.Ordinal) ->
+                allowed path (set [ "history" ]) root
 
                 let retained =
                     required path "history" root
                     |> arrayValue (path + ".history")
-                    |> List.mapi (fun index item ->
-                        let itemPath = sprintf "%s.history[%d]" path index
+                    |> List.mapi (fun itemIndex item ->
+                        let itemPath = sprintf "%s.history[%d]" path itemIndex
                         let itemRoot = objectValue itemPath item
                         allowed itemPath (set [ "id"; "expected_revision" ]) itemRoot
 
@@ -468,86 +421,271 @@ Each action has one type. reply requires content made only of text parts because
                     |> require (path + ".history") (fun failure -> sprintf "is invalid: %A" failure)
 
                 StateChange.RetireHistoryDetail retained
-            | other -> reject (path + ".type") (sprintf "has unsupported value '%s'" other)
+            | _ -> invalidOp "unknown state proposal tool"
 
-        NamedStateChange.create name change
+        NamedStateChange.create (localName index) change
 
-    let private action limits contracts path value =
-        let root = objectValue path value
-        let kind = required path "type" root |> stringValue (path + ".type")
+    let private contentPartSchema =
+        """{"oneOf":[{"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"const":"text"},"text":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["type","digest","media_type","byte_length"],"properties":{"type":{"const":"media"},"digest":{"type":"string"},"media_type":{"type":"string"},"byte_length":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["type","digest","media_type","byte_length"],"properties":{"type":{"const":"reference"},"digest":{"type":"string"},"media_type":{"type":"string"},"byte_length":{"type":"integer","minimum":0},"preview":{"type":"string"}}}]}"""
 
-        match kind with
-        | "reply" ->
-            allowed path (set [ "type"; "content" ]) root
+    let private contentSchema =
+        """{"type":"array","minItems":1,"items":""" + contentPartSchema + "}"
 
-            required path "content" root
-            |> replyContent limits (path + ".content")
-            |> ActionIntent.Reply
-        | "internal_continuation" ->
-            allowed path (set [ "type"; "content" ]) root
+    let private evidenceSchema =
+        """{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"enum":["event","history","content"]},"id":{"type":"string"}}}}"""
 
-            required path "content" root
-            |> stateContent limits (path + ".content")
-            |> ActionIntent.InternalContinuation
-        | "tool" ->
-            allowed path (set [ "type"; "name"; "digest"; "input" ]) root
-            let name = required path "name" root |> stringValue (path + ".name")
-            let digest = required path "digest" root |> stringValue (path + ".digest")
+    let private memoryKindSchema =
+        """{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["note","direct_statement","observation"]}}},{"type":"object","additionalProperties":false,"required":["kind","confidence","uncertainty"],"properties":{"kind":{"const":"inference"},"confidence":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["kind","scope","known_omissions"],"properties":{"kind":{"const":"summary"},"scope":{"type":"string","minLength":1},"known_omissions":{"type":"string","minLength":1}}}]}"""
 
-            let contract =
-                Map.tryFind (name, digest) contracts
-                |> Option.defaultWith (fun () -> reject path "selects an unavailable tool contract")
+    let private goalStatusSchema =
+        """{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"active"}}},{"type":"object","additionalProperties":false,"required":["kind","reason"],"properties":{"kind":{"enum":["deferred","retired"]},"reason":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["kind","reason","evidence"],"properties":{"kind":{"const":"completed"},"reason":{"type":"string","minLength":1},"evidence":"""
+        + evidenceSchema
+        + "}}]}"
 
-            let input = required path "input" root |> objectValue (path + ".input")
-            let raw = input.GetRawText()
+    let private objectSchema requiredFields properties =
+        let requiredJson =
+            requiredFields |> List.map JsonSerializer.Serialize |> String.concat ","
 
-            let content =
-                raw
-                |> exact limits.maxInlineUtf8Bytes (path + ".input")
-                |> AgentContent.Text
-                |> List.singleton
-                |> StateContent.tryCreate limits
-                |> require (path + ".input") (fun failure -> sprintf "is invalid: %A" failure)
+        let propertiesJson =
+            properties
+            |> List.map (fun (name, schema) -> JsonSerializer.Serialize(name) + ":" + schema)
+            |> String.concat ","
 
-            ToolRequest.create contract content |> ActionIntent.ToolCall
-        | other -> reject (path + ".type") (sprintf "has unsupported value '%s'" other)
+        sprintf
+            "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[%s],\"properties\":{%s}}"
+            requiredJson
+            propertiesJson
 
-    let definition =
-        { tool = ToolName toolName
-          description =
-            "Commit exactly one complete Galatea proposal. Follow the proposal_format in the target context. "
-            + "State changes and actions are atomic; tool actions must use an offered name and contract digest."
-          schema = Some schema }
+    let private stringSchema = "{\"type\":\"string\"}"
+    let private revisionSchema = "{\"type\":\"integer\",\"minimum\":0}"
+    let private pinSchema = "{\"enum\":[\"pinned\",\"unpinned\"]}"
 
-    let decode contentLimits proposalLimits publications raw =
-        match MachineJson.parseObject "target proposal" raw with
-        | Error failure -> Error failure
-        | Ok root ->
+    let private definition name description requiredFields properties =
+        { tool = ToolName name
+          description = description
+          schema = Some(objectSchema requiredFields properties) }
+
+    let private stateDefinitions =
+        [ definition
+              replaceProfileToolName
+              "Propose replacing the profile at its exact current revision. The proposal is committed atomically."
+              [ "expected_revision"; "content" ]
+              [ "expected_revision", revisionSchema; "content", contentSchema ]
+          definition
+              createGoalToolName
+              "Propose creating one goal. Galatea derives its identity when the proposal commits."
+              [ "content" ]
+              [ "content", contentSchema ]
+          definition
+              reviseGoalToolName
+              "Propose replacing one goal's content at its exact current revision."
+              [ "goal_id"; "expected_revision"; "content" ]
+              [ "goal_id", stringSchema
+                "expected_revision", revisionSchema
+                "content", contentSchema ]
+          definition
+              changeGoalStatusToolName
+              "Propose changing one goal's status at its exact current revision."
+              [ "goal_id"; "expected_revision"; "status" ]
+              [ "goal_id", stringSchema
+                "expected_revision", revisionSchema
+                "status", goalStatusSchema ]
+          definition
+              createMemoryToolName
+              "Propose creating one retained memory. Galatea derives its identity when the proposal commits."
+              [ "content"; "evidence"; "memory_kind"; "pin" ]
+              [ "content", contentSchema
+                "evidence", evidenceSchema
+                "memory_kind", memoryKindSchema
+                "pin", pinSchema ]
+          definition
+              reviseMemoryToolName
+              "Propose replacing one memory body at its exact current revision."
+              [ "memory_id"; "expected_revision"; "content"; "evidence"; "memory_kind" ]
+              [ "memory_id", stringSchema
+                "expected_revision", revisionSchema
+                "content", contentSchema
+                "evidence", evidenceSchema
+                "memory_kind", memoryKindSchema ]
+          definition
+              setMemoryPinToolName
+              "Propose changing one memory's pin at its exact current revision."
+              [ "memory_id"; "expected_revision"; "pin" ]
+              [ "memory_id", stringSchema
+                "expected_revision", revisionSchema
+                "pin", pinSchema ]
+          definition
+              retireMemoryToolName
+              "Propose retiring one memory at its exact current revision."
+              [ "memory_id"; "expected_revision" ]
+              [ "memory_id", stringSchema; "expected_revision", revisionSchema ]
+          definition
+              retireHistoryToolName
+              "Propose retiring exact history details while retaining their identities and summaries."
+              [ "history" ]
+              [ "history",
+                "{\"type\":\"array\",\"minItems\":1,\"items\":"
+                + objectSchema [ "id"; "expected_revision" ] [ "id", stringSchema; "expected_revision", revisionSchema ]
+                + "}" ] ]
+
+    let private continuationDefinition =
+        definition
+            continuationToolName
+            "Request another internal model turn with exact private continuation content. This is not a user reply."
+            [ "content" ]
+            [ "content", contentSchema ]
+
+    let private stateToolNames =
+        stateDefinitions
+        |> List.map (fun value ->
+            let (ToolName name) = value.tool
+            name)
+        |> Set.ofList
+
+    let internal isReservedToolName (name: string) =
+        name.StartsWith("galatea_", StringComparison.Ordinal)
+
+    let private publicationDefinition publication =
+        let contract = ToolPublication.contract publication
+
+        { tool = ToolName(contract |> ToolContractKey.name |> NonBlankText.text |> ExactText.value)
+          description = publication |> ToolPublication.description |> ExactText.value
+          schema = Some(publication |> ToolPublication.inputSchema |> ExactText.value) }
+
+    let internal targetDefinitions allowContinuation publications =
+        stateDefinitions
+        @ (if allowContinuation then [ continuationDefinition ] else [])
+        @ (publications |> List.map publicationDefinition)
+
+    let internal scratchDefinitions publications =
+        publications |> List.map publicationDefinition
+
+    let private stateTool name = Set.contains name stateToolNames
+
+    let private toolName publication =
+        publication
+        |> ToolPublication.contract
+        |> ToolContractKey.name
+        |> NonBlankText.text
+        |> ExactText.value
+
+    let private toolRequest limits path publication (root: JsonElement) =
+        let raw = root.GetRawText()
+
+        let input =
+            raw
+            |> exact limits.maxInlineUtf8Bytes path
+            |> AgentContent.Text
+            |> List.singleton
+            |> StateContent.tryCreate limits
+            |> require path (fun failure -> sprintf "is invalid: %A" failure)
+
+        ToolRequest.create (ToolPublication.contract publication) input
+
+    let private replyPart limits path =
+        function
+        | ContentPart.Text text -> text |> exact limits.maxInlineUtf8Bytes path |> AgentContent.Text
+        | ContentPart.Image _
+        | ContentPart.Referenced _ -> reject path "reply content must use text parts"
+
+    let private decode
+        contentLimits
+        proposalLimits
+        allowStateChanges
+        allowContinuation
+        publications
+        (response: ModelResponse)
+        =
+        if isNull (box response) || isNull (box response.parts) then
+            Error "provider response is missing"
+        elif response.termination = ModelTermination.OutputLimit then
+            Error "provider output ended at its output limit"
+        else
             try
-                allowed "$" (set [ "state_changes"; "actions" ]) root
-
-                let contracts =
+                let offered =
                     publications
-                    |> List.map (fun publication ->
-                        let contract = ToolPublication.contract publication
-
-                        (contract |> ToolContractKey.name |> NonBlankText.text |> ExactText.value,
-                         contract |> ToolContractKey.digest |> ContentDigest.toText),
-                        contract)
+                    |> List.map (fun publication -> toolName publication, publication)
                     |> Map.ofList
 
-                let stateChanges =
-                    required "$" "state_changes" root
-                    |> arrayValue "$.state_changes"
-                    |> List.mapi (fun index item ->
-                        namedStateChange contentLimits (sprintf "$.state_changes[%d]" index) item)
+                let changes = ResizeArray<NamedStateChange>()
+                let actions = ResizeArray<ProjectedAction>()
+                let reply = ResizeArray<AgentContent>()
+                let mutable hasReply = false
+                let mutable stateIndex = 0
 
-                let actions =
-                    required "$" "actions" root
-                    |> arrayValue "$.actions"
-                    |> List.mapi (fun index item -> action contentLimits contracts (sprintf "$.actions[%d]" index) item)
+                response.parts
+                |> List.iteri (fun partIndex part ->
+                    let path = sprintf "$.parts[%d]" partIndex
 
-                Proposal.tryCreate proposalLimits stateChanges actions
+                    match part with
+                    | ModelContent content ->
+                        if not hasReply then
+                            actions.Add ReplyMarker
+                            hasReply <- true
+
+                        reply.Add(replyPart contentLimits path content)
+                    | ModelToolCall request ->
+                        let (ToolName name) = request.tool
+                        let (ToolArgs raw) = request.args
+
+                        let root =
+                            MachineJson.parseObject (sprintf "tool '%s' arguments" name) raw
+                            |> require path id
+
+                        if stateTool name then
+                            if not allowStateChanges then
+                                reject path (sprintf "selects unavailable state function '%s'" name)
+
+                            changes.Add(stateChange contentLimits stateIndex path name root)
+                            stateIndex <- stateIndex + 1
+                        elif String.Equals(name, continuationToolName, StringComparison.Ordinal) then
+                            if not allowContinuation then
+                                reject path "selects unavailable internal continuation"
+
+                            allowed path (set [ "content" ]) root
+
+                            required path "content" root
+                            |> stateContent contentLimits (path + ".content")
+                            |> ActionIntent.InternalContinuation
+                            |> Intent
+                            |> actions.Add
+                        else
+                            match Map.tryFind name offered with
+                            | None -> reject path (sprintf "selects unavailable tool '%s'" name)
+                            | Some publication ->
+                                root
+                                |> toolRequest contentLimits (path + ".arguments") publication
+                                |> ActionIntent.ToolCall
+                                |> Intent
+                                |> actions.Add)
+
+                let replyContent =
+                    if hasReply then
+                        reply
+                        |> List.ofSeq
+                        |> StateContent.tryCreate contentLimits
+                        |> require "$.parts" (fun failure -> sprintf "reply content is invalid: %A" failure)
+                        |> Some
+                    else
+                        None
+
+                let projectedActions =
+                    actions
+                    |> Seq.map (function
+                        | ReplyMarker ->
+                            replyContent
+                            |> Option.defaultWith (fun () -> invalidOp "reply marker has no content")
+                            |> ActionIntent.Reply
+                        | Intent action -> action)
+                    |> List.ofSeq
+
+                Proposal.tryCreate proposalLimits (List.ofSeq changes) projectedActions
                 |> Result.mapError (fun failure -> sprintf "target proposal is invalid: %A" failure)
             with ProjectionFailure failure ->
                 Error failure
+
+    let decodeTarget contentLimits proposalLimits allowContinuation publications response =
+        decode contentLimits proposalLimits true allowContinuation publications response
+
+    let decodeScratch contentLimits proposalLimits publications response =
+        decode contentLimits proposalLimits false false publications response

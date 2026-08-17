@@ -17,9 +17,7 @@ open Galatea.Runtime
 
 module internal McpHandshake =
 
-    // The one MCP protocol revision this client supports and advertises in `initialize`. Accepting an older response
-    // would also require using that negotiated version on later HTTP requests; pretending otherwise is not compatible.
-    // Sent as the `MCP-Protocol-Version` header on HTTP requests too.
+    // The MCP revision advertised in `initialize` is also sent as the `MCP-Protocol-Version` HTTP header.
     [<Literal>]
     let internal protocolVersion = "2025-11-25"
 

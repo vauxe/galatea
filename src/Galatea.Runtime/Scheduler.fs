@@ -535,6 +535,23 @@ module Scheduler =
             false
         | _ -> candidateDue |> Option.forall (fun dueAt -> dueAt <= nowValue)
 
+    let private pruneAdvancedTurns connection transaction =
+        Rows.execute
+            connection
+            transaction
+            "DELETE FROM scheduler_turns WHERE status = 'advanced' AND NOT EXISTS (SELECT 1 FROM reminder_occurrences WHERE scheduler_turn_number = scheduler_turns.turn_number);"
+            []
+        |> ignore
+
+    let private removePriorTurn connection transaction candidate =
+        Rows.execute
+            connection
+            transaction
+            "DELETE FROM scheduler_turns WHERE work_kind = @work_kind AND work_identity = @work_identity AND status <> 'selected' AND NOT EXISTS (SELECT 1 FROM reminder_occurrences WHERE scheduler_turn_number = scheduler_turns.turn_number);"
+            [ "@work_kind", box (candidate |> SchedulerCandidate.kind |> ScheduledWorkKind.text)
+              "@work_identity", box (SchedulerCandidate.identity candidate) ]
+        |> ignore
+
     let private claimOwned limits dispatcher agent selectedAt candidates =
         match openSelected dispatcher agent with
         | Error failure -> Error failure
@@ -556,6 +573,8 @@ module Scheduler =
                         transaction.Commit()
                         Ok(Some existing)
                     | None ->
+                        pruneAdvancedTurns connection transaction
+
                         let eligible =
                             bounded |> List.filter (candidateIsEligible selectedAt connection transaction)
 
@@ -569,6 +588,8 @@ module Scheduler =
 
                             let turn = storedTurn + 1L
                             let kind = SchedulerCandidate.kind candidate
+
+                            removePriorTurn connection transaction candidate
 
                             let dueAt =
                                 candidate

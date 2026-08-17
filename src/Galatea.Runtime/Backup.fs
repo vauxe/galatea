@@ -129,9 +129,6 @@ module Backup =
     [<Literal>]
     let private formatIdentity = "galatea.agent-backup"
 
-    [<Literal>]
-    let private formatVersion = 1L
-
     let private abort reason = raise (BackupAbort reason)
 
     let private error operation path reason =
@@ -355,9 +352,6 @@ module Backup =
 
         writer.WriteStartObject()
         writer.WriteString("format", formatIdentity)
-        writer.WriteNumber("format_version", formatVersion)
-        writer.WriteString("schema_identity", Schema.identity)
-        writer.WriteNumber("schema_version", Schema.version)
         writer.WriteString("agent_id", AgentId.toText manifest.agent)
         writer.WriteStartObject("database")
         writer.WriteString("file", databaseFileName)
@@ -453,22 +447,9 @@ module Backup =
             )
 
         let root =
-            fields
-                [ "format"
-                  "format_version"
-                  "schema_identity"
-                  "schema_version"
-                  "agent_id"
-                  "database"
-                  "content" ]
-                document.RootElement
+            fields [ "format"; "agent_id"; "database"; "content" ] document.RootElement
 
-        if
-            not (String.Equals(textField root "format", formatIdentity, StringComparison.Ordinal))
-            || int64Field root "format_version" <> formatVersion
-            || not (String.Equals(textField root "schema_identity", Schema.identity, StringComparison.Ordinal))
-            || int64Field root "schema_version" <> Schema.version
-        then
+        if not (String.Equals(textField root "format", formatIdentity, StringComparison.Ordinal)) then
             abort BackupFailure.UnsupportedFormat
 
         let agent =

@@ -25,13 +25,17 @@ let private freePort () =
     listener.Stop()
     port
 
-let private transitionWire identity transition =
-    let arguments = JsonSerializer.Serialize transition
+let private replyWire identity text =
+    let delta =
+        if String.IsNullOrEmpty text then
+            "{}"
+        else
+            "{\"content\":" + JsonSerializer.Serialize(text) + "}"
 
     sprintf
-        "data: {\"id\":%s,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_target\",\"type\":\"function\",\"function\":{\"name\":\"galatea_transition\",\"arguments\":%s}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+        "data: {\"id\":%s,\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
         (JsonSerializer.Serialize identity)
-        arguments
+        delta
 
 let private withProviderResponses
     (responses: (int * string) list)
@@ -125,11 +129,7 @@ let ``production stub and configured provider share the target runtime wiring`` 
             "---\nname: exact\ndescription: Load exact project instructions.\n---\n\n# Exact\n\nPreserve exact evidence.\n"
         )
 
-        let replies =
-            [ transitionWire "startup" "{\"state_changes\":[],\"actions\":[]}"
-              transitionWire
-                  "input"
-                  "{\"state_changes\":[],\"actions\":[{\"type\":\"reply\",\"content\":[{\"type\":\"text\",\"text\":\"configured reply\"}]}]}" ]
+        let replies = [ replyWire "startup" ""; replyWire "input" "configured reply" ]
 
         withProviderServer replies (fun baseUrl requests ->
             let keyEnvironment = "GALATEA_TARGET_PRODUCTION_TEST_KEY"
@@ -160,9 +160,10 @@ let ``production stub and configured provider share the target runtime wiring`` 
                 Expect.equal captured.Length 2 "startup and input each make one bounded provider call"
 
                 let bodies = captured |> Array.map fst |> String.concat "\n"
-                Expect.stringContains bodies "galatea_transition" "the target proposal contract is the only model tool"
-                Expect.stringContains bodies "tool_name=status" "configured target state tools are published"
-                Expect.stringContains bodies "tool_name=skill" "a valid Agent Skill publishes the bounded skill tool"
+
+                Expect.stringContains bodies "galatea_create_goal" "state proposal functions are explicit"
+                Expect.stringContains bodies "\"name\":\"status\"" "configured target tools are published natively"
+                Expect.stringContains bodies "\"name\":\"skill\"" "a valid Agent Skill publishes its native tool"
 
                 for _, authorization in captured do
                     Expect.equal
@@ -186,11 +187,8 @@ let ``transient provider loss retries without restarting the host`` () =
 
         let responses =
             [ 503, "temporary provider failure"
-              200, transitionWire "startup-retry" "{\"state_changes\":[],\"actions\":[]}"
-              200,
-              transitionWire
-                  "input-retry"
-                  "{\"state_changes\":[],\"actions\":[{\"type\":\"reply\",\"content\":[{\"type\":\"text\",\"text\":\"recovered reply\"}]}]}" ]
+              200, replyWire "startup-retry" ""
+              200, replyWire "input-retry" "recovered reply" ]
 
         withProviderResponses responses (fun baseUrl requests ->
             let keyEnvironment = "GALATEA_TARGET_RETRY_TEST_KEY"
