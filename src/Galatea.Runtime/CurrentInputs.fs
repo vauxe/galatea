@@ -149,6 +149,44 @@ module CurrentInputs =
             |> Result.defaultWith (fun failure ->
                 invalidOp (sprintf "advanced current-input revision is invalid: %A" failure))
 
+    let private removeObsoleteRequiredInputs (connection: SqliteConnection) (transaction: SqliteTransaction) targets =
+        let retained =
+            targets
+            |> List.choose (fun target ->
+                match target with
+                | ContextCurrentRef.Required(RequiredContextRef.Capability _)
+                | ContextCurrentRef.Required(RequiredContextRef.Limit _) -> Some(State.currentInputKey target)
+                | _ -> None)
+            |> Set.ofList
+
+        use read = connection.CreateCommand()
+        read.Transaction <- transaction
+
+        read.CommandText <-
+            "SELECT target_kind, target_identity FROM current_inputs WHERE target_kind IN ('required_capability', 'required_limit');"
+
+        use reader = read.ExecuteReader()
+        let obsolete = ResizeArray<string * string>()
+
+        while reader.Read() do
+            let key = reader.GetString(0), reader.GetString(1)
+
+            if not (Set.contains key retained) then
+                obsolete.Add key
+
+        reader.Close()
+
+        for kind, identity in obsolete do
+            let removed =
+                Rows.execute
+                    connection
+                    transaction
+                    "DELETE FROM current_inputs WHERE target_kind = @kind AND target_identity = @identity;"
+                    [ "@kind", box kind; "@identity", box identity ]
+
+            if removed <> 1 then
+                invalidOp "an obsolete current input could not be removed"
+
     let synchronize dispatcher thread values requiredItems =
         match Dispatcher.beginAuthorization dispatcher with
         | Error failure -> error None (CurrentInputFailure.Dispatcher failure.reason)
@@ -172,6 +210,8 @@ module CurrentInputs =
                         error None (CurrentInputFailure.Dispatcher DispatcherFailure.NotActive)
                     else
                         let capabilityTarget = ContextCurrentRef.Capabilities thread
+
+                        removeObsoleteRequiredInputs connection transaction targets
 
                         let capabilityRevision =
                             publish connection transaction capabilityTarget (capabilitiesDigest values)

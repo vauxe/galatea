@@ -28,6 +28,8 @@ type internal ResolvedLimits =
       actionAttempts: ActionAttemptLimits
       actionResources: ActionResourceLimits
       actionReservation: ActionReservation
+      outputAttempts: ActionAttemptLimits
+      outputReservation: ActionReservation
       status: StatusLimits
       recall: RecallLimits
       localFiles: LocalFileLimits
@@ -41,6 +43,18 @@ module internal LimitWiring =
 
     let internal failure label value =
         Result.mapError (fun issue -> sprintf "%s is invalid: %A" label issue) value
+
+    let internal outputPolicy (limits: ResolvedLimits) adapter authority credential implementationName =
+        let bytes = Utf8.encode implementationName
+
+        ContentDigest.compute bytes.LongLength bytes
+        |> failure "output implementation digest"
+        |> Result.bind (fun implementation ->
+            ActionBinding.tryCreate adapter implementation authority credential
+            |> failure "output binding")
+        |> Result.bind (fun binding ->
+            OutputPolicy.tryCreate binding limits.outputAttempts limits.actionResources limits.outputReservation
+            |> failure "output policy")
 
     let internal resolveLimits (settings: LimitSettings) =
         let content: ContentLimits =
@@ -119,6 +133,16 @@ module internal LimitWiring =
                 ActionReservation.tryCreate reservationTotal resultBytes resultBytes
                 |> failure "action reservation"
 
+            let outputResultBytes = min 4096L settings.maximumInlineUtf8Bytes
+
+            let outputAttempts =
+                ActionAttemptLimits.tryCreate outputResultBytes 0L 0L 0L
+                |> failure "output attempt limits"
+
+            let outputReservation =
+                ActionReservation.tryCreate (outputResultBytes + 4096L) (outputResultBytes + 4096L) 0L
+                |> failure "output reservation"
+
             let contextCapacity =
                 ContextCapacity.tryCreate
                     settings.maximumContextUnits
@@ -128,8 +152,8 @@ module internal LimitWiring =
                     512
                 |> failure "context capacity"
 
-            match callCapacity, attempts, reservation, contextCapacity with
-            | Ok callCapacity, Ok attempts, Ok reservation, Ok contextCapacity ->
+            match callCapacity, attempts, reservation, outputAttempts, outputReservation, contextCapacity with
+            | Ok callCapacity, Ok attempts, Ok reservation, Ok outputAttempts, Ok outputReservation, Ok contextCapacity ->
                 let loop =
                     LoopLimits.tryCreate
                         state
@@ -249,6 +273,8 @@ module internal LimitWiring =
                           actionAttempts = attempts
                           actionResources = actionResources
                           actionReservation = reservation
+                          outputAttempts = outputAttempts
+                          outputReservation = outputReservation
                           status = status
                           recall = recall
                           localFiles = localFiles

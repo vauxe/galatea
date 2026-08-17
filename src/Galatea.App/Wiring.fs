@@ -64,11 +64,13 @@ module Wiring =
                     |> Result.mapError (fun issue -> sprintf "%A" issue))
 
             let limitsContext = requiredLimits limits host.limits
+            let policyDigest = configDigest config
 
-            match decision, proposalFormat, policyName, limitsContext with
-            | Ok decision, Ok proposalFormat, Ok selectionPolicy, Ok limitsContext ->
-                let policyDigest = configDigest config
+            let consoleOutput =
+                outputPolicy limits "console" "output:console" "process:stdout" "galatea-console-output-v1"
 
+            match decision, proposalFormat, policyName, limitsContext, consoleOutput with
+            | Ok decision, Ok proposalFormat, Ok selectionPolicy, Ok limitsContext, Ok consoleOutput ->
                 Ok
                     { contentLimits = limits.content
                       threadLimits = limits.threads
@@ -82,15 +84,18 @@ module Wiring =
                       contextCapacity = limits.contextCapacity
                       decision = decision
                       proposalFormat = proposalFormat
+                      outputPolicy = consoleOutput
+                      outputPolicyDigest = policyDigest
                       requiredItems = [ limitsContext ]
                       selectionPolicy = selectionPolicy
                       maximumInputUtf8Bytes = host.limits.maximumInputUtf8Bytes
                       maximumCadenceSteps = host.limits.maximumCadenceSteps
                       activate = activate host limits agentDirectory policyDigest peerHostBindings }
-            | Error issue, _, _, _
-            | _, Error issue, _, _
-            | _, _, Error issue, _
-            | _, _, _, Error issue -> Error issue
+            | Error issue, _, _, _, _
+            | _, Error issue, _, _, _
+            | _, _, Error issue, _, _
+            | _, _, _, Error issue, _
+            | _, _, _, _, Error issue -> Error issue
 
     let resolveConfiguration (config: AgentConfig) =
         HostConfig.parse config

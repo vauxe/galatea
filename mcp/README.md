@@ -36,6 +36,17 @@ In-repository servers are standalone stdio JSON-RPC 2.0 processes:
 - each complete stdio request and response is limited to 16 MiB;
 - at most one tool call is active.
 
+The client supports exactly MCP protocol revision `2025-11-25`. It sends that
+revision during initialization and on Streamable HTTP requests and rejects a
+server that negotiates another revision. The initialize result must contain
+object `capabilities`, string `serverInfo.name`, and string
+`serverInfo.version`. Known `tools`, `resources`, and `prompts` capability
+declarations must be objects when present.
+
+Discovery reads at most 256 pages and 4,096 items for each advertised list. A
+repeated next cursor rejects the mount. Discovery publishes one validated
+catalog atomically after initialization and every advertised list complete.
+
 Galatea also mounts host-configured Streamable HTTP endpoints. Responses may be
 JSON or `text/event-stream`. Both transports use the configured MCP call
 deadline. The configured transport byte limit applies
@@ -47,7 +58,14 @@ On either transport, the client:
 
 - answers base `ping` requests;
 - returns a JSON-RPC error for unsupported server-initiated methods;
-- bounds reverse requests and correlates each with its originating call.
+- permits at most 16 concurrent reverse responses and correlates each with its
+  originating call;
+- removes a timed-out request from correlation and synchronously closes the
+  physical transport before publishing the failure to pending calls.
+
+Closing the transport is required because a task deadline alone cannot cancel
+a physical stdio write or an open HTTP response. A late write fault is observed
+for cleanup but cannot revive or settle the timed-out call.
 
 If an HTTP server rejects an expired session with 404, Galatea does not replay
 that call. The next model-requested call first creates a new session.
@@ -91,9 +109,9 @@ fails the complete result.
 
 ## Codex
 
-Codex needs no in-repository wrapper. Its MCP server exposes `codex` to start a
-session and a reply/continue tool carrying `threadId`. List mounted tools to get
-the exact reply tool name.
+Mount Codex's own MCP server directly. It exposes `codex` to start a session
+and a reply/continue tool carrying `threadId`. List mounted tools to get the
+exact reply tool name.
 
 ```json
 {

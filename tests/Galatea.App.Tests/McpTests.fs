@@ -207,6 +207,74 @@ let private json (raw: string) : JsonElement =
     use document = JsonDocument.Parse raw
     document.RootElement.Clone()
 
+let ``MCP pagination rejects a repeated cursor without spinning`` () =
+    let mutable calls = 0
+
+    let client: Mcp.Client =
+        { call =
+            fun method _ ->
+                calls <- calls + 1
+                Expect.equal method "tools/list" "pagination keeps the requested method"
+                Task.FromResult(json """{"tools":[],"nextCursor":"same"}""")
+          notify = fun _ _ -> Task.FromResult()
+          dispose = ignore }
+
+    let failure =
+        try
+            McpDiscovery.listAll client "tools/list" "tools"
+            |> fun pending -> pending.GetAwaiter().GetResult()
+            |> ignore
+
+            failtest "repeated MCP pagination unexpectedly completed"
+        with failure ->
+            failure.GetBaseException()
+
+    Expect.isFalse (failure :? TimeoutException) "the repeated cursor fails as protocol data, not elapsed time"
+    Expect.stringContains failure.Message "repeated cursor" "the failure identifies the pagination invariant"
+    Expect.equal calls 2 "the repeated cursor stops at the first cycle"
+
+let ``MCP call timeout closes the transport and fails later calls`` () =
+    let received =
+        TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let mutable disposals = 0
+
+    let transport: McpTransport =
+        { send = fun _ -> Task.FromResult()
+          receive = fun () -> received.Task
+          dispose =
+            fun () ->
+                disposals <- disposals + 1
+                received.TrySetResult None |> ignore }
+
+    let client = Mcp.connect (TimeSpan.FromMilliseconds 50.0) transport
+
+    let firstFailure =
+        try
+            client.call "tools/list" (dict [])
+            |> fun pending -> pending.GetAwaiter().GetResult()
+            |> ignore
+
+            failtest "an unanswered MCP call unexpectedly completed"
+        with failure ->
+            failure.GetBaseException()
+
+    Expect.isTrue (firstFailure :? TimeoutException) "the unanswered call retains its timeout cause"
+    Expect.equal disposals 1 "timeout closes the physical transport before reporting failure"
+
+    let secondFailure =
+        try
+            client.call "tools/list" (dict [])
+            |> fun pending -> pending.GetAwaiter().GetResult()
+            |> ignore
+
+            failtest "a closed MCP client accepted another call"
+        with failure ->
+            failure.GetBaseException()
+
+    Expect.isTrue (secondFailure :? TimeoutException) "later calls fail with the established close reason"
+    Expect.equal disposals 1 "later calls do not repeat transport cleanup"
+
 let private sessionClient () =
     let mutable toolCalls = 0
     let mutable disposed = false
@@ -383,6 +451,14 @@ let tests =
     testList
         "Galatea.App.McpTests"
         [ testList
+              "unit"
+              [ testCase
+                    "MCP pagination rejects a repeated cursor without spinning"
+                    ``MCP pagination rejects a repeated cursor without spinning``
+                testCase
+                    "MCP call timeout closes the transport and fails later calls"
+                    ``MCP call timeout closes the transport and fails later calls`` ]
+          testList
               "e2e"
               [ testCase
                     "mounted MCP discovery and calls use one conservative action lifecycle"

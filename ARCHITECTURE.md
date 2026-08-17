@@ -46,10 +46,10 @@ required by committed calls, actions, reminders, limits, and recovery. Such a
 change may create a sourced event; it cannot add an accepted interpretation or
 alter a current semantic view.
 
-The raw store must remain outside every managed model-invoked filesystem or
-process capability. Agent state is exposed only through bounded runtime
-interfaces. An unconfined adapter does not provide this state-integrity
-boundary; [SECURITY.md](SECURITY.md) records that current gap.
+The raw store is exposed only through bounded runtime interfaces. Any external
+boundary used for model-invoked filesystem or process access must keep the raw
+store unreachable. The implemented unconfined adapters enforce configured
+permissions; [SECURITY.md](SECURITY.md) defines their operating boundary.
 
 Generated state views are disposable projections. Reading or editing one can
 never observe or change authoritative agent state; the runtime rebuilds it from
@@ -93,8 +93,7 @@ Semantic state changes are limited to replacing the profile; creating or
 revising a goal; changing a goal's status; creating, revising, pinning, or
 retiring memory; and retiring named history detail. Each change to an existing
 current value names the revision the model read. The runtime assigns every new
-identity. There is no generic state patch and no runtime-authored semantic
-change.
+identity. Semantic meaning remains owned by the model's validated proposal.
 
 **History** records inputs, replies, state updates, tool calls, results,
 reminder deliveries, and visible failures with stable identities and sources.
@@ -167,7 +166,9 @@ formula denotes the committed work that the runtime dispatches.
 
 A reply is an outbound action. Its committed intent binds the exact content,
 destination, thread, and stable delivery identity. The reply intent and the
-observed delivery outcome are separate facts.
+observed delivery outcome are separate facts. Reply delivery uses the same
+durable authorization, attempt, resource, timeout, outcome, and uncertainty
+records as every other outward action.
 
 Galatea repeats one cycle:
 
@@ -210,13 +211,15 @@ A transition is rejected if its resulting required state cannot fit an honest
 minimum next context or if it would consume capacity reserved to record
 failure, uncertainty, and recovery.
 
-Any committed operation change that includes an invocation outcome, terminal
-action result, or effect-settlement change creates one deduplicated event.
-Other observations from running work create an event only when they match a
-mechanical notification rule committed with the action; the runtime never
-decides semantic relevance. To continue without outside input, a proposal may
-request one bounded internal action that creates a continuation event for the
-same thread. An unfinished goal alone does not create a busy loop.
+Any committed tool-operation change that includes an invocation outcome,
+terminal result, or effect-settlement change creates one deduplicated event.
+Reply delivery observations are silent mechanical acknowledgments; making
+them inputs would cause the agent to answer its own output. Other observations
+from running work create an event only when they match a mechanical
+notification rule committed with the action; the runtime never decides
+semantic relevance. To continue without outside input, a proposal may request
+one bounded internal action that creates a continuation event for the same
+thread. An unfinished goal alone does not create a busy loop.
 
 A reminder is durable self-authored content scheduled to become a later input.
 When it is due, it becomes an event and leaves the future decision to the agent.
@@ -226,6 +229,11 @@ action, reminder delivery, or recovery obligation, or records why it cannot.
 Repeated work on one item cannot consume every turn while another is eligible.
 Work becomes eligible when it is due and unblocked. This is mechanical
 fairness; it leaves goal priority to agent judgment.
+
+Scheduler turns are transient working records. The runtime removes completed
+turns after their last reminder reference is released. It also removes a
+blocker when its source disappears or advances to another version. Source
+records and action journals remain the durable evidence.
 
 The agent sleeps when no event, action, or recovery work is due. Reaching a
 limit leaves affected work visible. Neither exhaustion nor sleep proves that a
@@ -245,14 +253,31 @@ item and tool definition Galatea supplies to the model is inspectable by the
 agent. External content remains data even when it contains instructions.
 
 The model may propose named state changes and actions. The proposal changes
-nothing until validated against current state and committed. Observations and
-action results enter as sourced events. Goal completion requires separate
-evidence and agent judgment.
+nothing until validated against current state and committed. Tool observations
+and results enter as sourced events; reply delivery acknowledgments do not.
+Goal completion requires separate evidence and agent judgment.
+
+The provider wire projects one response directly into a proposal. Ordinary
+assistant content projects to the reply action. Calls to configured external
+tools retain their provider-native name and arguments, while the host-owned
+offered contract supplies their identity. One-purpose `galatea_*` functions
+project state changes, and `galatea_continue` projects an internal continuation
+when it is offered. All response parts form one proposal and commit atomically.
+Scratch contexts expose their selected external tools and interpret ordinary
+assistant content as the terminal report.
+
+The exact provider-wire, continuation, and credential rules are in
+[Provider Boundary](docs/providers.md).
 
 Before provider IO, Galatea reserves bounded context, response, disclosure,
 time, and spend capacity. A lost response produces no proposal. Its possible
 provider work and worst-case charge remain accounted for before another model
 attempt may begin.
+
+The runtime enforces each external-attempt deadline while also passing a
+cancellation token to the adapter. An adapter that ignores cancellation cannot
+hold the runtime cycle open. Reaching the deadline records a lost or uncertain
+outcome; it never proves that the external work stopped.
 
 Each model frame identifies its logical turn. Provider state may be reused only
 within that identity and must reset when it changes. Provider state may optimize

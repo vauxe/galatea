@@ -2,6 +2,7 @@ module Galatea.Runtime.BackupTests
 
 open System
 open System.IO
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -160,6 +161,30 @@ let ``backup pins one snapshot and restore validates it before preserving unfini
     Expect.isFalse collectionWork.IsCompleted "collection waits behind the backup content pin"
     release.Set()
     backupWork.GetAwaiter().GetResult() |> requireOk "backup creation" |> ignore
+
+    let manifest = File.ReadAllText(Path.Combine(backup, "manifest.json"))
+
+    use manifestDocument = JsonDocument.Parse manifest
+
+    Expect.sequenceEqual
+        (manifestDocument.RootElement.EnumerateObject() |> Seq.map _.Name)
+        [ "format"; "agent_id"; "database"; "content" ]
+        "the manifest publishes the exact current field set"
+
+    let expandedManifest =
+        manifest.Replace("\"agent_id\":", "\"unexpected\":1,\"agent_id\":", StringComparison.Ordinal)
+
+    Expect.notEqual expandedManifest manifest "the fixture adds an unknown field"
+    File.WriteAllText(Path.Combine(backup, "manifest.json"), expandedManifest)
+    let expandedRestore = tempPath "expanded-manifest"
+
+    match Backup.restore backupLimits (Instant 49L) backup expandedRestore with
+    | Error { reason = BackupFailure.InvalidManifest } ->
+        Expect.isFalse (Directory.Exists expandedRestore) "an invalid manifest is not published"
+    | Error failure -> failtestf "expected an invalid manifest, got %A" failure.reason
+    | Ok _ -> failtest "a manifest with an unknown field unexpectedly restored"
+
+    File.WriteAllText(Path.Combine(backup, "manifest.json"), manifest)
 
     collectionWork.GetAwaiter().GetResult()
     |> requireOk "collection after backup"

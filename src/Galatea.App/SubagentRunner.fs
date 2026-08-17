@@ -214,8 +214,6 @@ module internal SubagentRunner =
                   terminalKind = Some SubagentTerminalKind.Lost
                   terminalContent = Some content })
 
-    let private noOutput = OutputAdapter.create (fun _ _ -> Task.CompletedTask)
-
     let private settleTerminal (configuration: SubagentRunnerConfiguration) dispatcher subagent =
         let agent = configuration.agent
 
@@ -485,7 +483,7 @@ module internal SubagentRunner =
                                         decoder
                                         dispatcher
                                         model
-                                        noOutput
+                                        None
                                         carrierContext
                                         cancellation
 

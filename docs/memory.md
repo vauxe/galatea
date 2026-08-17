@@ -13,19 +13,22 @@ unfinished work:
 ```text
 store/
   state.sqlite
-  dispatcher.lock  # physical dispatcher fence; contains no semantic state
+  dispatcher.lock  # physical dispatcher fence
   content/
   views/        # optional, generated
 ```
 
-`state.sqlite` is the store's authoritative index and transaction boundary. The
-store records schema identity `galatea.agent-store` and
-`schema_version = 1`. It also stores the agent identity, the recorded seed and
-source, current profile, goals, and memory, history, pending events, and
-threads, model calls and their contexts, actions and recovery attempts,
-reminders, stable identities and revisions, resource accounting, and
-references to retained content. It does not store working-directory files,
-secrets, generated views, or disposable caches and logs.
+`state.sqlite` is the store's authoritative index and transaction boundary. It
+stores the agent identity, the recorded seed and source, current profile,
+goals, and memory, history, pending events, and threads, model calls and their
+contexts, actions and recovery attempts, reminders, stable identities and
+revisions, resource accounting, and references to retained content. It does
+not store working-directory files, secrets, generated views, or disposable
+caches and logs.
+
+Replies use the ordinary action attempt and action change tables. Reply
+delivery changes are silent acknowledgments. Tool-operation changes retain
+event and history references for the next decision.
 
 SQLite lets one transition update related records atomically and concurrent
 runs detect conflicts. Recovery evidence remains distinct from accepted
@@ -50,17 +53,20 @@ only after rechecking the catalog under the same store writer boundary. A later
 pass also removes bounded crash orphans. It does not summarize content or
 decide what is important.
 
-Opening a store requires that exact schema identity, version, and
-structure. A missing or different identity is unsupported even when the store
-also records version 1. Galatea refuses every unsupported or malformed store
-without changing it. There is no legacy reader, migration, or import
-path. A store backup consists of a consistent database snapshot and the
-content it references. Backup creation pins that content until it is copied.
+Opening a store validates the exact tables, indexes, constraints, integrity,
+and foreign keys. The structure is the schema. Galatea accepts the matching
+structure and leaves a different or malformed store unchanged. A store backup
+consists of a consistent database snapshot and the content it references.
+Backup creation pins that content until it is copied.
 Restore keeps the agent and operation identities and validates all references
 before any external IO. The artifact contains `manifest.json`, `state.sqlite`,
 and the exact cataloged files under `content/`. Restore accepts only that exact
 layout and schema. It publishes a private validated copy
 atomically and fences any dispatcher state that was active in the snapshot.
+
+The manifest has exactly `format`, `agent_id`, `database`, and `content`.
+`format` is fixed to `galatea.agent-backup`. Restore validates this exact
+manifest shape and database structure before publication.
 
 `views/profile.md`, `views/goals.md`, and `views/memory.md` are generated from
 `state.sqlite`. Each file identifies itself as non-authoritative and is replaced
@@ -102,6 +108,12 @@ and never becomes a partial reply. The dispatcher send lease remains held
 until the provider outcome is durable. An adapter exception inside that
 boundary is recorded as lost, not as a proven failure.
 
+Provider-native assistant content projects to one reply action. Configured
+external tool calls keep their native name and arguments, while the host
+resolves the exact host-owned offered contract. Reserved one-purpose
+`galatea_*` calls project state changes or an offered internal continuation.
+Every projected part is validated and committed in the same transition.
+
 A validated proposal commits one transaction that accepts the event, records
 the state changes and action intents, closes the model call, and advances the
 affected revisions. Actions start only after that commit.
@@ -114,6 +126,10 @@ Items appended during a category sweep wait for the next sweep, so neither a
 repeated head nor a growing tail can starve stable eligible work. A blocker
 applies to one source version, and an optional retry time keeps that version
 ineligible until it is due.
+
+Completed scheduler turns are removed after their last reminder reference is
+released. A blocker is removed when its durable source disappears or changes
+version. Candidate page bounds carry only the candidates within that page.
 
 Only the current dispatcher generation may mutate scheduler state. A restart
 recovers the exact selected turn before rebuilding candidates, then continues
@@ -130,6 +146,12 @@ and, under the shared restriction boundary, its current authority. It durably
 authorizes one attempt and reserves capacity for success, failure, or
 uncertainty. Its observation or uncertainty, status change, and any event
 requiring another decision are committed together.
+
+Reply delivery follows this same action-attempt journal. A delivered reply is
+a terminal returned invocation. A timeout or lost adapter response is an
+uncertain invocation that requires proof before retry. These delivery
+observations are silent mechanical records and keep the agent from answering
+its own output.
 
 The store keeps logical storage separate from external quotas. Logical
 storage distinguishes pending input, retained records, open-result reserves,
@@ -348,6 +370,10 @@ Before each model call, the context builder selects a bounded view containing:
 - bounded sourced candidates from goal content, history, and memory;
 - each omitted kind, its known range and count, and any available continuation
   path.
+
+Capability and limit inputs are current projections. Synchronization retains
+the identities in the active contract. Open-operation inputs remain until
+their owning action settles because they are durable recovery obligations.
 
 Selected prior inputs, accepted model outputs, and action results from the
 thread keep their recorded order and sources. Candidates from other threads

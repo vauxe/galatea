@@ -6,9 +6,8 @@ than in a provider session. A model proposes one atomic state transition. The
 runtime validates and records it before dispatching any reply or tool action.
 
 The repository implements the design in [ARCHITECTURE.md](ARCHITECTURE.md).
-The only deliberately missing capability is a managed operating-system
-sandbox backend. Local files, shell, and stdio MCP are available only as
-explicitly unconfined adapters.
+Local files, shell, and stdio MCP run as explicitly unconfined adapters.
+Unattended use requires an external operating-system isolation boundary.
 
 ## Quick Start
 
@@ -78,8 +77,8 @@ Implemented:
 
 - Pure Core contracts for identity, sourced events, profile, goals, typed
   memory, reminders, proposals, transitions, and bounded model context.
-- One exact `galatea.agent-store` SQLite schema at `schema_version = 1`, with no
-  migration, compatibility reader, or alternate store path.
+- One exact SQLite store structure, validated directly from its tables,
+  indexes, constraints, integrity, and foreign keys.
 - Atomic create/open, strict event admission, concurrent durable threads,
   stale-context rejection, and one physically fenced dispatcher per store.
 - Attempt-before-I/O model and action dispatch, live authority checks, finite
@@ -87,8 +86,9 @@ Implemented:
   that never invents success or repeats work without proof.
 - Fair durable scheduling across events, actions, reminders, continuations,
   recovery, and subagent work.
-- Atomic profile, goal, memory, reply, internal-continuation, and tool actions
-  through the single `galatea_transition` model contract.
+- Atomic profile, goal, memory, reply, internal-continuation, and tool actions.
+  Provider-native assistant content becomes a reply, external tool calls stay
+  native, and one-purpose `galatea_*` functions project state changes.
 - OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and standard
   and Lite ChatGPT/Codex provider transports.
 - `status`, `recall`, `remind`, `cancel_reminder`, Agent Skills, `open`,
@@ -96,13 +96,6 @@ Implemented:
   configured-peer `message` adapters.
 - Bounded retention, exact-content collection, generated state views,
   consistent backup, validated restore, and restart recovery.
-
-Not implemented:
-
-- A managed OS sandbox backend. The current local-file and shell adapters use
-  path permissions and process ownership but cannot confine filesystem aliases,
-  network, IPC, descendants, or credentials. They are marked unconfined and are
-  unsuitable for unattended use without an external isolation boundary.
 
 No live provider test is run by the ordinary repository gate.
 
@@ -113,6 +106,7 @@ No live provider test is run by the ordinary repository gate.
 | Why do the state, action, and recovery boundaries exist? | [Architecture](ARCHITECTURE.md) |
 | How do agent directories, configuration, credentials, and limits work? | [Layout and Configuration](docs/layout-and-config.md) |
 | How are state, context, recall, retention, and backup handled? | [State, Memory, and Context](docs/memory.md) |
+| How are provider frames, native proposals, continuation, and credentials handled? | [Provider Boundary](docs/providers.md) |
 | What do tools expose and how are actions recovered? | [Tool Interface](docs/tool-interface.md) |
 | How does the durable unconfined shell behave? | [Shell](docs/shell.md) |
 | How do scratch and persistent agents coordinate? | [Subagents](docs/subagents.md) |

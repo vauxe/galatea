@@ -226,7 +226,7 @@ module AuthorityGate =
                             transaction.Commit()
                             Ok attempt)
 
-    let authorizeRecovery limits dispatcher actionId spec authorizedAt =
+    let authorizeRecovery limits dispatcher actionId spec =
         let authority = ActionBinding.authority spec.binding
 
         match Dispatcher.beginAuthorization dispatcher with
@@ -244,19 +244,31 @@ module AuthorityGate =
                 if not (Dispatcher.isCurrentInTransaction connection transaction dispatcher) then
                     error authority (AuthorityFailure.Dispatcher DispatcherFailure.NotActive)
                 else
-                    match
-                        Operations.authorizeRecoveryInTransaction
-                            limits
-                            agent
-                            connection
-                            transaction
-                            actionId
-                            spec
-                            authorizedAt
-                            (Dispatcher.owner dispatcher)
-                            (Dispatcher.generation dispatcher)
-                    with
-                    | Error failure -> error authority (AuthorityFailure.Operation failure)
-                    | Ok attempt ->
-                        transaction.Commit()
-                        Ok attempt)
+                    match readRestriction connection transaction authority with
+                    | None -> error authority AuthorityFailure.MissingRestriction
+                    | Some restriction when RestrictionSnapshot.decision restriction = RestrictionDecision.Revoked ->
+                        error authority AuthorityFailure.Revoked
+                    | Some restriction ->
+                        let authorization =
+                            DispatchAuthorization.create
+                                (Agent.id agent)
+                                (Dispatcher.owner dispatcher)
+                                (Dispatcher.generation dispatcher)
+                                authority
+                                (RestrictionSnapshot.revision restriction)
+                                (RestrictionSnapshot.policyDigest restriction)
+
+                        match
+                            Operations.authorizeRecoveryInTransaction
+                                limits
+                                agent
+                                connection
+                                transaction
+                                actionId
+                                spec
+                                authorization
+                        with
+                        | Error failure -> error authority (AuthorityFailure.Operation failure)
+                        | Ok attempt ->
+                            transaction.Commit()
+                            Ok attempt)

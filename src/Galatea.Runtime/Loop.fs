@@ -106,13 +106,14 @@ module Loop =
 
     let private dispatchReply limits clock dispatcher output cancellation transition =
         task {
-            match replyIdentity transition with
-            | None -> return ReplyDispatch.NoReply
-            | Some id ->
+            match replyIdentity transition, output with
+            | None, _ -> return ReplyDispatch.NoReply
+            | Some id, None -> return ReplyDispatch.Unsent id
+            | Some id, Some adapter ->
                 try
-                    return! ReplyDispatcher.deliverAction limits clock dispatcher output id cancellation
+                    return! ReplyDispatcher.deliverAction limits clock dispatcher adapter id cancellation
                 with _ ->
-                    return ReplyDispatch.Pending id
+                    return ReplyDispatch.Uncertain id
         }
 
     let private commitProposal limits clock dispatcher output cancellation call proposal =
@@ -161,21 +162,29 @@ module Loop =
                         use attemptCancellation =
                             CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                        attemptCancellation.CancelAfter(
+                        let timeout =
                             TimeSpan.FromMilliseconds(float (ModelCall.maximumAttemptMilliseconds call))
-                        )
+
+                        attemptCancellation.CancelAfter timeout
 
                         let! outcome =
                             task {
                                 try
-                                    return!
+                                    let invocation =
                                         ModelAdapter.invoke
                                             (ModelRequest.create call attempt)
                                             attemptCancellation.Token
                                             model
+
+                                    return! invocation.WaitAsync(attemptCancellation.Token)
                                 with failure ->
                                     let diagnostic =
-                                        Diagnostics.fromException (LoopLimits.maximumDiagnosticBytes limits) failure
+                                        if Diagnostics.isAttemptTimeout cancellation attemptCancellation.Token then
+                                            Diagnostics.bound
+                                                (LoopLimits.maximumDiagnosticBytes limits)
+                                                "model call exceeded its time limit"
+                                        else
+                                            Diagnostics.fromException (LoopLimits.maximumDiagnosticBytes limits) failure
 
                                     return ModelOutcome.Lost(diagnostic, None)
                             }

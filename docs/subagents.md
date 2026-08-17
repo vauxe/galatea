@@ -20,9 +20,8 @@ or cancel, and how their reports change the next decision. Goals and memory
 retain longer-lived intentions. The runtime owns dispatch, handles, limits,
 conflicts, event delivery, and recovery.
 
-Galatea has no required workflow object or task graph. The calling agent
-reconsiders the next step after each event. A stable repeated procedure belongs
-in a skill, script, or specialist tool.
+The calling agent reconsiders the next step after each event. A stable repeated
+procedure belongs in a skill, script, or specialist tool.
 
 ## Scratch Subagents
 

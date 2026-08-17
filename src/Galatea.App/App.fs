@@ -31,6 +31,8 @@ type RunConfiguration =
       contextCapacity: ContextCapacity
       decision: StateContent
       proposalFormat: StateContent
+      outputPolicy: OutputPolicy
+      outputPolicyDigest: ContentDigest
       requiredItems: RequiredContextItem list
       selectionPolicy: SelectionPolicy
       maximumInputUtf8Bytes: int
@@ -212,9 +214,10 @@ module App =
             | AgentContent.Reference _ -> invalidOp "console reply content must be text")
         |> String.concat "\n"
 
-    let private outputAdapter (writer: TextWriter) =
-        OutputAdapter.create (fun delivery cancellation ->
+    let private outputAdapter policy (writer: TextWriter) =
+        OutputAdapter.create policy (fun request cancellation ->
             task {
+                let delivery = OutputRequest.delivery request
                 let destination = ReplyDelivery.destination delivery
 
                 if not (String.Equals(EventSource.adapter destination, "console", StringComparison.Ordinal)) then
@@ -239,7 +242,7 @@ module App =
                     activation.decode
                     dispatcher
                     activation.model
-                    output
+                    (Some output)
                     context
                     cancellation
 
@@ -400,7 +403,8 @@ module App =
             match delivered with
             | ReplyDispatch.Delivered _
             | ReplyDispatch.NoReply -> return CandidateAdvance.Advanced
-            | ReplyDispatch.Pending _ -> return CandidateAdvance.Blocked "reply delivery outcome is uncertain"
+            | ReplyDispatch.Unsent _ -> return CandidateAdvance.Retry "reply delivery is waiting for authorization"
+            | ReplyDispatch.Uncertain _ -> return CandidateAdvance.Blocked "reply delivery outcome is uncertain"
         }
 
     let private advanceAction services configuration activation dispatcher output cancellation candidate =
@@ -725,8 +729,18 @@ module App =
                             try
                                 let modelAccount = activation.model |> ModelAdapter.binding |> ModelBinding.account
 
+                                let output = outputAdapter configuration.outputPolicy stdout
+
+                                let outputAuthority =
+                                    output
+                                    |> OutputAdapter.policy
+                                    |> OutputPolicy.binding
+                                    |> ActionBinding.authority
+
                                 let policies =
-                                    (modelAccount, activation.modelPolicyDigest) :: activation.authorityPolicies
+                                    (modelAccount, activation.modelPolicyDigest)
+                                    :: (outputAuthority, configuration.outputPolicyDigest)
+                                    :: activation.authorityPolicies
                                     |> List.groupBy fst
                                     |> List.map (fun (authority, values) ->
                                         let digests = values |> List.map snd |> List.distinct
@@ -749,8 +763,6 @@ module App =
                                         (services.clock ())
                                     |> require AppFailure.Authority
                                     |> ignore
-
-                                let output = outputAdapter stdout
 
                                 let drain () =
                                     runCadence services configuration activation dispatcher output cancellation

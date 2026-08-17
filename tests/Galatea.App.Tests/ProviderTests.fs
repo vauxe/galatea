@@ -230,45 +230,136 @@ let private freePort () =
 
 let private sse value = "data: " + value + "\n\n"
 
-let private contractDigest tools =
-    tools
-    |> ToolRegistry.publications
-    |> List.exactlyOne
-    |> ToolPublication.contract
-    |> ToolContractKey.digest
-    |> ContentDigest.toText
+let private createGoalArguments =
+    """{"content":[{"type":"text","text":"Find cats"}]}"""
 
-let private toolTransition tools =
-    sprintf
-        """{"state_changes":[{"name":"cats-goal","type":"create_goal","content":[{"type":"text","text":"Find cats"}]}],"actions":[{"type":"tool","name":"lookup","digest":"%s","input":{"q":"cats"}}]}"""
-        (contractDigest tools)
+let private lookupArguments = """{"q":"cats"}"""
 
-let private replyTransition text =
-    sprintf
-        """{"state_changes":[],"actions":[{"type":"reply","content":[{"type":"text","text":%s}]}]}"""
-        (JsonSerializer.Serialize text)
+let ``target projection uses native reply and tool parts`` () =
+    let tools = registry ()
+
+    let response =
+        ModelResponse.ofParts
+            [ ModelContent(ContentPart.Text "cats found")
+              ModelToolCall
+                  { tool = ToolName "lookup"
+                    args = ToolArgs "{\"q\":\"cats\"}" } ]
+            None
+
+    let proposal =
+        ProposalProjection.decodeTarget contentLimits proposalLimits false (ToolRegistry.publications tools) response
+        |> requireOk "native target projection"
+
+    match Proposal.actions proposal with
+    | [ ActionIntent.Reply reply; ActionIntent.ToolCall request ] ->
+        Expect.equal reply (content "cats found") "assistant content is the reply"
+
+        Expect.equal
+            (ToolRequest.contract request)
+            (ToolRegistry.publications tools |> List.exactlyOne |> ToolPublication.contract)
+            "the host resolves the current contract instead of trusting a model digest"
+    | actions -> failtestf "native target parts projected unexpected actions: %A" actions
 
 let ``target reply rejects content the console cannot deliver`` () =
-    let raw =
-        """{"state_changes":[],"actions":[{"type":"reply","content":[{"type":"media","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","media_type":"image/png","byte_length":1}]}]}"""
+    let response =
+        ModelResponse.ofParts
+            [ ModelContent(
+                  ContentPart.Image
+                      { hash = String.replicate 64 "a"
+                        mediaType = "image/png"
+                        byteLength = 1L }
+              ) ]
+            None
 
-    match ProposalProjection.decode contentLimits proposalLimits [] raw with
+    match ProposalProjection.decodeTarget contentLimits proposalLimits false [] response with
     | Error failure ->
         Expect.stringContains failure "reply content must use text parts" "the decoder states the output capability"
     | Ok _ -> failtest "a console reply accepted content that its output adapter cannot deliver"
 
-let private openAiWire tools =
-    let arguments = toolTransition tools |> JsonSerializer.Serialize
+let ``provider bridge reserves the host state-function namespace`` () =
+    let client: ModelClient =
+        { binding =
+            { identity = ModelIdentity "reserved-tool-model"
+              provider = "test"
+              endpoint = "local"
+              credentialPrincipal = "test"
+              authorityRevision = AuthorityRevision "test" }
+          respond = fun _ _ -> Task.FromResult(ModelResponse.ofParts [] None) }
+
+    for name in [ ProposalProjection.createGoalToolName; "galatea_external_action" ] do
+        let publication =
+            ToolPublication.tryCreate
+                (ToolPublicationLimits.tryCreate 1024L 4096L |> requireOk "publication limits")
+                name
+                "Ambiguous owner tool."
+                "{\"type\":\"object\"}"
+            |> requireOk "reserved publication"
+
+        match ProviderBridge.tryCreate "test-account" contentLimits proposalLimits 4096L [ publication ] client with
+        | Error ProviderBridgeFailure.ReservedToolName -> ()
+        | other -> failtestf "the reserved host tool name '%s' did not fail closed: %A" name other
+
+let private base64Url (value: string) =
+    value
+    |> Encoding.UTF8.GetBytes
+    |> Convert.ToBase64String
+    |> fun encoded -> encoded.TrimEnd('=').Replace('+', '-').Replace('/', '_')
+
+let private testJwt payload =
+    base64Url "{}" + "." + base64Url payload + ".signature"
+
+let private codexAuthJson accessToken =
+    JsonSerializer.Serialize
+        {| auth_mode = "chatgpt"
+           tokens =
+            {| id_token = testJwt "{}"
+               access_token = accessToken
+               refresh_token = "refresh-token"
+               account_id = null |}
+           last_refresh = "2026-08-17T00:00:00Z" |}
+
+let ``Codex authentication rejects ambiguous or header-unsafe authority`` () =
+    Expect.isSome (CodexAuth.parse (codexAuthJson "safe-access-token")) "the control fixture is a valid session"
+
+    Expect.isNone (CodexAuth.parse (codexAuthJson "unsafe\nheader")) "a credential cannot inject another HTTP header"
+
+    let duplicateMode =
+        "{\"auth_mode\":\"chatgpt\",\"auth_mode\":\"chatgpt\",\"tokens\":{},\"last_refresh\":\"2026-08-17T00:00:00Z\"}"
+
+    Expect.isNone (CodexAuth.parse duplicateMode) "duplicate authority-bearing fields are rejected"
+
+let ``Codex refresh classification keeps permanent and transient failures distinct`` () =
+    let current =
+        CodexAuth.parse (codexAuthJson "safe-access-token")
+        |> Option.defaultWith (fun () -> failtest "valid Codex session did not parse")
+
+    match CodexAuth.classifyRefreshResponse 401 "{}" current with
+    | CodexAuth.PermanentFailure _ -> ()
+    | other -> failtestf "HTTP 401 was not a permanent credential rejection: %A" other
+
+    match CodexAuth.classifyRefreshResponse 503 "{}" current with
+    | CodexAuth.TransientFailure _ -> ()
+    | other -> failtestf "HTTP 503 was not retryable credential infrastructure failure: %A" other
+
+    match CodexAuth.classifyRefreshResponse 200 "{\"access_token\":1}" current with
+    | CodexAuth.TransientFailure _ -> ()
+    | other -> failtestf "a malformed success body was accepted as a token rotation: %A" other
+
+let private openAiWire () =
+    let goal = createGoalArguments |> JsonSerializer.Serialize
+    let lookup = lookupArguments |> JsonSerializer.Serialize
 
     sse (
         sprintf
-            """{"id":"chat_target","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_target_native","type":"function","function":{"name":"galatea_transition","arguments":%s}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2,"cache_write_tokens":1}}}"""
-            arguments
+            """{"id":"chat_target","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_target_state","type":"function","function":{"name":"galatea_create_goal","arguments":%s}},{"index":1,"id":"call_target_native","type":"function","function":{"name":"lookup","arguments":%s}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2,"cache_write_tokens":1}}}"""
+            goal
+            lookup
     )
     + sse "[DONE]"
 
-let private anthropicWire tools =
-    let arguments = toolTransition tools |> JsonSerializer.Serialize
+let private anthropicWire () =
+    let goal = createGoalArguments |> JsonSerializer.Serialize
+    let lookup = lookupArguments |> JsonSerializer.Serialize
 
     sse
         """{"type":"message_start","message":{"id":"msg_target","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"""
@@ -278,13 +369,21 @@ let private anthropicWire tools =
     + sse """{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG_TARGET"}}"""
     + sse """{"type":"content_block_stop","index":0}"""
     + sse
-        """{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_target_native","name":"galatea_transition","input":{},"caller":{"type":"direct"}}}"""
+        """{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_target_state","name":"galatea_create_goal","input":{},"caller":{"type":"direct"}}}"""
     + sse (
         sprintf
             """{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":%s}}"""
-            arguments
+            goal
     )
     + sse """{"type":"content_block_stop","index":1}"""
+    + sse
+        """{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_target_native","name":"lookup","input":{},"caller":{"type":"direct"}}}"""
+    + sse (
+        sprintf
+            """{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":%s}}"""
+            lookup
+    )
+    + sse """{"type":"content_block_stop","index":2}"""
     + sse """{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}"""
     + sse """{"type":"message_stop"}"""
 
@@ -376,7 +475,23 @@ let private withProviderServer
     finally
         listener.Stop()
 
-let private noOutput = OutputAdapter.create (fun _ _ -> Task.CompletedTask)
+let private noOutput =
+    let binding =
+        ActionBinding.tryCreate "test-ingress" (digest "e") "test-output" "test-output"
+        |> requireOk "output binding"
+
+    let attempts =
+        ActionAttemptLimits.tryCreate 4096L 0L 0L 0L
+        |> requireOk "output attempt limits"
+
+    let reservation =
+        ActionReservation.tryCreate 8192L 8192L 0L |> requireOk "output reservation"
+
+    let policy =
+        OutputPolicy.tryCreate binding attempts actionResourceLimits reservation
+        |> requireOk "output policy"
+
+    OutputAdapter.create policy (fun _ _ -> Task.CompletedTask)
 
 let private clock () =
     let mutable value = 10L
@@ -390,14 +505,14 @@ let ``OpenAI Chat and Anthropic drive the validated target proposal path`` () =
 
     let cases =
         [ ("openai-chat",
-           openAiWire publishedTools,
+           openAiWire (),
            "call_target_native",
            { totalInputTokens = 9L
              outputTokens = 4L
              cacheReadTokens = 2L
              cacheWriteTokens = 1L })
           ("anthropic",
-           anthropicWire publishedTools,
+           anthropicWire (),
            "toolu_target_native",
            { totalInputTokens = 15L
              outputTokens = 4L
@@ -453,7 +568,7 @@ let ``OpenAI Chat and Anthropic drive the validated target proposal path`` () =
                         decode
                         dispatcher
                         (ProviderBridge.adapter bridge)
-                        noOutput
+                        None
                         modelContext
                         CancellationToken.None
                     |> fun work -> work.GetAwaiter().GetResult()
@@ -591,7 +706,7 @@ let ``OpenAI Chat and Anthropic drive the validated target proposal path`` () =
                 decode
                 limitedDispatcher
                 (ProviderBridge.adapter bridge)
-                noOutput
+                None
                 limitedContext
                 CancellationToken.None
             |> fun work -> work.GetAwaiter().GetResult()
@@ -608,14 +723,11 @@ let ``OpenAI Chat and Anthropic drive the validated target proposal path`` () =
         |> requireOk "limited dispatcher fence"
 
 let private responsesReply responseId text =
-    let arguments = replyTransition text |> JsonSerializer.Serialize
-
     let item =
         sprintf
-            """{"id":"%s-call","type":"function_call","status":"completed","call_id":"%s-native","name":"galatea_transition","arguments":%s}"""
+            """{"id":"%s-message","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":%s,"annotations":[]}]}"""
             responseId
-            responseId
-            arguments
+            (JsonSerializer.Serialize text)
 
     sse (sprintf """{"type":"response.created","response":{"id":"%s","status":"in_progress"}}""" responseId)
     + sse (
@@ -626,21 +738,6 @@ let private responsesReply responseId text =
     )
 
 let private chatGptReply responseId text =
-    let arguments = replyTransition text |> JsonSerializer.Serialize
-
-    sse (
-        sprintf
-            """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"%s-native","name":"galatea_transition","arguments":%s}}"""
-            responseId
-            arguments
-    )
-    + sse (
-        sprintf
-            """{"type":"response.completed","response":{"id":"%s","end_turn":true,"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":1,"cache_write_tokens":0},"output_tokens":2,"total_tokens":7}}}"""
-            responseId
-    )
-
-let private chatGptTextReply responseId text =
     sse (
         sprintf
             """{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}}"""
@@ -652,9 +749,22 @@ let private chatGptTextReply responseId text =
             responseId
     )
 
+let private chatGptUnavailableTool responseId =
+    sse
+        """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"missing-native","name":"missing_tool","arguments":"{}"}}"""
+    + sse (
+        sprintf
+            """{"type":"response.completed","response":{"id":"%s","end_turn":true,"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":1,"cache_write_tokens":0},"output_tokens":2,"total_tokens":7}}}"""
+            responseId
+    )
+
 let private withDispatcher agent account ownerName action =
     AuthorityGate.setRestriction agent account RestrictionDecision.Allowed (digest "e") (Instant 3L)
     |> requireOk "provider restriction"
+    |> ignore
+
+    AuthorityGate.setRestriction agent "test-output" RestrictionDecision.Allowed (digest "e") (Instant 3L)
+    |> requireOk "output restriction"
     |> ignore
 
     let owner = DispatcherOwner.tryCreate ownerName |> requireOk "dispatcher owner"
@@ -689,7 +799,7 @@ let private advanceTarget now dispatcher bridge modelContext =
             decode
             dispatcher
             (ProviderBridge.adapter bridge)
-            noOutput
+            (Some noOutput)
             modelContext
             CancellationToken.None
         |> fun work -> work.GetAwaiter().GetResult()
@@ -787,7 +897,7 @@ let ``Responses and explicit ChatGPT dialects drive target replies without trans
                 Expect.stringContains request.body "\"store\":false" "Responses replay remains provider-local"))
 
     withProviderServer
-        [ { body = chatGptTextReply "standard-rejected" "not a transition"
+        [ { body = chatGptUnavailableTool "standard-rejected"
             turnState = Some "transport-only-turn" }
           { body = chatGptReply "standard-one" "standard first"
             turnState = None }
@@ -840,7 +950,7 @@ let ``Responses and explicit ChatGPT dialects drive target replies without trans
                     Expect.equal
                         rejected
                         LoopResult.InvalidProposal
-                        "a rejected reply leaves the durable event pending"
+                        "an unavailable native tool leaves the durable event pending"
 
                     advanceTarget (clock ()) dispatcher bridge (context agent firstEvent tools)
                     |> expectDelivered "ChatGPT standard first turn"
@@ -923,8 +1033,20 @@ let tests =
         [ testList
               "unit"
               [ testCase
+                    "target projection uses native reply and tool parts"
+                    ``target projection uses native reply and tool parts``
+                testCase
                     "target reply rejects content the console cannot deliver"
                     ``target reply rejects content the console cannot deliver``
+                testCase
+                    "provider bridge reserves the host state-function namespace"
+                    ``provider bridge reserves the host state-function namespace``
+                testCase
+                    "Codex authentication rejects ambiguous or header-unsafe authority"
+                    ``Codex authentication rejects ambiguous or header-unsafe authority``
+                testCase
+                    "Codex refresh classification keeps permanent and transient failures distinct"
+                    ``Codex refresh classification keeps permanent and transient failures distinct``
                 testCase
                     "Codex authentication refuses an oversized credential file"
                     ``Codex authentication refuses an oversized credential file``
