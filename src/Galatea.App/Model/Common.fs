@@ -28,8 +28,6 @@ module ModelCommon =
             Timeout = Threading.Timeout.InfiniteTimeSpan
         )
 
-    let wireId (ToolCallId(ProviderPosition sequence, index)) = sprintf "call_%d_%d" sequence index
-
     let tryProp (el: JsonElement) (name: string) : JsonElement option =
         if el.ValueKind <> JsonValueKind.Object then
             None
@@ -66,53 +64,19 @@ module ModelCommon =
         | Ok root -> box root
         | Error reason -> invalidArg kind reason
 
-    let private repairPairs (recent: Message list) : Message list =
-        let allParts = recent |> List.collect (fun t -> t.content)
-
-        let callIds =
-            allParts
-            |> List.choose (function
-                | MessagePart.ToolCall call ->
-                    let (ToolArgs args) = call.args
-                    objectJson "tool arguments" args |> ignore
-                    Some call.id
-                | _ -> None)
-            |> Set.ofList
-
-        let resultIds =
-            allParts
-            |> List.choose (function
-                | MessagePart.ToolResult(c, _) -> Some c
-                | _ -> None)
-            |> Set.ofList
-
-        if callIds <> resultIds then
-            invalidOp "the assembled view split a tool call from its outcome"
-
-        recent
-
     let imageMarker (b: BlobRef) =
         sprintf "[image %s %s %d]" b.hash b.mediaType b.byteLength
 
-    let private imageBytes (blobs: ContentStore) (b: BlobRef) =
+    let private imageBytes (blobs: BlobReader) (b: BlobRef) =
         task {
-            match! blobs.get b with
+            match! blobs b with
             | Some bytes -> return bytes
             | None -> return raise (InvalidOperationException "image blob is missing")
         }
 
-    // A reference is an exact-recall promise, not decorative text. Verify every frame blob before provider IO so a
-    // missing or corrupt handle pauses the model step instead of disclosing a frame that claims unreachable content.
-    let validateFrameBlobs (blobs: ContentStore) (frame: ModelFrame) =
-        let content =
-            frame.system
-            @ (frame.recent
-               |> List.collect (fun message ->
-                   message.content
-                   |> List.collect (function
-                       | MessagePart.Content part -> [ part ]
-                       | MessagePart.ToolResult(_, outcome) -> ToolOutcome.project outcome
-                       | MessagePart.ToolCall _ -> [])))
+    // Verify every referenced blob before provider I/O so the provider receives exact content.
+    let validateFrameBlobs (blobs: BlobReader) (frame: ModelFrame) =
+        let content = frame.system @ (frame.recent |> List.collect _.content)
 
         let references =
             content
@@ -124,27 +88,25 @@ module ModelCommon =
 
         task {
             for reference in references do
-                match! blobs.get reference with
+                match! blobs reference with
                 | Some _ -> ()
                 | None -> return raise (InvalidOperationException "frame references a missing or invalid blob")
         }
 
-    // Wire-only attribution: provider dialects have no sender-name channel, so the accepted principal is prefixed
-    // into the first text part the model sees. Semantic history holds the unprefixed content; the "who: " text
-    // exists only on the wire, so the model can quote words that no semantic event contains. This preserves I4's
-    // attribution requirement at the representation boundary without rewriting accepted content.
+    // Provider dialects receive the accepted principal in the first text part. Semantic history retains the original
+    // content, so sender attribution stays at the wire representation boundary.
     let private prefixSenders (recent: Message list) : Message list =
         recent
         |> List.map (fun t ->
             match t.role with
             | User(Principal who) when who <> "" ->
                 match t.content with
-                | MessagePart.Content(Text first) :: rest ->
+                | Text first :: rest ->
                     { t with
-                        content = MessagePart.Content(Text(who + ": " + first)) :: rest }
+                        content = Text(who + ": " + first) :: rest }
                 | content ->
                     { t with
-                        content = MessagePart.Content(Text(who + ": ")) :: content }
+                        content = Text(who + ": ") :: content }
             | _ -> t)
 
     let private representEmpty (message: Message) : Message =
@@ -153,22 +115,20 @@ module ModelCommon =
                 match message.role with
                 | User _ -> "(empty input)"
                 | Agent -> "(empty reply)"
-                | Tool -> "(empty result)"
 
-            { message with
-                content = [ MessagePart.Content(Text text) ] }
+            { message with content = [ Text text ] }
         else
             message
 
     let prepare (recent: Message list) : Message list =
-        recent |> repairPairs |> List.map representEmpty |> prefixSenders
+        recent |> List.map representEmpty |> prefixSenders
 
     let nativeText (x: string) : obj = box {| ``type`` = "text"; text = x |}
 
     let nativeInputText (x: string) : obj =
         box {| ``type`` = "input_text"; text = x |}
 
-    let openAiImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
+    let openAiImg (blobs: BlobReader) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -178,7 +138,7 @@ module ModelCommon =
                        image_url = {| url = sprintf "data:%s;base64,%s" b.mediaType (Convert.ToBase64String bytes) |} |}
         }
 
-    let anthropicImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
+    let anthropicImg (blobs: BlobReader) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -191,7 +151,7 @@ module ModelCommon =
                            data = Convert.ToBase64String bytes |} |}
         }
 
-    let responsesImg (blobs: ContentStore) (b: BlobRef) : Task<obj> =
+    let responsesImg (blobs: BlobReader) (b: BlobRef) : Task<obj> =
         task {
             let! bytes = imageBytes blobs b
 
@@ -211,35 +171,13 @@ module ModelCommon =
                 return [| textPart (imageMarker im); native |]
         }
 
-    let contentOf (parts: MessagePart list) =
+    let textOf (parts: ContentPart list) =
         parts
-        |> List.choose (function
-            | MessagePart.Content part -> Some part
-            | _ -> None)
-
-    let textOf (parts: MessagePart list) =
-        parts
-        |> List.choose (function
-            | MessagePart.Content(Text text) -> Some text
-            | MessagePart.Content(Referenced reference) -> Some(ContentRef.render reference)
-            | MessagePart.Content(Image image) -> Some(imageMarker image)
-            | _ -> None)
+        |> List.map (function
+            | Text text -> text
+            | Referenced reference -> ContentRef.render reference
+            | Image image -> imageMarker image)
         |> String.concat ""
-
-    let callsOf (parts: MessagePart list) =
-        parts
-        |> List.choose (function
-            | MessagePart.ToolCall call ->
-                let (ToolName name) = call.contract.name
-                let (ToolArgs args) = call.args
-                Some(call.id, name, args)
-            | _ -> None)
-
-    let resultsOf (parts: MessagePart list) =
-        parts
-        |> List.choose (function
-            | MessagePart.ToolResult(id, outcome) -> Some(id, outcome)
-            | _ -> None)
 
     let argsObj (a: string) : obj = objectJson "tool arguments" a
 
@@ -305,7 +243,7 @@ module ModelCommon =
 
                 req.Content <- content
 
-                // Resolve mutable credential authority at the last application-controlled boundary before external IO.
+                // Resolve the current request credential immediately before external I/O.
                 // Body compression and request-content construction deliberately happen before this thunk is evaluated.
                 let! authorization = authorize ct
 
@@ -413,14 +351,3 @@ module ModelCommon =
         |> Array.map (fun b -> b.ToString "x2")
         |> String.concat ""
         |> fun h -> h.Substring(0, 32)
-
-    // A NON-SECRET fingerprint of the credential (baseUrl + key) behind a model call. SHA256 (cacheKeyOf) never exposes
-    // the key, so this is safe to store in the ledger. Folded into the reasoning binding below.
-    let credFingerprint (baseUrl: string) (key: string) : string = cacheKeyOf (baseUrl + "\n" + key)
-
-    let modelBinding (dialect: string) (model: string) (baseUrl: string) (key: string) : ProviderBinding =
-        { identity = ModelIdentity model
-          provider = dialect
-          endpoint = baseUrl.TrimEnd '/'
-          credentialPrincipal = credFingerprint baseUrl key
-          authorityRevision = AuthorityRevision "unbound" }

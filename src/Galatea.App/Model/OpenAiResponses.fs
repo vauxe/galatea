@@ -29,7 +29,6 @@ module OpenAiResponses =
           provider: string
           baseUrl: string
           authorize: RequestAuthorizer
-          bindingKey: string
           cacheKey: string -> string
           maxTokens: int option
           compressRequest: bool
@@ -43,7 +42,7 @@ module OpenAiResponses =
         (target: ResponsesTarget)
         (model: string)
         (maxResponseBytes: int)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         let chatGptState =
@@ -71,11 +70,7 @@ module OpenAiResponses =
                 ct.ThrowIfCancellationRequested()
                 do! validateFrameBlobs blobs prompt
 
-                let! recentInput =
-                    match target.dialect with
-                    | PublicApi -> responsesInput blobs prompt.recent
-                    | ChatGptStandard
-                    | ChatGptLite -> chatGptInput blobs prompt.recent
+                let! recentInput = responsesInput blobs prompt.recent
 
                 let systemParts = prompt.system
                 let systemText = Format.partsText systemParts
@@ -126,7 +121,7 @@ module OpenAiResponses =
                         model
                         instructions
                         input
-                        (responsesTools prompt.catalog)
+                        (responsesTools prompt.tools)
                         target.maxTokens
                         reasoningEffort
 
@@ -181,7 +176,7 @@ module OpenAiResponses =
             }
 
         let client =
-            { binding = modelBinding target.provider model target.baseUrl target.bindingKey
+            { adapter = target.provider
               respond = respond }
 
         let close () =
@@ -194,7 +189,7 @@ module OpenAiResponses =
         (baseUrl: string)
         (key: string)
         (maxResponseBytes: int)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (maxTokens: int option)
         (reasoningEffort: string option)
         : ModelClient =
@@ -207,7 +202,6 @@ module OpenAiResponses =
                     Task.FromResult
                         { headers = [ "Authorization", "Bearer " + key ]
                           onUnauthorized = None }
-              bindingKey = key
               cacheKey = cacheKeyOf
               maxTokens = maxTokens
               compressRequest = false
@@ -226,7 +220,7 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         makeModelSession
@@ -234,7 +228,6 @@ module OpenAiResponses =
               provider = provider
               baseUrl = baseUrl
               authorize = source.authorize
-              bindingKey = source.bindingKey
               cacheKey = fun _ -> source.sessionId
               maxTokens = None
               compressRequest = true
@@ -250,7 +243,7 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         makeChatGptSessionAt
@@ -269,7 +262,7 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         createChatGptSessionAt chatGptBaseUrl model maxResponseBytes maxCallDuration source blobs reasoningEffort
@@ -280,7 +273,7 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         makeChatGptSessionAt
@@ -299,7 +292,7 @@ module OpenAiResponses =
         (maxResponseBytes: int)
         (maxCallDuration: TimeSpan)
         (source: CodexAuth.Source)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (reasoningEffort: string option)
         : ModelClient * (unit -> unit) =
         createChatGptLiteSessionAt chatGptBaseUrl model maxResponseBytes maxCallDuration source blobs reasoningEffort

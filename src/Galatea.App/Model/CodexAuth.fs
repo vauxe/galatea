@@ -77,7 +77,6 @@ module CodexAuth =
 
     type Source =
         { authorize: ModelCommon.RequestAuthorizer
-          bindingKey: string
           sessionId: string
           newSession: unit -> Source }
 
@@ -145,7 +144,7 @@ module CodexAuth =
         with _ ->
             None
 
-    // Serde rejects duplicate fields in the structs Codex uses for authority-bearing JSON. Match that behavior only for
+    // Serde rejects duplicate fields in the structs Codex uses for credential-bearing JSON. Match that behavior only for
     // fields we model; unknown extension fields remain opaque and are preserved when auth.json is written back.
     let private modeledFieldsAreUnique (names: Set<string>) (owner: JsonElement) =
         owner.EnumerateObject()
@@ -273,20 +272,6 @@ module CodexAuth =
             | _ -> None)
         |> Option.exists (fun claim -> boolProperty claim "chatgpt_account_is_fedramp")
 
-    let private principalKey (tokens: Tokens) (principal: Principal) =
-        let segment (value: string) =
-            sprintf "%d:%s" (Utf8.byteCount value) value
-
-        [ principal.accountId |> Option.defaultValue ""
-          principal.userId |> Option.defaultValue ""
-          if principal.workspace then "workspace" else "personal"
-          if principal.userId.IsNone then
-              // An account can be shared by multiple workspace users. When Codex exposes no stable user id, bind provider
-              // artifacts to this Source's initial credential snapshot; a different startup snapshot starts a new lineage.
-              ModelCommon.cacheKeyOf tokens.idToken ]
-        |> List.map segment
-        |> String.concat ""
-
     let private parseTimestamp (root: JsonElement) =
         match root.TryGetProperty "last_refresh" with
         | false, _ -> None
@@ -328,7 +313,7 @@ module CodexAuth =
 
             // Match Codex's resolved-mode precedence. A missing auth_mode selects ChatGPT tokens only when no
             // separately selected PAT, Bedrock, or API-key credential is present. Externally supplied
-            // chatgptAuthTokens are ephemeral authority owned by their host and must never be refreshed or persisted here.
+            // chatgptAuthTokens are ephemeral credentials owned by their host and stay in that source.
             let activeModeAllowsTokens =
                 match root.TryGetProperty "auth_mode" with
                 | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "chatgpt"
@@ -647,7 +632,6 @@ module CodexAuth =
             match principalOf initial with
             | None -> None
             | Some principal ->
-                let principalBindingKey = principalKey initial principal
                 let gate = new SemaphoreSlim(1, 1)
                 let mutable current = initial
                 let mutable forceRefreshFor: string option = None
@@ -769,7 +753,6 @@ module CodexAuth =
 
                 let rec session sessionId =
                     { authorize = authorize sessionId
-                      bindingKey = principalBindingKey
                       sessionId = sessionId
                       newSession = fun () -> session (Guid.NewGuid().ToString "N") }
 

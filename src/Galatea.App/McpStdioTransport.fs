@@ -1,24 +1,15 @@
 namespace Galatea.App
 
 open System
-open System.IO
 open System.Diagnostics
-open System.Collections.Generic
-open System.Collections.Concurrent
-open System.Net.Http
-open System.Runtime.ExceptionServices
+open System.IO
 open System.Text
-open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
-open Galatea.Runtime
 
 module internal McpStdioTransport =
 
-    // stdio transport over a spawned process: its stdin/stdout carry newline-delimited JSON-RPC. stderr is the
-    // server's own diagnostics; we don't read it (drain it so the pipe can't fill and block the child).
+    // Stdin and stdout carry newline-delimited JSON-RPC. Drain stderr so the child cannot block on a full pipe.
     let stdioTransport (maxMessageBytes: int) (command: string) (args: string list) : McpTransport =
         if maxMessageBytes <= 0 then
             invalidArg (nameof maxMessageBytes) "MCP stdio messages require a positive byte limit."

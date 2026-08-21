@@ -5,18 +5,13 @@ open Expecto
 let tests =
     testList
         "Galatea.Runtime.TestSuites"
-        [ SchemaTests.tests
-          ContentTests.tests
-          AdmissionTests.tests
-          FiniteLimitTests.tests
-          SchedulerTests.tests
-          ReminderTests.tests
-          CommitTests.tests
-          RecallTests.tests
-          RetentionTests.tests
+        [ TypedSchemaTests.tests
+          AgentStoreTests.tests
+          AgentContentStoreTests.tests
+          AgentRetentionTests.tests
           BackupTests.tests
-          LoopTests.tests
-          OperationTests.tests
-          SubagentRecordTests.tests
-          DispatcherTests.tests
-          ToolTests.tests ]
+          AgentSessionTests.tests
+          AgentHistoryTests.tests
+          AgentInspectionTests.tests
+          AgentRecallTests.tests
+          AgentLoopTests.tests ]

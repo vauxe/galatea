@@ -9,8 +9,7 @@ open System.Threading.Tasks
 open Galatea.Core
 open Microsoft.Win32.SafeHandles
 
-// Complete-value reads fail as a whole on overflow or malformed UTF-8. The one preview API is named as a prefix and
-// carries an explicit truncation fact, so callers cannot mistake it for a complete line, protocol message, or file.
+// Complete-value reads fail as a whole on overflow or malformed UTF-8.
 module internal BoundedIO =
 
     module private NativeFile =
@@ -26,7 +25,7 @@ module internal BoundedIO =
 
     // A normal Unix FileStream open can wait indefinitely for a FIFO peer. Open local Unix inputs non-blocking, optionally
     // refuse a final symlink for direct-entry boundaries, then accept only seekable handles. Windows retains its native
-    // FileStream path; callers separately validate the directory entry and authority boundary they expose.
+    // FileStream path; callers separately validate the directory entry they expose.
     let private openBoundedFile refuseFinalLink (path: string) =
         if OperatingSystem.IsWindows() then
             new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
@@ -154,12 +153,3 @@ module internal BoundedIO =
     let readFile maxBytes label path = readFileWith false maxBytes label path
 
     let readDirectFile maxBytes label path = readFileWith true maxBytes label path
-
-    let private decodeUtf8 label bytes =
-        try
-            Utf8.decode bytes
-        with :? DecoderFallbackException as error ->
-            raise (InvalidDataException(label + " is not valid UTF-8", error))
-
-    let readDirectUtf8File maxBytes label path =
-        readDirectFile maxBytes label path |> decodeUtf8 label

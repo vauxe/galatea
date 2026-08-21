@@ -5,58 +5,22 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="Schema.fs" />
-    <Compile Include="Store.fs" />
-    <Compile Include="Content.fs" />
-    <Compile Include="Data.fs" />
+    <Compile Include="TypedSchema.fs" />
     <Compile Include="Codec.fs" />
-    <Compile Include="Agent.fs" />
-    <Compile Include="ResourceLedger.fs" />
-    <Compile Include="DispatchContracts.fs" />
-    <Compile Include="Dispatcher.fs" />
-    <Compile Include="Scheduler.fs" />
-    <Compile Include="Thread.fs" />
-    <Compile Include="Admission.fs" />
-    <Compile Include="StateContracts.fs" />
-    <Compile Include="StateReader.fs" />
-    <Compile Include="StatePersistence.fs" />
-    <Compile Include="RevisionRead.fs" />
-    <Compile Include="State.fs" />
-    <Compile Include="CurrentInputs.fs" />
-    <Compile Include="ContextSelection.fs" />
-    <Compile Include="Recall.fs" />
-    <Compile Include="Status.fs" />
-    <Compile Include="StateProjection.fs" />
-    <Compile Include="ModelCall.fs" />
-    <Compile Include="ModelAttempt.fs" />
-    <Compile Include="Retention.fs" />
+    <Compile Include="AgentStore.fs" />
+    <Compile Include="AgentInspection.fs" />
+    <Compile Include="AgentOperation.fs" />
+    <Compile Include="AgentContentStore.fs" />
+    <Compile Include="AgentState.fs" />
+    <Compile Include="AgentRetention.fs" />
+    <Compile Include="AgentViews.fs" />
     <Compile Include="Backup.fs" />
-    <Compile Include="LoopContracts.fs" />
-    <Compile Include="TransitionRecords.fs" />
-    <Compile Include="TransitionCommit.fs" />
-    <Compile Include="OperationContracts.fs" />
-    <Compile Include="OutputContracts.fs" />
-    <Compile Include="ReminderContracts.fs" />
-    <Compile Include="ToolContracts.fs" />
-    <Compile Include="ActionAttempts.fs" />
-    <Compile Include="ActionChangeDraft.fs" />
-    <Compile Include="ActionStateStore.fs" />
-    <Compile Include="ActionChanges.fs" />
-    <Compile Include="Operations.fs" />
-    <Compile Include="SubagentRecordContracts.fs" />
-    <Compile Include="SubagentStore.fs" />
-    <Compile Include="SubagentCommands.fs" />
-    <Compile Include="SubagentReads.fs" />
-    <Compile Include="SubagentRecords.fs" />
-    <Compile Include="AuthorityGate.fs" />
-    <Compile Include="ReminderStore.fs" />
-    <Compile Include="ReminderDelivery.fs" />
-    <Compile Include="Reminders.fs" />
-    <Compile Include="Continuation.fs" />
-    <Compile Include="Work.fs" />
-    <Compile Include="ReplyDelivery.fs" />
-    <Compile Include="ToolDispatch.fs" />
-    <Compile Include="Loop.fs" />
+    <Compile Include="AgentSession.fs" />
+    <Compile Include="AgentInbox.fs" />
+    <Compile Include="AgentHistory.fs" />
+    <Compile Include="AgentRecall.fs" />
+    <Compile Include="AgentContext.fs" />
+    <Compile Include="AgentLoop.fs" />
   </ItemGroup>
 
   <ItemGroup>

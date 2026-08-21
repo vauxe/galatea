@@ -1,88 +1,118 @@
 # Security
 
-Galatea is self-hosted. The host owns operational logging and telemetry.
-Security depends on the host, configured providers and tools, credentials, and
-the execution boundary around the process.
+Galatea is self-hosted. Its effective authority comes from the host process and
+every configured provider, local tool, shell, skill, subagent tool surface,
+peer, and MCP server.
 
 ## Trust Boundaries
 
-- `config.json` stores environment-variable names and credential identities,
-  never API-key values. Keep real agent directories and credential files out of
-  source control.
-- Selecting a model authorizes bounded context disclosure and provider cost. It
-  grants no filesystem, process, MCP, peer, or other tool authority.
-- Provider retention and training policies belong to the selected endpoint's
-  trust contract. Request options do not create confinement or a retention
-  guarantee.
-- Agent Skills are host-trusted instruction sources under the selected agent's
-  `skills/` directory. Their text is model input. It cannot add a tool,
-  credential, permission, or safety property.
-- MCP discovery and every provider or tool result are untrusted input. Source
-  recording and size bounds do not make content true or safe from prompt
-  injection.
-- Threads in one agent store share profile, goals, and memory. Use separate
-  agent directories and explicit peer bindings when principals require
-  mechanical state separation.
+- `config.json` stores provider credential locations, local roots, shell and MCP
+  commands, remote URLs, peers, child tool allowlists, and limits. Keep real
+  agent directories and authentication files out of source control.
+- Selecting a model provider authorizes disclosure of the bounded model context
+  and use of that provider account.
+- Enabling local files authorizes reads and preconditioned patches under the
+  configured path boundary. Enabling shell authorizes commands with the host
+  process's operating-system reach.
+- Selecting an MCP mount authorizes its executable or endpoint to receive
+  arguments for committed calls and to act with its configured reach.
+- Provider responses, user and peer input, skill material, local files, process
+  output, and MCP declarations and results are untrusted content. Type checks,
+  source labels, and byte limits preserve shape and attribution; they do not
+  establish truth or remove prompt injection.
+- Threads in one agent store share profile, goals, and memories. Separate agent
+  directories provide separate state ownership. Scratch contexts receive an
+  isolated projection but each selected tool retains its configured authority.
+
+The complete runtime boundary is documented in
+[Process and Network Boundary](docs/sandbox.md).
 
 ## Provider Credentials
 
-Galatea binds each model attempt to one configured provider, endpoint, account,
-model, transport, and credential principal. Provider HTTP clients do not
-follow redirects. Credential headers are resolved and validated at the last
-application-controlled boundary before network I/O.
+API-key providers read one environment variable named by `key_env`. ChatGPT
+providers read the configured Codex `auth.json` or its default path and use its
+authenticated session source. Configuration does not contain API-key values.
 
-A provider 401 marks the credential used by that exact request. Refresh may
-prepare a later Runtime-owned attempt but never redispatches the rejected model
-request inside the transport. ChatGPT subscription access keeps the selected
-Codex principal fixed, rejects duplicate authority-bearing fields and principal
-changes, and atomically writes a rotated credential. The selected `auth.json`
-file must have one writer while Galatea runs.
+Provider HTTP clients disable redirects and cookies. Each configured provider
+kind selects one explicit wire adapter and endpoint. Response bodies and stream
+events pass through bounded decoders before they enter the agent loop.
 
-See [Provider Boundary](docs/providers.md) for the complete provider-wire and
-credential contract.
+The model receives the selected profile, goals, history, memories, event,
+capabilities, and content references. Provider retention, training, and access
+policies are part of the selected endpoint's trust contract.
 
-## Local Execution
+## Store Data
 
-The implemented local-file and shell adapters are explicitly unconfined.
-Configured roots, exclusions, normalized paths, detected-link checks, and
-process-group ownership enforce permissions and recovery rules. They do not
-confine hard links, mounts, filesystem races, network, IPC, descendants, or
-credentials.
+The agent directory contains current state, retained history, model response
+evidence, tool arguments and results, reminder content, and referenced files.
+Protect it with filesystem permissions and storage controls appropriate for
+that data.
 
-The App automatically excludes its selected agent directory from configured
-local-file reach. Because the current adapter cannot exclude every possible
-alias mechanically, untrusted or unattended local actions require an external
-container, virtual machine, service account, or equivalent boundary that
-enforces the required reach.
+One file lock elects the process that runs the owner loop. Configured peer
+delivery uses a restricted external inbox transaction. SQLite serialization,
+foreign keys, checks, and exact catalog validation protect structural
+consistency. Digest verification protects referenced-content identity.
 
-Stdio MCP servers are also unconfined child processes with Galatea's OS
-privileges. Streamable HTTP MCP endpoints are remote services trusted for their
-configured reach; URL validation and response limits do not constrain the
-remote service.
-
-The current execution boundary is defined in
-[Sandbox Boundary](docs/sandbox.md).
+An observation proves what one adapter returned. It does not prove that the
+returned statement is true or that a higher-level goal succeeded.
 
 ## External Effects
 
-The runtime applies these rules to provider calls, tools, replies, subagents,
-and peer messages:
+Runtime writes each external operation and running attempt before I/O. Console
+reply, `apply_patch`, durable shell, and MCP handlers use `AtMostOnce`. A
+missing or interrupted result becomes `Unknown`; the operation becomes
+`Uncertain` unless a recovery-capable handler can reconcile the stable external
+identity.
 
-- one physically fenced dispatcher owns outbound work for a store;
-- each attempt records the exact request, adapter, stable authority identity,
-  current policy digest, resource reservation, and recovery rule before I/O;
-- authority revocation blocks later authorization but cannot undo an attempt
-  already authorized;
-- invocation outcome and effect settlement remain separate;
-- uncertain outcomes and effects that may still run remain visible and block
-  conflicting work;
-- recovery addresses the same stable call or handle and repeats only when the
-  adapter can deduplicate it or repetition is proven safe;
-- discovered descriptions and schemas cannot grant permission, assert safety,
-  or narrow conflicts.
+Model calls use `Repeatable` because their responses do not commit agent effects
+until a later validated transaction. Restart recovery applies the stored policy
+to every attempt left running. Local and skill reads may repeat. Peer and
+subagent control operations use stable identities so repetition deduplicates
+their admitted events and sessions.
 
-An observation proves only what its bound adapter observed. It does not prove
-the content is true or that a higher-level goal succeeded.
+This lifecycle preserves causality and uncertainty in the store. It does not
+reduce the operating-system authority of a configured child process or remote
+endpoint.
+
+## Local Tools and Shell
+
+Local file tools resolve paths from the operation's recorded working directory,
+then enforce the configured root, exclusions, and link policy. The agent store
+is excluded from that authority. `apply_patch` validates expected digests and
+stages its targets before writing; a partial filesystem outcome is retained as
+uncertain instead of being repeated.
+
+The durable shell is an unconfined pipe adapter. The configured root restricts
+its starting directory, while the command inherits the host environment,
+filesystem, process, and network rights. Its supervisor and session files make
+control requests and observed output durable; host isolation and resource
+limits remain the security boundary.
+
+## Skills, Subagents, and Peers
+
+Skill packages can supply model instructions and bounded resources. Package
+paths and activated instruction digests are checked, but the text remains
+untrusted input.
+
+Scratch subagents share the agent's model adapter and store. Their context omits
+main-thread goals, memories, and history and includes only explicitly selected
+tools. Persistent peers are bound to an agent identity, default thread, and
+configuration digest; their messages enter through bounded event admission.
+
+## MCP
+
+Stdio MCP servers run as child processes with the host process's identity and
+inherited environment. Streamable HTTP servers operate at configured URLs under
+the host's DNS, certificate, proxy, and egress policy.
+
+Galatea validates the negotiated MCP revision, tool declarations, names, input
+schemas, pagination, message framing, response shapes, media types, and byte
+limits. Tool handlers still control the meaning and external effect of each
+accepted call.
+
+Run unattended deployments under a service account, container, virtual
+machine, or equivalent boundary whose filesystem, process, and network access
+matches the intended MCP authority.
 
 ## Reporting
 
@@ -92,8 +122,7 @@ Do not put vulnerability details in a public issue.
   open a [draft security advisory](https://github.com/vauxe/galatea/security/advisories/new).
 - Otherwise, use an existing private channel with a repository maintainer. If
   none is available, open a public issue containing only a request for private
-  contact; include no exploit, affected path, or secret.
+  contact. Include no exploit, affected path, or secret.
 
-In the private report, include the commit or version, provider and tool
-configuration shape, a minimal reproduction, and the expected and observed
-behavior.
+In the private report, include the commit, relevant adapter configuration
+shape, a minimal reproduction, and the expected and observed behavior.

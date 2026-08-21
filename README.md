@@ -1,17 +1,16 @@
 # Galatea
 
-Galatea is a persistent autonomous agent. Its profile, goals, memory, history,
-threads, reminders, and unfinished work live in one durable agent store rather
-than in a provider session. A model proposes one atomic state transition. The
-runtime validates and records it before dispatching any reply or tool action.
+Galatea is a persistent agent runtime. It keeps current state and a causal
+record of events, operations, attempts, and observations in one agent store.
+The store owner schedules typed decisions and their external effects. Model and
+tool waits may overlap; SQLite transactions order their durable commits.
 
-The repository implements the design in [ARCHITECTURE.md](ARCHITECTURE.md).
-Local files, shell, and stdio MCP run as explicitly unconfined adapters.
-Unattended use requires an external operating-system isolation boundary.
+The target design contract is [ARCHITECTURE.md](ARCHITECTURE.md). This README
+reports the current checkout.
 
 ## Quick Start
 
-Install the .NET SDK pinned by `global.json`, then create one agent directory:
+Install the .NET SDK pinned by `global.json`, then create an agent directory:
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -22,109 +21,118 @@ cp seed/seed.md ./agent/seed.md
 dotnet run --project src/Galatea.App --no-build -- create --agent ./agent
 ```
 
-The committed example selects the deterministic stub, so it requires no
-credential and echoes non-startup text. Reopen the default thread later with:
+The example uses the deterministic stub. It echoes each nonblank input line and
+needs no credential.
+
+Reopen the default thread:
 
 ```sh
 dotnet run --project src/Galatea.App --no-build -- open --agent ./agent
 ```
 
-Create or resume another thread explicitly:
+Select or create a thread explicitly:
 
 ```sh
-dotnet run --project src/Galatea.App --no-build -- open --agent ./agent --new-thread --cwd /absolute/work
 dotnet run --project src/Galatea.App --no-build -- open --agent ./agent --thread <thread-id>
+dotnet run --project src/Galatea.App --no-build -- open --agent ./agent --new-thread --cwd /absolute/work
 ```
 
-Galatea never searches for configuration. `--agent` selects exactly one
-directory containing `config.json`, optional `skills/`, and the runtime-owned
-`store/`. `create` also requires `seed.md`; `open` does not read it.
+`--agent` selects one directory. `create` reads `config.json` and `seed.md` and
+creates `store/`. `open` reads the configuration and existing store. `--cwd`
+sets the selected thread's working directory.
 
-Each non-blank stdin line is one input event. A committed console reply is one
-stdout JSONL object with `sequence` and `text`. Diagnostics and the selected
-thread identity go to stderr. EOF ends input after due work reaches rest.
+Each nonblank stdin line becomes an input event. A console reply is one stdout
+JSONL object:
+
+```json
+{"sequence":12,"text":"reply text"}
+```
+
+Diagnostics and the selected thread identity go to stderr. EOF performs one
+final drain and retention pass. Ready work remains durable for the next `open`.
 
 ## Configuration
 
-`config.json` is strict UTF-8 JSON. Comments, trailing commas, duplicate fields,
-unknown fields, layered overrides, and implicit configuration sources outside
-that file are not accepted. Omitted optional fields use the fixed defaults
-documented for this schema. It names credentials but never contains provider
-secrets.
+`config.json` is strict UTF-8 JSON with four top-level sections:
 
-Supported model kinds are:
+- `model` selects the provider;
+- `tools` enables skills, local files, durable shell, scratch subagents, and
+  MCP mounts;
+- `peers` binds persistent-agent aliases to agent directories;
+- `limits` overrides bounded defaults for content, attempts, unfinished work,
+  context, state, and retention.
 
-- `stub`;
-- `openai-chat`;
-- `openai-responses`;
-- `anthropic`;
-- `openai-chatgpt`;
-- `openai-chatgpt-lite`.
+Supported model kinds are `stub`, `openai-chat`, `openai-responses`,
+`anthropic`, `openai-chatgpt`, and `openai-chatgpt-lite`.
 
 API-key providers read the environment variable named by `key_env`. ChatGPT
-providers use a selected Codex `auth.json`, defaulting to the current Codex
-home. Provider protocol selection is explicit; Galatea does not probe,
-downgrade, or switch wire formats after rejection.
+providers read a Codex authentication file. Configuration stores credential
+locations rather than credential values.
 
-Configuration may publish state tools, Agent Skills, bounded local-file tools,
-the unconfined durable shell, MCP mounts, scratch subagents, and persistent peer
-messaging. See [Layout and Configuration](docs/layout-and-config.md) for the
-complete schema and examples.
+See [Layout and Configuration](docs/layout-and-config.md) for the complete
+schema and examples.
 
-## Current Status
+## Implemented Design
 
-Implemented:
-
-- Pure Core contracts for identity, sourced events, profile, goals, typed
-  memory, reminders, proposals, transitions, and bounded model context.
-- One exact SQLite store structure, validated directly from its tables,
-  indexes, constraints, integrity, and foreign keys.
-- Atomic create/open, strict event admission, concurrent durable threads,
-  stale-context rejection, and one physically fenced dispatcher per store.
-- Attempt-before-I/O model and action dispatch, live authority checks, finite
-  resource reservations, exact results, preserved uncertainty, and recovery
-  that never invents success or repeats work without proof.
-- Fair durable scheduling across events, actions, reminders, continuations,
-  recovery, and subagent work.
-- Atomic profile, goal, memory, reply, internal-continuation, and tool actions.
-  Provider-native assistant content becomes a reply, external tool calls stay
-  native, and one-purpose `galatea_*` functions project state changes.
+- Pure Core types and validation for decisions, state transitions, reminders,
+  tool contracts, and bounded contexts.
+- A fair Runtime scheduler with serialized commits, atomic decisions, logical
+  work capacity, hard attempt deadlines, and restart reconciliation.
+- One generated and validated seven-table SQLite schema.
+- Digest-addressed content, bounded retention, readable generated state views,
+  and validated store backup and restore APIs.
+- Profile, goal, memory, reminder, continuation, reply, status, recall, and
+  external-tool effects.
+- Agent skills and bounded local `open`, `search`, and preconditioned `apply_patch`
+  tools.
+- Durable Linux pipe sessions with `run`, `interact`, `terminate`, and recovery.
+- Scratch subagents represented as ordinary child threads and operations.
+- Idempotent messaging between configured persistent agent stores.
+- MCP discovery and execution over stdio and Streamable HTTP.
 - OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and standard
-  and Lite ChatGPT/Codex provider transports.
-- `status`, `recall`, `remind`, `cancel_reminder`, Agent Skills, `open`,
-  `search`, `apply_patch`, durable `shell`, MCP, scratch `subagent`, and
-  configured-peer `message` adapters.
-- Bounded retention, exact-content collection, generated state views,
-  consistent backup, validated restore, and restart recovery.
+  and Lite ChatGPT/Codex transports.
+- Deterministic stub, fake-provider, recovery, integration, and end-to-end
+  tests.
 
-No live provider test is run by the ordinary repository gate.
+Ordinary tests use local and fake providers. Real-provider checks require
+separate authorization and credentials.
+
+## Design Alignment
+
+The current checkout materializes attempt results and reminder notifications in
+`observations`, giving seven application tables. It schedules ready work with
+durable frozen sweeps, uses separate model and effect result unions, and runs
+bounded retention passes after recovery and clean close.
+
+The target contract records each terminal result on its attempt, represents
+asynchronous notifications as events, schedules retries by `ready_at`, uses one
+call-result algebra, and makes semantic compaction explicit. Those changes are
+design work until their Runtime, target-schema, and conformance tests are
+implemented. Subsystem notes continue to describe the current behavior.
+
+## Repository Map
+
+| path | responsibility |
+|---|---|
+| `src/Galatea.Core` | pure semantic types, decisions, transitions, pending-work rules, and context selection |
+| `src/Galatea.Runtime` | loop, serialized commits, store, history, content, scheduling, recovery, retention, views, and backup |
+| `src/Galatea.App` | CLI, configuration, providers, built-in tools, output, MCP, subagents, peers, and process adapters |
+| `mcp/` | project-owned external MCP adapters |
+| `seed/` | seed material used when an agent is created |
+| `tests/` | Core, Runtime, and App test executables |
 
 ## Documentation
 
-| question | source |
+| question | document |
 |---|---|
-| Why do the state, action, and recovery boundaries exist? | [Architecture](ARCHITECTURE.md) |
-| How do agent directories, configuration, credentials, and limits work? | [Layout and Configuration](docs/layout-and-config.md) |
-| How are state, context, recall, retention, and backup handled? | [State, Memory, and Context](docs/memory.md) |
-| How are provider frames, native proposals, continuation, and credentials handled? | [Provider Boundary](docs/providers.md) |
-| What do tools expose and how are actions recovered? | [Tool Interface](docs/tool-interface.md) |
-| How does the durable unconfined shell behave? | [Shell](docs/shell.md) |
-| How do scratch and persistent agents coordinate? | [Subagents](docs/subagents.md) |
-| What is permission versus confinement? | [Security](SECURITY.md) and [Sandbox Boundary](docs/sandbox.md) |
-| How are project-owned MCP servers used? | [Project MCP Servers](mcp/README.md) |
-| How should repository changes be made and verified? | [Agent Guide](AGENTS.md) and [Contributing](CONTRIBUTING.md) |
+| Why is the agent loop structured this way? | [Architecture](ARCHITECTURE.md) |
+| How do directories, configuration, credentials, and limits work? | [Layout and Configuration](docs/layout-and-config.md) |
+| How are state, history, memory, recall, and retention handled? | [State, History, and Context](docs/memory.md) |
+| How are provider messages converted to decisions? | [Provider Boundary](docs/providers.md) |
+| How are built-in and MCP tools published and executed? | [Tool Interface](docs/tool-interface.md) |
+| How do durable command sessions work? | [Shell](docs/shell.md) |
+| How do scratch subagents and persistent peers work? | [Subagents and Peers](docs/subagents.md) |
+| What authority applies to configured adapters? | [Process and Network Boundary](docs/sandbox.md) |
 
-## Development
-
-Use the solution graph build as the repository-wide compile gate. The ordinary
-non-live test gate is:
-
-```sh
-dotnet run --project tests/Galatea.Core.Tests --no-build
-dotnet run --project tests/Galatea.Runtime.Tests --no-build
-dotnet run --project tests/Galatea.App.Tests --no-build
-```
-
-App integration tests bind loopback fake providers. A restricted execution
-environment may need to run that suite outside its network sandbox. See
-[AGENTS.md](AGENTS.md) for formatting, analyzers, and package-audit commands.
+Contributor workflow lives in [AGENTS.md](AGENTS.md). Security reporting and
+the runtime trust model live in [SECURITY.md](SECURITY.md).

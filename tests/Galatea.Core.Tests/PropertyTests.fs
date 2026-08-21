@@ -40,13 +40,16 @@ let tests =
                     let agent = AgentId.derive material |> requireOk |> AgentId.toText
                     let thread = ThreadId.derive material |> requireOk |> ThreadId.toText
                     let event = EventId.derive material |> requireOk |> EventId.toText
-                    let history = HistoryId.derive material |> requireOk |> HistoryId.toText
+
+                    let history =
+                        EventId.derive material |> requireOk |> HistoryId.ofEvent |> HistoryId.toText
+
                     let goal = GoalId.derive material |> requireOk |> GoalId.toText
                     let memory = MemoryItemId.derive material |> requireOk |> MemoryItemId.toText
-                    let action = ActionId.derive material |> requireOk |> ActionId.toText
+                    let operation = OperationId.derive material |> requireOk |> OperationId.toText
 
                     Expect.equal
-                        (Set.ofList [ agent; thread; event; history; goal; memory; action ]).Count
+                        (Set.ofList [ agent; thread; event; history; goal; memory; operation ]).Count
                         7
                         "each identity kind has its own domain"
 
@@ -76,6 +79,19 @@ let tests =
                     Expect.isError (EventId.tryParse "event_00") "a truncated digest is invalid"
                     Expect.isError (EventId.tryParse null) "null is invalid boundary input")
 
+                testCase "history identities retain their causal record kind" (fun () ->
+                    let event = EventId.derive [ "history-event" ] |> requireOk
+                    let operation = OperationId.derive [ "history-operation" ] |> requireOk
+
+                    for expected in
+                        [ HistoryId.ofEvent event
+                          HistoryId.ofOperation operation
+                          HistoryId.ofObservation event ] do
+                        Expect.equal
+                            (expected |> HistoryId.toText |> HistoryId.tryParse)
+                            (Ok expected)
+                            "a rendered history identity resolves its owning record")
+
                 testPropertyWithConfig
                     fsConfig
                     "event source preserves runtime attribution"
@@ -93,7 +109,7 @@ let tests =
                         AuthenticatedPrincipal.tryCreate "principal-42" "mTLS certificate" |> requireOk
 
                     let source =
-                        EventSource.tryCreate "peer" "local-agent" (Some principal) |> requireOk
+                        EventSource.tryCreate "connector" "local-input" (Some principal) |> requireOk
 
                     let actual = EventSource.authenticatedPrincipal source |> Option.get
 

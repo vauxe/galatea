@@ -15,12 +15,6 @@ module OpenAiChat =
           name: string
           arguments: string }
 
-    type private ChatArtifact =
-        { message: JsonElement
-          content: string
-          refusal: string
-          tools: ChatNativeTool list }
-
     let private optionalChatString owner name (element: JsonElement) =
         match tryProp element name with
         | None -> None
@@ -35,180 +29,37 @@ module OpenAiChat =
         | Some value when value.ValueKind = JsonValueKind.Array -> value.EnumerateArray() |> List.ofSeq
         | Some _ -> invalidOp (sprintf "OpenAI Chat %s %s must be an array or null" owner name)
 
-    let private requiredChatString owner name (element: JsonElement) =
-        match optionalChatString owner name element with
-        | Some value when not (System.String.IsNullOrWhiteSpace value) -> value
-        | _ -> invalidOp (sprintf "OpenAI Chat %s %s must be a non-empty string" owner name)
-
-    let private requireOnlyFields owner allowed (element: JsonElement) =
-        element.EnumerateObject()
-        |> Seq.map _.Name
-        |> Seq.tryFind (fun name -> not (Set.contains name allowed))
-        |> Option.iter (fun name -> invalidOp (sprintf "OpenAI Chat %s contains unsupported field %s" owner name))
-
-    let private chatArtifact (message: Message) =
-        match message.artifact with
-        | None -> None
-        | Some artifact ->
-            let root =
-                MachineJson.parseObject "OpenAI Chat continuation artifact" artifact
-                |> Result.defaultWith invalidOp
-
-            requireOnlyFields "continuation artifact" (Set.ofList [ "role"; "content"; "refusal"; "tool_calls" ]) root
-
-            if requiredChatString "continuation artifact" "role" root <> "assistant" then
-                invalidOp "OpenAI Chat continuation artifact role must be assistant"
-
-            let tools =
-                optionalChatArray "continuation artifact" "tool_calls" root
-                |> List.map (fun tool ->
-                    if tool.ValueKind <> JsonValueKind.Object then
-                        invalidOp "OpenAI Chat continuation tool_call must be an object"
-
-                    requireOnlyFields "continuation tool_call" (Set.ofList [ "id"; "type"; "function" ]) tool
-
-                    if requiredChatString "continuation tool_call" "type" tool <> "function" then
-                        invalidOp "OpenAI Chat continuation tool_call type must be function"
-
-                    let fn =
-                        match tryProp tool "function" with
-                        | Some value when value.ValueKind = JsonValueKind.Object -> value
-                        | _ -> invalidOp "OpenAI Chat continuation tool_call missing function"
-
-                    requireOnlyFields "continuation tool_call function" (Set.ofList [ "name"; "arguments" ]) fn
-
-                    { providerId = requiredChatString "continuation tool_call" "id" tool
-                      name = requiredChatString "continuation tool_call function" "name" fn
-                      arguments = requiredChatString "continuation tool_call function" "arguments" fn })
-
-            let providerIds = tools |> List.map _.providerId
-
-            if providerIds.Length <> (providerIds |> Set.ofList |> Set.count) then
-                invalidOp "OpenAI Chat continuation contains duplicate tool_call ids"
-
-            if List.isEmpty tools && (tryProp root "content").IsNone then
-                invalidOp "OpenAI Chat continuation without tool_calls must include content"
-
-            Some
-                { message = root
-                  content =
-                    optionalChatString "continuation artifact" "content" root
-                    |> Option.defaultValue ""
-                  refusal =
-                    optionalChatString "continuation artifact" "refusal" root
-                    |> Option.defaultValue ""
-                  tools = tools }
-
-    let openAiMessages (blobs: ContentStore) (recent: Message list) : Task<obj list> =
+    let openAiMessages (blobs: BlobReader) (recent: Message list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
-            let callIds = System.Collections.Generic.Dictionary<ToolCallId, string>()
 
             for t in prepare recent do
                 match t.role with
                 | Agent ->
-                    t.content
-                    |> List.fold
-                        (fun sawCall part ->
-                            match part with
-                            | MessagePart.ToolCall _ -> true
-                            | MessagePart.Content(Text _)
-                            | MessagePart.Content(Referenced _) when sawCall ->
-                                invalidOp "OpenAI Chat cannot represent assistant text after a tool call"
-                            | MessagePart.Content(Image _) ->
-                                invalidOp "OpenAI Chat cannot represent an assistant-authored image"
-                            | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
-                            | MessagePart.Content(Text _)
-                            | MessagePart.Content(Referenced _) -> sawCall)
-                        false
-                    |> ignore
+                    if
+                        t.content
+                        |> List.exists (function
+                            | Image _ -> true
+                            | _ -> false)
+                    then
+                        invalidOp "OpenAI Chat cannot represent an assistant-authored image"
 
-                    let toolCalls = callsOf t.content
-
-                    match chatArtifact t with
-                    | Some artifact ->
-                        let expectedCalls =
-                            toolCalls |> List.map (fun (_, name, arguments) -> name, arguments)
-
-                        let actualCalls = artifact.tools |> List.map (fun tool -> tool.name, tool.arguments)
-
-                        if expectedCalls <> actualCalls then
-                            invalidOp "OpenAI Chat continuation does not match the accepted tool calls"
-
-                        let acceptedText = textOf t.content
-                        let nativeText = artifact.content + artifact.refusal
-                        let explicitEmpty = acceptedText = "(empty reply)" && nativeText = ""
-
-                        if not explicitEmpty && acceptedText <> nativeText then
-                            invalidOp "OpenAI Chat continuation does not match the accepted Agent content"
-
-                        for (semanticId, _, _), native in List.zip toolCalls artifact.tools do
-                            callIds.Add(semanticId, native.providerId)
-
-                        out.Add(box artifact.message)
-                    | None ->
-                        let nativeTools =
-                            toolCalls
-                            |> List.map (fun (id, name, arguments) ->
-                                let providerId = wireId id
-                                callIds.Add(id, providerId)
-
-                                box
-                                    {| id = providerId
-                                       ``type`` = "function"
-                                       ``function`` = {| name = name; arguments = arguments |} |})
-
-                        let content = textOf t.content
-
-                        ([ "role", box "assistant" ]
-                         @ (if content <> "" || List.isEmpty nativeTools then
-                                [ "content", box content ]
-                            else
-                                [])
-                         @ (if List.isEmpty nativeTools then
-                                []
-                            else
-                                [ "tool_calls", box (List.toArray nativeTools) ]))
-                        |> Map.ofList
-                        |> box
-                        |> out.Add
-                | Tool ->
-                    for id, o in resultsOf t.content do
-                        let outcome = ToolOutcome.project o
-
-                        if
-                            outcome
-                            |> List.exists (function
-                                | Image _ -> true
-                                | Text _
-                                | Referenced _ -> false)
-                        then
-                            invalidOp "OpenAI Chat tool messages cannot represent an image result"
-
-                        let providerId =
-                            match callIds.TryGetValue id with
-                            | true, value -> value
-                            | _ -> wireId id
-
-                        out.Add(
-                            box
-                                {| role = "tool"
-                                   tool_call_id = providerId
-                                   content = Format.partsText outcome |}
-                        )
+                    out.Add(
+                        box
+                            {| role = "assistant"
+                               content = textOf t.content |}
+                    )
                 | User _ ->
-                    let semanticContent = contentOf t.content
-
                     let! content =
                         if
-                            semanticContent
+                            t.content
                             |> List.exists (function
                                 | Image _ -> true
                                 | _ -> false)
                         then
                             task {
                                 let! parts =
-                                    semanticContent
+                                    t.content
                                     |> List.map (partContent nativeText (openAiImg blobs))
                                     |> List.toArray
                                     |> Task.WhenAll
@@ -223,8 +74,8 @@ module OpenAiChat =
             return List.ofSeq out
         }
 
-    let openAiTools (catalog: ToolCatalogView) : obj[] =
-        catalog.tools
+    let openAiTools (tools: ToolDefinition list) : obj[] =
+        tools
         |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
@@ -626,11 +477,11 @@ module OpenAiChat =
         (baseUrl: string)
         (key: string)
         (maxResponseBytes: int)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (maxTokens: int option)
         (reasoningEffort: string option)
         : ModelClient =
-        { binding = modelBinding "openai-chat" model baseUrl key
+        { adapter = "openai-chat"
           respond =
             fun prompt ct ->
                 task {
@@ -638,7 +489,7 @@ module OpenAiChat =
                     let! msgs = openAiMessages blobs prompt.recent
 
                     let system = renderSystem prompt
-                    let tools = openAiTools prompt.catalog
+                    let tools = openAiTools prompt.tools
                     let body = openAiBody model system msgs tools maxTokens reasoningEffort
 
                     return!

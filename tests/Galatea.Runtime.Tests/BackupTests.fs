@@ -3,226 +3,191 @@ module Galatea.Runtime.BackupTests
 open System
 open System.IO
 open System.Text.Json
-open System.Threading
-open System.Threading.Tasks
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
-open Galatea.Runtime.OperationTests
-open Microsoft.Data.Sqlite
 
 let private requireOk label =
     function
     | Ok value -> value
-    | Error failure -> failtestf "%s failed: %A" label failure
+    | Error error -> failtestf "%s failed: %A" label error
 
-let private exact value =
-    ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value
-    |> requireOk "exact text"
-
-let private nonBlank value =
-    exact value |> NonBlankText.tryCreate |> requireOk "non-blank text"
-
-let private admissionLimits =
-    AdmissionLimits.tryCreate contentLimits 32 32 100_000_000L 1_000_000L
-    |> requireOk "admission limits"
-
-let private reminderLimits =
-    ReminderLimits.tryCreate admissionLimits 8 4096L |> requireOk "reminder limits"
-
-let private collectionLimits =
-    ContentCollectionLimits.tryCreate 32 32 128 |> requireOk "collection limits"
-
-let private backupLimits =
+let private limits =
     BackupLimits.tryCreate 128_000_000L 128 2_000_000L 64_000_000L 1_000_000L
     |> requireOk "backup limits"
 
-let private tempPath label =
-    Path.Combine(Path.GetTempPath(), "galatea-backup-test-" + label + "-" + Guid.NewGuid().ToString("N"))
+let ``backup restores one validated snapshot with unfinished work and exact content`` () =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-backup-test-" + Guid.NewGuid().ToString("N"))
 
-let private acquire agent =
-    let owner = DispatcherOwner.tryCreate "backup-test" |> requireOk "dispatcher owner"
+    let storeDirectory = Path.Combine(root, "store")
+    let backupDirectory = Path.Combine(root, "backup")
+    let restoredDirectory = Path.Combine(root, "restored")
+    Directory.CreateDirectory root |> ignore
 
-    Dispatcher.acquire agent owner CancellationToken.None
-    |> fun work -> work.GetAwaiter().GetResult()
-    |> requireOk "dispatcher acquisition"
+    let contentLimits: ContentLimits =
+        { maxParts = 8
+          maxInlineUtf8Bytes = 16_384L
+          maxReferencedBytes = 1024L * 1024L
+          maxPreviewUtf8Bytes = 1024L }
 
-let private fence dispatcher =
-    Dispatcher.fence dispatcher
-    |> fun work -> work.GetAwaiter().GetResult()
-    |> requireOk "dispatcher fence"
+    let viewLimits: CurrentViewLimits = { maxGoals = 8; maxMemoryItems = 8 }
 
-let private admit agent identity content at =
-    let source = EventSource.tryCreate "test" "backup" None |> requireOk "event source"
+    let workLimits = AgentWorkLimits.tryCreate 16 32 8 |> requireOk "work limits"
 
-    let occurrence: EventOccurrence =
-        { upstreamIdentity = UpstreamIdentity.tryCreate identity |> requireOk "upstream identity"
-          thread = Agent.defaultThread agent
-          source = source
-          kind = EventKind.Input
-          content = content
-          admittedAt = at }
+    let exact value =
+        ExactText.tryCreate contentLimits.maxInlineUtf8Bytes value |> requireOk "text"
 
-    Admission.admit admissionLimits agent occurrence
-    |> requireOk "event admission"
-    |> AdmissionResult.event
+    let stateContent value =
+        StateContent.tryCreate contentLimits [ AgentContent.Text(exact value) ]
+        |> requireOk "content"
 
-let private readIds agent sql =
-    use connection = Store.openConnection SqliteOpenMode.ReadOnly (Agent.store agent)
+    let working =
+        ExactText.tryCreate 16_384L root
+        |> requireOk "working directory"
+        |> NonBlankText.tryCreate
+        |> requireOk "working directory"
 
-    use command = connection.CreateCommand()
-    command.CommandText <- sql
-    use reader = command.ExecuteReader()
-    let values = ResizeArray<string>()
+    try
+        use store =
+            AgentSession.create 8 storeDirectory (exact "profile") working (Instant 1L) contentLimits
+            |> requireOk "create store"
 
-    while reader.Read() do
-        values.Add(reader.GetString 0)
+        let state = AgentSession.read 8 viewLimits store |> requireOk "state"
+        let agent = AgentState.agent state
+        let thread = AgentState.defaultThread state
+        let bytes = Utf8.encode "retained backup bytes"
 
-    List.ofSeq values
+        let reference =
+            AgentContentStore.publish contentLimits.maxReferencedBytes 2L store "application/octet-stream" bytes
+            |> requireOk "publish content"
 
-let private identities agent =
-    readIds agent "SELECT event_id FROM events ORDER BY event_id;",
-    readIds agent "SELECT action_id FROM actions ORDER BY action_id;",
-    readIds agent "SELECT reminder_id FROM reminders ORDER BY reminder_id;"
+        let source = EventSource.tryCreate "test" "backup" None |> requireOk "source"
+        let eventId = EventId.derive [ "backup-event" ] |> requireOk "event id"
 
-let ``backup pins one snapshot and restore validates it before preserving unfinished work`` () =
-    let agent, actions =
-        createToolActionsFor [ "create reminder"; "unfinished action"; "peer-shaped action" ]
+        let event =
+            AgentInbox.admit
+                contentLimits
+                workLimits
+                store
+                eventId
+                thread
+                source
+                EventKind.Input
+                [ AgentContent.Reference reference ]
+                3L
+            |> requireOk "event admission"
 
-    AuthorityGate.setRestriction agent "test-authority" RestrictionDecision.Allowed (digest "c") (Instant 30L)
-    |> requireOk "authority restriction"
-    |> ignore
+        let operationId =
+            OperationId.derive [ "backup-unfinished" ]
+            |> requireOk "operation id"
+            |> OperationId.toText
 
-    let dispatcher = acquire agent
+        let position = AgentStore.nextPosition store |> requireOk "operation position"
 
-    let reminder =
-        try
-            let authorization =
-                { attemptSpec ConflictScope.broad None with
-                    authorizedAt = Instant 31L }
+        AgentStore.appendOperation
+            store
+            { id = operationId
+              position = position
+              threadId = ThreadId.toText thread
+              eventId = event |> AgentEvent.id |> EventId.toText
+              subjectId = None
+              parentId = None
+              parentPosition = None
+              kind = OperationKind.Model
+              payload = [||]
+              detailAvailable = true
+              state = OperationState.Ready
+              dueAt = None
+              createdAt = 4L
+              updatedAt = 4L }
+        |> requireOk "unfinished operation"
 
-            let attempt =
-                AuthorityGate.authorizeAction contentLimits dispatcher actions[0] authorization
-                |> requireOk "reminder authorization"
-                |> ActionAttemptRecord.attempt
+        AgentStore.startAttempt
+            store
+            { operationId = operationId
+              number = 1L
+              adapter = "interrupted-model"
+              policy = AttemptPolicy.Repeatable
+              state = AttemptState.Running
+              startedAt = 5L
+              completedAt = None }
+        |> requireOk "unfinished attempt"
 
-            let schedule =
-                ReminderSchedule.resolve (Instant 31L) (ReminderScheduleRequest.Absolute(Instant 10_000L))
-                |> requireOk "reminder schedule"
+        Backup.create limits store backupDirectory |> requireOk "backup"
 
-            Reminders.create
-                reminderLimits
-                dispatcher
-                attempt
-                { schedule = schedule
-                  content = content "durable reminder"
-                  createdAt = Instant 31L }
-            |> requireOk "reminder creation"
-            |> ReminderCreateResult.reminder
-        finally
-            fence dispatcher
+        let manifestText = File.ReadAllText(Path.Combine(backupDirectory, "manifest.json"))
+        use manifest = JsonDocument.Parse manifestText
 
-    let exactBytes = Utf8.encode "backup exact content"
+        Expect.sequenceEqual
+            (manifest.RootElement.EnumerateObject() |> Seq.map _.Name)
+            [ "agent_id"; "database"; "content" ]
+            "the artifact contains only its identity, database digest, and content catalog"
 
-    let exactReference =
-        Content.publish contentLimits.maxReferencedBytes (Agent.store agent) "application/octet-stream" exactBytes
-        |> requireOk "exact content publication"
+        let laterId = EventId.derive [ "after-backup" ] |> requireOk "later event id"
 
-    let retainedEvent =
-        admit agent "retained-reference" [ AgentContent.Reference exactReference ] (Instant 32L)
+        AgentInbox.admit
+            contentLimits
+            workLimits
+            store
+            laterId
+            thread
+            source
+            EventKind.Input
+            (stateContent "later" |> StateContent.content)
+            6L
+        |> requireOk "later admission"
+        |> ignore
 
-    let expectedAgent = Agent.id agent
-    let expectedEvents, expectedActions, expectedReminders = identities agent
-    Expect.contains expectedEvents (retainedEvent |> AgentEvent.id |> EventId.toText) "the snapshot input is durable"
-    Expect.contains expectedReminders (reminder |> Reminder.id |> ReminderId.toText) "the reminder is durable"
+        use restored =
+            Backup.restore limits backupDirectory restoredDirectory |> requireOk "restore"
 
-    let interrupted = tempPath "interrupted"
+        let restoredState =
+            AgentSession.read 8 viewLimits restored |> requireOk "restored state"
 
-    match Backup.createWithObserver backupLimits agent interrupted (fun () -> raise (IOException "stop")) with
-    | Error _ -> Expect.isFalse (Directory.Exists interrupted) "an interrupted backup publishes no destination"
-    | Ok _ -> failtest "the injected backup interruption unexpectedly succeeded"
+        Expect.equal (AgentState.agent restoredState) agent "the agent identity is preserved"
 
-    let backup = tempPath "artifact"
-    use pinned = new ManualResetEventSlim(false)
-    use release = new ManualResetEventSlim(false)
+        let status = AgentInspection.read 16 restored |> requireOk "restored status"
+        Expect.equal status.eventCounts[EventState.Ready] 1L "the snapshot excludes later input"
 
-    let backupWork =
-        Task.Run(fun () ->
-            Backup.createWithObserver backupLimits agent backup (fun () ->
-                pinned.Set()
-                release.Wait()))
+        Expect.equal
+            (AgentStore.attemptsByOperation restored operationId
+             |> requireOk "restored attempts"
+             |> List.map _.state)
+            [ AttemptState.Running ]
+            "unfinished work remains available to startup recovery"
 
-    Expect.isTrue (pinned.Wait(TimeSpan.FromSeconds 2.0)) "backup establishes its source snapshot"
+        Expect.sequenceEqual
+            (AgentContentStore.read contentLimits.maxReferencedBytes restored reference
+             |> requireOk "restored content")
+            bytes
+            "cataloged content is restored exactly"
 
-    let collectionWork =
-        Task.Run(fun () -> Content.collect collectionLimits (Agent.store agent))
+        let originalManifest = manifestText
+        let expanded = originalManifest.Insert(1, "\"unexpected\":1,")
+        File.WriteAllText(Path.Combine(backupDirectory, "manifest.json"), expanded)
+        let rejectedManifest = Path.Combine(root, "rejected-manifest")
 
-    Thread.Sleep 100
-    Expect.isFalse collectionWork.IsCompleted "collection waits behind the backup content pin"
-    release.Set()
-    backupWork.GetAwaiter().GetResult() |> requireOk "backup creation" |> ignore
+        match Backup.restore limits backupDirectory rejectedManifest with
+        | Error { reason = BackupFailure.InvalidManifest } ->
+            Expect.isFalse (Directory.Exists rejectedManifest) "invalid metadata is not published"
+        | result -> failtestf "unexpected expanded-manifest result: %A" result
 
-    let manifest = File.ReadAllText(Path.Combine(backup, "manifest.json"))
+        File.WriteAllText(Path.Combine(backupDirectory, "manifest.json"), originalManifest)
 
-    use manifestDocument = JsonDocument.Parse manifest
+        let contentFile =
+            Path.Combine(backupDirectory, "content", reference |> ExactContentRef.digest |> ContentDigest.toText)
 
-    Expect.sequenceEqual
-        (manifestDocument.RootElement.EnumerateObject() |> Seq.map _.Name)
-        [ "format"; "agent_id"; "database"; "content" ]
-        "the manifest publishes the exact current field set"
+        File.WriteAllBytes(contentFile, [| 0uy |])
+        let rejectedContent = Path.Combine(root, "rejected-content")
 
-    let expandedManifest =
-        manifest.Replace("\"agent_id\":", "\"unexpected\":1,\"agent_id\":", StringComparison.Ordinal)
-
-    Expect.notEqual expandedManifest manifest "the fixture adds an unknown field"
-    File.WriteAllText(Path.Combine(backup, "manifest.json"), expandedManifest)
-    let expandedRestore = tempPath "expanded-manifest"
-
-    match Backup.restore backupLimits (Instant 49L) backup expandedRestore with
-    | Error { reason = BackupFailure.InvalidManifest } ->
-        Expect.isFalse (Directory.Exists expandedRestore) "an invalid manifest is not published"
-    | Error failure -> failtestf "expected an invalid manifest, got %A" failure.reason
-    | Ok _ -> failtest "a manifest with an unknown field unexpectedly restored"
-
-    File.WriteAllText(Path.Combine(backup, "manifest.json"), manifest)
-
-    collectionWork.GetAwaiter().GetResult()
-    |> requireOk "collection after backup"
-    |> ignore
-
-    admit agent "after-backup" [ AgentContent.Text(exact "later input") ] (Instant 40L)
-    |> ignore
-
-    let restoredDirectory = tempPath "restored"
-
-    let restored =
-        Backup.restore backupLimits (Instant 50L) backup restoredDirectory
-        |> requireOk "validated restore"
-
-    Expect.equal (Agent.id restored) expectedAgent "restore preserves the agent identity"
-
-    let restoredEvents, restoredActions, restoredReminders = identities restored
-    Expect.sequenceEqual restoredEvents expectedEvents "restore contains exactly the snapshot event identities"
-    Expect.sequenceEqual restoredActions expectedActions "restore preserves unfinished action identities"
-    Expect.sequenceEqual restoredReminders expectedReminders "restore preserves reminder identities"
-
-    Content.validate contentLimits.maxReferencedBytes (Agent.store restored) exactReference
-    |> requireOk "restored exact content"
-
-    let restoredDispatcher = acquire restored
-    fence restoredDispatcher
-
-    let corruptFile =
-        Path.Combine(backup, "content", exactReference |> ExactContentRef.digest |> ContentDigest.toText)
-
-    File.WriteAllBytes(corruptFile, [| 0uy |])
-    let rejectedDirectory = tempPath "rejected"
-
-    match Backup.restore backupLimits (Instant 60L) backup rejectedDirectory with
-    | Error { reason = BackupFailure.InvalidContent _ } ->
-        Expect.isFalse (Directory.Exists rejectedDirectory) "invalid content fails before publishing a store"
-    | Error failure -> failtestf "expected invalid backup content, got %A" failure.reason
-    | Ok _ -> failtest "corrupt backup content unexpectedly restored"
+        match Backup.restore limits backupDirectory rejectedContent with
+        | Error { reason = BackupFailure.InvalidContent _ } ->
+            Expect.isFalse (Directory.Exists rejectedContent) "corrupt content is not published"
+        | result -> failtestf "unexpected corrupt-content result: %A" result
+    finally
+        if Directory.Exists root then
+            Directory.Delete(root, true)
 
 let tests =
     testList
@@ -230,5 +195,5 @@ let tests =
         [ testList
               "integration"
               [ testCase
-                    "backup pins one snapshot and restore validates it before preserving unfinished work"
-                    ``backup pins one snapshot and restore validates it before preserving unfinished work`` ] ]
+                    "backup restores one validated snapshot with unfinished work and exact content"
+                    ``backup restores one validated snapshot with unfinished work and exact content`` ] ]

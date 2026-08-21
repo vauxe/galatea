@@ -44,16 +44,6 @@ let ``absolute relative and elapsed schedules keep exact sequence time`` () =
     Expect.equal (occurrence relative 1L) (instant 1_250L) "a relative delay resolves at acceptance"
     Expect.equal (occurrence elapsed 3L) (instant 1_300L) "elapsed time derives from one fixed anchor"
 
-    let due =
-        ReminderSchedule.dueRange elapsed 1L (instant 1_450L)
-        |> requireOk "elapsed due range"
-        |> Option.defaultWith (fun () -> failtest "elapsed work should be due")
-
-    Expect.equal (ReminderDueRange.firstSequence due) 1L "the due range begins at the requested sequence"
-    Expect.equal (ReminderDueRange.lastSequence due) 4L "all elapsed occurrences through now coalesce"
-    Expect.equal (ReminderDueRange.count due) 4L "the coalesced count remains exact"
-    Expect.equal (ReminderDueRange.lastScheduledAt due) (instant 1_400L) "the final due instant remains visible"
-
     Expect.isError
         (ReminderSchedule.resolve acceptedAt (ReminderScheduleRequest.Elapsed 0L))
         "a recurring elapsed interval must advance"
@@ -103,21 +93,6 @@ let ``calendar schedules resolve skipped and repeated local times explicitly`` (
         (instant (unixMilliseconds 2026 11 1 6 30))
         "the later repeated local time selects the later UTC instant"
 
-let ``reminder and occurrence identities are runtime-derived and stable`` () =
-    let reminder =
-        ReminderId.derive [ "agent"; "creating-action" ]
-        |> requireOk "reminder identity"
-
-    let first =
-        ReminderOccurrenceId.derive reminder 7L |> requireOk "occurrence identity"
-
-    let repeated =
-        ReminderOccurrenceId.derive reminder 7L
-        |> requireOk "repeated occurrence identity"
-
-    Expect.equal first repeated "the reminder and sequence determine the occurrence identity"
-    Expect.isError (ReminderOccurrenceId.derive reminder 0L) "occurrence sequences are positive"
-
 let tests =
     testList
         "Galatea.Core.ReminderTests"
@@ -128,7 +103,4 @@ let tests =
                     ``absolute relative and elapsed schedules keep exact sequence time``
                 testCase
                     "calendar schedules resolve skipped and repeated local times explicitly"
-                    ``calendar schedules resolve skipped and repeated local times explicitly``
-                testCase
-                    "reminder and occurrence identities are runtime-derived and stable"
-                    ``reminder and occurrence identities are runtime-derived and stable`` ] ]
+                    ``calendar schedules resolve skipped and repeated local times explicitly`` ] ]

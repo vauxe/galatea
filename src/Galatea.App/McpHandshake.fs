@@ -1,19 +1,6 @@
 namespace Galatea.App
 
-open System
-open System.IO
-open System.Diagnostics
-open System.Collections.Generic
-open System.Collections.Concurrent
-open System.Net.Http
-open System.Runtime.ExceptionServices
-open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
-open System.Threading
-open System.Threading.Tasks
-open Galatea.Core
-open Galatea.Runtime
 
 module internal McpHandshake =
 
@@ -53,12 +40,9 @@ module internal McpHandshake =
         requireServerInfoString "name"
         requireServerInfoString "version"
 
-        // Known capability declarations are objects in this protocol revision. A scalar must not silently become
-        // either an advertised or absent capability.
-        for name in [ "tools"; "resources"; "prompts" ] do
-            match capabilities.TryGetProperty name with
-            | false, _ -> ()
-            | true, value when value.ValueKind = JsonValueKind.Object -> ()
-            | true, _ -> invalidOp (sprintf "mcp initialize capability '%s' must be an object" name)
+        match capabilities.TryGetProperty "tools" with
+        | false, _ -> ()
+        | true, value when value.ValueKind = JsonValueKind.Object -> ()
+        | true, _ -> invalidOp "mcp initialize capability 'tools' must be an object"
 
         capabilities

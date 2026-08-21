@@ -1,401 +1,228 @@
 # Tool Interface
 
-The model uses tools to inspect state, observe the world, and act. Every
-accepted tool call follows the lifecycle in
-[Actions](../ARCHITECTURE.md#actions).
+## One External Tool Path
 
-## Rules
-
-Each tool has:
-
-- one plain purpose;
-- a bounded input schema;
-- bounded output with source information;
-- declared permissions, disclosure, and credentials;
-- declared effects and conflicts;
-- finite time, output, resource, and spend limits;
-- a recovery rule.
-
-Name each tool for one model intent. Give unrelated effects separate contracts,
-even when they share an implementation.
-
-A dedicated tool exists only when its contract materially improves model
-selection, evidence, authority, or recovery over an existing tool. Judge that
-value independently of whether shell can express the same operation.
-
-The model sees only the configured tool set. Discovery supplies descriptions
-only.
-
-Only host configuration or a trusted adapter supplies effects, conflicts,
-repeatability, and recovery properties used for permission, concurrency, or
-repetition. Missing information means mutating, non-repeatable, broad conflict
-scope, and no safe retry.
-
-## Baseline Tools
-
-State tools:
-
-| tool | purpose |
-|---|---|
-| `status` | Show current goals, threads, calls, reminders, tools, and limits. |
-| `recall` | Find retained history, memory, and content. |
-| `remind` | Send bounded content to the agent at a future time. |
-| `cancel_reminder` | Stop future delivery of a reminder. |
-
-Profile, goal, and memory updates use one-purpose `galatea_*` state functions
-on the provider wire. These calls project to the state-change part of one
-atomic proposal as semantic changes. Configured tool calls keep their
-provider-native name and arguments and project to the action part. The
-host-owned offered contract supplies their identity. Ordinary assistant
-content projects to the reply action.
-
-The exact state-function catalog, field semantics, response ordering, and
-reserved-name rule are defined by [Provider Boundary](providers.md#target-proposal).
-
-Instruction tool:
-
-| tool | purpose |
-|---|---|
-| `skill` | Load one configured Agent Skill by name. |
-
-Local tools:
-
-| tool | purpose |
-|---|---|
-| `open` | Present one exact resource view as text or native media. |
-| `search` | Locate paths or text without loading complete resources. |
-| `apply_patch` | Apply one exact, reviewable text change. |
-| `shell` | Run a command or interact with a running command. |
-
-Coordination tool:
-
-| tool | purpose |
-|---|---|
-| `subagent` | Start, steer, or cancel bounded work in a separate model context. |
-| `message` | Send bounded content to one host-configured persistent peer. |
-
-`subagent` start returns one stable running handle through the common action
-lifecycle. Steer and cancel address that handle, but each command still has its
-own committed `ActionId` and idempotent record. The child's selected tools use
-the same trusted publication, authority, conflict, result, and recovery
-contracts as caller tools. A terminal child result settles the start action and
-creates exactly one sourced caller event. See [Subagents](subagents.md) for the
-isolation and cancellation boundary.
-
-`message` accepts one configured peer alias and one bounded text value. It is a
-normal mutating action with broad conflict scope, current authority checks, and
-a stable delivery identity derived from its committed `ActionId`. The receiving
-agent uses ordinary event admission and deduplicates exact repeats. Once a send
-may have crossed the store boundary, failure remains `uncertain +
-may_still_run`; recovery repeats only that identity and may later settle it as
-`proven_stopped` without changing the invocation outcome. Peer configuration
-does not share state, tools, or credentials. See
-[Persistent Agents](subagents.md#persistent-agents).
-
-Web, browser, media, database, messaging, and domain APIs are ordinary
-specialist tools. Large catalogs publish small metadata first and load full
-contracts only when selected.
-
-Configured MCP tools use the same action lifecycle. Discovery publishes a
-complete validated mount or nothing. Host configuration owns authority and
-safety claims; server declarations cannot narrow them. Calls are unsafe to
-repeat and reconcile-only. HTTP session expiry is a proven refusal and is not
-replayed. Other lost responses remain uncertain. Stdio MCP is explicitly
-unconfined. HTTP remains outside the local process boundary and does not
-confine local adapters.
-
-## Content
-
-Tool input and output use:
+Every published external tool becomes `Effect.CallTool`. Runtime handles each
+call through one path:
 
 ```text
-Content = Text | Media | ContentRef
+published contract
+  -> CallTool
+  -> durable Operation
+  -> durable Attempt
+  -> EffectHandler
+  -> durable Observation
+  -> optional OperationChange Event
 ```
 
-`Media` carries native model input. Paths require explicit opening, and
-summaries remain explicit sourced content. Images are baseline content for a
-compatible multimodal model. If a provider needs a transformed view, the result
-identifies the transformation and retains the exact original as a `ContentRef`.
+Provider transports, built-in adapters, MCP mounts, and persistence share this
+Core contract. Adding a tool requires one publication and one handler, rather
+than a new persistence subsystem.
 
-`ContentRef` identifies exact retained bytes by digest, media type, and length.
-It may carry a bounded preview of that content.
+Profile, goal, memory, reminder, and continuation functions are semantic
+effects. Core validates them and Runtime applies or schedules them directly.
+They participate in the same ordered decision and operation history.
 
-A path identifies a mutable external resource. A `ContentRef` identifies
-immutable bytes retained by the agent. Opening a path captures the observed
-content; it does not make the file itself agent state.
+Console reply delivery is an external effect handler. It uses the same attempt
+and observation lifecycle and writes the JSONL record selected by the committed
+reply operation.
 
-Every result keeps its source. Imperative text returned by a tool remains data;
-it cannot grant tools, permissions, or credentials.
+## Publications and Contracts
 
-## Lifecycle
+A registration contains:
 
-An accepted tool call is an action with a stable identity. Before external IO,
-the store's current dispatcher:
+```fsharp
+type ToolRegistration =
+    { name: string
+      description: string
+      inputSchema: string
+      handler: EffectHandler }
+```
 
-1. validates the offered tool and complete input;
-2. under the same serialization boundary used for restriction changes, checks
-   current host authority, conflicts, and limits and durably authorizes one
-   attempt, recording the adapter, exact input, effective authority, and
-   reserved resources;
-3. sends only that authorized attempt.
+`ToolRegistry` validates entry count, bounded nonblank fields, JSON object
+schemas, unique names, and handler adapters. It publishes these exact fields:
 
-Authorization also reserves bounded disclosure, external time, retry, and
-spend in the same transaction. The attempt's stored time limit cancels its IO.
-A result settles known usage and releases the rest. An authorized attempt lost
-without an observation settles at its worst case before recovery can reserve
-another attempt.
+```text
+name + description + input schema -> ToolContractKey
+```
 
-A trusted adapter may derive a request-specific conflict scope from validated
-input. The effective scope is recorded in the attempt and must reproduce
-exactly during recovery. Discovered descriptions and model content cannot set
-or narrow it.
+The provider receives the publication. A returned native tool call is decoded
+against that publication and becomes a `ToolRequest` carrying the same contract
+key. Runtime resolves the key to one handler. A contract field change produces
+a new key.
 
-Authorization is the dispatch boundary. Revocation blocks every attempt before
-authorization; an authorized attempt is treated as possibly sent even if no
-later observation was recorded. A stale or replaced dispatcher cannot send.
-A tool result records two independent facts:
+Names beginning with `galatea_` are reserved for semantic decision functions.
+External registrations use other names.
 
-- **invocation outcome** — `returned`, `refused`, or `uncertain`;
-- **effect settlement** — `proven_stopped` or `may_still_run`.
+## Handler Contract
 
-`returned` means the adapter produced a bounded observation or stable running
-handle. `refused` means it established that no requested effect began.
-`uncertain` means it cannot establish the invocation outcome. Settlement says
-whether resulting work is proven stopped. Desirability and truth remain
-separate agent judgments.
+```fsharp
+type AttemptPolicy =
+    | Repeatable
+    | AtMostOnce
 
-The legal combinations are:
+type EffectResult =
+    | Returned of StateContent option
+    | Refused of StateContent
+    | Failed of StateContent
+    | Unknown of StateContent
 
-| invocation outcome | effect settlement | rule |
+type EffectHandler =
+    { adapter: string
+      policy: AttemptPolicy
+      recover: (string -> Effect -> CancellationToken -> Task<EffectResult option>) option
+      execute: string -> Effect -> CancellationToken -> Task<EffectResult> }
+```
+
+`execute` and `recover` receive the stable operation identity. Runtime has
+already stored the operation and running attempt when execution starts.
+
+`Returned` records successful completion. `Refused` records a request the
+adapter did not accept. `Failed` records a known failed execution. `Unknown`
+records an outcome the boundary cannot determine. Handler exceptions and
+expired Runtime waits become `Unknown` with bounded diagnostics.
+
+Runtime checks every exact content reference in the observation transaction.
+An unavailable reference becomes an inline `Unknown` result. Reconciliation
+keeps an uncertain operation open until a conclusive result can be retained.
+
+A content-bearing result creates an `OperationChange` event on the operation's
+thread. A content-free acknowledgment settles mechanically.
+
+An interrupted `Repeatable` operation returns to `Ready`. An interrupted
+`AtMostOnce` operation becomes `Uncertain`. A recovery-capable handler may
+instead inspect its stable external resource and return a conclusive result.
+Runtime also asks it to reconcile previously uncertain operations on later
+starts.
+
+## Built-in Tool Surface
+
+The host assembles one registry from enabled built-in and MCP tools:
+
+| tool | role | replay policy |
 |---|---|---|
-| `returned` | `proven_stopped` | The interface returned and no resulting work remains. |
-| `returned` | `may_still_run` | The interface returned a running handle or cannot prove all resulting work stopped. |
-| `refused` | `proven_stopped` | The interface proved that the requested effect did not begin. |
-| `uncertain` | `may_still_run` | The invocation may have begun and remains unresolved. |
+| `status` | bounded current state, pending work, outcome counts, capacity, and offered tools | repeatable read |
+| `recall` | snapshot-paged search of history, current memory, and content metadata | repeatable read |
+| `skill` | catalog and load activated skill instructions or package resources | repeatable read |
+| `open` | open one exact local regular file | repeatable read |
+| `search` | bounded path or strict UTF-8 text search with snapshot-bound pagination | repeatable read |
+| `apply_patch` | preconditioned file create, update, and delete | at most once |
+| `shell` | run, interact with, or terminate a durable pipe session | at most once with reconciliation |
+| `subagent` | start, steer, or cancel a bounded scratch context | repeatable with stable-handle deduplication |
+| `message` | deliver text to a configured persistent peer | repeatable with receiver-event deduplication |
+| `<prefix>_<name>` | call one discovered MCP server tool | at most once |
 
-`refused` with `may_still_run` is contradictory and invalid. An uncertain
-invocation starts as `may_still_run`. Later recovery evidence may change only
-its settlement to `proven_stopped` while the invocation outcome remains
-uncertain.
+`status` and `recall` are always registered. `skill` appears when enabled and a
+valid package exists. Local, shell, subagent, peer, and MCP tools follow explicit
+configuration.
 
-Returned output proves only what the adapter observed. Content truth and
-higher-level goal completion require separate evaluation. A running action
-owns its handle, retained output, conflicts, limits, and recovery behavior.
+## Skills
 
-Any committed operation change that includes an invocation outcome, terminal
-result, or settlement change creates one deduplicated event. Other observations
-from running work create an event only when they match a notification rule
-committed with the action. That rule may mechanically coalesce matching
-observations; the runtime does not decide semantic relevance.
+Skill activation reads up to 64 direct package directories. Each package binds
+its directory name, frontmatter name and description, exact `SKILL.md` digest,
+and bounded resource root.
 
-Recovery addresses the same call or running handle. It may resend an identity
-only when the adapter can deduplicate it or prove that repeating it is safe.
-Otherwise the outcome remains uncertain.
+`catalog` returns stable names and descriptions. `load` returns the exact
+activated instruction file and rejects a file that changed after activation.
+`resource` reads a bounded direct path below `scripts/`, `references/`, or
+`assets/`. Strict UTF-8 resources return inline; binary resources become exact
+content references.
 
-Removing or replacing a tool waits until its undispatched, uncertain, and
-possibly running calls have a valid recovery path. If that path is lost
-unexpectedly, the runtime keeps the uncertainty visible.
+Skill text enters the model only after an explicit tool call. Its package cannot
+publish another tool or expand host authority.
 
-A configured binding may remain available only for recovery while disappearing
-from the model's publications and capabilities. This preserves settlement of
-already-authorized work without offering new calls.
+## Local Files
 
-Recovery attempts are finite. Reaching their limit stops automatic polling but
-creates an event and retains enough state to identify the call, adapter,
-possible effect, settlement, and conflicts. Work that conflicts with an
-uncertain outcome or effect that may still run stays blocked.
+The local adapter is explicitly `unconfined` at the process level and enforces
+an application path authority. Every path resolves from the operation's
+recorded thread working directory, remains below the configured root, avoids
+configured exclusions, and satisfies link checks. The agent store is excluded
+automatically.
 
-## Concurrency
+`open` returns strict UTF-8 text inline when it fits. Binary or larger files
+become digest-addressed references. Result metadata contains the resolved path,
+digest, byte length, media type, and delivery form.
 
-Calls run serially unless the runtime knows that:
+`search` supports path-name and strict UTF-8 text modes. It has entry, byte, hit,
+preview, and page bounds. A continuation is bound to the search request and one
+filesystem snapshot.
 
-- neither depends on the other's unfinished result;
-- effects are read-only, isolated, or non-conflicting;
-- aggregate limits are available;
-- each result can be checked against current state.
+`apply_patch` accepts a bounded list of distinct creates, updates, and deletes.
+Updates and deletes require the exact expected digest. Updates use ordered byte
+offsets plus exact old and new UTF-8 text. The adapter validates and stages all
+intended files before starting writes, then verifies each committed result.
+Filesystem failure after a write starts returns `Unknown` with confirmed and
+unresolved paths; Runtime does not repeat that at-most-once operation.
 
-Different tool names do not prove independence. Missing conflict information
-means serial execution.
+## MCP Discovery
 
-An uncertain invocation or effect that may still run blocks only work in its
-known conflict scope. An unidentified scope is broad.
+Each configured mount owns one client and produces a list of registrations.
+Discovery is atomic:
 
-## State Tools
+1. send `initialize` for MCP revision `2025-11-25`;
+2. validate the negotiated revision, capabilities, and server identity;
+3. send `notifications/initialized`;
+4. follow every `tools/list` page when tool capability is present;
+5. validate and namespace every declaration;
+6. publish the complete list.
 
-### `status`
+Pagination accepts at most 256 pages and 4,096 declarations. Repeated cursors,
+invalid result shapes, and duplicate public names reject discovery. A discovery
+deadline closes the physical client before returning failure.
 
-`status` returns a bounded current profile view and goal identities, active
-threads with their event positions and working directories, pending events, the
-latest accepted event, recorded and rejected model calls, undispatched and open
-actions, uncertain outcomes, effects that may still run, exhausted recovery,
-active reminders, current scheduler blockers, offered tools, and storage,
-disclosure, time, retry, and spend balances. Rejected calls include their
-bounded failure or rejection reason.
+For prefix `remote`, server tool `echo` is published as `remote_echo`. The
+combined name matches `[a-zA-Z0-9_-]{1,64}`. Each declaration has a nonblank
+name and object `inputSchema`; description defaults to the server name.
 
-Each category includes a total, bounded items, and an explicit truncation flag.
-If the action-result limit cannot hold the full snapshot, the adapter removes
-item detail while retaining totals. It refuses rather than returning an
-ambiguous partial value. It does not dump complete logs or retained content.
+## MCP Calls
 
-### `recall`
+MCP handlers use `AtMostOnce` because a general server declaration does not
+prove that its call is read-only or idempotent. The handler calls `tools/call`
+with the original server name and exact JSON object as `arguments`.
 
-`recall` searches history, memory, and retained content by text, source, kind,
-identity, or time. It returns exact records or references with a continuation
-cursor when the result is incomplete.
+The decoder accepts MCP text and image content. Text parts retain order. Text
+that exceeds the inline bound becomes a digest-addressed reference. Images use
+an image media type, valid base64, an 8 MiB decoded bound, and the configured
+referenced-content bound. Object `structuredContent` is retained as exact JSON
+text after ordinary content. An empty result becomes `{}`.
 
-Results use the canonical order history, memory, then content. The first page
-fixes one high-water position per scope. A later assigned position does not
-enter that search or displace an earlier retained row. Current memory can still
-be revised or retired between pages; each page reports the retained state it
-read. The opaque cursor is bound to the complete filter and cannot be reused
-with a changed filter. Each item reports bounded sources, a stable content
-identity when content is available, and one exactness value: `exact`,
-`reference`, `summary`, or `unavailable`.
+`isError: true` produces `Failed`. A valid ordinary result produces `Returned`.
+A result shape that cannot be retained exactly produces `Unknown`. An expired
+Streamable HTTP session produces `Refused` for that call and initializes a new
+session before a later call.
 
-The adapter reduces page size to fit the action-result limit. If one remaining
-value is too large, it returns that item's metadata and an explicit reference
-delivery instead of pretending the content was returned. If even that metadata
-cannot fit, it refuses.
+## Stdio Transport
 
-### Reminders
+Stdio starts the configured executable directly and writes newline-delimited
+JSON-RPC 2.0 to stdin. One reader routes response identifiers from stdout. Raw
+writes are serialized, and stderr is drained independently.
 
-A reminder is durable self-authored content for later delivery as an input to
-its originating thread. `remind` accepts bounded content and a schedule and
-returns a stable reminder identity. Galatea records the creation point; the
-model does not provide an identity or source.
+Each message has a configured byte limit. A call deadline closes the transport,
+releasing its reader, pending calls, and child process. Disposal terminates the
+process tree and waits for the root process.
 
-A schedule is one-time or recurring. A one-time schedule names an absolute
-instant; a relative delay is resolved to one when the reminder is accepted. A
-recurring schedule distinguishes an elapsed interval from a calendar rule. A
-calendar rule includes its time zone and how skipped or repeated local times
-are resolved.
+## Streamable HTTP Transport
 
-`remind` accepts one JSON object. Times are Unix milliseconds except for the
-calendar's local wall-clock anchor:
+Streamable HTTP sends one POST per JSON-RPC request. It accepts JSON and SSE
+responses, sends `MCP-Protocol-Version`, and retains one validated
+`Mcp-Session-Id`. Owner calls are ordered so session assignment is deterministic.
 
-```json
-{"content":"submit the report","schedule":{"kind":"absolute","at":1786032000000}}
-{"content":"check the job","schedule":{"kind":"relative","after_ms":600000}}
-{"content":"take a break","schedule":{"kind":"elapsed","every_ms":3600000}}
-{"content":"monthly review","schedule":{"kind":"calendar","first_local":"2026-08-07T09:00:00.000","time_zone":"Asia/Shanghai","months":1,"days":0,"skipped":"offset_after","repeated":"earlier"}}
-```
+Response bodies and SSE events use the configured byte bound. Redirects and
+cookies are disabled. Server `ping` requests receive a protocol response;
+unsupported reverse requests receive a JSON-RPC error. Each call has its own
+deadline and response disposal boundary.
 
-Calendar anchors have millisecond precision and no UTC offset. `months` and
-`days` are non-negative and cannot both be zero. Each sequence is computed from
-the original anchor. `offset_before` or `offset_after` selects the offset used
-before or after a skipped local time. `earlier` or `later` selects the UTC
-instant for a repeated local time. Elapsed recurrence is anchored at
-acceptance plus one interval; delayed delivery never shifts later sequences.
+## Console Replies
 
-When a reminder is due, Galatea records one ordinary input containing its
-content, reminder identity, occurrence sequence, scheduled time, and delivery
-time. The earlier agent authored the content; the clock admits it as a
-reminder-sourced input.
+`Reply` resolves to the console handler with `AtMostOnce`. The handler requires
+text content and writes one JSONL object containing the operation's global
+position and reply text. It flushes stdout before returning `Returned None`, so
+the acknowledgment settles without another model event.
 
-For every active recurring reminder, Galatea records the next sequence and its
-resolved UTC instant. Once recorded, that next instant is not recomputed. When
-the reminder is checked after several additional sequences have become due,
-Galatea resolves and retains one range with its first and last sequence, count,
-and endpoint instants. Its stable occurrence identity is derived from the
-reminder and first sequence. At most one occurrence of the same reminder
-remains pending while later due work stays in a retained range.
+## Trust Boundary
 
-`cancel_reminder` prevents undelivered future occurrences. Accepted inputs and
-history remain. Cancelling a known inactive reminder is a no-op. `status` shows
-active reminders. Changing or snoozing a reminder cancels the old reminder and
-creates a new one.
-
-```json
-{"reminder_id":"reminder_<digest>"}
-```
-
-Both commands return the stable `reminder_id` and a bounded status. Their
-effect and recovery result share one atomic journal, so recovery never repeats
-an uncertain state-tool invocation.
-
-## Local Tools
-
-### `open`
-
-The local-file `open` contract accepts one path:
-
-```json
-{"path":"relative/or/absolute/path"}
-```
-
-It resolves the path against the working directory recorded with the action
-and captures one bounded regular-file value. The result names its normalized
-path, SHA-256 digest, media type, byte length, and delivery form. Strict UTF-8
-may be returned inline. Other bytes use an exact retained `ContentRef`.
-
-Supported images are returned as native media. Directories and special files
-are refused. A later path change cannot alter the captured result. OCR,
-transcription, conversion, summarization, and URL fetching use separate tools.
-
-### `search`
-
-`search` performs bounded path-name or strict UTF-8 text discovery below one
-validated directory:
-
-```json
-{"path":".","mode":"text","query":"needle","page_size":8,"continuation":"opaque-cursor"}
-```
-
-`path`, `mode`, `page_size`, and `continuation` are optional. Results have
-stable ordering, bounded previews, completion state, explicit skipped counts,
-and an exclusive continuation cursor. The cursor binds the root, mode, query,
-and complete bounded scan. A changed scan refuses the next page instead of
-silently skipping or duplicating a hit. Detected links and configured excluded
-descendants are never followed.
-
-Search hits identify candidates. `open` captures an exact view.
-
-### `apply_patch`
-
-`apply_patch` accepts bounded create, update, and delete changes. An update
-uses a lowercase SHA-256 `expected_digest` and ordered exact hunks:
-
-```json
-{"changes":[{"operation":"update","path":"note.txt","expected_digest":"<sha256>","hunks":[{"offset":0,"old":"before","new":"after"}]}]}
-```
-
-Each `offset` is a zero-based UTF-8 byte offset in the original file. The
-adapter validates all paths, source digests, destinations, and hunks, then
-durably stages every created or updated value before the first external write.
-It performs no fuzzy match or hidden formatting.
-
-Some multi-file changes cannot be atomic against other writers. If proof is
-lost after writing starts, the invocation outcome is uncertain and retains
-available evidence. Recovery inspects the same targets and never repeats the
-patch.
-
-The implemented local-file adapter is explicitly `unconfined`. Root,
-exclusion, path, and detected-link checks are permissions, not operating-system
-confinement. Every tool description and result reports this mode.
-
-### `shell`
-
-`shell` starts and interacts with commands. A command that outlives one call is
-a running tool with a stable handle. See [Shell](shell.md).
-
-All operations use one strict contract:
-
-```json
-{"operation":"run","command":"make test","cwd":".","wait_ms":1000,"terminal":false}
-{"operation":"interact","session":"session_...","input":"yes\n","eof":false,"wait_ms":1000}
-{"operation":"terminate","session":"session_...","wait_ms":3000}
-```
-
-Input is encoded as exact UTF-8 with no implicit newline. The implemented
-adapter reports `mode: "unconfined"` and `transport: "pipe"` in every result.
-It refuses `terminal: true` before launch. Output state and command state are
-independent; retained-prefix loss always records the first missing byte.
-
-## Related Notes
-
-- [State, Memory, and Context](memory.md) defines state inspection and context.
-- [Subagents](subagents.md) defines the baseline subagent tool.
-- [Layout and Configuration](layout-and-config.md) defines publication,
-  credentials, and limits.
-- [Sandbox Boundary](sandbox.md) defines confinement separately from
-  permission.
+Tool inputs, declarations, results, files, process output, and peer content are
+untrusted bytes. Each adapter uses strict bounded decoders and keeps source
+identity in durable history. Configuration grants the adapter its effective
+host authority. Deployment guidance is in
+[Process and Network Boundary](sandbox.md).
