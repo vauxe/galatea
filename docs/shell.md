@@ -1,164 +1,112 @@
 # Shell
 
-`shell` runs short commands and controls commands that continue after the first
-tool call.
+`shell` runs a command and controls it through a stable durable session handle.
+The current adapter is a Linux pipe adapter and is explicitly `unconfined`.
 
-The implemented adapter is a Linux durable-pipe adapter. It is
-explicitly `unconfined`. It creates a fresh process group with
-`/usr/bin/setsid`, makes the worker a Linux child subreaper, binds supervisor
-identity to stable `/proc` start ticks, and stores bounded session state beside
-the agent store. The subreaper adopts descendants that leave the original
-process group. The adapter refuses publication when that ownership boundary is
-unavailable at activation, and no command starts unless its worker establishes
-the subreaper boundary. It does not provide a PTY.
+## Activation Boundary
 
-The model sees one stable session handle. PIDs, panes, containers, and backend
-execution IDs remain implementation details.
+The adapter requires Linux or Android and `/usr/bin/setsid`. Configuration
+selects one existing absolute interpreter program and a fixed argument prefix.
+Each `run` appends the command as the final argument.
+
+The configured local root and exclusions govern the starting working
+directory. The command itself runs with the host process's filesystem, process,
+environment, and network authority. The adapter provides pipes rather than a
+terminal.
+
+Every command has a supervisor process. The supervisor starts a fresh process
+group through `setsid`, enables Linux child-subreaper behavior, and tracks its
+process identity with PID plus `/proc` start ticks. It controls the root process
+and adopted descendants as one owned process set.
 
 ## Operations
 
-- **run** starts one command through the configured interpreter;
-- **interact** sends exact input, closes input, polls, or waits for new output;
-- **terminate** asks the backend to stop the complete process set owned by the
-  session.
+The tool accepts three operations:
 
-Each run uses its thread's working directory unless another permitted directory
-is supplied. Terminal mode is requested only for programs that need a PTY and
-is refused before launch when unavailable.
+- `run` starts one command with optional `cwd` and `wait_ms`;
+- `interact` sends exact UTF-8 input, closes stdin with `eof`, polls, or waits
+  for output or a terminal state;
+- `terminate` requests termination of the owned process set and optionally
+  waits for the observed state.
 
-An interaction wait bounds the current tool call; session state governs the
-command lifetime. A zero wait polls immediately. Input is sent byte for byte,
-including whether it ends with a newline.
+`wait_ms` bounds one tool call. A zero value polls immediately. A session can
+continue after a call returns. Each `run` starts a fresh interpreter process;
+interpreter variables and `cd` state remain within that session. A long-lived
+REPL, debugger, or server stays addressable through its handle.
 
-## Command State
+The pipe adapter accepts `terminal: false`. Commands that require terminal
+semantics use another configured adapter.
 
-One interaction observes:
+## Durable Identity and Ordering
 
-- **running** with a session handle;
-- **exited** with an exit code;
-- **terminated**;
-- **lost** with a reason.
+The `run` operation identity deterministically derives the session handle. Each
+`interact` and `terminate` operation keeps its own stable identity. Session
+files under `store/shell-sessions/` contain the exact launch, worker identity,
+state, ordered requests, acknowledgments, output observations, and consumed
+output position.
 
-A non-zero exit code records an observed process exit. `lost` records that the
-backend cannot recover the command or establish how it ended.
+One client lock serializes control calls for a session. The supervisor processes
+request files in sequence and records one acknowledgment per operation
+identity. Repeating an already queued or acknowledged control operation cannot
+send its input or termination request a second time.
 
-Output capture is separate:
+## State and Evidence
 
-- **complete** means every byte observed so far was retained;
-- **incomplete** records the first missing byte and reason.
+Every result reports one command state:
 
-Complete capture says nothing about output a running command may produce
-later. Once loss occurs, later observations keep it visible.
+| state | meaning |
+|---|---|
+| `running` | the owned process set may still run |
+| `exited` | the root process exited and ownership completed |
+| `terminated` | termination was requested and ownership completed |
+| `lost` | the adapter cannot prove the current process outcome or complete ownership |
 
-A confirmed running command is a running tool call. Once its handle is durably
-recorded, the launch invocation has `returned` and its settlement is
-`may_still_run`; later input, output, stop, and recovery address the recorded
-session. If the running handle cannot be recorded, the invocation is
-`uncertain` and settlement remains `may_still_run`.
+`exit_code` is reported when observed. `ownership_complete` records whether the
+supervisor proved that the owned process set and output pipes closed.
 
-`lost` describes a session that can no longer be recovered. It does not rewrite
-a previously returned invocation. Settlement remains `may_still_run` unless the
-backend proves that the complete owned process set stopped.
+Output capture has a separate state:
 
-## Sessions
+- `complete` retains every byte observed so far;
+- `incomplete` records the first missing byte and a bounded reason.
 
-Each run starts a fresh interpreter process. Interpreter variables, aliases,
-functions, and current directory do not leak into later runs. Filesystem and
-other external effects may persist. A command's `cd` does not change the
-thread's default working directory.
+Stdout and stderr are drained concurrently into one retained byte stream. The
+stream preserves the order in which the supervisor captured bytes. Each tool
+observation returns a bounded slice with `output_start`, `output_end`, and
+`more_output`.
 
-To preserve interpreter state, start a long-lived shell, REPL, debugger, or
-server and continue through its handle.
+Strict UTF-8 output may be returned inline. Binary or larger output becomes an
+exact content reference. The consumed position advances only after Runtime has
+a `Returned` observation for the operation that received the slice. Recovery
+therefore cannot silently skip accepted output.
 
-A session owns only resources its backend can identify and control:
+## Bounds and Stop Policy
 
-- one descendant process set, including reparented descendants;
-- pipes or a PTY;
-- retained output;
-- current command state;
-- committed output-consumption position.
+The activated worker applies finite bounds to command bytes, input bytes,
+retained output, one returned slice, wait time, session lifetime, control
+requests, and session count. Current host defaults include a 60-second maximum
+wait per call, a 24-hour session lifetime, 4,096 control requests per session,
+and 64 retained sessions.
 
-The run action keeps a broad filesystem and process scope while its process
-may still run. `interact` and `terminate` are short control operations on that
-already-authorized session. Their trusted request-specific scope is empty, and
-the durable worker orders them within the session. The open run action still
-blocks unrelated conflicting effects. The unconfined adapter assigns every run
-a broad conflict scope, so separate run actions serialize.
-
-An interpreter exit proves only that interpreter's state. Changing process
-group or session does not leave the Linux worker's descendant ownership.
-Settlement becomes `proven_stopped` only when the backend proves that the full
-owned descendant set stopped. Work whose ownership was lost remains
-`may_still_run` and retains its conflict scope.
-
-Each session has finite lifetime, retained output, interaction, and termination
-limits. Reaching a limit follows the configured stop or capture policy. Failure
-to prove termination leaves the session `lost` and settlement
-`may_still_run`; the process is never silently forgotten.
-
-## Output
-
-The backend drains command output into durable bounded storage without waiting
-for the model to poll.
-
-Retained output:
-
-- preserves the byte order observed by the backend;
-- survives the restarts covered by the adapter's recovery contract;
-- advances its consumption position only after the corresponding result is
-  accepted;
-- represents truncation as explicit loss.
-
-Pipe mode may merge stdout and stderr in observed order but cannot claim causal
-order between the two operating-system streams. Terminal mode has one PTY
-stream.
-
-Bounded valid text may be returned directly. Binary or larger output uses an
-exact content reference. Output is evidence. The model receives it only when
-selected for context, and goal completion requires separate evidence or
-judgment.
-
-## Events and Waiting
-
-When a running session exits, terminates, or becomes lost, the adapter emits
-one sourced event. The event identifies the session and state; retained output
-loads only when selected.
-
-This lets the agent react without model polling. Recovery may reproduce the
-same event identity but cannot create a second logical event. Output alone does
-not create an event unless the agent asked to wait for it.
+Reaching the retained-output bound changes capture state to `incomplete` while
+the supervisor continues to control the process. Reaching session lifetime
+starts termination. The supervisor sends a graceful signal first, escalates to
+a kill signal, and records `lost` if complete termination cannot be proved.
 
 ## Recovery
 
-Launch, input, and termination are non-repeatable by default. Before backend
-I/O, each call records:
+The shell handler uses `AtMostOnce` and implements reconciliation:
 
-- a stable identity;
-- the exact request;
-- current session state;
-- adapter and recovery behavior;
-- permission, conflicts, and reserved resources.
+- a repeated launch derives the same session and reads its durable snapshot;
+- an acknowledged input or termination returns the resulting snapshot;
+- a queued control request remains tied to the same operation identity;
+- an absent control request can be enqueued once;
+- missing or mismatched ownership evidence returns an uncertain result.
 
-Recovery addresses the same backend resource and retained output. Seeing a PID
-alone does not prove identity; the backend must bind its private process
-identity to the Galatea session.
-
-After interruption:
-
-- a confirmed running session restores the same handle;
-- a confirmed terminal session returns remaining retained output;
-- confirmed inability to recover returns `lost`;
-- missing proof before session transfer leaves launch `uncertain` and
-  settlement `may_still_run`.
-
-Recovery never launches a replacement, invents an exit code, or skips accepted
-output. A call may be retried only when the backend can deduplicate its stable
-identity or prove that repetition is safe.
-
-## Scope
-
-The minimal shell exposes a stable session handle, retained stream output,
-input, and termination through pipe or terminal mode.
+Runtime records an attempt before invoking the handler. On restart it gives the
+same operation and identity to reconciliation. A conclusive snapshot settles
+the operation. A bounded Runtime deadline can end the current wait while the
+durable supervisor continues enforcing its own session bounds; the operation
+remains available for later reconciliation.
 
 [Tool Interface](tool-interface.md) defines the common lifecycle.
-[Sandbox Boundary](sandbox.md) defines confinement separately.
+[Process and Network Boundary](sandbox.md) defines host authority.

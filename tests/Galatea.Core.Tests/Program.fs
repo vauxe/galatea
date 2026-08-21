@@ -17,7 +17,7 @@ let main argv =
                 [ PropertyTests.tests
                   DomainTests.tests
                   ReminderTests.tests
-                  LimitTests.tests
                   StateTests.tests
+                  DecisionTests.tests
                   TransitionTests.tests
                   ContextTests.tests ])

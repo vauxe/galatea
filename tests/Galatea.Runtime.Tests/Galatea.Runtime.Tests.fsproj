@@ -10,21 +10,16 @@
     <Compile Include="..\TestSupport.fs">
       <Link>TestSupport.fs</Link>
     </Compile>
-    <Compile Include="SchemaTests.fs" />
-    <Compile Include="ContentTests.fs" />
-    <Compile Include="AdmissionTests.fs" />
-    <Compile Include="FiniteLimitTests.fs" />
-    <Compile Include="SchedulerTests.fs" />
-    <Compile Include="CommitTests.fs" />
-    <Compile Include="RecallTests.fs" />
-    <Compile Include="RetentionTests.fs" />
-    <Compile Include="LoopTests.fs" />
-    <Compile Include="OperationTests.fs" />
+    <Compile Include="TypedSchemaTests.fs" />
+    <Compile Include="AgentStoreTests.fs" />
+    <Compile Include="AgentContentStoreTests.fs" />
+    <Compile Include="AgentRetentionTests.fs" />
     <Compile Include="BackupTests.fs" />
-    <Compile Include="SubagentRecordTests.fs" />
-    <Compile Include="ReminderTests.fs" />
-    <Compile Include="DispatcherTests.fs" />
-    <Compile Include="ToolTests.fs" />
+    <Compile Include="AgentSessionTests.fs" />
+    <Compile Include="AgentHistoryTests.fs" />
+    <Compile Include="AgentInspectionTests.fs" />
+    <Compile Include="AgentRecallTests.fs" />
+    <Compile Include="AgentLoopTests.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -94,12 +94,6 @@ type ReminderScheduleRequest =
     | Calendar of ReminderCalendarRule
 
 [<RequireQualifiedAccess>]
-type ReminderScheduleKind =
-    | OneTime
-    | Elapsed
-    | Calendar
-
-[<RequireQualifiedAccess>]
 type ReminderScheduleError =
     | InvalidDelay
     | InvalidInterval
@@ -116,35 +110,6 @@ type ReminderSchedule =
     | OneTimeSchedule of Instant
     | ElapsedSchedule of first: Instant * intervalMilliseconds: int64
     | CalendarSchedule of ReminderCalendarRule
-
-type ReminderDueRange =
-    private
-        { firstSequenceValue: int64
-          lastSequenceValue: int64
-          countValue: int64
-          firstScheduledAtValue: Instant
-          lastScheduledAtValue: Instant }
-
-[<RequireQualifiedAccess>]
-type ReminderDueRangeError = InvalidRange
-
-module ReminderDueRange =
-    let tryCreate firstSequence lastSequence firstScheduledAt lastScheduledAt =
-        if firstSequence <= 0L || lastSequence < firstSequence then
-            Error ReminderDueRangeError.InvalidRange
-        else
-            Ok
-                { firstSequenceValue = firstSequence
-                  lastSequenceValue = lastSequence
-                  countValue = lastSequence - firstSequence + 1L
-                  firstScheduledAtValue = firstScheduledAt
-                  lastScheduledAtValue = lastScheduledAt }
-
-    let firstSequence range = range.firstSequenceValue
-    let lastSequence range = range.lastSequenceValue
-    let count range = range.countValue
-    let firstScheduledAt range = range.firstScheduledAtValue
-    let lastScheduledAt range = range.lastScheduledAtValue
 
 module ReminderSchedule =
 
@@ -183,27 +148,6 @@ module ReminderSchedule =
             |> Option.map (fun first -> ElapsedSchedule(first, interval))
             |> resultOfOption ReminderScheduleError.InstantOverflow
         | ReminderScheduleRequest.Calendar rule -> Ok(CalendarSchedule rule)
-
-    let kind =
-        function
-        | OneTimeSchedule _ -> ReminderScheduleKind.OneTime
-        | ElapsedSchedule _ -> ReminderScheduleKind.Elapsed
-        | CalendarSchedule _ -> ReminderScheduleKind.Calendar
-
-    let oneTimeAt =
-        function
-        | OneTimeSchedule value -> Some value
-        | _ -> None
-
-    let elapsed =
-        function
-        | ElapsedSchedule(first, interval) -> Some(first, interval)
-        | _ -> None
-
-    let calendar =
-        function
-        | CalendarSchedule rule -> Some rule
-        | _ -> None
 
     let private calendarLocal rule sequence =
         let multiplier = sequence - 1L
@@ -293,61 +237,3 @@ module ReminderSchedule =
                 calendarLocal rule sequence
                 |> Option.map (calendarInstant rule >> Result.map Some)
                 |> Option.defaultValue (Ok None)
-
-    let private atOrBefore (Instant candidate) (Instant now) = candidate <= now
-
-    let dueRange schedule firstSequence now =
-        if firstSequence <= 0L then
-            Error ReminderOccurrenceResolutionError.InvalidSequence
-        else
-            let rec lastDue low high =
-                if high - low <= 1L then
-                    Ok low
-                else
-                    let middle = low + (high - low) / 2L
-
-                    match tryOccurrence schedule middle with
-                    | Error failure -> Error failure
-                    | Ok(Some at) when atOrBefore at now -> lastDue middle high
-                    | Ok _ -> lastDue low middle
-
-            let rec findUpper low high =
-                match tryOccurrence schedule high with
-                | Error failure -> Error failure
-                | Ok(Some at) when atOrBefore at now && high = Int64.MaxValue -> Ok high
-                | Ok(Some at) when atOrBefore at now ->
-                    let width = high - firstSequence + 1L
-
-                    let next =
-                        if width > Int64.MaxValue - high then
-                            Int64.MaxValue
-                        else
-                            high + width
-
-                    findUpper high next
-                | Ok _ -> lastDue low high
-
-            match tryOccurrence schedule firstSequence with
-            | Error failure -> Error failure
-            | Ok None -> Ok None
-            | Ok(Some firstAt) when not (atOrBefore firstAt now) -> Ok None
-            | Ok(Some firstAt) ->
-                let last =
-                    if firstSequence = Int64.MaxValue then
-                        Ok firstSequence
-                    else
-                        findUpper firstSequence (firstSequence + 1L)
-
-                last
-                |> Result.bind (fun lastSequence ->
-                    tryOccurrence schedule lastSequence
-                    |> Result.map (fun lastAt ->
-                        let resolvedLast =
-                            lastAt
-                            |> Option.defaultWith (fun () ->
-                                invalidOp "a due reminder range ended without an occurrence")
-
-                        ReminderDueRange.tryCreate firstSequence lastSequence firstAt resolvedLast
-                        |> Result.defaultWith (fun failure ->
-                            invalidOp (sprintf "a resolved reminder range is invalid: %A" failure))
-                        |> Some))

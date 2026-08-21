@@ -1,19 +1,12 @@
 namespace Galatea.App
 
 open System
-open System.IO
-open System.Diagnostics
-open System.Collections.Generic
 open System.Collections.Concurrent
-open System.Net.Http
-open System.Runtime.ExceptionServices
-open System.Text
+open System.Collections.Generic
+open System.IO
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
-open Galatea.Runtime
 
 module internal McpJsonRpcClient =
 
@@ -78,8 +71,7 @@ module internal McpJsonRpcClient =
                 | true, id ->
                     match root.TryGetProperty "error", root.TryGetProperty "result" with
                     | (true, error), (false, _) ->
-                        // The server is byte-untrusted: bound the error text (the success path caps content/
-                        // structuredContent; this error path must too) so a huge payload can't flood the ledger.
+                        // Bound protocol-error text just like successful content.
                         let raw = error.GetRawText()
 
                         let raw =

@@ -6,14 +6,12 @@
 
   <ItemGroup>
     <Compile Include="Primitives.fs" />
-    <Compile Include="Limits.fs" />
     <Compile Include="Identity.fs" />
     <Compile Include="Domain.fs" />
     <Compile Include="Reminders.fs" />
     <Compile Include="StateChanges.fs" />
     <Compile Include="CurrentViews.fs" />
-    <Compile Include="Proposal.fs" />
-    <Compile Include="ContextReads.fs" />
+    <Compile Include="Effects.fs" />
     <Compile Include="Transition.fs" />
     <Compile Include="ContextTypes.fs" />
     <Compile Include="Context.fs" />

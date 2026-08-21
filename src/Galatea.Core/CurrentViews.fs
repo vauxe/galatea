@@ -11,13 +11,6 @@ module internal BoundedMap =
 
         collect maximumItems Map.empty items
 
-[<RequireQualifiedAccess>]
-type CurrentStateRef =
-    | Profile
-    | Goal of GoalId
-    | Memory of MemoryItemId
-    | History of HistoryId
-
 type CurrentViewLimits = { maxGoals: int; maxMemoryItems: int }
 
 [<RequireQualifiedAccess>]
@@ -31,6 +24,8 @@ type CurrentViewsError =
     | LimitExceeded of CurrentViewCollection
     | DuplicateGoal of GoalId
     | DuplicateMemory of MemoryItemId
+    | GoalIdentityMismatch
+    | MemoryIdentityMismatch
 
 type CurrentViews =
     internal
@@ -79,6 +74,36 @@ module CurrentViews =
 
     let memories state =
         state.memoryValues |> Map.toList |> List.map snd
+
+    let contentReferences state =
+        [ yield! state |> profile |> Profile.content |> StateContent.references
+
+          for goal in goals state do
+              yield! goal |> Goal.content |> StateContent.references
+
+          for memory in memories state do
+              yield! memory |> Memory.body |> MemoryBody.content |> StateContent.references ]
+        |> List.distinct
+
+    let evidenceReferences state =
+        [ for goal in goals state do
+              match goal |> Goal.status |> GoalStatus.evidence with
+              | Some evidence -> yield! Evidence.references evidence
+              | None -> ()
+
+          for memory in memories state do
+              yield! memory |> Memory.body |> MemoryBody.evidence |> Evidence.references ]
+        |> List.distinct
+
+    let validate limits state =
+        tryCreate limits state.profileValue (goals state) (memories state)
+        |> Result.bind (fun rebuilt ->
+            if rebuilt.goalValues <> state.goalValues then
+                Error CurrentViewsError.GoalIdentityMismatch
+            elif rebuilt.memoryValues <> state.memoryValues then
+                Error CurrentViewsError.MemoryIdentityMismatch
+            else
+                Ok())
 
     let findGoal id state = Map.tryFind id state.goalValues
     let findMemory id state = Map.tryFind id state.memoryValues

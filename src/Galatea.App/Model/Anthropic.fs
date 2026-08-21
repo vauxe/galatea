@@ -11,28 +11,6 @@ module Anthropic =
 
     open ModelCommon
 
-    let private anthropicToolResultContent (blobs: ContentStore) (o: ToolOutcome) : Task<obj> =
-        task {
-            let content = ToolOutcome.project o
-
-            if
-                content
-                |> List.exists (function
-                    | Image _ -> true
-                    | Text _
-                    | Referenced _ -> false)
-            then
-                let! chunks =
-                    content
-                    |> List.map (partContent nativeText (anthropicImg blobs))
-                    |> List.toArray
-                    |> Task.WhenAll
-
-                return box (Array.concat chunks)
-            else
-                return box (Format.partsText content)
-        }
-
     type private AnthropicPart =
         | AnthropicText of string
         | AnthropicCall of id: string * name: string * arguments: string
@@ -56,20 +34,6 @@ module Anthropic =
         | Some caller when caller.ValueKind = JsonValueKind.Null -> ()
         | Some caller when caller.ValueKind = JsonValueKind.Object && strProp caller "type" "" = "direct" -> ()
         | _ -> invalidOp "Anthropic tool_use caller must be direct"
-
-    let private artifactBlocks (message: Message) : JsonElement[] option =
-        match message.artifact with
-        | None -> None
-        | Some artifact ->
-            try
-                use doc = JsonDocument.Parse artifact
-
-                if doc.RootElement.ValueKind = JsonValueKind.Array then
-                    Some [| for block in doc.RootElement.EnumerateArray() -> block.Clone() |]
-                else
-                    invalidOp "Anthropic continuation artifact must be a content array"
-            with :? JsonException ->
-                invalidOp "Anthropic continuation artifact is malformed"
 
     let private anthropicParts (blocks: seq<JsonElement>) =
         let parts =
@@ -111,125 +75,25 @@ module Anthropic =
 
         parts
 
-    let private acceptedParts content =
-        [ for part in content do
-              match part with
-              | MessagePart.Content(Text text) when text <> "" -> yield AnthropicText text
-              | MessagePart.Content(Text _) -> ()
-              | MessagePart.Content(Referenced reference) -> yield AnthropicText(ContentRef.render reference)
-              | MessagePart.Content(Image _) -> invalidOp "Anthropic cannot represent an assistant-authored image"
-              | MessagePart.ToolCall call ->
-                  let (ToolName name) = call.contract.name
-                  let (ToolArgs args) = call.args
-                  yield AnthropicCall("", name, args)
-              | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result" ]
-
-    let private semanticPart =
-        function
-        | AnthropicText text -> AnthropicText text
-        | AnthropicCall(_, name, arguments) -> AnthropicCall("", name, arguments)
-
-    let anthropicMessages (blobs: ContentStore) (recent: Message list) : Task<obj list> =
+    let anthropicMessages (blobs: BlobReader) (recent: Message list) : Task<obj list> =
         task {
             let partOf = partContent nativeText (anthropicImg blobs)
             let entries = Collections.Generic.List<string * obj[]>()
-            let callIds = Collections.Generic.Dictionary<ToolCallId, string>()
 
             for t in prepare recent do
                 match t.role with
                 | Agent ->
-                    let blocks = Collections.Generic.List<obj>()
-                    let semanticCalls = callsOf t.content
+                    let blocks =
+                        t.content
+                        |> List.map (function
+                            | Text text -> nativeText text
+                            | Referenced reference -> nativeText (ContentRef.render reference)
+                            | Image _ -> invalidOp "Anthropic cannot represent an assistant-authored image")
+                        |> List.toArray
 
-                    match artifactBlocks t with
-                    | Some wireBlocks ->
-                        let nativeParts = anthropicParts wireBlocks
-
-                        let nativeCalls =
-                            nativeParts
-                            |> List.choose (function
-                                | AnthropicCall(id, name, arguments) -> Some(id, name, arguments)
-                                | AnthropicText _ -> None)
-
-                        if semanticCalls.Length <> nativeCalls.Length then
-                            invalidOp "Anthropic continuation does not match the accepted tool calls"
-
-                        for (semanticId, expectedName, expectedArgs), (providerId, name, args) in
-                            List.zip semanticCalls nativeCalls do
-                            if name <> expectedName || args <> expectedArgs then
-                                invalidOp "Anthropic continuation does not match the accepted tool call"
-
-                            callIds.Add(semanticId, providerId)
-
-                        let expected = acceptedParts t.content
-                        let actual = nativeParts |> List.map semanticPart
-
-                        let explicitEmpty =
-                            expected = [ AnthropicText "(empty reply)" ] && List.isEmpty actual
-
-                        if not explicitEmpty && expected <> actual then
-                            invalidOp "Anthropic continuation does not match the accepted Agent content"
-
-                        for block in wireBlocks do
-                            blocks.Add(box block)
-
-                        if explicitEmpty then
-                            blocks.Add(nativeText "(empty reply)")
-                    | None ->
-                        for part in t.content do
-                            match part with
-                            | MessagePart.Content content ->
-                                let! rendered = partOf content
-
-                                for block in rendered do
-                                    blocks.Add block
-                            | MessagePart.ToolCall call ->
-                                let (ToolName name) = call.contract.name
-                                let (ToolArgs args) = call.args
-
-                                blocks.Add(
-                                    box
-                                        {| ``type`` = "tool_use"
-                                           id = wireId call.id
-                                           name = name
-                                           caller = {| ``type`` = "direct" |}
-                                           input = argsObj args |}
-                                )
-                            | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result"
-
-                    entries.Add("assistant", blocks.ToArray())
-                | Tool ->
-                    let trs = Collections.Generic.List<obj>()
-
-                    for id, o in resultsOf t.content do
-                        let! content = anthropicToolResultContent blobs o
-
-                        let toolUseId =
-                            match callIds.TryGetValue id with
-                            | true, value -> value
-                            | _ -> wireId id
-
-                        match o with
-                        | Returned _ ->
-                            trs.Add(
-                                box
-                                    {| ``type`` = "tool_result"
-                                       tool_use_id = toolUseId
-                                       content = content |}
-                            )
-                        | Refused _
-                        | Uncertain _ ->
-                            trs.Add(
-                                box
-                                    {| ``type`` = "tool_result"
-                                       tool_use_id = toolUseId
-                                       content = content
-                                       is_error = true |}
-                            )
-
-                    entries.Add("user", trs.ToArray())
+                    entries.Add("assistant", blocks)
                 | User _ ->
-                    let! parts = contentOf t.content |> List.map partOf |> List.toArray |> Task.WhenAll
+                    let! parts = t.content |> List.map partOf |> List.toArray |> Task.WhenAll
                     entries.Add("user", Array.concat parts)
 
             return
@@ -238,8 +102,8 @@ module Anthropic =
                 |> List.ofSeq
         }
 
-    let anthropicTools (catalog: ToolCatalogView) : obj[] =
-        catalog.tools
+    let anthropicTools (tools: ToolDefinition list) : obj[] =
+        tools
         |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
@@ -773,11 +637,11 @@ module Anthropic =
         (baseUrl: string)
         (key: string)
         (maxResponseBytes: int)
-        (blobs: ContentStore)
+        (blobs: BlobReader)
         (maxTokens: int)
         (reasoningEffort: string option)
         : ModelClient =
-        { binding = modelBinding "anthropic" model baseUrl key
+        { adapter = "anthropic"
           respond =
             fun prompt ct ->
                 task {
@@ -789,7 +653,7 @@ module Anthropic =
                             model
                             (renderSystem prompt)
                             msgs
-                            (anthropicTools prompt.catalog)
+                            (anthropicTools prompt.tools)
                             maxTokens
                             reasoningEffort
 

@@ -1,19 +1,15 @@
 namespace Galatea.App
 
 open System
-open System.IO
-open System.Diagnostics
 open System.Collections.Generic
-open System.Collections.Concurrent
+open System.IO
 open System.Net.Http
 open System.Runtime.ExceptionServices
 open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
-open Galatea.Runtime
 
 module internal McpHttpClient =
 

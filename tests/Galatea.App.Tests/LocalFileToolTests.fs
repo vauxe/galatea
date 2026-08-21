@@ -2,13 +2,11 @@ module Galatea.App.LocalFileToolTests
 
 open System
 open System.IO
-open System.Text.Json
 open System.Threading
 open Expecto
 open Galatea.App
 open Galatea.Core
 open Galatea.Runtime
-open Microsoft.Data.Sqlite
 
 let private requireOk label =
     function
@@ -244,441 +242,183 @@ let ``apply_patch validates all work and exposes partial uncertainty`` () =
         [ LocalPatchObservedState.Intended; LocalPatchObservedState.Original ]
         "reconciliation identifies the exact intended and original values"
 
-let private targetContentLimits: ContentLimits =
-    { maxParts = 8
-      maxInlineUtf8Bytes = 16_384L
-      maxReferencedBytes = 65_536L
-      maxPreviewUtf8Bytes = 1024L }
-
-let private targetStateLimits =
-    StateLimits.tryCreate targetContentLimits { maxGoals = 8; maxMemoryItems = 8 } 8
-    |> requireOk "state limits"
-
-let private targetAdmissionLimits =
-    AdmissionLimits.tryCreate targetContentLimits 16 8 10_000_000L 100_000L
-    |> requireOk "admission limits"
-
-let private targetThreadLimits =
-    ThreadLimits.tryCreate 4096L 10_000_000L |> requireOk "thread limits"
-
-let private resourceLimit maximum protectedUnits =
-    ResourceLimit.tryCreate maximum protectedUnits |> requireOk "resource limit"
-
-let private modelResources =
-    ModelResourceLimits.tryCreate
-        (resourceLimit 100_000_000L 1_000_000L)
-        (resourceLimit 3_600_000L 600_000L)
-        (resourceLimit 100L 16L)
-        (resourceLimit 100_000_000L 1_000_000L)
-        60_000L
-        100_000L
-        8L
-    |> requireOk "model resources"
-
-let private actionResources =
-    ActionResourceLimits.tryCreate
-        (resourceLimit 100_000_000L 1_000_000L)
-        (resourceLimit 3_600_000L 600_000L)
-        (resourceLimit 100L 16L)
-        (resourceLimit 100_000_000L 1_000_000L)
-        60_000L
-        100_000L
-    |> requireOk "action resources"
-
-let private localAttemptLimits =
-    ActionAttemptLimits.tryCreate 8192L 4096L 2L 1L
-    |> requireOk "action attempt limits"
-
-let private localReservation =
-    ActionReservation.tryCreate 65_536L 16_384L 16_384L
-    |> requireOk "action reservation"
-
-let private exact maximum value =
-    ExactText.tryCreate maximum value |> requireOk "exact text"
-
-let private nonBlank value =
-    exact 4096L value |> NonBlankText.tryCreate |> requireOk "non-blank text"
-
-let private targetContent value =
-    [ AgentContent.Text(exact targetContentLimits.maxInlineUtf8Bytes value) ]
-    |> StateContent.tryCreate targetContentLimits
-    |> requireOk "state content"
-
-let private createTargetAgent directory workingDirectory =
-    let creation: AgentCreation =
-        { seed = exact 4096L "Be exact."
-          seedSource = nonBlank "/agent/seed.md"
-          defaultWorkingDirectory = nonBlank workingDirectory
-          createdAt = Instant 1L
-          contentLimits = targetContentLimits }
-
-    Agent.create directory creation |> requireOk "agent creation"
-
-let private inputSource =
-    EventSource.tryCreate "test-ingress" "local-tools" None
-    |> requireOk "event source"
-
-let private admitTargetInput agent =
-    let occurrence: EventOccurrence =
-        { upstreamIdentity = UpstreamIdentity.tryCreate "local-tool-input" |> requireOk "upstream identity"
-          thread = Agent.defaultThread agent
-          source = inputSource
-          kind = EventKind.Input
-          content = [ AgentContent.Text(exact 4096L "inspect the file") ]
-          admittedAt = Instant 10L }
-
-    Admission.admit targetAdmissionLimits agent occurrence
-    |> requireOk "event admission"
-    |> AdmissionResult.event
-
-let private contract name registry =
-    ToolRegistry.publications registry
-    |> List.find (fun publication ->
-        publication
-        |> ToolPublication.contract
-        |> ToolContractKey.name
-        |> NonBlankText.text
-        |> ExactText.value
-        |> fun value -> String.Equals(value, name, StringComparison.Ordinal))
-    |> ToolPublication.contract
-
-let private targetContext agent registry event =
-    let pending =
-        State.readPending targetStateLimits agent (AgentEvent.id event)
-        |> requireOk "pending state"
-
-    let capabilities =
-        ToolRegistry.capabilities registry
-        |> ContextCapabilities.create Revision.initial
-
-    let required =
-        RequiredContextItem.create
-            (RequiredContextRef.Limit(ProposalItemName.tryCreate "local-tool-limit" |> requireOk "limit name"))
-            Revision.initial
-            (targetContent "local work is bounded")
-
-    let policy =
-        SelectionPolicy.tryCreate
-            (nonBlank "ordered local context")
-            [ CandidateKind.Goal; CandidateKind.History; CandidateKind.Memory ]
-        |> requireOk "selection policy"
-
-    let emptyPage kind =
-        CandidatePage.tryCreate 0 kind [] None |> requireOk "empty page"
-
-    let request =
-        ContextRequest.tryCreate
-            1
-            (targetContent "make one local observation")
-            (targetContent "return one unconditional tool action")
-            (PendingState.thread pending)
-            (PendingState.views pending)
-            (PendingState.event pending)
-            capabilities
-            [ required ]
-            policy
-            [ emptyPage CandidateKind.Goal
-              emptyPage CandidateKind.History
-              emptyPage CandidateKind.Memory ]
-        |> requireOk "context request"
-
-    ContextCapacity.tryCreate 1_000_000L 200_000L 100_000L 100_000L 32
-    |> requireOk "context capacity"
-    |> fun capacity -> Context.build capacity request
-    |> requireOk "model context"
-
-let private commitLocalAction agent registry event tool input =
-    let call =
-        ModelCall.record
-            targetStateLimits
-            (ModelCallCapacity.tryCreate 10_000_000L modelResources
-             |> requireOk "model-call capacity")
-            agent
-            (Instant 11L)
-            (targetContext agent registry event)
-        |> requireOk "model call"
-        |> ModelCallRecord.call
-
-    let proposal =
-        Proposal.tryCreate
-            { maxStateChanges = 0; maxActions = 1 }
-            []
-            [ ToolRequest.create tool (targetContent input) |> ActionIntent.ToolCall ]
-        |> requireOk "proposal"
-
-    TransitionCommit.commit targetStateLimits (Instant 12L) call proposal
-    |> requireOk "transition commit"
-    |> ValidatedTransition.actions
-    |> List.exactlyOne
-    |> ValidatedAction.id
-
-let private acquire agent =
-    Dispatcher.acquire
-        agent
-        (DispatcherOwner.tryCreate "local-tool-test" |> requireOk "dispatcher owner")
-        CancellationToken.None
-    |> fun work -> work.GetAwaiter().GetResult()
-    |> requireOk "dispatcher acquisition"
-
-let private pendingOperationEvent agent =
-    let builder = SqliteConnectionStringBuilder()
-    builder.DataSource <- Store.databasePath (Agent.store agent)
-    builder.Mode <- SqliteOpenMode.ReadOnly
-    builder.Pooling <- false
-    use connection = new SqliteConnection(builder.ToString())
-    connection.Open()
-    use command = connection.CreateCommand()
-
-    command.CommandText <-
-        "SELECT event_id FROM events WHERE kind = 'operation_change' AND status = 'pending' ORDER BY admission_position LIMIT 1;"
-
-    let eventId =
-        match command.ExecuteScalar() with
-        | :? string as value -> EventId.tryParse value |> requireOk "operation event identity"
-        | _ -> failtest "local tool did not create an operation event"
-
-    State.readPending targetStateLimits agent eventId
-    |> requireOk "operation event"
-    |> PendingState.event
-
-let ``target local tools use the committed working directory and generic lifecycle`` () =
+let ``local tools use the working directory committed with the call`` () =
     let root = tempRoot ()
     let first = Path.Combine(root, "first")
     let second = Path.Combine(root, "second")
+    let storeDirectory = Path.Combine(root, "agent-store")
     Directory.CreateDirectory first |> ignore
     Directory.CreateDirectory second |> ignore
     File.WriteAllText(Path.Combine(first, "value.txt"), "from-first")
-    let binary = [| 0uy; 255uy; 1uy |]
-    File.WriteAllBytes(Path.Combine(first, "value.bin"), binary)
     File.WriteAllText(Path.Combine(second, "value.txt"), "from-second")
-    File.WriteAllBytes(Path.Combine(second, "value.bin"), binary)
-    let agentDirectory = Path.Combine(tempRoot (), "agent")
-    let agent = createTargetAgent agentDirectory first
 
-    let localAuthority =
-        LocalAuthority.tryCreate root [ agentDirectory ] |> requireOk "local authority"
+    let resolved =
+        LimitWiring.resolveLimits HostConfig.defaults |> requireOk "resolved limits"
+
+    let exact maximum value =
+        ExactText.tryCreate maximum value |> requireOk "exact text"
+
+    let stateContent value =
+        StateContent.tryCreate resolved.content [ AgentContent.Text(exact resolved.content.maxInlineUtf8Bytes value) ]
+        |> requireOk "state content"
+
+    let workingDirectory value =
+        exact 16_384L value |> NonBlankText.tryCreate |> requireOk "working directory"
+
+    use store =
+        AgentSession.create
+            HostConfig.defaults.maximumThreads
+            storeDirectory
+            (exact resolved.content.maxInlineUtf8Bytes "seed")
+            (workingDirectory first)
+            (Instant 1L)
+            resolved.content
+        |> requireOk "agent store"
+
+    let authority =
+        LocalAuthority.tryCreate root [ storeDirectory ] |> requireOk "local authority"
+
+    let mutable now = 10L
+
+    let clock () =
+        now <- now + 1L
+        now
 
     let registrations =
-        LocalTools.create
-            limits
-            targetStateLimits
-            localAuthority
-            agent
-            localAttemptLimits
-            actionResources
-            localReservation
-        |> requireOk "local registrations"
+        LocalTools.create limits resolved.content authority clock store
+        |> requireOk "local tools"
 
     let registry =
-        ToolRegistry.tryCreate
-            (ToolPublicationLimits.tryCreate 1024L 16_384L |> requireOk "publication limits")
-            3
-            registrations
-        |> requireOk "local registry"
+        ToolRegistry.tryCreate 3 resolved.maximumToolDescriptionBytes resolved.maximumToolSchemaBytes registrations
+        |> requireOk "tool registry"
 
-    Expect.equal (ToolRegistry.publications registry |> List.length) 3 "all baseline local file tools publish"
+    let openContract =
+        ToolRegistry.publications registry
+        |> List.find (fun publication ->
+            publication
+            |> ToolPublication.contract
+            |> ToolContractKey.name
+            |> NonBlankText.text
+            |> ExactText.value
+            |> (=) "open")
+        |> ToolPublication.contract
 
-    ToolRegistry.publications registry
-    |> List.iter (fun publication ->
-        Expect.stringContains
-            (publication |> ToolPublication.description |> ExactText.value)
-            "UNCONFINED"
-            "each local tool states its execution mode")
+    let state =
+        AgentSession.read HostConfig.defaults.maximumThreads resolved.currentViews store
+        |> requireOk "state"
 
-    let policy name =
-        let key = contract name registry
+    let thread = AgentState.defaultThread state
 
-        ToolRegistry.resolve key registry
-        |> Option.defaultWith (fun () -> failtestf "%s has no binding" name)
-        |> ToolBinding.contract
-        |> ToolContract.policy
+    let eventId =
+        EventId.derive [ "local-tools"; Guid.NewGuid().ToString("N") ]
+        |> requireOk "event id"
 
-    Expect.equal (policy "open" |> ToolPolicy.effect) ActionEffectKind.ReadOnly "open is host-owned read-only policy"
+    let source = EventSource.tryCreate "test" "input" None |> requireOk "event source"
 
-    Expect.equal
-        (policy "apply_patch" |> ToolPolicy.effect)
-        ActionEffectKind.Mutating
-        "apply_patch is host-owned mutating policy"
-
-    Expect.isTrue
-        (policy "apply_patch" |> ToolPolicy.conflicts |> ConflictScope.isBroad)
-        "input-dependent external paths keep a broad conflict scope"
-
-    Expect.equal
-        (policy "apply_patch" |> ToolPolicy.recovery)
-        RecoveryRule.ReconcileOnly
-        "an uncertain patch is never repeated"
-
-    let openContract = contract "open" registry
-
-    let action =
-        commitLocalAction agent registry (admitTargetInput agent) openContract "{\"path\":\"value.txt\"}"
-
-    Thread.setWorkingDirectory targetThreadLimits agent (Agent.defaultThread agent) second
-    |> requireOk "working-directory change"
+    AgentInbox.admit
+        resolved.content
+        resolved.work
+        store
+        eventId
+        thread
+        source
+        EventKind.Input
+        (stateContent "open value.txt" |> StateContent.content)
+        (clock ())
+    |> requireOk "admit event"
     |> ignore
 
-    Expect.equal
-        (Operations.openWorkingDirectory agent action
-         |> requireOk "action working directory"
-         |> NonBlankText.text
-         |> ExactText.value)
-        first
-        "the committed action keeps its original working directory"
+    let toolCapabilities =
+        registry |> ToolRegistry.capabilities |> EffectCapabilities.values
 
-    AuthorityGate.setRestriction
-        agent
-        LocalTools.authority
-        RestrictionDecision.Allowed
-        (contentDigest (Text.Encoding.UTF8.GetBytes "local-policy"))
-        (Instant 20L)
-    |> requireOk "local authority restriction"
+    let capabilities =
+        EffectCapabilities.tryCreate
+            (4 + toolCapabilities.Length)
+            ([ EffectCapability.State
+               EffectCapability.Reply
+               EffectCapability.Reminder
+               EffectCapability.Continue ]
+             @ toolCapabilities)
+        |> requireOk "capabilities"
+
+    let contextSettings: AgentContextSettings =
+        { contentLimits = resolved.content
+          maximumUtf8Bytes = resolved.maximumContextUtf8Bytes
+          maximumHistoryFacts = resolved.maximumHistoryFacts
+          instruction = stateContent "decide"
+          decisionFormat = stateContent "return effects"
+          capabilities = capabilities }
+
+    let mutable modelCalls = 0
+
+    let model: AgentModel =
+        { adapter = "test-model"
+          decide =
+            fun _ _ _ ->
+                modelCalls <- modelCalls + 1
+
+                let effects =
+                    if modelCalls = 1 then
+                        [ Effect.CallTool(ToolRequest.create openContract (stateContent "{\"path\":\"value.txt\"}")) ]
+                    else
+                        []
+
+                Decision.tryCreate resolved.decision effects
+                |> requireOk "decision"
+                |> fun decision -> AgentModelResult.Decided(decision, [||])
+                |> System.Threading.Tasks.Task.FromResult }
+
+    let settings: AgentLoopSettings =
+        { contentLimits = resolved.content
+          viewLimits = resolved.currentViews
+          workLimits = resolved.work
+          decisionBlocker = None
+          modelAttemptTimeout = TimeSpan.FromMinutes 1.0
+          operationAttemptTimeout = TimeSpan.FromMinutes 1.0
+          clock = clock
+          buildContext =
+            fun current event -> AgentContext.build contextSettings store current event |> Result.mapError string
+          model = model
+          resolveEffect =
+            function
+            | Effect.CallTool request -> ToolRegistry.resolve (ToolRequest.contract request) registry
+            | _ -> None }
+
+    AgentLoop.advance settings store CancellationToken.None
+    |> _.GetAwaiter().GetResult()
+    |> requireOk "model step"
     |> ignore
 
-    let dispatcher = acquire agent
+    AgentSession.setWorkingDirectory thread (workingDirectory second) store
+    |> requireOk "change working directory"
+    |> ignore
 
-    try
-        let binding =
-            ToolRegistry.resolve openContract registry
-            |> Option.defaultWith (fun () -> failtest "open has no binding")
+    AgentLoop.advance settings store CancellationToken.None
+    |> _.GetAwaiter().GetResult()
+    |> requireOk "tool step"
+    |> ignore
 
-        let result =
-            ToolDispatch.execute
-                targetContentLimits
-                (fun () -> Instant 21L)
-                dispatcher
-                binding
-                action
-                CancellationToken.None
-            |> fun work -> work.GetAwaiter().GetResult()
-            |> requireOk "open dispatch"
+    AgentLoop.advance settings store CancellationToken.None
+    |> _.GetAwaiter().GetResult()
+    |> requireOk "observation step"
+    |> ignore
 
-        Expect.equal
-            (result |> ToolDispatchResult.state |> ActionState.invocation)
-            (Some InvocationOutcome.Returned)
-            "open settles through the generic action lifecycle"
+    let history =
+        AgentHistory.read resolved.content 16 (AgentState.agent state) thread store
+        |> requireOk "history"
 
-        let openEvent = pendingOperationEvent agent
+    let observed =
+        history.items
+        |> List.choose (fun candidate ->
+            match HistoryCandidate.kind candidate, HistoryCandidate.detail candidate with
+            | HistoryCandidateKind.Observation, HistoryDetail.Available content -> Some content
+            | _ -> None)
+        |> List.last
 
-        match AgentEvent.content openEvent with
-        | [ AgentContent.Text metadata; AgentContent.Text body ] ->
-            use document = JsonDocument.Parse(ExactText.value metadata)
-            Expect.equal (document.RootElement.GetProperty("mode").GetString()) "unconfined" "result mode is honest"
-            Expect.equal (ExactText.value body) "from-first" "dispatch uses the recorded directory, not the later one"
-        | content -> failtestf "unexpected open result content: %A" content
-
-        let binaryAction =
-            commitLocalAction agent registry openEvent openContract "{\"path\":\"value.bin\"}"
-
-        ToolDispatch.execute
-            targetContentLimits
-            (fun () -> Instant 22L)
-            dispatcher
-            binding
-            binaryAction
-            CancellationToken.None
-        |> fun work -> work.GetAwaiter().GetResult()
-        |> requireOk "binary open dispatch"
-        |> ignore
-
-        let binaryEvent = pendingOperationEvent agent
-
-        match AgentEvent.content binaryEvent with
-        | [ AgentContent.Text metadata; AgentContent.Reference reference ] ->
-            use document = JsonDocument.Parse(ExactText.value metadata)
-
-            Expect.equal
-                (document.RootElement.GetProperty("delivery").GetString())
-                "content_ref"
-                "binary bytes use an exact retained reference"
-
-            Expect.equal
-                (Content.read targetContentLimits.maxReferencedBytes (Agent.store agent) reference
-                 |> requireOk "retained binary content")
-                binary
-                "the retained reference resolves to the observed bytes"
-        | content -> failtestf "unexpected binary open result content: %A" content
-
-        let searchContract = contract "search" registry
-
-        let searchAction =
-            commitLocalAction
-                agent
-                registry
-                binaryEvent
-                searchContract
-                "{\"mode\":\"paths\",\"query\":\"value\",\"page_size\":1}"
-
-        let searchBinding =
-            ToolRegistry.resolve searchContract registry
-            |> Option.defaultWith (fun () -> failtest "search has no binding")
-
-        ToolDispatch.execute
-            targetContentLimits
-            (fun () -> Instant 23L)
-            dispatcher
-            searchBinding
-            searchAction
-            CancellationToken.None
-        |> fun work -> work.GetAwaiter().GetResult()
-        |> requireOk "search dispatch"
-        |> ignore
-
-        let searchEvent = pendingOperationEvent agent
-
-        match AgentEvent.content searchEvent with
-        | [ AgentContent.Text value ] ->
-            use document = JsonDocument.Parse(ExactText.value value)
-            Expect.equal (document.RootElement.GetProperty("hits").GetArrayLength()) 1 "search returns its bounded page"
-        | content -> failtestf "unexpected search result content: %A" content
-
-        Thread.setWorkingDirectory targetThreadLimits agent (Agent.defaultThread agent) first
-        |> requireOk "restore working directory"
-        |> ignore
-
-        let patchContract = contract "apply_patch" registry
-
-        let expected =
-            File.ReadAllBytes(Path.Combine(first, "value.txt"))
-            |> contentDigest
-            |> ContentDigest.toText
-
-        let patchInput =
-            sprintf
-                "{\"changes\":[{\"operation\":\"update\",\"path\":\"value.txt\",\"expected_digest\":\"%s\",\"hunks\":[{\"offset\":0,\"old\":\"from-first\",\"new\":\"patched\"}]}]}"
-                expected
-
-        let patchAction =
-            commitLocalAction agent registry searchEvent patchContract patchInput
-
-        let patchBinding =
-            ToolRegistry.resolve patchContract registry
-            |> Option.defaultWith (fun () -> failtest "apply_patch has no binding")
-
-        let patchDispatch =
-            ToolDispatch.execute
-                targetContentLimits
-                (fun () -> Instant 24L)
-                dispatcher
-                patchBinding
-                patchAction
-                CancellationToken.None
-            |> fun work -> work.GetAwaiter().GetResult()
-            |> requireOk "patch dispatch"
-
-        Expect.equal
-            (patchDispatch |> ToolDispatchResult.state |> ActionState.invocation)
-            (Some InvocationOutcome.Returned)
-            "apply_patch settles through the generic action lifecycle"
-
-        Expect.equal
-            (File.ReadAllText(Path.Combine(first, "value.txt")))
-            "patched"
-            "the committed patch effect is exact"
-    finally
-        Dispatcher.fence dispatcher
-        |> fun work -> work.GetAwaiter().GetResult()
-        |> requireOk "dispatcher fence"
+    match StateContent.content observed with
+    | [ AgentContent.Text _; AgentContent.Text body ] ->
+        Expect.equal (ExactText.value body) "from-first" "the call uses its immutable model context"
+    | content -> failtestf "unexpected open result: %A" content
 
 let tests =
     testList
@@ -695,5 +435,5 @@ let tests =
                     "apply_patch validates all work and exposes partial uncertainty"
                     ``apply_patch validates all work and exposes partial uncertainty``
                 testCase
-                    "target local tools use the committed working directory and generic lifecycle"
-                    ``target local tools use the committed working directory and generic lifecycle`` ] ]
+                    "local tools use the working directory committed with the call"
+                    ``local tools use the working directory committed with the call`` ] ]

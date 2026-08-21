@@ -5,180 +5,103 @@ open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 
-type ToolSafetyClaims =
-    { effect: ActionEffectKind option
-      repeatability: Repeatability option
-      conflicts: ConflictScope option
-      recovery: RecoveryRule option }
-
-type ToolGrant =
-    { binding: ActionBinding
-      limits: ActionAttemptLimits
-      resources: ActionResourceLimits
-      reservation: ActionReservation
-      notificationRule: StateContent option
-      safety: ToolSafetyClaims }
-
-type DiscoveredTool =
+type ToolRegistration =
     { name: string
       description: string
       inputSchema: string
-      adapter: ToolAdapter }
-
-[<RequireQualifiedAccess>]
-type ToolAvailability =
-    | Published
-    | RecoveryOnly
-
-type ToolRegistration =
-    { discovery: DiscoveredTool
-      grant: ToolGrant
-      availability: ToolAvailability }
+      handler: EffectHandler }
 
 [<RequireQualifiedAccess>]
 type ToolRegistryFailure =
     | InvalidLimit
     | LimitExceeded
     | InvalidPublication of ToolPublicationError
-    | InvalidSchema
-    | InvalidPolicy of ToolPolicyError
-    | ImplementationMismatch
+    | InvalidSchema of string
+    | InvalidHandler
     | DuplicateName of string
     | DuplicateContract of ToolContractKey
 
 type ToolRegistry =
     private
         { publicationsValue: ToolPublication list
-          bindingsValue: Map<ToolContractKey, ToolBinding>
-          maximumEntriesValue: int }
+          handlersValue: Map<ToolContractKey, EffectHandler> }
 
 module ToolRegistry =
 
-    let private validSchema (value: string) =
-        try
-            use document = JsonDocument.Parse value
-            document.RootElement.ValueKind = JsonValueKind.Object
-        with
-        | :? JsonException
-        | :? ArgumentException -> false
-
-    let private publicName publication =
+    let private name publication =
         publication
         |> ToolPublication.contract
         |> ToolContractKey.name
         |> NonBlankText.text
         |> ExactText.value
 
-    let tryCreate publicationLimits maximumEntries registrations =
-        if maximumEntries < 0 then
+    let private validSchema (value: string) =
+        try
+            use document = JsonDocument.Parse value
+
+            if document.RootElement.ValueKind = JsonValueKind.Object then
+                Ok()
+            else
+                Error "tool input schema must be a JSON object"
+        with
+        | :? JsonException
+        | :? ArgumentException -> Error "tool input schema is not valid JSON"
+
+    let tryCreate maximumEntries maximumDescriptionBytes maximumSchemaBytes registrations =
+        if maximumEntries < 0 || maximumDescriptionBytes <= 0L || maximumSchemaBytes <= 0L then
             Error ToolRegistryFailure.InvalidLimit
         elif List.length registrations > maximumEntries then
             Error ToolRegistryFailure.LimitExceeded
         else
-            let rec collect names contracts publications bindings =
+            let rec collect names contracts publications handlers =
                 function
                 | [] ->
-                    let ordered =
-                        publications
-                        |> List.sortBy (fun publication ->
-                            let contract = ToolPublication.contract publication
-
-                            publicName publication, (contract |> ToolContractKey.digest |> ContentDigest.toText))
-
                     Ok
-                        { publicationsValue = ordered
-                          bindingsValue = bindings
-                          maximumEntriesValue = maximumEntries }
+                        { publicationsValue = publications |> List.sortBy name
+                          handlersValue = handlers }
                 | registration :: tail ->
-                    let discovered = registration.discovery
-
                     match
                         ToolPublication.tryCreate
-                            publicationLimits
-                            discovered.name
-                            discovered.description
-                            discovered.inputSchema
+                            maximumDescriptionBytes
+                            maximumSchemaBytes
+                            registration.name
+                            registration.description
+                            registration.inputSchema,
+                        validSchema registration.inputSchema
                     with
-                    | Error failure -> Error(ToolRegistryFailure.InvalidPublication failure)
-                    | Ok publication when not (validSchema discovered.inputSchema) ->
-                        Error ToolRegistryFailure.InvalidSchema
-                    | Ok publication ->
-                        let name = publicName publication
-                        let contractKey = ToolPublication.contract publication
+                    | Error error, _ -> Error(ToolRegistryFailure.InvalidPublication error)
+                    | _, Error error -> Error(ToolRegistryFailure.InvalidSchema error)
+                    | Ok publication, Ok() ->
+                        let publicationName = name publication
+                        let contract = ToolPublication.contract publication
 
-                        if Set.contains contractKey contracts then
-                            Error(ToolRegistryFailure.DuplicateContract contractKey)
+                        if Set.contains publicationName names then
+                            Error(ToolRegistryFailure.DuplicateName publicationName)
+                        elif Set.contains contract contracts then
+                            Error(ToolRegistryFailure.DuplicateContract contract)
                         elif
-                            registration.availability = ToolAvailability.Published
-                            && Set.contains name names
+                            String.IsNullOrWhiteSpace registration.handler.adapter
+                            || (EventSource.tryCreate registration.handler.adapter "operation" None
+                                |> Result.isError)
                         then
-                            Error(ToolRegistryFailure.DuplicateName name)
+                            Error ToolRegistryFailure.InvalidHandler
                         else
-                            let safety = registration.grant.safety
-                            let effect = safety.effect |> Option.defaultValue ActionEffectKind.Mutating
-
-                            let repeatability =
-                                safety.repeatability |> Option.defaultValue Repeatability.unsafeToRepeat
-
-                            let conflicts = safety.conflicts |> Option.defaultValue ConflictScope.broad
-
-                            let recovery = safety.recovery |> Option.defaultValue RecoveryRule.ReconcileOnly
-
-                            match
-                                ToolPolicy.tryCreate
-                                    effect
-                                    registration.grant.binding
-                                    repeatability
-                                    conflicts
-                                    recovery
-                                    registration.grant.limits
-                                    registration.grant.resources
-                                    registration.grant.reservation
-                                    registration.grant.notificationRule
-                            with
-                            | Error failure -> Error(ToolRegistryFailure.InvalidPolicy failure)
-                            | Ok policy ->
-                                let contract = ToolContract.create (ToolPublication.contract publication) policy
-
-                                match ToolBinding.tryCreate contract discovered.adapter with
-                                | Error ToolBindingError.ImplementationMismatch ->
-                                    Error ToolRegistryFailure.ImplementationMismatch
-                                | Ok binding ->
-                                    let nextNames, nextPublications =
-                                        match registration.availability with
-                                        | ToolAvailability.Published -> Set.add name names, publication :: publications
-                                        | ToolAvailability.RecoveryOnly -> names, publications
-
-                                    collect
-                                        nextNames
-                                        (Set.add contractKey contracts)
-                                        nextPublications
-                                        (Map.add contractKey binding bindings)
-                                        tail
+                            collect
+                                (Set.add publicationName names)
+                                (Set.add contract contracts)
+                                (publication :: publications)
+                                (Map.add contract registration.handler handlers)
+                                tail
 
             collect Set.empty Set.empty [] Map.empty registrations
 
     let publications registry = registry.publicationsValue
 
     let resolve contract registry =
-        Map.tryFind contract registry.bindingsValue
-
-    let authorities registry =
-        registry.bindingsValue
-        |> Map.values
-        |> Seq.map (
-            ToolBinding.contract
-            >> ToolContract.policy
-            >> ToolPolicy.binding
-            >> ActionBinding.authority
-        )
-        |> Seq.distinct
-        |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
-        |> Seq.toList
+        Map.tryFind contract registry.handlersValue
 
     let capabilities registry =
         registry.publicationsValue
-        |> List.map (ToolPublication.contract >> ActionCapability.Tool)
-        |> ActionCapabilities.tryCreate registry.maximumEntriesValue
-        |> Result.defaultWith (fun failure ->
-            invalidOp (sprintf "validated tool registry has invalid capabilities: %A" failure))
+        |> List.map (ToolPublication.contract >> EffectCapability.Tool)
+        |> fun capabilities -> EffectCapabilities.tryCreate capabilities.Length capabilities
+        |> Result.defaultWith (fun error -> invalidOp (sprintf "validated tool registry became invalid: %A" error))

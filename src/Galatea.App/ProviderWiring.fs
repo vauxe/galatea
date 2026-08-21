@@ -1,50 +1,29 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
-open System.IO
-open System.Threading
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.App.ProviderProtocol
 
 [<RequireQualifiedAccess>]
 type internal ProviderBase =
-    | Stub of ModelBinding
-    | Wire of account: string * client: ModelClient * close: (unit -> unit)
+    | Stub
+    | Wire of client: ModelClient * close: (unit -> unit)
 
 type internal ActivatedProvider =
-    { model: ModelAdapter
-      decode: ProposalDecoder
-      subagent: SubagentModel }
+    { model: AgentModel
+      close: unit -> unit }
 
 module internal ProviderWiring =
 
-    open LimitWiring
-
-    let internal digest fields =
-        Canonical.fields fields
-        |> Utf8.encode
-        |> fun bytes -> ContentDigest.compute bytes.LongLength bytes
-        |> Result.defaultWith (fun issue -> invalidOp (sprintf "runtime wiring digest failed: %A" issue))
-
-    let internal configDigest config =
-        digest [ "galatea-run-policy-v1"; config |> AgentConfig.text |> ExactText.value ]
-
-    let internal exactContent (limits: ContentLimits) value =
-        match ExactText.tryCreate limits.maxInlineUtf8Bytes value with
-        | Error issue -> Error(sprintf "%A" issue)
-        | Ok text ->
+    let private exactContent (limits: ContentLimits) value =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+        |> Result.mapError (sprintf "%A")
+        |> Result.bind (fun text ->
             StateContent.tryCreate limits [ AgentContent.Text text ]
-            |> Result.mapError (fun issue -> sprintf "%A" issue)
+            |> Result.mapError (sprintf "%A"))
 
-    let internal nonBlank maximum value =
-        match ExactText.tryCreate maximum value with
-        | Error issue -> Error(sprintf "%A" issue)
-        | Ok text -> NonBlankText.tryCreate text |> Result.mapError (fun issue -> sprintf "%A" issue)
-
-    let internal defaultBaseUrl =
+    let private defaultBaseUrl =
         function
         | ConfiguredProviderKind.OpenAiChat
         | ConfiguredProviderKind.OpenAiResponses -> "https://api.openai.com/v1"
@@ -53,25 +32,9 @@ module internal ProviderWiring =
         | ConfiguredProviderKind.OpenAiChatGptLite -> OpenAiResponses.chatGptBaseUrl
         | ConfiguredProviderKind.Stub -> "local"
 
-    let internal targetBinding account (client: ModelClient) =
-        let (ModelIdentity model) = client.binding.identity
-
-        ModelBinding.tryCreate
-            client.binding.provider
-            account
-            model
-            client.binding.endpoint
-            client.binding.credentialPrincipal
-        |> failure "model binding"
-
-    let internal providerBase (limits: ResolvedLimits) (model: ConfiguredModel) (agent: Agent) =
-        let blobs = BlobStore.create limits.content.maxReferencedBytes agent
-
+    let private createBase (limits: ResolvedLimits) (model: ConfiguredModel) blobs =
         match model.kind with
-        | ConfiguredProviderKind.Stub ->
-            ModelBinding.tryCreate "stub" model.account model.model "in-process" "none"
-            |> failure "stub model binding"
-            |> Result.map ProviderBase.Stub
+        | ConfiguredProviderKind.Stub -> Ok ProviderBase.Stub
         | ConfiguredProviderKind.OpenAiChat
         | ConfiguredProviderKind.OpenAiResponses
         | ConfiguredProviderKind.Anthropic ->
@@ -112,10 +75,9 @@ module internal ProviderWiring =
                             blobs
                             (model.maximumTokens |> Option.defaultValue 1)
                             model.reasoningEffort
-                    | _ -> invalidOp "keyed provider kind changed after validation"
+                    | _ -> invalidOp "provider kind changed after validation"
 
-                targetBinding model.account client
-                |> Result.map (fun _ -> ProviderBase.Wire(model.account, client, ignore))
+                Ok(ProviderBase.Wire(client, ignore))
         | ConfiguredProviderKind.OpenAiChatGpt
         | ConfiguredProviderKind.OpenAiChatGptLite ->
             let authFile =
@@ -144,13 +106,13 @@ module internal ProviderWiring =
                             blobs
                             model.reasoningEffort
 
-                match targetBinding model.account client with
-                | Ok _ -> Ok(ProviderBase.Wire(model.account, client, close))
-                | Error issue ->
-                    close ()
-                    Error issue
+                Ok(ProviderBase.Wire(client, close))
 
-    let internal eventText event =
+    let create (limits: ResolvedLimits) (model: ConfiguredModel) store =
+        BlobStore.createForStore limits.content.maxReferencedBytes store
+        |> createBase limits model
+
+    let private eventText event =
         event
         |> AgentEvent.content
         |> List.choose (function
@@ -159,12 +121,11 @@ module internal ProviderWiring =
             | AgentContent.Reference reference -> reference |> ExactContentRef.preview |> Option.map ExactText.value)
         |> String.concat "\n"
 
-    let internal stubResponse context =
+    let private stubResponse context =
         let canReply =
             context
             |> ModelContext.capabilities
-            |> ContextCapabilities.values
-            |> ActionCapabilities.contains ActionCapability.Reply
+            |> EffectCapabilities.contains EffectCapability.Reply
 
         let event = ModelContext.event context
         let text = eventText event
@@ -178,127 +139,35 @@ module internal ProviderWiring =
         else
             ""
 
-    let internal invalidSubagent contentLimits value =
-        exactContent contentLimits value
-        |> Result.defaultWith (fun _ ->
-            exactContent contentLimits "scratch provider decision is invalid"
-            |> Result.defaultWith invalidOp)
-
-    let internal subagentDecision contentLimits bridge (context: SubagentModelContext) cancellation =
-        task {
-            let identity =
-                SubagentId.toText (SubagentModelContext.subagent context)
-                + ":"
-                + (SubagentModelContext.turn context).ToString(CultureInfo.InvariantCulture)
-
-            let! result = ProviderBridge.decideScratch identity context cancellation bridge
-
-            match result with
-            | ProviderDecision.Rejected(reason, usage) ->
-                return
-                    SubagentModelOutcome.create
-                        (SubagentModelDecision.Fail(invalidSubagent contentLimits (ExactText.value reason)))
-                        usage
-            | ProviderDecision.Proposed(proposal, usage) when not (List.isEmpty (Proposal.stateChanges proposal)) ->
-                return
-                    SubagentModelOutcome.create
-                        (SubagentModelDecision.Fail(
-                            invalidSubagent contentLimits "scratch proposals cannot change persistent agent state"
-                        ))
-                        usage
-            | ProviderDecision.Proposed(proposal, usage) ->
-                match Proposal.actions proposal with
-                | [ ActionIntent.Reply content ] ->
-                    return SubagentModelOutcome.create (SubagentModelDecision.Complete content) usage
-                | actions when
-                    not (List.isEmpty actions)
-                    && actions
-                       |> List.forall (function
-                           | ActionIntent.ToolCall _ -> true
-                           | _ -> false)
-                    ->
-                    let requests =
-                        actions
-                        |> List.choose (function
-                            | ActionIntent.ToolCall request -> Some request
-                            | _ -> None)
-
-                    return SubagentModelOutcome.create (SubagentModelDecision.Continue requests) usage
-                | _ ->
-                    return
-                        SubagentModelOutcome.create
-                            (SubagentModelDecision.Fail(
-                                invalidSubagent
-                                    contentLimits
-                                    "scratch proposals must contain one reply or one or more tool actions"
-                            ))
-                            usage
-        }
-
-    let internal activateProvider (limits: ResolvedLimits) registry =
+    let activate (limits: ResolvedLimits) publications =
         function
-        | ProviderBase.Stub binding ->
-            let decode _ bytes =
-                try
-                    let text = Utf8.decode bytes
-
-                    let actions =
-                        if String.IsNullOrEmpty text then
-                            []
-                        else
-                            [ text
-                              |> exactContent limits.content
-                              |> Result.defaultWith (fun issue -> invalidOp ("invalid stub reply: " + issue))
-                              |> ActionIntent.Reply ]
-
-                    Proposal.tryCreate limits.proposal [] actions
-                    |> Result.mapError (fun issue ->
-                        ExactText.tryCreate 4096L (sprintf "invalid stub proposal: %A" issue)
-                        |> Result.defaultWith (fun failure ->
-                            invalidOp (sprintf "could not bound stub diagnostic: %A" failure)))
-                with failure ->
-                    Error(
-                        ExactText.tryCreate 4096L failure.Message
-                        |> Result.defaultWith (fun issue ->
-                            invalidOp (sprintf "could not bound stub failure: %A" issue))
-                    )
-
-            let model =
-                ModelAdapter.create binding (fun request _ ->
-                    let response = request |> ModelRequest.context |> stubResponse
-                    Task.FromResult(ModelOutcome.Returned(Utf8.encode response, Some ResourceUsage.zero)))
-
-            let child context _ =
-                let report =
-                    eventText (SubagentModelContext.event context)
-                    |> fun value ->
-                        if String.IsNullOrEmpty value then
-                            "stub scratch completed"
-                        else
-                            value
-                    |> invalidSubagent limits.content
-
-                Task.FromResult(
-                    SubagentModelOutcome.create (SubagentModelDecision.Complete report) (Some ResourceUsage.zero)
-                )
-
+        | ProviderBase.Stub ->
             Ok
-                { model = model
-                  decode = decode
-                  subagent = child }
-        | ProviderBase.Wire(account, client, close) ->
+                { model =
+                    { adapter = "stub"
+                      decide =
+                        fun _ context _ ->
+                            let response = stubResponse context
+
+                            let decision =
+                                if String.IsNullOrEmpty response then
+                                    Decision.tryCreate limits.decision [] |> Result.mapError (sprintf "%A")
+                                else
+                                    exactContent limits.content response
+                                    |> Result.bind (fun content ->
+                                        Decision.tryCreate limits.decision [ Effect.Reply content ]
+                                        |> Result.mapError (sprintf "%A"))
+
+                            match decision with
+                            | Ok value ->
+                                Threading.Tasks.Task.FromResult(AgentModelResult.Decided(value, Utf8.encode response))
+                            | Error error -> Threading.Tasks.Task.FromResult(AgentModelResult.Failed(Utf8.encode error)) }
+                  close = ignore }
+        | ProviderBase.Wire(client, close) ->
             match
-                ProviderBridge.tryCreate
-                    account
-                    limits.content
-                    limits.proposal
-                    limits.modelEnvelopeBytes
-                    (ToolRegistry.publications registry)
-                    client
+                ProviderBridge.tryCreate limits.content limits.decision limits.modelEnvelopeBytes publications client
             with
-            | Error issue -> Error(sprintf "provider bridge is invalid: %A" issue)
-            | Ok bridge ->
-                Ok
-                    { model = ProviderBridge.adapter bridge
-                      decode = fun call bytes -> ProviderBridge.decode call bytes bridge
-                      subagent = subagentDecision limits.content bridge }
+            | Ok model -> Ok { model = model; close = close }
+            | Error error ->
+                close ()
+                Error(sprintf "provider bridge is invalid: %A" error)

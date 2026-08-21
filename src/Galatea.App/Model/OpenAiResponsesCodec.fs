@@ -21,7 +21,7 @@ module OpenAiResponsesCodec =
     [<Literal>]
     let chatGptBaseUrl = "https://chatgpt.com/backend-api/codex"
 
-    let internal responsesContent (blobs: ContentStore) (content: ContentPart list) : Task<obj[]> =
+    let internal responsesContent (blobs: BlobReader) (content: ContentPart list) : Task<obj[]> =
         task {
             let! chunks =
                 content
@@ -31,20 +31,6 @@ module OpenAiResponsesCodec =
 
             return Array.concat chunks
         }
-
-    let internal outputArtifact (message: Message) : JsonElement[] option =
-        match message.artifact with
-        | None -> None
-        | Some artifact ->
-            try
-                use doc = JsonDocument.Parse artifact
-
-                if doc.RootElement.ValueKind = JsonValueKind.Array then
-                    Some [| for item in doc.RootElement.EnumerateArray() -> item.Clone() |]
-                else
-                    invalidOp "Responses continuation artifact must be an output array"
-            with :? JsonException ->
-                invalidOp "Responses continuation artifact is malformed"
 
     type internal OutputPart =
         | OutputText of string
@@ -354,120 +340,29 @@ module OpenAiResponsesCodec =
 
         parts
 
-    let internal acceptedParts (content: MessagePart list) =
-        [ for part in content do
-              match part with
-              | MessagePart.Content(Text text) when text <> "" -> yield OutputText text
-              | MessagePart.Content(Text _) -> ()
-              | MessagePart.Content(Referenced reference) -> yield OutputText(ContentRef.render reference)
-              | MessagePart.Content(Image _) ->
-                  invalidOp "OpenAI Responses cannot represent an assistant-authored image"
-              | MessagePart.ToolCall call ->
-                  let (ToolName name) = call.contract.name
-                  let (ToolArgs args) = call.args
-                  yield OutputCall("", name, args)
-              | MessagePart.ToolResult _ -> invalidOp "an agent message cannot contain a tool result" ]
-
-    let internal semanticPart =
-        function
-        | OutputText text -> OutputText text
-        | OutputCall(_, name, arguments) -> OutputCall("", name, arguments)
-
-    let internal responsesInputWith
-        decodeOutput
-        (artifactItem: JsonElement -> obj)
-        (blobs: ContentStore)
-        (recent: Message list)
-        : Task<obj list> =
+    let responsesInput (blobs: BlobReader) (recent: Message list) : Task<obj list> =
         task {
             let out = System.Collections.Generic.List<obj>()
-
-            let callIds = System.Collections.Generic.Dictionary<ToolCallId, string>()
 
             for t in prepare recent do
                 match t.role with
                 | Agent ->
-                    let semanticCalls = callsOf t.content
+                    if
+                        t.content
+                        |> List.exists (function
+                            | Image _ -> true
+                            | _ -> false)
+                    then
+                        invalidOp "OpenAI Responses cannot represent an assistant-authored image"
 
-                    match outputArtifact t with
-                    | Some items ->
-                        let nativeParts = decodeOutput items
-
-                        let nativeCalls =
-                            nativeParts
-                            |> List.choose (function
-                                | OutputCall(callId, name, arguments) -> Some(callId, name, arguments)
-                                | OutputText _ -> None)
-
-                        if List.length semanticCalls <> List.length nativeCalls then
-                            invalidOp "Responses continuation does not match the accepted tool calls"
-
-                        for (id, expectedName, expectedArgs), (callId, name, args) in List.zip semanticCalls nativeCalls do
-                            if name <> expectedName || args <> expectedArgs then
-                                invalidOp "Responses continuation does not match the accepted tool call"
-
-                            callIds.Add(id, callId)
-
-                        let expected = acceptedParts t.content
-                        let actual = nativeParts |> List.map semanticPart
-
-                        let explicitEmpty = expected = [ OutputText "(empty reply)" ] && List.isEmpty actual
-
-                        if not explicitEmpty && expected <> actual then
-                            invalidOp "Responses continuation does not match the accepted Agent content"
-
-                        for item in items do
-                            out.Add(artifactItem item)
-
-                        if explicitEmpty then
-                            out.Add(
-                                box
-                                    {| ``type`` = "message"
-                                       role = "assistant"
-                                       content = "(empty reply)" |}
-                            )
-                    | None ->
-                        let pendingCalls = System.Collections.Generic.Queue<_>(semanticCalls)
-
-                        for part in acceptedParts t.content do
-                            match part with
-                            | OutputText text ->
-                                out.Add(
-                                    box
-                                        {| ``type`` = "message"
-                                           role = "assistant"
-                                           content = text |}
-                                )
-                            | OutputCall(_, name, args) ->
-                                let id, expectedName, expectedArgs = pendingCalls.Dequeue()
-
-                                if expectedName <> name || expectedArgs <> args then
-                                    invalidOp "Responses accepted tool-call projection changed order"
-
-                                out.Add(
-                                    box
-                                        {| ``type`` = "function_call"
-                                           call_id = wireId id
-                                           name = name
-                                           arguments = args |}
-                                )
-                | Tool ->
-                    for id, o in resultsOf t.content do
-                        let! output = responsesContent blobs (ToolOutcome.project o)
-
-                        let callId =
-                            match callIds.TryGetValue id with
-                            | true, value -> value
-                            | _ -> wireId id
-
-                        out.Add(
-                            box
-                                {| ``type`` = "function_call_output"
-                                   call_id = callId
-                                   output = output |}
-                        )
+                    out.Add(
+                        box
+                            {| ``type`` = "message"
+                               role = "assistant"
+                               content = textOf t.content |}
+                    )
                 | User _ ->
-                    let! parts = responsesContent blobs (contentOf t.content)
+                    let! parts = responsesContent blobs t.content
 
                     out.Add(
                         box
@@ -479,21 +374,8 @@ module OpenAiResponsesCodec =
             return List.ofSeq out
         }
 
-    let responsesInput (blobs: ContentStore) (recent: Message list) : Task<obj list> =
-        responsesInputWith outputParts (fun item -> box item) blobs recent
-
-    let internal withoutItemId (item: JsonElement) : obj =
-        match JsonNode.Parse(item.GetRawText()) with
-        | :? JsonObject as clone ->
-            clone.Remove "id" |> ignore
-            box clone
-        | _ -> invalidOp "Responses continuation item must be an object"
-
-    let chatGptInput (blobs: ContentStore) (recent: Message list) : Task<obj list> =
-        responsesInputWith codexOutputParts withoutItemId blobs recent
-
-    let responsesTools (catalog: ToolCatalogView) : obj[] =
-        catalog.tools
+    let responsesTools (tools: ToolDefinition list) : obj[] =
+        tools
         |> List.map (fun (s: ToolDefinition) ->
             let (ToolName n) = s.tool in
 
