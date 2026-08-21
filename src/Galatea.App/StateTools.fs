@@ -1,136 +1,352 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
 [<RequireQualifiedAccess>]
-type StateToolsFailure = ResultCapacityTooSmall
+type StateToolsFailure = | InvalidLimit
 
 module StateTools =
 
-    [<Literal>]
-    let authority = "galatea.state"
+    let private textContent limits value =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+        |> Result.mapError (sprintf "%A")
+        |> Result.bind (fun text ->
+            StateContent.tryCreate limits [ AgentContent.Text text ]
+            |> Result.mapError (sprintf "%A"))
 
-    open ReminderTools
-    open StateReadTools
+    let private diagnostic limits reason =
+        JsonSerializer.Serialize
+            {| status = "refused"
+               reason = reason |}
+        |> textContent limits
+        |> Result.defaultWith (fun _ ->
+            textContent limits "{\"status\":\"refused\"}"
+            |> Result.defaultWith (fun failure -> invalidOp ("invalid state-tool diagnostic: " + failure)))
 
-    let private binding implementation =
-        ActionBinding.tryCreate "galatea-state" implementation authority "selected-agent-store"
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "could not construct state-tool binding: %A" failure))
+    let private contentNode content =
+        let values = JsonArray()
 
-    let private reminderGrant attemptLimits resources reservation implementation =
-        let conflicts =
-            ConflictScope.tryKnown 1 [ "agent-reminders" ]
-            |> Result.defaultWith (fun failure ->
-                invalidOp (sprintf "could not construct reminder conflict scope: %A" failure))
+        for part in StateContent.content content do
+            let item = JsonObject()
 
-        { binding = binding implementation
-          limits = attemptLimits
-          resources = resources
-          reservation = reservation
-          notificationRule = None
-          safety =
-            { effect = Some ActionEffectKind.Mutating
-              repeatability = Some Repeatability.unsafeToRepeat
-              conflicts = Some conflicts
-              recovery = Some RecoveryRule.ReconcileOnly } }
+            match part with
+            | AgentContent.Text text ->
+                item["type"] <- JsonValue.Create "text"
+                item["text"] <- JsonValue.Create(ExactText.value text)
+            | AgentContent.Media reference
+            | AgentContent.Reference reference ->
+                item["type"] <-
+                    JsonValue.Create(
+                        match part with
+                        | AgentContent.Media _ -> "media"
+                        | _ -> "reference"
+                    )
 
-    let private readGrant attemptLimits resources reservation implementation =
-        let repeatability =
-            Repeatability.tryProvenSafe "the adapter only reads one immutable SQLite snapshot"
-            |> Result.defaultWith (fun failure ->
-                invalidOp (sprintf "could not construct state-read repeatability: %A" failure))
+                item["digest"] <- JsonValue.Create(reference |> ExactContentRef.digest |> ContentDigest.toText)
+                item["media_type"] <- JsonValue.Create(ExactContentRef.mediaType reference)
+                item["byte_length"] <- JsonValue.Create(ExactContentRef.byteLength reference)
 
-        let conflicts =
-            ConflictScope.tryKnown 0 []
-            |> Result.defaultWith (fun failure ->
-                invalidOp (sprintf "could not construct state-read conflict scope: %A" failure))
+                ExactContentRef.preview reference
+                |> Option.iter (fun value -> item["preview"] <- JsonValue.Create(ExactText.value value))
 
-        { binding = binding implementation
-          limits = attemptLimits
-          resources = resources
-          reservation = reservation
-          notificationRule = None
-          safety =
-            { effect = Some ActionEffectKind.ReadOnly
-              repeatability = Some repeatability
-              conflicts = Some conflicts
-              recovery = Some RecoveryRule.ReconcileOrRepeat } }
+            values.Add item
 
-    let create
-        reminderLimits
-        stateLimits
-        statusLimits
-        recallLimits
-        offeredTools
-        agent
-        dispatcher
-        clock
-        attemptLimits
-        resources
-        reservation
+        values
+
+    let private goalStatus =
+        function
+        | GoalStatus.Active -> "active", None
+        | GoalStatus.Deferred reason -> "deferred", Some(reason |> NonBlankText.text |> ExactText.value)
+        | GoalStatus.Completed(reason, _) -> "completed", Some(reason |> NonBlankText.text |> ExactText.value)
+        | GoalStatus.Retired reason -> "retired", Some(reason |> NonBlankText.text |> ExactText.value)
+
+    let private goalNode includeContent goal =
+        let item = JsonObject()
+        item["id"] <- JsonValue.Create(goal |> Goal.id |> GoalId.toText)
+        let status, reason = goal |> Goal.status |> goalStatus
+        item["status"] <- JsonValue.Create status
+        reason |> Option.iter (fun value -> item["reason"] <- JsonValue.Create value)
+
+        if includeContent then
+            item["content"] <- contentNode (Goal.content goal)
+
+        item
+
+    let private threadNode thread =
+        let item = JsonObject()
+        item["id"] <- JsonValue.Create(thread |> ThreadContext.id |> ThreadId.toText)
+        item["turn"] <- JsonValue.Create(ThreadContext.turn thread)
+
+        item["working_directory"] <-
+            JsonValue.Create(thread |> ThreadContext.workingDirectory |> NonBlankText.text |> ExactText.value)
+
+        item
+
+    let private page includeItems maximum items render =
+        let root = JsonObject()
+        root["total"] <- JsonValue.Create(List.length items)
+        let selected = items |> List.truncate maximum
+
+        root["truncated"] <-
+            JsonValue.Create((not includeItems && not (List.isEmpty items)) || selected.Length < items.Length)
+
+        let values = JsonArray()
+
+        if includeItems then
+            for item in selected do
+                values.Add(render item)
+
+        root["items"] <- values
+        root
+
+    let private eventState =
+        function
+        | EventState.Ready -> "ready"
+        | EventState.Running -> "running"
+        | EventState.Settled -> "settled"
+
+    let private eventKind =
+        function
+        | EventKind.Input -> "input"
+        | EventKind.Startup -> "startup"
+        | EventKind.Reminder -> "reminder"
+        | EventKind.OperationChange -> "operation_change"
+        | EventKind.Continuation -> "continuation"
+
+    let private operationState =
+        function
+        | OperationState.Ready -> "ready"
+        | OperationState.Running -> "running"
+        | OperationState.Waiting -> "waiting"
+        | OperationState.Settled -> "settled"
+        | OperationState.Uncertain -> "uncertain"
+
+    let private operationKind =
+        function
+        | OperationKind.Model -> "model"
+        | OperationKind.ReplaceProfile -> "replace_profile"
+        | OperationKind.CreateGoal -> "create_goal"
+        | OperationKind.ReviseGoal -> "revise_goal"
+        | OperationKind.ChangeGoalStatus -> "change_goal_status"
+        | OperationKind.CreateMemory -> "create_memory"
+        | OperationKind.ReviseMemory -> "revise_memory"
+        | OperationKind.SetMemoryPin -> "set_memory_pin"
+        | OperationKind.RetireMemory -> "retire_memory"
+        | OperationKind.Reply -> "reply"
+        | OperationKind.CallTool -> "call_tool"
+        | OperationKind.ScheduleReminder -> "schedule_reminder"
+        | OperationKind.CancelReminder -> "cancel_reminder"
+        | OperationKind.Continue -> "continue"
+
+    let private eventNode (event: EventRow) =
+        let item = JsonObject()
+        item["id"] <- JsonValue.Create event.id
+        item["position"] <- JsonValue.Create event.position
+        item["thread"] <- JsonValue.Create event.threadId
+        item["kind"] <- JsonValue.Create(eventKind event.kind)
+        item["state"] <- JsonValue.Create(eventState event.state)
+        item["created_at"] <- JsonValue.Create event.createdAt
+        item
+
+    let private operationNode (operation: OperationRow) =
+        let item = JsonObject()
+        item["id"] <- JsonValue.Create operation.id
+        item["position"] <- JsonValue.Create operation.position
+        item["thread"] <- JsonValue.Create operation.threadId
+        item["kind"] <- JsonValue.Create(operationKind operation.kind)
+        item["state"] <- JsonValue.Create(operationState operation.state)
+
+        operation.subjectId
+        |> Option.iter (fun value -> item["subject"] <- JsonValue.Create value)
+
+        operation.dueAt
+        |> Option.iter (fun value -> item["due_at"] <- JsonValue.Create value)
+
+        item["updated_at"] <- JsonValue.Create operation.updatedAt
+        item
+
+    let private countNode (values: Map<'key, int64>) (names: ('key * string) list) =
+        let root = JsonObject()
+
+        for key, name in names do
+            root[name] <- JsonValue.Create(Map.find key values)
+
+        root
+
+    let private capacityNode (used: int64) (maximum: int) =
+        let item = JsonObject()
+        item["used"] <- JsonValue.Create used
+        item["maximum"] <- JsonValue.Create maximum
+        item
+
+    let private payload
+        workLimits
+        maximumItems
+        (offeredTools: string list)
+        includeItems
+        includeContent
+        (state: AgentState)
+        (threads: ThreadContext list)
+        (snapshot: AgentStoreStatus)
         =
-        let contentLimits = ReminderLimits.content reminderLimits
+        let root = JsonObject()
+        root["status"] <- JsonValue.Create "ok"
+        root["agent"] <- JsonValue.Create(state |> AgentState.agent |> AgentId.toText)
+        let stateNode = JsonObject()
+        stateNode["revision"] <- JsonValue.Create snapshot.stateRevision
+        stateNode["next_position"] <- JsonValue.Create snapshot.nextPosition
+        stateNode["updated_at"] <- JsonValue.Create snapshot.stateUpdatedAt
+        root["state"] <- stateNode
 
-        let maximum =
-            min contentLimits.maxInlineUtf8Bytes (ActionAttemptLimits.maximumResultBytes attemptLimits)
+        let profile = JsonObject()
 
-        if maximum < 256L then
-            Error StateToolsFailure.ResultCapacityTooSmall
+        if includeContent then
+            profile["content"] <- contentNode (state |> AgentState.views |> CurrentViews.profile |> Profile.content)
         else
-            let remindSchema =
-                """{"type":"object","additionalProperties":false,"required":["content","schedule"],"properties":{"content":{"type":"string"},"schedule":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","at"],"properties":{"kind":{"const":"absolute"},"at":{"type":"integer"}}},{"type":"object","additionalProperties":false,"required":["kind","after_ms"],"properties":{"kind":{"const":"relative"},"after_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["kind","every_ms"],"properties":{"kind":{"const":"elapsed"},"every_ms":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["kind","first_local","time_zone","months","days","skipped","repeated"],"properties":{"kind":{"const":"calendar"},"first_local":{"type":"string"},"time_zone":{"type":"string"},"months":{"type":"integer","minimum":0},"days":{"type":"integer","minimum":0},"skipped":{"enum":["offset_before","offset_after"]},"repeated":{"enum":["earlier","later"]}}}]}}}"""
+            profile["content_omitted"] <- JsonValue.Create "result_capacity"
 
-            let cancelSchema =
-                """{"type":"object","additionalProperties":false,"required":["reminder_id"],"properties":{"reminder_id":{"type":"string"}}}"""
+        root["profile"] <- profile
 
-            let statusSchema = """{"type":"object","additionalProperties":false}"""
+        let views = AgentState.views state
+        let goals = CurrentViews.goals views
+        root["goals"] <- page includeItems maximumItems goals (goalNode includeContent)
 
-            let recallSchema =
-                """{"type":"object","additionalProperties":false,"properties":{"scope":{"enum":["history","memory","content"]},"text":{"type":"string"},"source":{"type":"string"},"kind":{"type":"string"},"identity":{"type":"string"},"from":{"type":"integer"},"until":{"type":"integer"},"continuation":{"type":"string"},"page_size":{"type":"integer","minimum":1}}}"""
+        let memories = CurrentViews.memories views
+        let memorySummary = JsonObject()
+        memorySummary["total"] <- JsonValue.Create memories.Length
 
-            let allOfferedTools =
-                [ "cancel_reminder"; "recall"; "remind"; "status" ] @ offeredTools
-                |> List.distinct
-                |> List.sort
+        memorySummary["pinned"] <-
+            JsonValue.Create(memories |> List.filter (Memory.pin >> (=) MemoryPin.Pinned) |> List.length)
+
+        root["memories"] <- memorySummary
+
+        root["threads"] <- page includeItems maximumItems threads threadNode
+
+        let storeNode = JsonObject()
+
+        storeNode["events"] <-
+            countNode
+                snapshot.eventCounts
+                [ EventState.Ready, "ready"
+                  EventState.Running, "running"
+                  EventState.Settled, "settled" ]
+
+        storeNode["operations"] <-
+            countNode
+                snapshot.operationCounts
+                [ OperationState.Ready, "ready"
+                  OperationState.Running, "running"
+                  OperationState.Waiting, "waiting"
+                  OperationState.Settled, "settled"
+                  OperationState.Uncertain, "uncertain" ]
+
+        storeNode["attempts"] <-
+            countNode
+                snapshot.attemptCounts
+                [ AttemptState.Running, "running"
+                  AttemptState.Returned, "returned"
+                  AttemptState.Failed, "failed"
+                  AttemptState.Unknown, "unknown" ]
+
+        storeNode["observations"] <-
+            countNode
+                snapshot.observationCounts
+                [ ObservationOutcome.Returned, "returned"
+                  ObservationOutcome.Refused, "refused"
+                  ObservationOutcome.Failed, "failed"
+                  ObservationOutcome.Unknown, "unknown"
+                  ObservationOutcome.Notification, "notification" ]
+
+        storeNode["content_objects"] <- JsonValue.Create snapshot.contentObjectCount
+        root["store"] <- storeNode
+
+        let capacity = JsonObject()
+
+        capacity["pending_events"] <-
+            capacityNode snapshot.pendingEventCount (AgentWorkLimits.maximumPendingEvents workLimits)
+
+        capacity["active_operations"] <-
+            capacityNode snapshot.activeOperationCount (AgentWorkLimits.maximumActiveOperations workLimits)
+
+        capacity["reminders"] <- capacityNode snapshot.activeReminderCount (AgentWorkLimits.maximumReminders workLimits)
+
+        root["work_capacity"] <- capacity
+        root["pending_events"] <- page includeItems maximumItems snapshot.pendingEvents eventNode
+        root["open_operations"] <- page includeItems maximumItems snapshot.openOperations operationNode
+
+        snapshot.latestEvent
+        |> Option.iter (fun value -> root["latest_event"] <- eventNode value)
+
+        let tools = JsonArray()
+
+        for name in offeredTools |> List.distinct |> List.sort do
+            tools.Add(JsonValue.Create name)
+
+        root["offered_tools"] <- tools
+        root.ToJsonString()
+
+    let private status limits maximumThreads viewLimits workLimits maximumItems offeredTools store =
+        match
+            AgentSession.read maximumThreads viewLimits store,
+            AgentSession.threads maximumThreads store,
+            AgentInspection.read maximumItems store
+        with
+        | Error failure, _, _
+        | _, Error failure, _ -> Error(sprintf "%A" failure)
+        | _, _, Error failure -> Error(sprintf "%A" failure)
+        | Ok state, Ok threads, Ok snapshot ->
+            match
+                payload workLimits maximumItems offeredTools true true state threads snapshot
+                |> textContent limits
+            with
+            | Ok content -> Ok content
+            | Error _ ->
+                payload workLimits maximumItems offeredTools false false state threads snapshot
+                |> textContent limits
+
+    let createStatus limits maximumThreads viewLimits workLimits maximumItems offeredTools store =
+        if maximumItems < 1 then
+            Error StateToolsFailure.InvalidLimit
+        else
+            let handler =
+                { adapter = "state:status"
+                  policy = AttemptPolicy.Repeatable
+                  recover = None
+                  execute =
+                    fun _ effect (_: CancellationToken) ->
+                        task {
+                            match effect with
+                            | Effect.CallTool request ->
+                                match
+                                    ToolJson.singleText "status" (ToolRequest.input request)
+                                    |> Result.bind (MachineJson.parseObject "status arguments")
+                                with
+                                | Error failure -> return EffectResult.Refused(diagnostic limits failure)
+                                | Ok root when root.EnumerateObject() |> Seq.isEmpty ->
+                                    match
+                                        status
+                                            limits
+                                            maximumThreads
+                                            viewLimits
+                                            workLimits
+                                            maximumItems
+                                            offeredTools
+                                            store
+                                    with
+                                    | Ok content -> return EffectResult.Returned(Some content)
+                                    | Error failure -> return EffectResult.Refused(diagnostic limits failure)
+                                | Ok _ -> return EffectResult.Refused(diagnostic limits "status does not accept fields")
+                            | _ -> return EffectResult.Refused(diagnostic limits "status handles only tool calls")
+                        } }
 
             Ok
-                [ { discovery =
-                      { name = "status"
-                        description =
-                          "Inspect bounded current state, active and blocked work, recovery state, reminders, offered tools, and finite resource headroom."
-                        inputSchema = statusSchema
-                        adapter =
-                          statusAdapter maximum contentLimits stateLimits statusLimits allOfferedTools clock agent }
-                    grant = readGrant attemptLimits resources reservation statusImplementation
-                    availability = ToolAvailability.Published }
-                  { discovery =
-                      { name = "recall"
-                        description =
-                          "Search retained history, memory, and content by source, kind, identity, text, or time with an exclusive continuation cursor."
-                        inputSchema = recallSchema
-                        adapter = recallAdapter maximum contentLimits recallLimits stateLimits agent }
-                    grant = readGrant attemptLimits resources reservation recallImplementation
-                    availability = ToolAvailability.Published }
-                  { discovery =
-                      { name = "remind"
-                        description =
-                          "Create durable text for this thread. Use absolute or relative one-time time, elapsed recurrence, or a calendar recurrence with explicit time-zone disambiguation."
-                        inputSchema = remindSchema
-                        adapter = remindAdapter reminderLimits maximum contentLimits dispatcher clock }
-                    grant = reminderGrant attemptLimits resources reservation reminderImplementation
-                    availability = ToolAvailability.Published }
-                  { discovery =
-                      { name = "cancel_reminder"
-                        description =
-                          "Cancel undelivered future occurrences of a durable reminder. Accepted reminder inputs remain."
-                        inputSchema = cancelSchema
-                        adapter = cancellationAdapter reminderLimits maximum contentLimits dispatcher clock }
-                    grant = reminderGrant attemptLimits resources reservation cancellationImplementation
-                    availability = ToolAvailability.Published } ]
+                { name = "status"
+                  description =
+                    "Show bounded current profile, goals, threads, pending work, work capacity, durable outcome totals, retained content count, and offered tools."
+                  inputSchema = """{"type":"object","additionalProperties":false}"""
+                  handler = handler }

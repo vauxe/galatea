@@ -1,13 +1,11 @@
 namespace Galatea.App
 
 open System
-open System.Globalization
 open System.IO
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
@@ -24,35 +22,36 @@ type ShellAuthority =
 
 module ShellAuthority =
 
-    let private boundedText (maximum: int64) (value: string) =
-        if isNull value then
-            false
-        else
-            try
-                int64 (Utf8.byteCount value) <= maximum
-            with :? EncoderFallbackException ->
-                false
-
-    let tryCreate (program: string) (arguments: string list) (localAuthority: LocalAuthority) =
+    let tryCreate (program: string) (arguments: string list) (local: LocalAuthority) =
         if String.IsNullOrWhiteSpace program then
             Error ShellAuthorityFailure.InvalidProgram
-        elif arguments.Length > 64 || arguments |> List.exists (boundedText 4096L >> not) then
+        elif
+            arguments.Length > 64
+            || (arguments
+                |> List.exists (fun value ->
+                    isNull value
+                    || (try
+                            int64 (Utf8.byteCount value) > 4096L
+                        with :? EncoderFallbackException ->
+                            true)))
+        then
             Error ShellAuthorityFailure.InvalidArguments
         else
             try
                 let normalized = Path.GetFullPath program
 
-                if not (File.Exists normalized) || not (boundedText 4096L normalized) then
+                if not (File.Exists normalized) || int64 (Utf8.byteCount normalized) > 4096L then
                     Error ShellAuthorityFailure.InvalidProgram
                 else
                     Ok
                         { programValue = normalized
                           argumentValues = arguments
-                          localValue = localAuthority }
+                          localValue = local }
             with
             | :? ArgumentException
             | :? NotSupportedException
-            | :? PathTooLongException -> Error ShellAuthorityFailure.InvalidProgram
+            | :? PathTooLongException
+            | :? EncoderFallbackException -> Error ShellAuthorityFailure.InvalidProgram
 
     let program authority = authority.programValue
     let arguments authority = authority.argumentValues
@@ -61,282 +60,240 @@ module ShellAuthority =
 [<RequireQualifiedAccess>]
 type ShellFailure =
     | UnsupportedPlatform
-    | ResultCapacityTooSmall
-    | ObservationCapacityTooLarge
-    | RunningHandleCapacityTooSmall
-    | ContentShapeTooSmall
+    | InvalidContentLimits
+    | InvalidObservationLimit
 
 module Shell =
-
-    [<Literal>]
-    let authority = "galatea.shell.unconfined"
-
-    [<Literal>]
-    let private resultMetadataReserve = 2048L
 
     type private Request =
         | Run of command: string * workingDirectory: string option * waitMilliseconds: int * terminal: bool
         | Interact of session: string * input: byte[] option * eof: bool * waitMilliseconds: int
         | Terminate of session: string * waitMilliseconds: int
 
-    let private implementation =
-        ContentDigest.compute 256L (Utf8.encode "galatea-shell-durable-pipe-v1")
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "could not identify shell implementation: %A" failure))
+    let private textContent (limits: ContentLimits) (value: string) =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+        |> Result.mapError (sprintf "%A")
+        |> Result.bind (fun text ->
+            StateContent.tryCreate limits [ AgentContent.Text text ]
+            |> Result.mapError (sprintf "%A"))
 
-    let private singleText = ToolJson.singleText "shell"
-    let private unknownField = ToolJson.unknownField
-    let private required = ToolJson.required "shell"
-    let private stringValue = ToolJson.stringValue ""
-    let private nonBlankString = ToolJson.nonBlankString ""
-    let private boolean = ToolJson.boolean ""
-    let private integer32 = ToolJson.strictInteger32 ""
-    let private optional = ToolJson.optional
+    let private boundedUtf8 (maximum: int64) (value: string) =
+        let result = StringBuilder()
+        let mutable used = 0L
+        let mutable complete = false
 
-    let private parseRun root =
-        let allowed = Set.ofList [ "operation"; "command"; "cwd"; "wait_ms"; "terminal" ]
+        for rune in value.EnumerateRunes() do
+            if not complete then
+                let length = int64 rune.Utf8SequenceLength
 
-        match unknownField allowed root with
+                if used > maximum - length then
+                    complete <- true
+                else
+                    result.Append(rune.ToString()) |> ignore
+                    used <- used + length
+
+        result.ToString()
+
+    let private diagnostic (limits: ContentLimits) (status: string) (reason: string) =
+        let root = JsonObject()
+        root["status"] <- JsonValue.Create status
+        root["mode"] <- JsonValue.Create "unconfined"
+        root["transport"] <- JsonValue.Create "pipe"
+        root["reason"] <- JsonValue.Create(boundedUtf8 384L reason)
+
+        root.ToJsonString()
+        |> textContent limits
+        |> Result.defaultWith (fun _ ->
+            textContent limits "{\"status\":\"unavailable\"}"
+            |> Result.defaultWith (fun failure -> invalidOp ("invalid shell diagnostic: " + failure)))
+
+    let private unknown (accepted: Set<string>) (root: JsonElement) =
+        root.EnumerateObject()
+        |> Seq.tryFind (fun property -> not (Set.contains property.Name accepted))
+        |> Option.map _.Name
+
+    let private required (name: string) (root: JsonElement) =
+        match root.TryGetProperty name with
+        | true, value -> Ok value
+        | false, _ -> Error(sprintf "field '%s' is required" name)
+
+    let private stringValue name (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.String && not (isNull (value.GetString())) then
+            Ok(value.GetString())
+        else
+            Error(sprintf "field '%s' must be a string" name)
+
+    let private nonBlank name value =
+        stringValue name value
+        |> Result.bind (fun text ->
+            if String.IsNullOrWhiteSpace text then
+                Error(sprintf "field '%s' must not be blank" name)
+            else
+                Ok text)
+
+    let private boolean name (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.True -> Ok true
+        | JsonValueKind.False -> Ok false
+        | _ -> Error(sprintf "field '%s' must be a boolean" name)
+
+    let private integer32 name (value: JsonElement) =
+        let mutable parsed = 0
+
+        if value.ValueKind = JsonValueKind.Number && value.TryGetInt32(&parsed) then
+            Ok parsed
+        else
+            Error(sprintf "field '%s' must be a signed 32-bit integer" name)
+
+    let private optional (name: string) parse (root: JsonElement) =
+        match root.TryGetProperty name with
+        | false, _ -> Ok None
+        | true, value -> parse name value |> Result.map Some
+
+    let private parseRun (root: JsonElement) =
+        match unknown (set [ "operation"; "command"; "cwd"; "wait_ms"; "terminal" ]) root with
         | Some field -> Error(sprintf "shell run does not accept field '%s'" field)
         | None ->
             match
-                required "command" root |> Result.bind (nonBlankString "command"),
+                required "command" root |> Result.bind (nonBlank "command"),
                 optional "cwd" stringValue root,
                 optional "wait_ms" integer32 root,
                 optional "terminal" boolean root
             with
-            | Ok command, Ok workingDirectory, Ok waitMilliseconds, Ok terminal ->
-                Ok(
-                    Run(
-                        command,
-                        workingDirectory,
-                        waitMilliseconds |> Option.defaultValue 0,
-                        terminal |> Option.defaultValue false
-                    )
-                )
+            | Ok command, Ok directory, Ok wait, Ok terminal ->
+                Ok(Run(command, directory, Option.defaultValue 0 wait, Option.defaultValue false terminal))
             | Error failure, _, _, _
             | _, Error failure, _, _
             | _, _, Error failure, _
             | _, _, _, Error failure -> Error failure
 
-    let private parseInteract root =
-        let allowed = Set.ofList [ "operation"; "session"; "input"; "eof"; "wait_ms" ]
-
-        match unknownField allowed root with
+    let private parseInteract (root: JsonElement) =
+        match unknown (set [ "operation"; "session"; "input"; "eof"; "wait_ms" ]) root with
         | Some field -> Error(sprintf "shell interact does not accept field '%s'" field)
         | None ->
             match
-                required "session" root |> Result.bind (nonBlankString "session"),
+                required "session" root |> Result.bind (nonBlank "session"),
                 optional "input" stringValue root,
                 optional "eof" boolean root,
                 optional "wait_ms" integer32 root
             with
-            | Ok session, Ok input, Ok eof, Ok waitMilliseconds ->
-                Ok(
-                    Interact(
-                        session,
-                        input |> Option.map Utf8.encode,
-                        eof |> Option.defaultValue false,
-                        waitMilliseconds |> Option.defaultValue 0
+            | Ok session, Ok input, Ok eof, Ok wait ->
+                try
+                    Ok(
+                        Interact(
+                            session,
+                            input |> Option.map Utf8.encode,
+                            Option.defaultValue false eof,
+                            Option.defaultValue 0 wait
+                        )
                     )
-                )
+                with :? EncoderFallbackException ->
+                    Error "field 'input' must be valid UTF-8"
             | Error failure, _, _, _
             | _, Error failure, _, _
             | _, _, Error failure, _
             | _, _, _, Error failure -> Error failure
 
-    let private parseTerminate root =
-        let allowed = Set.ofList [ "operation"; "session"; "wait_ms" ]
-
-        match unknownField allowed root with
+    let private parseTerminate (root: JsonElement) =
+        match unknown (set [ "operation"; "session"; "wait_ms" ]) root with
         | Some field -> Error(sprintf "shell terminate does not accept field '%s'" field)
         | None ->
-            match
-                required "session" root |> Result.bind (nonBlankString "session"), optional "wait_ms" integer32 root
-            with
-            | Ok session, Ok waitMilliseconds -> Ok(Terminate(session, waitMilliseconds |> Option.defaultValue 0))
+            match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
+            | Ok session, Ok wait -> Ok(Terminate(session, Option.defaultValue 0 wait))
             | Error failure, _
             | _, Error failure -> Error failure
 
     let private parse input =
-        singleText input
+        ToolJson.singleText "shell" input
         |> Result.bind (MachineJson.parseObject "shell arguments")
         |> Result.bind (fun root ->
-            match required "operation" root |> Result.bind (nonBlankString "operation") with
+            match required "operation" root |> Result.bind (nonBlank "operation") with
             | Ok "run" -> parseRun root
             | Ok "interact" -> parseInteract root
             | Ok "terminate" -> parseTerminate root
-            | Ok _ -> Error "shell field 'operation' must be 'run', 'interact', or 'terminate'"
+            | Ok _ -> Error "field 'operation' must be run, interact, or terminate"
             | Error failure -> Error failure)
 
-    let private addString (target: JsonObject) (name: string) (value: string) = target[name] <- JsonValue.Create value
-
-    let private addInt64 (target: JsonObject) (name: string) (value: int64) = target[name] <- JsonValue.Create value
-
-    let private addBool (target: JsonObject) (name: string) (value: bool) = target[name] <- JsonValue.Create value
-
-    let private boundedUtf8 maximum (value: string) =
-        let validLength =
-            try
-                Some(int64 (Utf8.byteCount value))
-            with :? EncoderFallbackException ->
-                None
-
-        match validLength with
-        | Some length when length <= maximum -> value
-        | None -> "invalid diagnostic text"
-        | Some _ ->
-            let result = StringBuilder()
-            let mutable used = 0L
-            let mutable full = false
-
-            for rune in value.EnumerateRunes() do
-                if not full then
-                    let scalar = rune.ToString()
-                    let bytes = int64 rune.Utf8SequenceLength
-
-                    if used > maximum - bytes then
-                        full <- true
-                    else
-                        result.Append scalar |> ignore
-                        used <- used + bytes
-
-            result.ToString()
-
-    let private contentSize = ToolResult.size
-
-    let private textContent = ToolResult.tryText
-
-    let private diagnostic contentLimits maximum status reason =
-        let root = JsonObject()
-        addString root "status" status
-        addString root "mode" "unconfined"
-        addString root "transport" "pipe"
-        addString root "reason" (boundedUtf8 384L reason)
-
-        root.ToJsonString()
-        |> textContent contentLimits maximum
-        |> Option.orElseWith (fun () -> textContent contentLimits maximum "{\"status\":\"unavailable\"}")
-        |> Option.defaultWith (fun () -> invalidOp "validated shell result capacity became unusable")
-
-    let private stateName =
+    let private commandState =
         function
         | ShellCommandState.Running -> "running"
         | ShellCommandState.Exited _ -> "exited"
         | ShellCommandState.Terminated _ -> "terminated"
         | ShellCommandState.Lost _ -> "lost"
 
-    let private stateMetadata snapshot delivery =
+    let private metadata (snapshot: ShellSnapshot) (delivery: string) =
         let root = JsonObject()
-        addString root "status" "ok"
-        addString root "mode" "unconfined"
-        addString root "transport" "pipe"
-        addString root "session" (ShellSnapshot.session snapshot)
-        let commandState = ShellSnapshot.commandState snapshot
-        addString root "command_state" (stateName commandState)
+        let state = ShellSnapshot.commandState snapshot
+        root["status"] <- JsonValue.Create "ok"
+        root["mode"] <- JsonValue.Create "unconfined"
+        root["transport"] <- JsonValue.Create "pipe"
+        root["session"] <- JsonValue.Create(ShellSnapshot.session snapshot)
+        root["command_state"] <- JsonValue.Create(commandState state)
 
-        match commandState with
-        | ShellCommandState.Exited exitCode -> addInt64 root "exit_code" (int64 exitCode)
-        | ShellCommandState.Terminated(Some exitCode) -> addInt64 root "exit_code" (int64 exitCode)
-        | ShellCommandState.Lost reason -> addString root "state_reason" (boundedUtf8 384L reason)
+        match state with
+        | ShellCommandState.Exited code
+        | ShellCommandState.Terminated(Some code) -> root["exit_code"] <- JsonValue.Create code
+        | ShellCommandState.Lost reason -> root["state_reason"] <- JsonValue.Create(boundedUtf8 384L reason)
         | ShellCommandState.Running
         | ShellCommandState.Terminated None -> ()
 
         match ShellSnapshot.captureState snapshot with
-        | ShellCaptureState.Complete -> addString root "capture_state" "complete"
-        | ShellCaptureState.Incomplete(firstMissingByte, reason) ->
-            addString root "capture_state" "incomplete"
-            addInt64 root "first_missing_byte" firstMissingByte
-            addString root "capture_reason" (boundedUtf8 384L reason)
+        | ShellCaptureState.Complete -> root["capture_state"] <- JsonValue.Create "complete"
+        | ShellCaptureState.Incomplete(offset, reason) ->
+            root["capture_state"] <- JsonValue.Create "incomplete"
+            root["first_missing_byte"] <- JsonValue.Create offset
+            root["capture_reason"] <- JsonValue.Create(boundedUtf8 384L reason)
 
-        addBool root "input_closed" (ShellSnapshot.inputClosed snapshot)
-        addInt64 root "output_start" (ShellSnapshot.outputStart snapshot)
-        addInt64 root "output_end" (ShellSnapshot.outputEnd snapshot)
-        addBool root "more_output" (ShellSnapshot.moreOutput snapshot)
-        addBool root "ownership_complete" (ShellSnapshot.ownershipComplete snapshot)
-        addString root "output_delivery" delivery
+        root["input_closed"] <- JsonValue.Create(ShellSnapshot.inputClosed snapshot)
+        root["output_start"] <- JsonValue.Create(ShellSnapshot.outputStart snapshot)
+        root["output_end"] <- JsonValue.Create(ShellSnapshot.outputEnd snapshot)
+        root["more_output"] <- JsonValue.Create(ShellSnapshot.moreOutput snapshot)
+        root["ownership_complete"] <- JsonValue.Create(ShellSnapshot.ownershipComplete snapshot)
+        root["output_delivery"] <- JsonValue.Create delivery
         root.ToJsonString()
 
-    let private resultContent contentLimits maximum agent snapshot =
+    let private resultContent (limits: ContentLimits) clock store (snapshot: ShellSnapshot) =
         let output = ShellSnapshot.output snapshot
 
         if output.Length = 0 then
-            match stateMetadata snapshot "none" |> textContent contentLimits maximum with
-            | Some content -> Ok content
-            | None -> Error "shell result metadata exceeds retained-result capacity"
+            metadata snapshot "none" |> textContent limits
         else
             let inlineResult =
                 try
-                    let body = Utf8.decode output
-
                     match
-                        ExactText.tryCreate contentLimits.maxInlineUtf8Bytes (stateMetadata snapshot "inline_text"),
-                        ExactText.tryCreate contentLimits.maxInlineUtf8Bytes body
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "inline_text"),
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes (Utf8.decode output)
                     with
-                    | Ok metadata, Ok text ->
-                        StateContent.tryCreate contentLimits [ AgentContent.Text metadata; AgentContent.Text text ]
-                        |> Result.toOption
-                        |> Option.filter (fun content -> contentSize content <= maximum)
+                    | Ok header, Ok body ->
+                        StateContent.tryCreate limits [ AgentContent.Text header; AgentContent.Text body ]
+                        |> Result.mapError (sprintf "%A")
+                        |> Some
                     | _ -> None
                 with :? DecoderFallbackException ->
                     None
 
             match inlineResult with
-            | Some content -> Ok content
-            | None ->
-                let metadata = stateMetadata snapshot "content_ref"
+            | Some(Ok content) -> Ok content
+            | _ ->
+                AgentContentStore.publish limits.maxReferencedBytes (clock ()) store "application/octet-stream" output
+                |> Result.mapError (sprintf "shell output publication failed: %A")
+                |> Result.bind (fun reference ->
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
+                    |> Result.mapError (sprintf "%A")
+                    |> Result.bind (fun header ->
+                        StateContent.tryCreate limits [ AgentContent.Text header; AgentContent.Reference reference ]
+                        |> Result.mapError (sprintf "%A")))
 
-                match ExactText.tryCreate contentLimits.maxInlineUtf8Bytes metadata with
-                | Error _ -> Error "shell result metadata exceeds retained-result capacity"
-                | Ok metadataText when output.LongLength > contentLimits.maxReferencedBytes ->
-                    Error "shell output exceeds referenced-content capacity"
-                | Ok metadataText when ExactText.utf8ByteLength metadataText > maximum - output.LongLength ->
-                    Error "shell output exceeds retained-result capacity"
-                | Ok metadataText ->
-                    match
-                        Content.publish
-                            contentLimits.maxReferencedBytes
-                            (Agent.store agent)
-                            "application/octet-stream"
-                            output
-                    with
-                    | Error failure -> Error(sprintf "shell output publication failed: %A" failure.reason)
-                    | Ok reference ->
-                        StateContent.tryCreate
-                            contentLimits
-                            [ AgentContent.Text metadataText; AgentContent.Reference reference ]
-                        |> Result.mapError (sprintf "shell result is invalid: %A")
-                        |> Result.bind (fun content ->
-                            if contentSize content <= maximum then
-                                Ok content
-                            else
-                                Error "shell output exceeds retained-result capacity")
-
-    let private runningHandle contentLimits maximum session =
-        let root = JsonObject()
-        addString root "session" session
-        addString root "backend" "durable_pipe_v1"
-
-        root.ToJsonString()
-        |> textContent contentLimits maximum
-        |> Option.defaultWith (fun () -> invalidOp "validated shell running-handle capacity became unusable")
-
-    let private terminalAndOwned snapshot =
-        ShellSnapshot.ownershipComplete snapshot
-        && match ShellSnapshot.commandState snapshot with
-           | ShellCommandState.Exited _
-           | ShellCommandState.Terminated _ -> true
-           | ShellCommandState.Running
-           | ShellCommandState.Lost _ -> false
-
-    let private workingDirectory localLimits shellAuthority agent attempt requested =
-        Operations.openWorkingDirectory agent (ActionAttempt.action attempt)
-        |> Result.mapError (fun failure -> sprintf "%A" failure.reason)
+    let private workingDirectory localLimits authority store operationId requested =
+        AgentOperation.workingDirectory store operationId
+        |> Result.map (NonBlankText.text >> ExactText.value)
+        |> Result.mapError (sprintf "%A")
         |> Result.bind (fun recorded ->
             LocalFiles.resolve
                 localLimits
-                (ShellAuthority.local shellAuthority)
-                (recorded |> NonBlankText.text |> ExactText.value)
-                (requested |> Option.defaultValue ".")
+                (ShellAuthority.local authority)
+                recorded
+                (Option.defaultValue "." requested)
             |> Result.mapError (fun failure -> sprintf "%A" failure.reason))
         |> Result.bind (fun resolved ->
             if Directory.Exists resolved then
@@ -344,367 +301,157 @@ module Shell =
             else
                 Error "shell working directory does not exist")
 
-    let private invokeSnapshot contentLimits maximum handleMaximum agent operation snapshot =
-        match resultContent contentLimits maximum agent snapshot with
-        | Error failure ->
-            ToolInvocation.Uncertain(diagnostic contentLimits maximum "uncertain" failure, Some ResourceUsage.zero)
-        | Ok result ->
-            match operation with
-            | "run" when not (terminalAndOwned snapshot) ->
-                ToolInvocation.ReturnedOpen(
-                    result,
-                    Some(runningHandle contentLimits handleMaximum (ShellSnapshot.session snapshot)),
-                    Some ResourceUsage.zero
-                )
-            | "terminate" when not (terminalAndOwned snapshot) ->
-                ToolInvocation.ReturnedOpen(
-                    result,
-                    Some(runningHandle contentLimits handleMaximum (ShellSnapshot.session snapshot)),
-                    Some ResourceUsage.zero
-                )
-            | _ -> ToolInvocation.Completed(result, Some ResourceUsage.zero)
-
-    let private backendFailure contentLimits maximum =
-        function
-        | ShellBackendFailure.Refused reason ->
-            ToolInvocation.Refused(diagnostic contentLimits maximum "refused" reason, Some ResourceUsage.zero)
-        | ShellBackendFailure.Uncertain reason ->
-            ToolInvocation.Uncertain(diagnostic contentLimits maximum "uncertain" reason, Some ResourceUsage.zero)
-
-    let private inspectionEvidence contentLimits maximum session commandState captureState ownershipComplete =
-        let root = JsonObject()
-        addString root "status" "reconciled"
-        addString root "mode" "unconfined"
-        addString root "transport" "pipe"
-        addString root "session" session
-        addString root "command_state" (stateName commandState)
-        addBool root "ownership_complete" ownershipComplete
-
-        match captureState with
-        | ShellCaptureState.Complete -> addString root "capture_state" "complete"
-        | ShellCaptureState.Incomplete(firstMissingByte, reason) ->
-            addString root "capture_state" "incomplete"
-            addInt64 root "first_missing_byte" firstMissingByte
-            addString root "capture_reason" (boundedUtf8 384L reason)
-
-        root.ToJsonString()
-        |> textContent contentLimits maximum
-        |> Option.defaultWith (fun () ->
-            diagnostic contentLimits maximum "reconciled" "shell state metadata unavailable")
-
-    let private classifySession contentLimits maximum (backend: ShellWorker.Backend) session =
-        match backend.Inspect session with
-        | Error failure ->
-            let reason =
-                match failure with
-                | ShellBackendFailure.Refused value
-                | ShellBackendFailure.Uncertain value -> value
-
-            ToolReconciliation.StillUnknown(
-                Some(diagnostic contentLimits maximum "recovery_unknown" reason),
-                Some ResourceUsage.zero
-            )
-        | Ok(commandState, captureState, ownershipComplete) ->
-            let evidence =
-                inspectionEvidence contentLimits maximum session commandState captureState ownershipComplete
-
-            match commandState, ownershipComplete with
-            | ShellCommandState.Exited _, true
-            | ShellCommandState.Terminated _, true ->
-                ToolReconciliation.ProvenStopped(evidence, Some ResourceUsage.zero)
-            | ShellCommandState.Running, _ -> ToolReconciliation.StillRunning(Some evidence, Some ResourceUsage.zero)
-            | ShellCommandState.Lost _, _
-            | ShellCommandState.Exited _, false
-            | ShellCommandState.Terminated _, false ->
-                ToolReconciliation.StillUnknown(Some evidence, Some ResourceUsage.zero)
-
-    let private settleLaunch contentLimits maximum clock agent (backend: ShellWorker.Backend) session snapshot =
-        if terminalAndOwned snapshot then
-            let launchAction =
-                backend.LaunchAction session
-                |> Result.defaultWith (fun failure ->
-                    invalidOp (sprintf "could not identify the shell launch action: %A" failure))
-
-            let state =
-                Operations.openState contentLimits agent launchAction
-                |> Result.defaultWith (fun failure ->
-                    invalidOp (sprintf "could not open the shell launch action: %A" failure))
-
-            if ActionState.settlement state = Some EffectSettlement.MayStillRun then
-                let attempt =
-                    state
-                    |> ActionState.latestAttempt
-                    |> Option.defaultWith (fun () -> invalidOp "the open shell launch has no attempt")
-
-                let evidence =
-                    inspectionEvidence
-                        contentLimits
-                        maximum
-                        session
-                        (ShellSnapshot.commandState snapshot)
-                        (ShellSnapshot.captureState snapshot)
-                        (ShellSnapshot.ownershipComplete snapshot)
-
-                Operations.recordProvenStopped contentLimits agent attempt evidence (clock ())
-                |> Result.defaultWith (fun failure ->
-                    invalidOp (sprintf "could not settle the shell launch action: %A" failure))
-                |> ignore
-
-    let private adapter
-        contentLimits
-        maximum
-        handleMaximum
-        localLimits
-        shellAuthority
+    let private handler
+        (localLimits: LocalFileLimits)
+        (contentLimits: ContentLimits)
+        (authority: ShellAuthority)
         clock
-        agent
+        (store: AgentStore)
         (backend: ShellWorker.Backend)
         =
-        let prepare input =
-            match parse input with
-            | Error failure -> Error(diagnostic contentLimits maximum "refused" failure)
-            | Ok(Run(_, _, _, true)) ->
-                Error(diagnostic contentLimits maximum "refused" "terminal mode is unavailable in the pipe adapter")
-            | Ok request ->
-                Ok(fun invocation cancellation ->
-                    task {
-                        let attempt = ToolInvocationRequest.attempt invocation
-                        let actionId = ActionAttempt.action attempt
+        let complete result =
+            match result with
+            | Error(ShellBackendFailure.Refused failure) ->
+                EffectResult.Refused(diagnostic contentLimits "refused" failure)
+            | Error(ShellBackendFailure.Uncertain failure) ->
+                EffectResult.Unknown(diagnostic contentLimits "uncertain" failure)
+            | Ok snapshot ->
+                match resultContent contentLimits clock store snapshot with
+                | Ok content -> EffectResult.Returned(Some content)
+                | Error failure -> EffectResult.Unknown(diagnostic contentLimits "uncertain" failure)
 
-                        let! outcome =
-                            match request with
-                            | Run(command, requestedDirectory, waitMilliseconds, false) ->
-                                match workingDirectory localLimits shellAuthority agent attempt requestedDirectory with
-                                | Error failure -> Task.FromResult(Error(ShellBackendFailure.Refused failure))
-                                | Ok directory ->
-                                    backend.StartAsync(actionId, directory, command, waitMilliseconds, cancellation)
-                            | Interact(session, inputBytes, eof, waitMilliseconds) ->
-                                backend.InteractAsync(
-                                    actionId,
-                                    session,
-                                    inputBytes,
-                                    eof,
-                                    waitMilliseconds,
-                                    cancellation
-                                )
-                            | Terminate(session, waitMilliseconds) ->
-                                backend.TerminateAsync(actionId, session, waitMilliseconds, cancellation)
-                            | Run(_, _, _, true) -> invalidOp "terminal launch passed shell preparation"
-
-                        return
-                            match outcome with
-                            | Error failure -> backendFailure contentLimits maximum failure
-                            | Ok snapshot ->
-                                match request with
-                                | Interact(session, _, _, _)
-                                | Terminate(session, _) ->
-                                    settleLaunch contentLimits maximum clock agent backend session snapshot
-                                | Run _ -> ()
-
-                                invokeSnapshot
-                                    contentLimits
-                                    maximum
-                                    handleMaximum
-                                    agent
-                                    (match request with
-                                     | Run _ -> "run"
-                                     | Interact _ -> "interact"
-                                     | Terminate _ -> "terminate")
-                                    snapshot
-                    })
-
-        let reconcile recovery (_: CancellationToken) =
+        let invoke operationId action input cancellation =
             task {
-                let attempt = ToolRecoveryRequest.attempt recovery
-                let actionId = ActionAttempt.action attempt
-
-                return
-                    match parse (ActionAttempt.request attempt) with
-                    | Error failure ->
-                        ToolReconciliation.StillUnknown(
-                            Some(diagnostic contentLimits maximum "recovery_unknown" failure),
-                            Some ResourceUsage.zero
+                let! result =
+                    match input with
+                    | Run(command, requested, wait, false) ->
+                        match workingDirectory localLimits authority store operationId requested with
+                        | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
+                        | Error failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                    | Interact(session, bytes, eof, wait) ->
+                        backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
+                    | Terminate(session, wait) -> backend.TerminateAsync(action, session, wait, cancellation)
+                    | Run(_, _, _, true) ->
+                        System.Threading.Tasks.Task.FromResult(
+                            Error(ShellBackendFailure.Refused "terminal mode is unavailable in the pipe adapter")
                         )
-                    | Ok(Run _) ->
-                        let session = ShellWorker.deriveSession actionId
 
-                        if backend.SessionExists session then
-                            classifySession contentLimits maximum backend session
-                        else
-                            ToolReconciliation.StillUnknown(
-                                Some(
-                                    diagnostic
-                                        contentLimits
-                                        maximum
-                                        "recovery_unknown"
-                                        "the stable shell session record is unavailable"
-                                ),
-                                Some ResourceUsage.zero
-                            )
-                    | Ok(Interact(session, input, eof, _)) when input.IsNone && not eof ->
-                        ToolReconciliation.ProvenStopped(
-                            diagnostic contentLimits maximum "reconciled" "the shell poll has no external effect",
-                            Some ResourceUsage.zero
-                        )
-                    | Ok(Interact(session, _, _, _)) ->
-                        match backend.OperationState(session, actionId) with
-                        | ShellOperationState.Absent
-                        | ShellOperationState.Refused _
-                        | ShellOperationState.Applied ->
-                            ToolReconciliation.ProvenStopped(
-                                diagnostic
-                                    contentLimits
-                                    maximum
-                                    "reconciled"
-                                    "the shell input operation is no longer active",
-                                Some ResourceUsage.zero
-                            )
-                        | ShellOperationState.SessionMissing ->
-                            ToolReconciliation.StillUnknown(
-                                Some(
-                                    diagnostic
-                                        contentLimits
-                                        maximum
-                                        "recovery_unknown"
-                                        "the shell session record is unavailable"
-                                ),
-                                Some ResourceUsage.zero
-                            )
-                        | ShellOperationState.Queued -> classifySession contentLimits maximum backend session
-                        | ShellOperationState.Uncertain reason ->
-                            ToolReconciliation.StillUnknown(
-                                Some(diagnostic contentLimits maximum "recovery_unknown" reason),
-                                Some ResourceUsage.zero
-                            )
-                    | Ok(Terminate(session, _)) ->
-                        match backend.OperationState(session, actionId) with
-                        | ShellOperationState.Absent
-                        | ShellOperationState.Refused _ ->
-                            ToolReconciliation.ProvenStopped(
-                                diagnostic
-                                    contentLimits
-                                    maximum
-                                    "reconciled"
-                                    "the shell termination request was not active",
-                                Some ResourceUsage.zero
-                            )
-                        | ShellOperationState.SessionMissing ->
-                            ToolReconciliation.StillUnknown(
-                                Some(
-                                    diagnostic
-                                        contentLimits
-                                        maximum
-                                        "recovery_unknown"
-                                        "the shell session record is unavailable"
-                                ),
-                                Some ResourceUsage.zero
-                            )
-                        | ShellOperationState.Queued
-                        | ShellOperationState.Applied -> classifySession contentLimits maximum backend session
-                        | ShellOperationState.Uncertain reason ->
-                            ToolReconciliation.StillUnknown(
-                                Some(diagnostic contentLimits maximum "recovery_unknown" reason),
-                                Some ResourceUsage.zero
-                            )
+                return complete result
             }
 
-        let independentControl =
-            ConflictScope.tryKnown 0 []
-            |> Result.defaultWith (fun failure ->
-                invalidOp (sprintf "could not construct shell control conflicts: %A" failure))
+        let recover operationId action input cancellation =
+            task {
+                let! result =
+                    match input with
+                    | Run(command, requested, wait, false) ->
+                        let session = ShellWorker.deriveSession action
 
-        let requestConflicts input =
-            match parse input with
-            | Ok(Interact _)
-            | Ok(Terminate _) -> independentControl
-            | Ok(Run _)
-            | Error _ -> ConflictScope.broad
+                        if backend.SessionExists session then
+                            backend.SnapshotAsync(action, session, wait, cancellation)
+                        else
+                            match workingDirectory localLimits authority store operationId requested with
+                            | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
+                            | Error failure ->
+                                System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                    | Interact(session, bytes, eof, wait) ->
+                        match backend.OperationState(session, action) with
+                        | ShellOperationState.Applied -> backend.SnapshotAsync(action, session, wait, cancellation)
+                        | ShellOperationState.Absent
+                        | ShellOperationState.Queued ->
+                            backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
+                        | ShellOperationState.Refused failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                        | ShellOperationState.Uncertain failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Uncertain failure))
+                        | ShellOperationState.SessionMissing ->
+                            System.Threading.Tasks.Task.FromResult(
+                                Error(ShellBackendFailure.Uncertain "the shell session record is unavailable")
+                            )
+                    | Terminate(session, wait) ->
+                        match backend.OperationState(session, action) with
+                        | ShellOperationState.Absent
+                        | ShellOperationState.Queued
+                        | ShellOperationState.Applied -> backend.TerminateAsync(action, session, wait, cancellation)
+                        | ShellOperationState.Refused failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                        | ShellOperationState.Uncertain failure ->
+                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Uncertain failure))
+                        | ShellOperationState.SessionMissing ->
+                            System.Threading.Tasks.Task.FromResult(
+                                Error(ShellBackendFailure.Uncertain "the shell session record is unavailable")
+                            )
+                    | Run(_, _, _, true) ->
+                        System.Threading.Tasks.Task.FromResult(
+                            Error(ShellBackendFailure.Refused "terminal mode is unavailable in the pipe adapter")
+                        )
 
-        ToolAdapter.createWithRequestConflicts implementation requestConflicts prepare reconcile
+                return complete result
+            }
 
-    let private binding credential =
-        ActionBinding.tryCreate "galatea-shell-durable-pipe" implementation authority credential
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "could not construct shell binding: %A" failure))
+        let parsed operationId effect =
+            match effect with
+            | Effect.CallTool request ->
+                match OperationId.tryParse operationId, parse (ToolRequest.input request) with
+                | Error _, _ ->
+                    Error(EffectResult.Unknown(diagnostic contentLimits "uncertain" "invalid operation identity"))
+                | _, Error failure -> Error(EffectResult.Refused(diagnostic contentLimits "refused" failure))
+                | Ok action, Ok input -> Ok(action, input)
+            | _ -> Error(EffectResult.Refused(diagnostic contentLimits "refused" "shell handles only tool calls"))
 
-    let private credential shellAuthority =
-        let arguments = ShellAuthority.arguments shellAuthority
+        { adapter = "local:shell"
+          policy = AttemptPolicy.AtMostOnce
+          recover =
+            Some(fun operationId effect cancellation ->
+                task {
+                    match parsed operationId effect with
+                    | Error result -> return Some result
+                    | Ok(action, input) ->
+                        let! result = recover operationId action input cancellation
+                        return Some result
+                })
+          execute =
+            fun operationId effect cancellation ->
+                task {
+                    match parsed operationId effect with
+                    | Error result -> return result
+                    | Ok(action, input) -> return! invoke operationId action input cancellation
+                } }
 
-        let exclusions =
-            ShellAuthority.local shellAuthority |> LocalAuthority.excluded |> List.sort
-
-        Canonical.fields (
-            [ "galatea-shell-authority-v1"
-              "program"
-              ShellAuthority.program shellAuthority
-              "arguments"
-              arguments.Length.ToString(CultureInfo.InvariantCulture) ]
-            @ arguments
-            @ [ "root"
-                LocalAuthority.root (ShellAuthority.local shellAuthority)
-                "excluded"
-                exclusions.Length.ToString(CultureInfo.InvariantCulture) ]
-            @ exclusions
-        )
-        |> Utf8.encode
-        |> ContentDigest.compute Int64.MaxValue
-        |> Result.defaultWith (fun failure -> invalidOp (sprintf "shell authority digest failed: %A" failure))
-        |> ContentDigest.toText
-        |> fun digest -> "boundary:" + digest
-
-    let create workerLimits stateLimits localLimits shellAuthority clock agent attemptLimits resources reservation =
-        let contentLimits = StateLimits.content stateLimits
-
-        let maximum =
-            min contentLimits.maxInlineUtf8Bytes (ActionAttemptLimits.maximumResultBytes attemptLimits)
-
-        let handleMaximum = ActionAttemptLimits.maximumRunningHandleBytes attemptLimits
-
+    let create
+        (workerLimits: ShellWorkerLimits)
+        (localLimits: LocalFileLimits)
+        (contentLimits: ContentLimits)
+        (authority: ShellAuthority)
+        clock
+        (store: AgentStore)
+        =
         if
             not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
             || not (File.Exists "/usr/bin/setsid")
         then
             Error ShellFailure.UnsupportedPlatform
-        elif maximum <= resultMetadataReserve then
-            Error ShellFailure.ResultCapacityTooSmall
-        elif int64 (ShellWorkerLimits.maximumObservationBytes workerLimits) > maximum - resultMetadataReserve then
-            Error ShellFailure.ObservationCapacityTooLarge
-        elif handleMaximum < 160L then
-            Error ShellFailure.RunningHandleCapacityTooSmall
-        elif contentLimits.maxParts < 2 then
-            Error ShellFailure.ContentShapeTooSmall
+        elif contentLimits.maxParts < 2 || contentLimits.maxInlineUtf8Bytes < 1024L then
+            Error ShellFailure.InvalidContentLimits
+        elif int64 (ShellWorkerLimits.maximumObservationBytes workerLimits) > contentLimits.maxReferencedBytes then
+            Error ShellFailure.InvalidObservationLimit
         else
+            let root =
+                Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), "shell-sessions")
+
             let backend =
                 ShellWorker.Backend(
-                    Path.Combine(Store.directoryPath (Agent.store agent), "shell-sessions"),
-                    ShellAuthority.program shellAuthority,
-                    ShellAuthority.arguments shellAuthority,
+                    root,
+                    ShellAuthority.program authority,
+                    ShellAuthority.arguments authority,
                     workerLimits,
-                    contentLimits,
-                    agent
+                    store
                 )
 
-            let shellAdapter =
-                adapter contentLimits maximum handleMaximum localLimits shellAuthority clock agent backend
-
-            let shellSchema =
-                """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation","command"],"properties":{"operation":{"const":"run"},"command":{"type":"string","minLength":1},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0},"terminal":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"interact"},"session":{"type":"string","minLength":1},"input":{"type":"string"},"eof":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"terminate"},"session":{"type":"string","minLength":1},"wait_ms":{"type":"integer","minimum":0}}}]}"""
-
             Ok
-                { discovery =
-                    { name = "shell"
-                      description =
-                        "Run, interact with, or terminate a durable command session through the UNCONFINED pipe adapter. Input is exact UTF-8; terminal mode is unavailable."
-                      inputSchema = shellSchema
-                      adapter = shellAdapter }
-                  grant =
-                    { binding = binding (credential shellAuthority)
-                      limits = attemptLimits
-                      resources = resources
-                      reservation = reservation
-                      notificationRule = None
-                      safety =
-                        { effect = Some ActionEffectKind.Mutating
-                          repeatability = Some Repeatability.unsafeToRepeat
-                          conflicts = Some ConflictScope.broad
-                          recovery = Some RecoveryRule.ReconcileOnly } }
-                  availability = ToolAvailability.Published }
+                { name = "shell"
+                  description =
+                    "Run, interact with, or terminate a durable command session through the configured unconfined pipe adapter. Input is exact UTF-8; terminal mode is unavailable."
+                  inputSchema =
+                    """{"oneOf":[{"type":"object","additionalProperties":false,"required":["operation","command"],"properties":{"operation":{"const":"run"},"command":{"type":"string","minLength":1},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0},"terminal":{"type":"boolean"}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"interact"},"session":{"type":"string","minLength":1},"input":{"type":"string"},"eof":{"type":"boolean"},"wait_ms":{"type":"integer","minimum":0}}},{"type":"object","additionalProperties":false,"required":["operation","session"],"properties":{"operation":{"const":"terminate"},"session":{"type":"string","minLength":1},"wait_ms":{"type":"integer","minimum":0}}}]}"""
+                  handler = handler localLimits contentLimits authority clock store backend }

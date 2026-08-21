@@ -11,6 +11,4 @@ type McpMountOptions =
     { prefix: string
       discoveryTimeout: TimeSpan
       callTimeout: TimeSpan
-      authority: string
-      credential: string
       transport: McpMountTransport }

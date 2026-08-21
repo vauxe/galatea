@@ -33,9 +33,9 @@ module Server =
           inputSchema: obj // a JSON Schema object for the arguments
           run: JsonElement -> CancellationToken -> Task<Part list> }
 
-    // A tool boundary may report an ordinary attributed failure only after its external work is proven stopped. This
-    // exception bypasses CallToolResult so the parent Runtime retains a MayStillRun barrier.
-    type InvocationMayStillRun(message: string, inner: exn) =
+    // This exception bypasses an ordinary MCP isError result when cleanup cannot prove that external work stopped.
+    // The parent records the call outcome as unknown.
+    type UncertainExecution(message: string, inner: exn) =
         inherit Exception(message, inner)
 
     [<Literal>]
@@ -341,7 +341,7 @@ module Server =
                                                         {| content = parts |> List.map partObj |> List.toArray
                                                            isError = false |}
                                             with
-                                            | :? InvocationMayStillRun as error -> return raise error
+                                            | :? UncertainExecution as error -> return raise error
                                             | :? OperationCanceledException when ct.IsCancellationRequested ->
                                                 return raise (OperationCanceledException ct)
                                             | ex -> return isErrorText ex.Message

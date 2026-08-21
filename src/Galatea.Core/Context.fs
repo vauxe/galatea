@@ -1,476 +1,195 @@
 namespace Galatea.Core
 
-open System
+module Context =
 
-module private ContextMeasure =
-    let overflow = Int64.MaxValue
-    let private nodeOverhead = 16L
-
-    let add left right =
-        if left = overflow || right = overflow || left > overflow - right then
-            overflow
+    let private add left right =
+        if
+            left = System.Int64.MaxValue
+            || right = System.Int64.MaxValue
+            || left > System.Int64.MaxValue - right
+        then
+            System.Int64.MaxValue
         else
             left + right
 
-    let multiply factor value =
-        if value = overflow || value > (overflow - nodeOverhead) / factor then
-            overflow
-        else
-            nodeOverhead + value * factor
+    let private text value =
+        try
+            int64 (Utf8.byteCount value) |> add 16L
+        with _ ->
+            System.Int64.MaxValue
 
-    let sum values = List.fold add 0L values
+    let private exact value = value |> ExactText.value |> text
 
-    let node values = add nodeOverhead (sum values)
-    let number = nodeOverhead + 20L
+    let private reference value =
+        [ value |> ExactContentRef.digest |> ContentDigest.toText |> text
+          value |> ExactContentRef.mediaType |> text
+          16L
+          value |> ExactContentRef.preview |> Option.map exact |> Option.defaultValue 0L ]
+        |> List.fold add 0L
 
-    let string (value: string) =
-        add nodeOverhead (int64 (Utf8.byteCount value))
-
-    let exact text =
-        add nodeOverhead (ExactText.utf8ByteLength text)
-
-    let nonBlank value = value |> NonBlankText.text |> exact
-
-    let contentReference reference =
-        node
-            [ reference |> ExactContentRef.digest |> ContentDigest.toText |> string
-              reference |> ExactContentRef.mediaType |> string
-              number
-              reference
-              |> ExactContentRef.preview
-              |> Option.map exact
-              |> Option.defaultValue nodeOverhead ]
-
-    let agentContent =
+    let private contentPart =
         function
-        | AgentContent.Text text -> node [ exact text ]
-        | AgentContent.Reference reference -> node [ contentReference reference ]
-        | AgentContent.Media reference ->
-            node
-                [ contentReference reference
-                  reference |> ExactContentRef.byteLength |> multiply 4L ]
+        | AgentContent.Text value -> exact value
+        | AgentContent.Media value
+        | AgentContent.Reference value -> reference value
 
-    let stateContent content =
-        content |> StateContent.content |> List.map agentContent |> node
+    let private stateContent value =
+        value |> StateContent.content |> List.map contentPart |> List.fold add 16L
 
-    let evidenceReference =
+    let private nonBlank value = value |> NonBlankText.text |> exact
+
+    let private evidenceReference =
         function
-        | EvidenceRef.Event id -> id |> EventId.toText |> string
-        | EvidenceRef.History id -> id |> HistoryId.toText |> string
-        | EvidenceRef.Content digest -> digest |> ContentDigest.toText |> string
+        | EvidenceRef.Event id -> id |> EventId.toText |> text
+        | EvidenceRef.History id -> id |> HistoryId.toText |> text
+        | EvidenceRef.Content digest -> digest |> ContentDigest.toText |> text
 
-    let evidence value =
-        value |> Evidence.references |> List.map evidenceReference |> node
+    let private evidence value =
+        value |> Evidence.references |> List.map evidenceReference |> List.fold add 16L
 
-    let goalStatus =
+    let private goalStatus =
         function
-        | GoalStatus.Active -> node []
+        | GoalStatus.Active -> 16L
         | GoalStatus.Deferred reason
-        | GoalStatus.Retired reason -> node [ nonBlank reason ]
-        | GoalStatus.Completed(reason, proof) -> node [ nonBlank reason; evidence proof ]
+        | GoalStatus.Retired reason -> nonBlank reason |> add 16L
+        | GoalStatus.Completed(reason, references) -> [ nonBlank reason; evidence references; 16L ] |> List.fold add 0L
 
-    let profile value =
-        node [ number; value |> Profile.content |> stateContent ]
-
-    let goalHeader goal =
-        node
-            [ goal |> GoalHeader.id |> GoalId.toText |> string
-              number
-              goal |> GoalHeader.status |> goalStatus ]
-
-    let memoryKind =
+    let private memoryKind =
         function
         | MemoryKind.Note
         | MemoryKind.DirectStatement
-        | MemoryKind.Observation -> node []
-        | MemoryKind.Inference metadata -> node [ number; nonBlank metadata.uncertainty ]
-        | MemoryKind.Summary metadata -> node [ nonBlank metadata.scope; nonBlank metadata.knownOmissions ]
+        | MemoryKind.Observation -> 16L
+        | MemoryKind.Inference metadata ->
+            [ metadata.confidence
+              |> Confidence.value
+              |> fun value -> value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+              |> text
+              nonBlank metadata.uncertainty
+              16L ]
+            |> List.fold add 0L
+        | MemoryKind.Summary metadata ->
+            [ nonBlank metadata.scope; nonBlank metadata.knownOmissions; 16L ]
+            |> List.fold add 0L
 
-    let memory value =
+    let private event value =
+        [ value |> AgentEvent.id |> EventId.toText |> text
+          value |> AgentEvent.thread |> ThreadId.toText |> text
+          value |> AgentEvent.source |> EventSource.adapter |> text
+          value |> AgentEvent.source |> EventSource.channel |> text
+          value |> AgentEvent.content |> List.map contentPart |> List.fold add 16L ]
+        |> List.fold add 0L
+
+    let private profile value =
+        value |> Profile.content |> stateContent |> add 16L
+
+    let private goal value =
+        [ value |> Goal.id |> GoalId.toText |> text
+          value |> Goal.content |> stateContent
+          value |> Goal.status |> goalStatus
+          16L ]
+        |> List.fold add 0L
+
+    let private memory value =
         let body = Memory.body value
 
-        node
-            [ value |> Memory.id |> MemoryItemId.toText |> string
-              number
-              body |> MemoryBody.content |> stateContent
-              body |> MemoryBody.evidence |> evidence
-              body |> MemoryBody.kind |> memoryKind
-              node [] ]
+        [ value |> Memory.id |> MemoryItemId.toText |> text
+          body |> MemoryBody.content |> stateContent
+          body |> MemoryBody.evidence |> evidence
+          body |> MemoryBody.kind |> memoryKind
+          16L ]
+        |> List.fold add 0L
 
-    let source value =
-        let principal =
-            value
-            |> EventSource.authenticatedPrincipal
-            |> Option.map (fun principal ->
-                node
-                    [ principal |> AuthenticatedPrincipal.identity |> string
-                      principal |> AuthenticatedPrincipal.assurance |> string ])
-            |> Option.defaultValue nodeOverhead
+    let private history value =
+        [ value |> HistoryCandidate.id |> HistoryId.toText |> text
+          16L
+          match HistoryCandidate.detail value with
+          | HistoryDetail.Empty
+          | HistoryDetail.Unavailable -> 16L
+          | HistoryDetail.Available content -> stateContent content ]
+        |> List.fold add 0L
 
-        node
-            [ value |> EventSource.adapter |> string
-              value |> EventSource.channel |> string
-              principal ]
-
-    let historySource =
+    let private capability =
         function
-        | HistorySource.Event eventSource -> source eventSource
-        | HistorySource.Agent id -> id |> AgentId.toText |> string
-        | HistorySource.Action id -> id |> ActionId.toText |> string
+        | EffectCapability.State
+        | EffectCapability.Reply
+        | EffectCapability.Reminder
+        | EffectCapability.Continue -> 16L
+        | EffectCapability.Tool contract ->
+            add
+                (contract |> ToolContractKey.name |> NonBlankText.text |> exact)
+                (contract |> ToolContractKey.digest |> ContentDigest.toText |> text)
 
-    let historyDetail =
-        function
-        | HistoryDetail.Empty -> node []
-        | HistoryDetail.Available content -> node [ stateContent content ]
-        | HistoryDetail.Unavailable reason -> node [ nonBlank reason ]
+    let private takeForward remaining measure values =
+        let rec take used selected =
+            function
+            | [] -> List.rev selected, used, 0L
+            | head :: tail ->
+                let cost = measure head
 
-    let history value =
-        node
-            [ value |> HistoryCandidate.id |> HistoryId.toText |> string
-              value |> HistoryCandidate.thread |> ThreadId.toText |> string
-              number
-              number
-              number
-              value |> HistoryCandidate.source |> historySource
-              node []
-              value |> HistoryCandidate.detail |> historyDetail ]
-
-    let candidate =
-        function
-        | ContextCandidate.Goal goal ->
-            node
-                [ goal |> Goal.id |> GoalId.toText |> string
-                  number
-                  goal |> Goal.status |> goalStatus
-                  goal |> Goal.content |> stateContent ]
-        | ContextCandidate.History value -> history value
-        | ContextCandidate.Memory value -> memory value
-
-    let candidateReference =
-        function
-        | CandidateRef.Goal id -> id |> GoalId.toText |> string
-        | CandidateRef.History id -> id |> HistoryId.toText |> string
-        | CandidateRef.Memory id -> id |> MemoryItemId.toText |> string
-
-    let continuation =
-        function
-        | ContextContinuation.At reference -> node [ candidateReference reference ]
-        | ContextContinuation.Unavailable reason -> node [ nonBlank reason ]
-
-    let omission value =
-        let range = ContextOmission.range value
-
-        node
-            [ node []
-              range |> ContextRange.first |> candidateReference
-              range |> ContextRange.last |> candidateReference
-              number
-              value |> ContextOmission.continuation |> continuation ]
-
-    let actionCapability =
-        function
-        | ActionCapability.Reply
-        | ActionCapability.InternalContinuation -> node []
-        | ActionCapability.Tool contract ->
-            node
-                [ contract |> ToolContractKey.name |> nonBlank
-                  contract |> ToolContractKey.digest |> ContentDigest.toText |> string ]
-
-    let capabilities value =
-        node
-            [ number
-              value
-              |> ContextCapabilities.values
-              |> ActionCapabilities.values
-              |> List.map actionCapability
-              |> node ]
-
-    let requiredReference =
-        function
-        | RequiredContextRef.OpenOperation id -> node [ id |> ActionId.toText |> string ]
-        | RequiredContextRef.Capability name
-        | RequiredContextRef.Limit name -> node [ name |> ProposalItemName.value |> string ]
-
-    let requiredItem value =
-        node
-            [ value |> RequiredContextItem.reference |> requiredReference
-              number
-              value |> RequiredContextItem.content |> stateContent ]
-
-    let selectionMode =
-        function
-        | ContextSelectionMode.OrderedPrefixes -> node []
-
-    let policy value =
-        node
-            [ value |> SelectionPolicy.mode |> selectionMode
-              value |> SelectionPolicy.name |> nonBlank
-              value |> SelectionPolicy.kinds |> List.map (fun _ -> node []) |> node ]
-
-    let measurementPolicy =
-        function
-        | ContextMeasurementPolicy.LogicalUtf8V1 -> node []
-
-    let thread value =
-        node
-            [ value |> ThreadContext.id |> ThreadId.toText |> string
-              number
-              number
-              value |> ThreadContext.workingDirectory |> nonBlank ]
-
-    let event value =
-        node
-            [ value |> AgentEvent.id |> EventId.toText |> string
-              value |> AgentEvent.thread |> ThreadId.toText |> string
-              value |> AgentEvent.source |> source
-              node []
-              value |> AgentEvent.content |> List.map agentContent |> node ]
-
-    let baseRequired request =
-        let views = ContextRequest.views request
-        let goals = views |> CurrentViews.goals |> List.map GoalHeader.ofGoal
-
-        node
-            [ ContextMeasurementPolicy.LogicalUtf8V1 |> measurementPolicy
-              request |> ContextRequest.decision |> stateContent
-              request |> ContextRequest.proposalFormat |> stateContent
-              request |> ContextRequest.thread |> thread
-              views |> CurrentViews.profile |> profile
-              goals |> List.map goalHeader |> node
-              request |> ContextRequest.capabilities |> capabilities
-              request |> ContextRequest.requiredItems |> List.map requiredItem |> node
-              request |> ContextRequest.policy |> policy
-              request |> ContextRequest.event |> event ]
-
-type private GroupPlan =
-    { candidates: ContextCandidate array
-      prefixCosts: int64 array
-      omissionValues: ContextOmission option array
-      omissionCosts: int64 array
-      representationCosts: int64 array
-      minimumIndex: int
-      minimumCost: int64 }
-
-module Context =
-    let measurementPolicy = ContextMeasurementPolicy.LogicalUtf8V1
-
-    let private omissionAt page (candidates: ContextCandidate array) selectedCount =
-        let materializedCount = candidates.Length
-
-        if selectedCount < materializedCount then
-            let first = candidates.[selectedCount] |> ContextCandidate.reference
-
-            let last, remainderCount =
-                match CandidatePage.remainder page with
-                | Some remainder -> CandidateRemainder.last remainder, CandidateRemainder.count remainder
-                | None -> candidates.[materializedCount - 1] |> ContextCandidate.reference, 0L
-
-            Some
-                { kindValue = CandidatePage.kind page
-                  rangeValue = { firstValue = first; lastValue = last }
-                  countValue = int64 (materializedCount - selectedCount) + remainderCount
-                  continuationValue = ContextContinuation.At first }
-        else
-            CandidatePage.remainder page
-            |> Option.map (fun remainder ->
-                { kindValue = CandidatePage.kind page
-                  rangeValue =
-                    { firstValue = CandidateRemainder.first remainder
-                      lastValue = CandidateRemainder.last remainder }
-                  countValue = CandidateRemainder.count remainder
-                  continuationValue = CandidateRemainder.continuation remainder })
-
-    let private buildPlan page =
-        let candidates = page |> CandidatePage.candidates |> List.toArray
-        let prefixCosts = Array.zeroCreate (candidates.Length + 1)
-
-        for index in 0 .. candidates.Length - 1 do
-            prefixCosts.[index + 1] <-
-                ContextMeasure.add prefixCosts.[index] (ContextMeasure.candidate candidates.[index])
-
-        let omissionValues = Array.init (candidates.Length + 1) (omissionAt page candidates)
-
-        let omissionCosts =
-            omissionValues
-            |> Array.map (Option.map ContextMeasure.omission >> Option.defaultValue 0L)
-
-        let representationCosts =
-            Array.init (candidates.Length + 1) (fun index ->
-                ContextMeasure.add prefixCosts.[index] omissionCosts.[index])
-
-        let mutable minimumIndex = 0
-        let mutable minimumCost = representationCosts.[0]
-
-        for index in 1 .. representationCosts.Length - 1 do
-            if representationCosts.[index] <= minimumCost then
-                minimumIndex <- index
-                minimumCost <- representationCosts.[index]
-
-        { candidates = candidates
-          prefixCosts = prefixCosts
-          omissionValues = omissionValues
-          omissionCosts = omissionCosts
-          representationCosts = representationCosts
-          minimumIndex = minimumIndex
-          minimumCost = minimumCost }
-
-    let private prepare (request: ContextRequest) =
-        let baseRequired = ContextMeasure.baseRequired request
-        let plans = ContextRequest.pages request |> List.map buildPlan
-
-        let minimum =
-            plans |> List.map _.minimumCost |> List.fold ContextMeasure.add baseRequired
-
-        if baseRequired = ContextMeasure.overflow || minimum = ContextMeasure.overflow then
-            Error ContextBuildError.MeasurementOverflow
-        else
-            Ok(baseRequired, plans, minimum)
-
-    let minimumRequiredUnits (request: ContextRequest) =
-        prepare request
-        |> Result.map (fun (_, _, minimum) -> ContextUnits.ofNonNegative minimum)
-
-    let private chooseSelections (maximum: int64) (minimum: int64) (plans: GroupPlan list) =
-        let rec chooseIndex (total: int64) (plan: GroupPlan) (index: int) =
-            if index <= plan.minimumIndex then
-                plan.minimumIndex, total
-            else
-                let candidateTotal =
-                    ContextMeasure.add (total - plan.minimumCost) plan.representationCosts.[index]
-
-                if candidateTotal <= maximum then
-                    index, candidateTotal
+                if cost <= remaining - used then
+                    take (used + cost) (head :: selected) tail
                 else
-                    chooseIndex total plan (index - 1)
+                    List.rev selected, used, int64 (List.length (head :: tail))
 
-        let rec choose (total: int64) (selected: (GroupPlan * int) list) =
-            function
-            | [] -> List.rev selected, total
-            | plan :: tail ->
-                let index, nextTotal = chooseIndex total plan (plan.candidates.Length)
-                choose nextTotal ((plan, index) :: selected) tail
+        take 0L [] values
 
-        choose minimum [] plans
+    let private takeRecent remaining measure values =
+        let selected, used, omitted = values |> List.rev |> takeForward remaining measure
+        List.rev selected, used, omitted
 
-    let private buildReadSet (maximumReadValues: int) (request: ContextRequest) =
-        let views = ContextRequest.views request
-
-        let initial =
-            views
-            |> CurrentViews.goals
-            |> List.fold
-                (fun reads goal -> Map.add (CurrentStateRef.Goal(Goal.id goal)) (Goal.revision goal) reads)
-                (Map.ofList [ CurrentStateRef.Profile, views |> CurrentViews.profile |> Profile.revision ])
-
-        let addCandidate reads =
-            function
-            | ContextCandidate.Goal goal -> Map.add (CurrentStateRef.Goal(Goal.id goal)) (Goal.revision goal) reads
-            | ContextCandidate.Memory memory ->
-                Map.add (CurrentStateRef.Memory(Memory.id memory)) (Memory.revision memory) reads
-            | ContextCandidate.History history ->
-                Map.add (CurrentStateRef.History(HistoryCandidate.id history)) (HistoryCandidate.revision history) reads
-
-        let stateReadValues =
-            request
-            |> ContextRequest.pages
-            |> List.collect CandidatePage.candidates
-            |> List.fold addCandidate initial
-            |> Map.toList
-
-        let thread = ContextRequest.thread request
-        let capabilities = ContextRequest.capabilities request
-
-        let currentReads =
-            (stateReadValues
-             |> List.map (fun (target, revision) -> ContextRead.create (ContextCurrentRef.State target) revision))
-            @ [ ContextRead.create (ContextCurrentRef.Thread(ThreadContext.id thread)) (ThreadContext.revision thread)
-                ContextRead.create
-                    (ContextCurrentRef.Capabilities(ThreadContext.id thread))
-                    (ContextCapabilities.revision capabilities) ]
-            @ (request
-               |> ContextRequest.requiredItems
-               |> List.map (fun item ->
-                   ContextRead.create
-                       (ContextCurrentRef.Required(RequiredContextItem.reference item))
-                       (RequiredContextItem.revision item)))
-
-        ContextReadSet.tryCreate maximumReadValues currentReads
-        |> Result.mapError ContextBuildError.InvalidCurrentReadSet
-
-    let build (capacity: ContextCapacity) (request: ContextRequest) =
-        let requiredReserve: int64 =
-            ContextMeasure.add capacity.responseReserveValue capacity.recoveryReserveValue
-
-        if
-            requiredReserve = ContextMeasure.overflow
-            || requiredReserve > capacity.availableRecordUnitsValue
-        then
-            Error(
-                ContextBuildError.RecordReserveUnavailable(
-                    ContextUnits.ofNonNegative requiredReserve,
-                    ContextUnits.ofNonNegative capacity.availableRecordUnitsValue
-                )
-            )
+    let build
+        maximumUtf8Bytes
+        instruction
+        decisionFormat
+        thread
+        views
+        eventValue
+        capabilities
+        historyValues
+        omittedHistory
+        =
+        if maximumUtf8Bytes <= 0L || omittedHistory < 0L then
+            Error ContextBuildError.InvalidLimit
+        elif AgentEvent.thread eventValue <> ThreadContext.id thread then
+            Error ContextBuildError.RequiredContentTooLarge
         else
-            match prepare request with
-            | Error error -> Error error
-            | Ok(baseRequired, plans, minimum) when minimum > capacity.maximumContextUnitsValue ->
-                Error(
-                    ContextBuildError.MinimumContextTooLarge(
-                        ContextUnits.ofNonNegative minimum,
-                        ContextUnits.ofNonNegative capacity.maximumContextUnitsValue
-                    )
-                )
-            | Ok(baseRequired, plans, minimum) ->
-                match buildReadSet capacity.maxReadValuesValue request with
-                | Error error -> Error error
-                | Ok currentReadSet ->
-                    let selections, _ = chooseSelections capacity.maximumContextUnitsValue minimum plans
+            let required =
+                [ stateContent instruction
+                  stateContent decisionFormat
+                  profile (CurrentViews.profile views)
+                  event eventValue
+                  capabilities
+                  |> EffectCapabilities.values
+                  |> List.map capability
+                  |> List.fold add 16L
+                  256L ]
+                |> List.fold add 0L
 
-                    let selectedCandidates =
-                        selections
-                        |> List.collect (fun (plan, count) -> plan.candidates |> Array.take count |> Array.toList)
+            if required > maximumUtf8Bytes then
+                Error ContextBuildError.RequiredContentTooLarge
+            else
+                let goals, goalCost, omittedGoals =
+                    CurrentViews.goals views |> takeForward (maximumUtf8Bytes - required) goal
 
-                    let omissions =
-                        selections |> List.choose (fun (plan, count) -> plan.omissionValues.[count])
+                let history, historyCost, omittedSelectedHistory =
+                    historyValues |> takeRecent (maximumUtf8Bytes - required - goalCost) history
 
-                    let selectedUnits =
-                        selections
-                        |> List.map (fun (plan, count) -> plan.prefixCosts.[count])
-                        |> List.fold ContextMeasure.add 0L
+                let memories, _, omittedMemories =
+                    CurrentViews.memories views
+                    |> List.sortByDescending (fun value -> Memory.pin value = MemoryPin.Pinned)
+                    |> takeForward (maximumUtf8Bytes - required - goalCost - historyCost) memory
 
-                    let omissionUnits =
-                        selections
-                        |> List.map (fun (plan, count) -> plan.omissionCosts.[count])
-                        |> List.fold ContextMeasure.add 0L
-
-                    let total =
-                        ContextMeasure.add baseRequired (ContextMeasure.add selectedUnits omissionUnits)
-
-                    if total = ContextMeasure.overflow || total > capacity.maximumContextUnitsValue then
-                        Error ContextBuildError.MeasurementOverflow
-                    else
-                        let views = ContextRequest.views request
-
-                        Ok
-                            { measurementPolicyValue = measurementPolicy
-                              decisionValue = ContextRequest.decision request
-                              proposalFormatValue = ContextRequest.proposalFormat request
-                              threadValue = ContextRequest.thread request
-                              profileValue = CurrentViews.profile views
-                              goalsValue = CurrentViews.goals views |> List.map GoalHeader.ofGoal
-                              capabilitiesValue = ContextRequest.capabilities request
-                              requiredItemsValue = ContextRequest.requiredItems request
-                              policyValue = ContextRequest.policy request
-                              selectedCandidatesValue = selectedCandidates
-                              omissionsValue = omissions
-                              eventValue = ContextRequest.event request
-                              currentReadSetValue = currentReadSet
-                              accountingValue =
-                                { baseRequiredUnitsValue = ContextUnits.ofNonNegative baseRequired
-                                  minimumContextUnitsValue = ContextUnits.ofNonNegative minimum
-                                  selectedCandidateUnitsValue = ContextUnits.ofNonNegative selectedUnits
-                                  omissionUnitsValue = ContextUnits.ofNonNegative omissionUnits
-                                  totalContextUnitsValue = ContextUnits.ofNonNegative total
-                                  responseReserveValue = ContextUnits.ofNonNegative capacity.responseReserveValue
-                                  recoveryReserveValue = ContextUnits.ofNonNegative capacity.recoveryReserveValue } }
+                Ok
+                    { instructionValue = instruction
+                      decisionFormatValue = decisionFormat
+                      threadValue = thread
+                      profileValue = CurrentViews.profile views
+                      goalsValue = goals
+                      historyValue = history
+                      memoriesValue = memories
+                      omissionsValue =
+                        { goals = omittedGoals
+                          history = omittedHistory + omittedSelectedHistory
+                          memories = omittedMemories }
+                      eventValue = eventValue
+                      capabilitiesValue = capabilities }

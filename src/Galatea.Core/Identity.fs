@@ -96,16 +96,69 @@ module EventId =
     let toText (EventId value) = value
 
 [<Struct>]
-type HistoryId = private HistoryId of string
+type OperationId = private OperationId of string
 
-module HistoryId =
+module OperationId =
     let derive material =
-        StableIdentity.derive "history" material |> Result.map HistoryId
+        StableIdentity.derive "operation" material |> Result.map OperationId
 
     let tryParse value =
-        StableIdentity.tryParse "history" value |> Result.map HistoryId
+        StableIdentity.tryParse "operation" value |> Result.map OperationId
 
-    let toText (HistoryId value) = value
+    let toText (OperationId value) = value
+
+[<RequireQualifiedAccess>]
+type HistoryRecord =
+    | Event of EventId
+    | Operation of OperationId
+    | Observation of EventId
+
+[<Struct>]
+type HistoryId = private HistoryId of HistoryRecord
+
+module HistoryId =
+    [<Literal>]
+    let private eventPrefix = "history_event_"
+
+    [<Literal>]
+    let private operationPrefix = "history_operation_"
+
+    [<Literal>]
+    let private observationPrefix = "history_observation_"
+
+    let ofEvent id = HistoryId(HistoryRecord.Event id)
+    let ofOperation id = HistoryId(HistoryRecord.Operation id)
+    let ofObservation id = HistoryId(HistoryRecord.Observation id)
+    let record (HistoryId value) = value
+
+    let private digest (value: string) = value.Substring(value.IndexOf('_') + 1)
+
+    let toText (HistoryId value) =
+        match value with
+        | HistoryRecord.Event id -> eventPrefix + digest (EventId.toText id)
+        | HistoryRecord.Operation id -> operationPrefix + digest (OperationId.toText id)
+        | HistoryRecord.Observation id -> observationPrefix + digest (EventId.toText id)
+
+    let private parse (prefix: string) (identityPrefix: string) parser wrap (value: string) =
+        if
+            isNull value
+            || value.Length <> prefix.Length + 64
+            || not (value.StartsWith(prefix, StringComparison.Ordinal))
+        then
+            Error IdentityError.InvalidFormat
+        else
+            parser (identityPrefix + value.Substring(prefix.Length)) |> Result.map wrap
+
+    let tryParse (value: string) =
+        if not (isNull value) && value.StartsWith(eventPrefix, StringComparison.Ordinal) then
+            parse eventPrefix "event_" EventId.tryParse ofEvent value
+        elif
+            not (isNull value)
+            && value.StartsWith(operationPrefix, StringComparison.Ordinal)
+        then
+            parse operationPrefix "operation_" OperationId.tryParse ofOperation value
+        else
+            parse observationPrefix "event_" EventId.tryParse ofObservation value
 
 [<Struct>]
 type GoalId = private GoalId of string
@@ -132,18 +185,6 @@ module MemoryItemId =
     let toText (MemoryItemId value) = value
 
 [<Struct>]
-type ActionId = private ActionId of string
-
-module ActionId =
-    let derive material =
-        StableIdentity.derive "action" material |> Result.map ActionId
-
-    let tryParse value =
-        StableIdentity.tryParse "action" value |> Result.map ActionId
-
-    let toText (ActionId value) = value
-
-[<Struct>]
 type ReminderId = private ReminderId of string
 
 module ReminderId =
@@ -154,22 +195,3 @@ module ReminderId =
         StableIdentity.tryParse "reminder" value |> Result.map ReminderId
 
     let toText (ReminderId value) = value
-
-[<Struct>]
-type ReminderOccurrenceId = private ReminderOccurrenceId of string
-
-module ReminderOccurrenceId =
-    let derive reminder sequence =
-        if sequence <= 0L then
-            Error IdentityError.InvalidMaterial
-        else
-            StableIdentity.derive
-                "occurrence"
-                [ ReminderId.toText reminder
-                  sequence.ToString(Globalization.CultureInfo.InvariantCulture) ]
-            |> Result.map ReminderOccurrenceId
-
-    let tryParse value =
-        StableIdentity.tryParse "occurrence" value |> Result.map ReminderOccurrenceId
-
-    let toText (ReminderOccurrenceId value) = value

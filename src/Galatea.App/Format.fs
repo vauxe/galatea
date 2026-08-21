@@ -5,8 +5,6 @@ open System.Text
 open Galatea.Core
 open Galatea.App.ProviderProtocol
 
-// Rendering parts to plain text (the expressed output; an image becomes a short marker). The one place the App flattens
-// multimodal content to a string, for logs and inward reads.
 module Format =
     // The provider-wire tool-name contract. Anthropic and OpenAI both require `^[a-zA-Z0-9_-]{1,64}$` for a
     // published tool/function name; a name outside it fails every model attempt while the catalog is mounted.
@@ -55,14 +53,3 @@ module Format =
             seen <- seen + 1
 
         text.Substring(0, offset)
-
-    // The image file types the runtime recognizes (an image is ingested as a native Image part, anything else as text).
-    // The one definition used by console `@image` ingest.
-    let imageMediaTypeOf (path: string) : string option =
-        match (System.IO.Path.GetExtension path).ToLowerInvariant() with
-        | ".png" -> Some "image/png"
-        | ".jpg"
-        | ".jpeg" -> Some "image/jpeg"
-        | ".gif" -> Some "image/gif"
-        | ".webp" -> Some "image/webp"
-        | _ -> None

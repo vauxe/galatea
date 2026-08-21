@@ -1,0 +1,151 @@
+namespace Galatea.Runtime
+
+open System
+open System.IO
+open System.Runtime.InteropServices
+open Galatea.Core
+
+[<RequireQualifiedAccess>]
+type AgentContentStoreFailure =
+    | InvalidContent of ContentError
+    | LimitExceeded
+    | Missing
+    | ReferenceMismatch
+    | Corrupt
+    | Store of AgentStoreError
+    | Storage of string
+
+module AgentContentStore =
+
+    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
+    extern int private openDirectory(string path, int flags)
+
+    [<DllImport("libc", EntryPoint = "fsync", SetLastError = true)>]
+    extern int private fsyncDirectory(int descriptor)
+
+    [<DllImport("libc", EntryPoint = "close", SetLastError = true)>]
+    extern int private closeDirectory(int descriptor)
+
+    let internal contentDirectory store =
+        Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), "content")
+
+    let private relativePath digest =
+        Path.Combine("content", ContentDigest.toText digest)
+
+    let internal absolutePath store digest =
+        Path.Combine(Path.GetDirectoryName(AgentStore.databasePath store), relativePath digest)
+
+    let private syncDirectory path =
+        if not (OperatingSystem.IsWindows()) then
+            let descriptor = openDirectory (path, 0)
+
+            if descriptor < 0 then
+                raise (IOException "could not open the content directory for synchronization")
+
+            try
+                if fsyncDirectory descriptor <> 0 then
+                    raise (IOException "could not synchronize the content directory")
+            finally
+                closeDirectory descriptor |> ignore
+
+    let private ensureDirectory store =
+        let path = contentDirectory store
+
+        if not (Directory.Exists path) then
+            Directory.CreateDirectory path |> ignore
+            syncDirectory (Path.GetDirectoryName path)
+
+        path
+
+    let private writeFile store digest (bytes: byte[]) =
+        let directory = ensureDirectory store
+        let target = absolutePath store digest
+
+        if not (File.Exists target) then
+            let staging =
+                Path.Combine(directory, "." + ContentDigest.toText digest + "." + Guid.NewGuid().ToString("N"))
+
+            try
+                do
+                    use stream =
+                        new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                    stream.Write(bytes, 0, bytes.Length)
+                    stream.Flush true
+
+                try
+                    File.Move(staging, target, false)
+                    syncDirectory directory
+                with :? IOException when File.Exists target ->
+                    ()
+            finally
+                if File.Exists staging then
+                    File.Delete staging
+
+    let private readFile maximumBytes store digest =
+        let path = absolutePath store digest
+
+        try
+            use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+
+            if stream.Length > maximumBytes || stream.Length > int64 Array.MaxLength then
+                Error AgentContentStoreFailure.LimitExceeded
+            else
+                let bytes = Array.zeroCreate<byte> (int stream.Length)
+                stream.ReadExactly bytes
+
+                match ContentDigest.compute maximumBytes bytes with
+                | Ok actual when actual = digest -> Ok bytes
+                | Ok _
+                | Error _ -> Error AgentContentStoreFailure.Corrupt
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> Error AgentContentStoreFailure.Missing
+        | :? IOException as failure -> Error(AgentContentStoreFailure.Storage failure.Message)
+        | :? UnauthorizedAccessException as failure -> Error(AgentContentStoreFailure.Storage failure.Message)
+
+    let publish maximumBytes now store mediaType (bytes: byte[]) =
+        AgentStore.withContentLock store (fun () ->
+            if isNull bytes || maximumBytes < 0L || bytes.LongLength > maximumBytes then
+                Error AgentContentStoreFailure.LimitExceeded
+            else
+                match ContentDigest.compute maximumBytes bytes with
+                | Error error -> Error(AgentContentStoreFailure.InvalidContent error)
+                | Ok digest ->
+                    match ExactContentRef.tryCreate digest mediaType bytes.LongLength None with
+                    | Error error -> Error(AgentContentStoreFailure.InvalidContent error)
+                    | Ok reference ->
+                        try
+                            writeFile store digest bytes
+
+                            match readFile maximumBytes store digest with
+                            | Error error -> Error error
+                            | Ok actual when actual <> bytes -> Error AgentContentStoreFailure.Corrupt
+                            | Ok _ ->
+                                AgentStore.retainContentObject
+                                    store
+                                    (ContentDigest.toText digest)
+                                    mediaType
+                                    bytes.LongLength
+                                    now
+                                |> Result.mapError AgentContentStoreFailure.Store
+                                |> Result.map (fun _ -> reference)
+                        with
+                        | :? IOException as failure -> Error(AgentContentStoreFailure.Storage failure.Message)
+                        | :? UnauthorizedAccessException as failure ->
+                            Error(AgentContentStoreFailure.Storage failure.Message))
+
+    let read maximumBytes store reference =
+        AgentStore.withContentLock store (fun () ->
+            let digest = ExactContentRef.digest reference
+
+            AgentStore.readContentObject store (ContentDigest.toText digest)
+            |> Result.mapError AgentContentStoreFailure.Store
+            |> Result.bind (function
+                | None -> Error AgentContentStoreFailure.Missing
+                | Some row when
+                    row.mediaType <> ExactContentRef.mediaType reference
+                    || row.byteLength <> ExactContentRef.byteLength reference
+                    ->
+                    Error AgentContentStoreFailure.ReferenceMismatch
+                | Some _ -> readFile maximumBytes store digest))

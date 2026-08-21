@@ -10,8 +10,8 @@ let private log message =
 let private run options =
     use input = Console.OpenStandardInput()
 
-    App.run
-        (Wiring.services ())
+    SimpleApp.run
+        (SimpleApp.services ())
         (Directory.GetCurrentDirectory())
         options
         input
@@ -34,7 +34,7 @@ let main arguments =
                 match run options with
                 | Ok _ -> 0
                 | Error error ->
-                    log (sprintf "run failed — %A" error.reason)
+                    log ("run failed — " + error)
                     2
             with failure ->
                 log ("run failed — " + failure.Message)
